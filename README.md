@@ -108,7 +108,7 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`.
 | `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2, whichever the processor has |
 | `cuda` | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 | Loads the NVIDIA driver at run time, so you don't need the CUDA toolkit |
 | `vulkan` | The same, plus BF16 and Q5_0 | Uses Vulkan through [wgpu](https://github.com/gfx-rs/wgpu) |
-| `vulkan-graph` | Q6_K and Q4_K, Llama models only | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
+| `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Llama models only | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
 | `auto` | | Tries CUDA, then Vulkan, then the CPU |
 
 Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`. `vulkan-graph` also takes a part of the card's name, as in `vulkan-graph:4070`.
