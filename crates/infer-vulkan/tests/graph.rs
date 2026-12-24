@@ -73,11 +73,6 @@ fn compiled_shaders_match_their_sources() {
     assert_eq!(hash, built.trim(), "run crates/infer-vulkan/shaders/build.sh");
 }
 
-thread_local! {
-    /// Weights as before, and all weights as floats.
-    static DIAG: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-}
-
 struct Rng(u64);
 
 impl Rng {
@@ -115,18 +110,14 @@ impl Rng {
                 for _ in 0..elements / 256 {
                     out.extend(scale(d));
                     out.extend(scale(d * half));
-                    if DIAG.get().0 {
-                        out.extend(self.bytes(12).iter().map(|b| 16 + b % 32));
-                    } else {
-                        // Eight scales of 6 bits and eight offsets close to them. The upper two bits of the last four are
-                        // in the bytes of the first four.
-                        let scales: Vec<u8> = self.bytes(8).iter().map(|b| 18 + b % 28).collect();
-                        let offsets: Vec<u8> = self.bytes(8).iter().zip(&scales).map(|(b, s)| s - 2 + b % 5).collect();
-                        for v in [&scales, &offsets] {
-                            out.extend((0..4).map(|i| v[i] | v[i + 4] >> 4 << 6));
-                        }
-                        out.extend((0..4).map(|i| scales[i + 4] & 15 | offsets[i + 4] << 4));
+                    // Eight scales of 6 bits and eight offsets close to them. The upper two bits of the last four are
+                    // in the bytes of the first four.
+                    let scales: Vec<u8> = self.bytes(8).iter().map(|b| 18 + b % 28).collect();
+                    let offsets: Vec<u8> = self.bytes(8).iter().zip(&scales).map(|(b, s)| s - 2 + b % 5).collect();
+                    for v in [&scales, &offsets] {
+                        out.extend((0..4).map(|i| v[i] | v[i + 4] >> 4 << 6));
                     }
+                    out.extend((0..4).map(|i| scales[i + 4] & 15 | offsets[i + 4] << 4));
                     out.extend(self.bytes(bytes));
                 }
             }
@@ -188,16 +179,6 @@ fn model_file(shape: Shape) -> Vec<u8> {
         }
     }
 
-    if DIAG.get().1 {
-        for (name, dims, ty, data) in &mut tensors {
-            if *ty != F32 && name != "token_embd.weight" {
-                let mut v = vec![0f32; dims.iter().product()];
-                infer_core::quant::dequantize_row(infer_core::quant::GgmlType::from_id(*ty).unwrap(), data, &mut v);
-                *data = v.iter().flat_map(|v| v.to_le_bytes()).collect();
-                *ty = F32;
-            }
-        }
-    }
     let numbers = [
         ("block_count", N_LAYER),
         ("embedding_length", N_EMBD),
@@ -640,55 +621,4 @@ fn a_context_too_large_for_the_card_is_an_error() {
     let (m, _) = file.gpu(Without::default()).unwrap();
     let e = Session::new(m, 1 << 30).forward(&[1], false).unwrap_err();
     assert!(e.to_string().contains("E3001"), "{e}");
-}
-
-/// Prints how far the CPU and the graph are from exact float weights.
-#[test]
-fn distances_from_float_weights() {
-    use std::io::Write;
-    if no_gpu() {
-        return;
-    }
-    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|e| (e * e) as f64).sum::<f64>().sqrt();
-    let off = |a: &[f32], b: &[f32]| norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied());
-    let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let line = |k: &str| cpu.lines().find(|l| l.starts_with(k)).unwrap_or_default().to_string();
-    let flags: Vec<_> = line("flags").split(' ').filter(|f| f.contains("vnni") || *f == "avx512f").map(String::from).collect();
-    // Not through the output that tests keep for themselves.
-    let say = |s: String| writeln!(std::io::stderr(), "D {s}").unwrap();
-    say(format!("{} {flags:?}", line("model name")));
-    let only = std::env::var("DIAG_ONLY").unwrap_or_default();
-    for (name, ty, before) in [
-        ("q5_k-before", Q5_K, true),
-        ("q4_k-before", Q4_K, true),
-        ("q5_k", Q5_K, false),
-        ("q4_k", Q4_K, false),
-        ("q6_k", Q6_K, false),
-        ("q8_0", Q8_0, false),
-        ("bf16", BF16, false),
-    ] {
-        if !only.is_empty() && !only.split(',').any(|o| o == name) {
-            continue;
-        }
-        let shape = Shape { types: [[ty; 7]; N_LAYER], output: Some(ty), ..SHAPE };
-        DIAG.set((before, true));
-        let exact = logits(TestModel::new(&format!("d-{name}-plain"), shape).cpu());
-        DIAG.set((before, false));
-        let file = TestModel::new(&format!("d-{name}"), shape);
-        let cpu = logits(file.cpu());
-        let gpu = logits(file.gpu(Without::default()).unwrap().0);
-        let again = logits(file.gpu(Without::default()).unwrap().0);
-        let show = |what: &str, a: &[Vec<f32>], b: &[Vec<f32>]| {
-            let v: Vec<f64> = a.iter().zip(b).map(|(a, b)| off(a, b)).collect();
-            let top = (0..v.len()).max_by(|a, b| v[*a].total_cmp(&v[*b])).unwrap();
-            format!("{what} max {:.4} (result {top}) mean {:.4} result 20 {:.4}", v[top], v.iter().sum::<f64>() / v.len() as f64, v[20])
-        };
-        say(format!(
-            "{name}: {}; {}; {}; same twice {}",
-            show("cpu-exact", &cpu, &exact),
-            show("graph-exact", &gpu, &exact),
-            show("graph-cpu", &gpu, &cpu),
-            gpu == again
-        ));
-    }
 }
