@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 
 pub mod accel;
+mod block_index;
 pub mod config;
 pub mod cpu;
 mod delta_net;
@@ -10,10 +11,12 @@ pub mod generate;
 pub mod gguf;
 pub mod graph;
 pub mod hardware;
+mod hyper;
 #[rustfmt::skip]
 mod iq_tables;
 pub mod mmap;
 pub mod model;
+mod ngram;
 pub mod plan;
 pub mod quant;
 pub mod reasoning;

@@ -2,7 +2,7 @@
 
     mkdir models
     DRAGGY_WRITE_MODELS=$PWD/models cargo test --release -p infer-core --test qwen35 -- --ignored
-    python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts
+    python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts sparse joined_sparse
 
 For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite`.
 

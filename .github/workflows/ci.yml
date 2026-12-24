@@ -51,7 +51,7 @@ jobs:
         run: |
           cargo build --release --locked -p infer-cli
           mkdir gpu-test
-          cp target/release/draggy-engine.exe scripts/gpu-test.ps1 PLAN.md LICENSE NOTICE gpu-test/
+          cp target/release/draggy-engine.exe scripts/gpu-test.ps1 scripts/cpu-test.ps1 PLAN.md LICENSE NOTICE gpu-test/
           # NOTICE names this file by its path.
           cp --parents crates/infer-vulkan/shaders/ggml/LICENSE gpu-test/
       - name: Try start.ps1

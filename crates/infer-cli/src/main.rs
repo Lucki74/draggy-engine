@@ -367,7 +367,7 @@ fn run() -> Result<()> {
             let m = load_model(&model)?;
             let hw = infer_core::hardware::probe();
             let p = infer_core::plan::plan(
-                m.file_bytes,
+                m.bytes_to_load(),
                 m.kv_bytes_per_token(),
                 m.hp.n_ctx_train,
                 0,
@@ -380,6 +380,9 @@ fn run() -> Result<()> {
                 p.max_ctx,
                 p.fits
             );
+            if m.bytes_read_as_needed() > 0 {
+                println!("read from the file as needed: {} MiB", m.bytes_read_as_needed() >> 20);
+            }
         }
         Cmd::Tokenize { model, text, special, no_add } => {
             let tk = infer_core::tokenizer::Tokenizer::open(&model)?;

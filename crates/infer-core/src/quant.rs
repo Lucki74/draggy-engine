@@ -683,10 +683,12 @@ pub fn quantize_act(fmt: ActFmt, x: &[f32], out: &mut [u8]) {
             for (xb, ob) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
                 let amax = xb.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let d = amax / 127.0;
-                let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                // The factor and the rounding of ggml's x86 code. Where a value falls between two steps, others give another
+                // step, and in a model with many layers that adds up.
+                let id = if amax != 0.0 { 127.0 / amax } else { 0.0 };
                 ob[0..2].copy_from_slice(&f16::from_f32(d).to_bits().to_le_bytes());
                 for (j, v) in xb.iter().enumerate() {
-                    ob[2 + j] = (v * id).round() as i8 as u8;
+                    ob[2 + j] = (v * id).round_ties_even() as i8 as u8;
                 }
             }
         }
@@ -923,6 +925,26 @@ mod tests {
         dequantize_row(GgmlType::Q8_0, &enc, &mut back);
         for (a, b) in x.iter().zip(&back) {
             assert!((a - b).abs() < 0.1, "{a} {b}");
+        }
+    }
+
+    /// Recorded from ggml's `quantize_row_q8_0` for x86.
+    #[test]
+    fn q8_0_rounds_halves_like_ggml() {
+        // The largest value of a row, others that fall between two steps, and the steps that ggml picks.
+        let cases: [(&[f32], &[i8]); 4] = [
+            (&[127.0, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5], &[127, 0, 2, 2, 0, -2, -2]),
+            (&[9.75, -4.875], &[127, -64]),
+            (&[3.625, -1.8125], &[127, -63]),
+            (&[22.625, 11.3125], &[127, 64]),
+        ];
+        for (values, want) in cases {
+            let mut x = [0f32; 32];
+            x[..values.len()].copy_from_slice(values);
+            let mut enc = [0u8; 34];
+            quantize_act(ActFmt::Q8_0, &x, &mut enc);
+            let got: Vec<i8> = enc[2..2 + want.len()].iter().map(|b| *b as i8).collect();
+            assert_eq!(got, want);
         }
     }
 

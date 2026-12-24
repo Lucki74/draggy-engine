@@ -1,7 +1,8 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
+use crate::block_index::{self, Index, Keys};
 pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache};
 use crate::cpu::matmul::{products, Product};
@@ -12,7 +13,9 @@ use crate::gguf::Gguf;
 use crate::graph::{
     part, Decoder, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
 };
+use crate::hyper::{self, HyperConnection};
 use crate::mmap::Bytes;
+use crate::ngram::{self, Ngrams};
 use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
 use crate::safetensors::{Checkpoint, Dtype};
 use crate::template::ChatTemplate;
@@ -92,7 +95,7 @@ struct GpuRef {
 }
 
 impl Mat {
-    fn row(&self, i: usize) -> &[u8] {
+    pub(crate) fn row(&self, i: usize) -> &[u8] {
         &self.data()[i * self.rb..(i + 1) * self.rb]
     }
 
@@ -213,12 +216,63 @@ struct FullAttention {
     k_norm: Option<Vec<f32>>,
     /// Per-head learned logit that joins the softmax denominator but has no value.
     sinks: Option<Vec<f32>>,
+    /// Chooses the tokens that each token attends to, if that isn't all of them.
+    index: Option<Index>,
+}
+
+/// How a block of a layer reads the text and how its output is added to it.
+#[allow(clippy::large_enum_variant)]
+enum Entry {
+    /// Scales of a norm.
+    Norm(Vec<f32>),
+    Hyper(HyperConnection),
+}
+
+impl Entry {
+    /// Writes what the block gets of the tokens in `x` to `out`, and returns what `add` needs.
+    fn read(&self, w: &mut Worker, x: &[f32], hp: &Hparams, out: &mut [f32]) -> Vec<f32> {
+        let d = hp.n_embd;
+        match self {
+            Entry::Norm(norm) => {
+                w.tokens(out, d, |cpu, t, o| {
+                    o.copy_from_slice(&x[t * d..(t + 1) * d]);
+                    math::rmsnorm(cpu, o, norm, hp.eps);
+                });
+                Vec::new()
+            }
+            Entry::Hyper(h) => h.read(w, x, hp.eps, out),
+        }
+    }
+
+    /// Adds the output of the block to `x`. `norm` belongs to that output.
+    fn add(&self, w: &mut Worker, x: &mut [f32], block: &mut [f32], norm: Option<&[f32]>, weights: &[f32], hp: &Hparams) {
+        match self {
+            Entry::Norm(_) => w.add_branch(x, block, norm, hp),
+            Entry::Hyper(h) => h.add(w, x, block, weights),
+        }
+    }
+
+    /// The scales of a plain norm.
+    fn scales(&self) -> Option<&[f32]> {
+        match self {
+            Entry::Norm(w) => Some(w),
+            Entry::Hyper(_) => None,
+        }
+    }
+
+    /// Vectors that the text has per token.
+    fn streams(&self) -> usize {
+        match self {
+            Entry::Norm(_) => 1,
+            Entry::Hyper(h) => h.streams(),
+        }
+    }
 }
 
 struct Layer {
-    attn_norm: Vec<f32>,
+    attn_norm: Entry,
     mixer: Mixer,
-    ffn_norm: Vec<f32>,
+    ffn_norm: Entry,
     attn_post_norm: Option<Vec<f32>>,
     ffn_post_norm: Option<Vec<f32>>,
     ffn: Ffn,
@@ -231,7 +285,7 @@ pub struct Model {
     pub name: String,
     pub file_bytes: u64,
     embd: Mat,
-    out_norm: Vec<f32>,
+    out_norm: Entry,
     out: Mat,
     layers: Vec<Layer>,
     inv_freq: Vec<f32>,
@@ -336,6 +390,13 @@ fn st_type(d: Dtype) -> Option<GgmlType> {
     }
 }
 
+fn supported(name: &str, ty: GgmlType) -> Result<()> {
+    if ty.supported() {
+        return Ok(());
+    }
+    Err(Error::new(Code::UnsupportedQuant, format!("quantization {} is not supported", ty.name())).with_detail(name.to_string()))
+}
+
 impl Src {
     pub(crate) fn has(&self, name: &str) -> bool {
         match self {
@@ -351,6 +412,7 @@ impl Src {
                 if t.n_elements() as usize != n {
                     return Err(Error::new(Code::GgufCorrupt, format!("tensor {name} has {} elements, expected {n}", t.n_elements())));
                 }
+                supported(name, t.ty)?;
                 let mut v = vec![0f32; n];
                 dequantize_row(t.ty, g.tensor_data(t), &mut v);
                 Ok(v)
@@ -372,7 +434,7 @@ impl Src {
     }
 
     /// Second dimension of a 2-D GGUF tensor, when present.
-    fn dim1(&self, name: &str) -> Option<usize> {
+    pub(crate) fn dim1(&self, name: &str) -> Option<usize> {
         match self {
             Src::Gguf(g) => g.tensor(name).filter(|t| t.dims.len() >= 2).map(|t| t.dims[1] as usize),
             Src::St(_) => None,
@@ -398,10 +460,7 @@ impl Src {
                         format!("tensor {name} has shape {:?}, expected [{cols}, {rows}, {n}]", t.dims),
                     ));
                 }
-                if !t.ty.supported() {
-                    return Err(Error::new(Code::UnsupportedQuant, format!("quantization {} is not supported", t.ty.name()))
-                        .with_detail(name.to_string()));
-                }
+                supported(name, t.ty)?;
                 let r = g.tensor_range(t);
                 Ok(Mat { bytes: g.bytes(t).clone(), start: r.start, ty: t.ty, rows: rows * n, cols, rb: t.ty.row_bytes(cols), gpu: None })
             }
@@ -416,10 +475,7 @@ impl Src {
                 if !t.has_shape(&[cols, rows]) {
                     return Err(Error::new(Code::GgufCorrupt, format!("tensor {name} has shape {:?}, expected [{cols}, {rows}]", t.dims)));
                 }
-                if !t.ty.supported() {
-                    return Err(Error::new(Code::UnsupportedQuant, format!("quantization {} is not supported", t.ty.name()))
-                        .with_detail(name.to_string()));
-                }
+                supported(name, t.ty)?;
                 let r = g.tensor_range(t);
                 Ok(Mat { bytes: g.bytes(t).clone(), start: r.start, ty: t.ty, rows, cols, rb: t.ty.row_bytes(cols), gpu: None })
             }
@@ -483,6 +539,9 @@ struct Extra {
     moe_groups: usize,
     moe_groups_used: usize,
     linear: Option<delta_net::Plan>,
+    hyper: Option<hyper::Shape>,
+    ngrams: Option<ngram::Plan>,
+    index: Option<block_index::Plan>,
 }
 
 impl Default for Extra {
@@ -508,6 +567,9 @@ impl Default for Extra {
             moe_groups: 1,
             moe_groups_used: 1,
             linear: None,
+            hyper: None,
+            ngrams: None,
+            index: None,
         }
     }
 }
@@ -545,11 +607,9 @@ fn still_pairs(g: &Gguf, key: &str, n_rot: usize, head_dim: usize) -> Result<Opt
 }
 
 /// Refuses a file with weights that its type gives no meaning here, as leaving them out would change the answers.
-fn known_tensors(g: &Gguf, n_layer: usize, experts: bool) -> Result<()> {
-    const MODEL: [&str; 5] = ["token_embd.weight", "output_norm.weight", "output.weight", "cls_out.weight", "cls_out.bias"];
-    const LAYER: [&str; 22] = [
-        "attn_norm.weight",
-        "post_attention_norm.weight",
+fn known_tensors(g: &Gguf, n_layer: usize, x: &Extra) -> Result<()> {
+    const MODEL: [&str; 2] = ["token_embd.weight", "output.weight"];
+    const LAYER: [&str; 20] = [
         "attn_q.weight",
         "attn_q.bias",
         "attn_k.weight",
@@ -583,10 +643,36 @@ fn known_tensors(g: &Gguf, n_layer: usize, experts: bool) -> Result<()> {
         "ffn_up_shexp.weight",
         "ffn_down_shexp.weight",
     ];
-    let ffn: &[&str] = if experts { &EXPERTS } else { &DENSE };
+    const NORMS: [&str; 2] = ["attn_norm.weight", "post_attention_norm.weight"];
+    const OUT_NORM: [&str; 3] = ["output_norm.weight", "cls_out.weight", "cls_out.bias"];
+    const HYPER: [&str; 14] = [
+        "hc_attn_norm.weight",
+        "hc_attn_down.weight",
+        "hc_attn_inject.weight",
+        "hc_attn_down_inject.weight",
+        "hc_attn_up.weight",
+        "hc_ffn_norm.weight",
+        "hc_ffn_down.weight",
+        "hc_ffn_inject.weight",
+        "hc_ffn_down_inject.weight",
+        "hc_ffn_up.weight",
+        "indexer.q_proj.weight",
+        "indexer.k_proj.weight",
+        "indexer.q_norm.weight",
+        "indexer.k_norm.weight",
+    ];
+    const OUT_HYPER: [&str; 3] = ["output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"];
+    const TABLE: [&str; 2] = ["per_layer_token_embd.weight", "per_layer_token_embd.scale"];
+    let ffn: &[&str] = if x.n_expert > 0 { &EXPERTS } else { &DENSE };
+    let (norms, out_norm): (&[&str], _) = if x.hyper.is_some() { (&HYPER, OUT_HYPER) } else { (&NORMS, OUT_NORM) };
     let known = |name: &str| {
         let layer = name.strip_prefix("blk.").and_then(|s| s.split_once('.')).and_then(|(i, s)| Some((i.parse::<usize>().ok()?, s)));
-        layer.map_or(MODEL.contains(&name), |(i, s)| i >= n_layer || LAYER.contains(&s) || ffn.contains(&s))
+        match (layer, &x.ngrams) {
+            (Some((i, _)), _) if i >= n_layer => true,
+            (Some((i, s)), Some(plan)) if s.starts_with("ple_") => i == plan.layer,
+            (Some((_, s)), _) => [&LAYER[..], ffn, norms].iter().any(|l| l.contains(&s)),
+            (None, table) => MODEL.contains(&name) || out_norm.contains(&name) || table.is_some() && TABLE.contains(&name),
+        }
     };
     match g.tensors.iter().find(|t| !known(&t.name)) {
         Some(t) => Err(Error::new(Code::UnsupportedArch, format!("the model has weights that this version can't use: {}", t.name))),
@@ -598,7 +684,7 @@ impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "gemma2" | "gemma3" | "phi3" => RopeStyle::Neox,
+            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "phi3" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         let k = |s: &str| format!("{arch}.{s}");
@@ -648,19 +734,30 @@ impl Meta {
         }
         let (mut n_layer, mut freq_factors) = (blocks, None);
         match arch {
-            "qwen35" | "qwen35moe" => {
+            "qwen35" | "qwen35moe" | "qwen4exp" => {
                 // The last layers may guess tokens further ahead. The model runs without them.
                 let ahead = g.get_u64(&k("nextn_predict_layers")).unwrap_or(0) as usize;
                 n_layer = blocks.saturating_sub(ahead);
                 if n_layer == 0 {
                     return Err(Error::new(Code::UnsupportedArch, "the file only holds layers that help another model guess ahead"));
                 }
-                x.linear = Some(delta_net::Plan::from_gguf(g, arch, blocks, n_layer)?);
+                let linear = delta_net::Plan::from_gguf(g, arch, blocks, n_layer)?;
                 freq_factors = still_pairs(g, &k("rope.dimension_sections"), n_rot, head_dim)?;
-                if (x.n_expert > 0) != (arch == "qwen35moe") {
+                if arch == "qwen4exp" {
+                    x.hyper = Some(hyper::Shape::from_gguf(g, arch, n_embd)?);
+                    x.index = block_index::Plan::from_gguf(g, arch, blocks, n_rot)?;
+                    x.ngrams = ngram::Plan::from_gguf(g, arch)?;
+                    if let Some(p) = x.ngrams.as_ref().filter(|p| linear.layers.get(p.layer) != Some(&true)) {
+                        return Err(Error::new(
+                            Code::GgufCorrupt,
+                            format!("the n-gram table is for layer {}, which has no linear attention", p.layer),
+                        ));
+                    }
+                } else if (x.n_expert > 0) != (arch == "qwen35moe") {
                     return Err(Error::new(Code::GgufCorrupt, format!("{} experts in a model of the type {arch}", x.n_expert)));
                 }
-                known_tensors(g, n_layer, x.n_expert > 0)?;
+                x.linear = Some(linear);
+                known_tensors(g, n_layer, &x)?;
             }
             "gemma2" | "gemma3" => {
                 x.embd_scale = (n_embd as f32).sqrt();
@@ -702,7 +799,7 @@ impl Meta {
             n_ff: match g.get_u64(&k("expert_feed_forward_length")) {
                 Some(v) if x.n_expert > 0 => v as usize,
                 // As in llama.cpp, the length is then that of all the experts that a token uses.
-                _ if arch == "qwen35moe" => need("feed_forward_length")? as usize / x.n_expert_used.max(1),
+                _ if x.linear.is_some() && x.n_expert > 0 => need("feed_forward_length")? as usize / x.n_expert_used.max(1),
                 _ => need("feed_forward_length")? as usize,
             },
             n_ctx_train,
@@ -956,13 +1053,21 @@ impl Model {
                 gpu: embd.gpu.clone(),
             }
         };
-        let out_norm = src.f32_tensor("output_norm.weight", n_embd)?;
+        let entry = |norm: &str, hyper: &str, returns: bool| match x.hyper {
+            Some(shape) => HyperConnection::load(&src, hyper, shape, n_embd, returns, off).map(Entry::Hyper),
+            None => src.f32_tensor(norm, n_embd).map(Entry::Norm),
+        };
+        let out_norm = entry("output_norm.weight", "output_hc", false)?;
         let (qd, kvd) = (n_head * head_dim, n_head_kv * head_dim);
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
-                Some(plan) if plan.layers[i] => Mixer::Linear(DeltaNet::load(&src, i, plan.shape, n_embd, off)?),
+                Some(plan) if plan.layers[i] => {
+                    let ngrams = x.ngrams.as_ref().filter(|p| p.layer == i);
+                    let ngrams = ngrams.map(|p| Ngrams::load(&src, p, out_norm.streams(), n_embd, off)).transpose()?;
+                    Mixer::Linear(DeltaNet::load(&src, i, plan, ngrams, n_embd, off)?)
+                }
                 _ => {
                     let gated = x.linear.is_some();
                     let q_rows = if gated { 2 * qd } else { qd };
@@ -992,6 +1097,13 @@ impl Model {
                         q_norm: head_norm("attn_q_norm.weight")?,
                         k_norm: head_norm("attn_k_norm.weight")?,
                         sinks: src.opt_f32(&b("attn_sinks.weight"), n_head)?,
+                        index: match &x.index {
+                            Some(plan) if plan.layers[i] => {
+                                let turns = rope_frequencies(rope_base, n_rot, None, scaling).0;
+                                Some(Index::load(&src, i, plan, n_embd, turns, off)?)
+                            }
+                            _ => None,
+                        },
                     })
                 }
             };
@@ -1050,13 +1162,13 @@ impl Model {
             // Qwen 3.5 has the name from its checkpoints, where "post attention" says where the layer stands. It norms
             // the input of the feed-forward network and not the output of the attention.
             let (ffn_norm, attn_post_norm) = match x.linear {
-                Some(_) => (src.f32_tensor(&b("post_attention_norm.weight"), n_embd)?, None),
-                None => (src.f32_tensor(&b("ffn_norm.weight"), n_embd)?, src.opt_f32(&b("post_attention_norm.weight"), n_embd)?),
+                Some(_) => ("post_attention_norm.weight", None),
+                None => ("ffn_norm.weight", src.opt_f32(&b("post_attention_norm.weight"), n_embd)?),
             };
             layers.push(Layer {
-                attn_norm: src.f32_tensor(&b("attn_norm.weight"), n_embd)?,
+                attn_norm: entry(&b("attn_norm.weight"), &b("hc_attn"), true)?,
                 mixer,
-                ffn_norm,
+                ffn_norm: entry(&b(ffn_norm), &b("hc_ffn"), true)?,
                 attn_post_norm,
                 ffn_post_norm: src.opt_f32(&b("post_ffw_norm.weight"), n_embd)?,
                 ffn,
@@ -1160,9 +1272,11 @@ impl Model {
                 (_, true, _) => Err(unsupported("extra norms")),
                 (_, _, true) => Err(unsupported("attention sinks")),
                 _ if a.gated => Err(unsupported("a gate on the attention output")),
+                _ if a.index.is_some() => Err(unsupported("sparse attention")),
                 _ => Ok(()),
             }
         };
+        let hyper = || unsupported("hyper-connections");
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             let Mixer::Attention(a) = &l.mixer else {
@@ -1173,12 +1287,12 @@ impl Model {
                 return Err(unsupported("a mixture of experts"));
             };
             layers.push(DecoderLayer {
-                attn_norm: &l.attn_norm,
+                attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
                 wq: a.wq.weight(),
                 wk: a.wk.weight(),
                 wv: a.wv.weight(),
                 wo: a.wo.weight(),
-                ffn_norm: &l.ffn_norm,
+                ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
                 gate: gate.weight(),
                 up: up.weight(),
                 down: down.weight(),
@@ -1196,7 +1310,7 @@ impl Model {
             inv_freq: &self.inv_freq,
             rope_mscale: self.rope_mscale,
             layers,
-            out_norm: &self.out_norm,
+            out_norm: self.out_norm.scales().ok_or_else(hyper)?,
             out: self.out.weight(),
         })
     }
@@ -1209,10 +1323,28 @@ impl Model {
         })
     }
 
-    /// KV cache bytes needed per token position across all layers (f16).
+    /// The index of each layer, `None` where there is none.
+    fn indexes(&self) -> impl Iterator<Item = Option<&Index>> {
+        self.layers.iter().map(|l| match &l.mixer {
+            Mixer::Attention(a) => a.index.as_ref(),
+            Mixer::Linear(_) => None,
+        })
+    }
+
+    /// Cache bytes needed per token position across all layers (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
         let cached = self.linear_layers().filter(|l| l.is_none()).count();
-        (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64
+        (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
+    }
+
+    /// Bytes of the file that have to be in memory while the model runs.
+    pub fn bytes_to_load(&self) -> u64 {
+        self.file_bytes - self.bytes_read_as_needed()
+    }
+
+    /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the n-gram table.
+    pub fn bytes_read_as_needed(&self) -> u64 {
+        self.linear_layers().flatten().filter_map(|l| l.ngrams.as_ref()).map(|n| n.table_bytes()).sum()
     }
 
     /// Bytes that a session needs whatever the length of its text.
@@ -1241,6 +1373,10 @@ const TOKENS: usize = 8;
 impl Worker {
     fn new() -> Worker {
         Worker { cpu: Cpu::get(), pool: crate::cpu::pool(), encoded: Vec::new() }
+    }
+
+    pub fn cpu(&self) -> Cpu {
+        self.cpu
     }
 
     /// Computes matrix products together: on the accelerator when a matrix lives there, else on the CPU.
@@ -1345,6 +1481,8 @@ pub struct Session {
     pub n_ctx: usize,
     /// The cache of each layer, unless `graph` holds it.
     cache: Vec<Cache>,
+    /// The keys of the text for each layer with an index.
+    keys: Vec<Keys>,
     /// Set when the model runs on a graph backend, which then holds the cache. It is an
     /// error when the device has no room for the cache, which every `forward` returns.
     graph: Option<std::result::Result<Box<dyn GraphSession>, String>>,
@@ -1372,6 +1510,7 @@ impl Session {
         Session {
             n_ctx,
             cache: model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+            keys: model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
             graph,
             memory: Memory::new(model.linear_layers()),
             times: Times::default(),
@@ -1525,6 +1664,11 @@ impl Session {
         let mut w = Worker::new();
         let mut x = vec![0f32; n * d];
         m.embed(toks, &mut x);
+        // Every stream starts with the embedding.
+        let streams = m.out_norm.streams();
+        if streams > 1 {
+            x = x.chunks_exact(d).flat_map(|row| row.repeat(streams)).collect();
+        }
         let mut xn = vec![0f32; n * d];
         let (mut q, mut kk, mut vv) = (vec![0f32; n * qd], vec![0f32; n * kvd], vec![0f32; n * kvd]);
         let mut attn = vec![0f32; n * qd];
@@ -1540,19 +1684,20 @@ impl Session {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(Code::Cancelled, "cancelled"));
             }
-            w.tokens(&mut xn, d, |cpu, t, o| {
-                o.copy_from_slice(&x[t * d..(t + 1) * d]);
-                math::rmsnorm(cpu, o, &l.attn_norm, hp.eps);
-            });
             let a = match &l.mixer {
                 Mixer::Attention(a) => a,
                 Mixer::Linear(net) => {
                     let (before, after) = self.memory.as_mut().expect("a model with linear attention has a memory").layer(li);
+                    if let Some(table) = &net.ngrams {
+                        table.add(&mut w, &self.tokens, toks, &mut x, hp.eps, &before.ngrams, &mut after.ngrams);
+                    }
+                    let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
                     net.forward(&mut w, &xn, hp.eps, before, after, &mut proj);
-                    finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj);
+                    finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
                     continue;
                 }
             };
+            let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
             q.resize(n * a.wq.rows, 0.0);
             w.mul(vec![
                 Job { mat: &a.wq, x: &xn, out: &mut q },
@@ -1577,6 +1722,14 @@ impl Session {
                     }
                 });
             }
+            let choice = a.index.as_ref().map(|index| {
+                let turn = |cpu: Cpu, v: &mut [f32], pos: usize, others: Option<&[f32]>| match others {
+                    None => turns.turn(cpu, pos - pos0, v),
+                    Some(freqs) => Turns::new(pos, 1, freqs, m.rope_mscale, hp).turn(cpu, 0, v),
+                };
+                index.choose(&mut w, &xn, pos0, hp.eps, &mut self.keys[li], turn)
+            });
+            let sees = choice.as_ref().map(|c| |t: usize, position: usize| c.has(t, position));
             let cache = &mut self.cache[li];
             cache.store(w.cpu, w.pool, pos0, &kk, &vv);
             let how = Attention {
@@ -1586,21 +1739,22 @@ impl Session {
                 softcap: hp.attn_softcap,
                 window: if local { hp.sliding_window } else { usize::MAX },
                 sinks: a.sinks.as_deref(),
+                sees: sees.as_ref().map(|f| f as _),
             };
             how.run(w.cpu, w.pool, &q, pos0, &mut attn);
             if let Some(gates) = gates {
                 attn.iter_mut().zip(gates).for_each(|(v, g)| *v *= sigmoid(g));
             }
             w.mul(vec![Job { mat: &a.wo, x: &attn, out: &mut proj }]);
-            finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj);
+            finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
         }
 
         let first = if all { 0 } else { n - 1 };
         let nout = n - first;
-        let x = &mut x[first * d..];
-        w.tokens(x, d, |cpu, _, o| math::rmsnorm(cpu, o, &m.out_norm, hp.eps));
+        let last = &mut xn[..nout * d];
+        m.out_norm.read(&mut w, &x[first * streams * d..], hp, last);
         logits.resize(nout * hp.n_vocab, 0.0);
-        w.mul(vec![Job { mat: &m.out, x, out: &mut logits[..] }]);
+        w.mul(vec![Job { mat: &m.out, x: last, out: &mut logits[..] }]);
         if hp.logit_scale != 1.0 {
             logits.iter_mut().for_each(|v| *v /= hp.logit_scale);
         }
@@ -1623,19 +1777,15 @@ fn take_gates(q: &mut Vec<f32>, hd: usize) -> Vec<f32> {
 }
 
 /// Adds the output of the attention in `proj` to `x`, then that of the feed-forward network. `xn` and `proj` end
-/// up with values of no use.
-fn finish_layer(w: &mut Worker, l: &Layer, hp: &Hparams, x: &mut [f32], xn: &mut [f32], proj: &mut [f32]) {
-    let d = hp.n_embd;
-    w.add_branch(x, proj, l.attn_post_norm.as_deref(), hp);
-    w.tokens(xn, d, |cpu, t, o| {
-        o.copy_from_slice(&x[t * d..(t + 1) * d]);
-        math::rmsnorm(cpu, o, &l.ffn_norm, hp.eps);
-    });
+/// up with values of no use. `weights` came with what the attention read.
+fn finish_layer(w: &mut Worker, l: &Layer, hp: &Hparams, x: &mut [f32], xn: &mut [f32], proj: &mut [f32], weights: &[f32]) {
+    l.attn_norm.add(w, x, proj, l.attn_post_norm.as_deref(), weights, hp);
+    let weights = l.ffn_norm.read(w, x, hp, xn);
     match &l.ffn {
         Ffn::Dense { gate, up, down } => w.feed_forward(hp.gelu, vec![([gate, up, down], &*xn, &mut *proj)]),
         Ffn::Moe(moe) => moe_ffn(w, moe, hp, xn, proj),
     }
-    w.add_branch(x, proj, l.ffn_post_norm.as_deref(), hp);
+    l.ffn_norm.add(w, x, proj, l.ffn_post_norm.as_deref(), &weights, hp);
 }
 
 /// Picks the `k` experts for one token and their weights from the router logits.

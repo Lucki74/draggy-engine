@@ -71,6 +71,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Mistral | `mistral`, `mistral3` | GGUF, safetensors (`mistral` only) |
 | Qwen 2 and Qwen 3 | `qwen2`, `qwen3`, `qwen3moe` | GGUF, safetensors (not `qwen3moe`) |
 | Qwen 3.5, text only | `qwen35`, `qwen35moe` | GGUF |
+| Qwen4, text only | `qwen4exp` | GGUF |
 | Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
@@ -79,9 +80,11 @@ A large model may come in several files, such as `name-00001-of-00002.gguf`. Dow
 
 `draggy-engine info model.gguf` prints a file's architecture as `general.architecture`. Any other architecture stops with error `E2101`.
 
-Llama 3.2, SmolLM2, Qwen 3, Qwen 3.5 and Gemma 3 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
+Llama 3.2, SmolLM2, Gemma 3, Qwen 3, Qwen 3.5 and Qwen4 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
 
-The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Both types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
+The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Qwen4 (`qwen4exp`) has been run with Qwen4-35B-A3B. All three types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
+
+Qwen4 files hold a table of n-grams that is about half as large as the rest of the model (11.5 GB next to 23.7 GB for Qwen4-35B-A3B in UD-Q4_K_M). It is never loaded as a whole. The engine reads 16 short rows per token from the file, so an SSD helps.
 
 ### Weights
 
@@ -163,7 +166,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
 | `DRAGGY_VRAM_MB` | Most GPU memory to use for weights, in MiB |
 | `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16 |
-| `DRAGGY_DRAFT=4` | Guesses up to 4 tokens ahead from the text so far, which can help with repetitive text. Has no effect on Qwen 3.5, which can't take back a wrong guess |
+| `DRAGGY_DRAFT=4` | Guesses up to 4 tokens ahead from the text so far, which can help with repetitive text. Has no effect on Qwen 3.5 and Qwen4, which can't take back a wrong guess |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
 </details>
@@ -205,10 +208,13 @@ With `--text file.txt` it compares the two over pieces of a text instead, using 
 | SmolLM2-135M F16 | 0.0001 |
 | Llama-3.2-1B Q8_0 | 0.0004 |
 | Llama-3.2-1B Q4_K_M | 0.0013 |
-| MiniCPM-OCR 1.0 Q8_0 (`qwen35`, text only) | 0.0022 |
+| MiniCPM-OCR 1.0 Q8_0 (`qwen35`, text only) | 0.0002 |
 | SmolLM2-135M, other quantizations | 0.002 to 0.016 |
+| Qwen4-35B-A3B UD-Q4_K_M | 0.025 |
 
-Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX with AVX2 and AVX-VNNI. The engine was a build of 24 December 2026 from before its CPU kernels were rewritten, and llama.cpp was b13648.
+The Qwen4 run, on the CPU of a Windows PC, is only a first look, and it is above the limit of 0.02 below. All 8 words were the same as in llama.cpp. Over 255 tokens of a text the mean KL was 0.013 to 0.015, and 95.7% of the top choices were the same. The first two words after a prompt of 2,975 tokens were the same too, with a KL of 0.020 and 0.168. Then the time was up. The PC had less free memory than the model needs, so its speed says nothing. After this run a rounding difference to llama.cpp in Q8_0 was fixed, and the file has not been run again since.
+
+Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX with AVX2 and AVX-VNNI. The engine was a build of 24 December 2026 from before its CPU kernels were rewritten and before the rounding in Q8_0 was fixed. llama.cpp was b13648.
 
 | Model | Same token in 16 steps | Mean KL | Same top choice in a text | Mean KL in the text |
 | --- | --- | --- | --- | --- |
@@ -221,13 +227,13 @@ Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX w
 
 The text columns cover 510 tokens of an earlier version of PLAN.md. Reading them in one batch and one by one gave the same results.
 
-Two of the six were repeated with the current kernels on an AMD Ryzen 9 PRO 8945HS, with the same text and the same llama.cpp. Qwen3-0.6B Q8_0 chose the same token in all 16 steps with a mean KL of 0.0011, and has the same top choice in 98.4% of the text with 0.0016. For Gemma 3 270M Q8_0 it is 16 steps with 0.0016, and 96.7% with 0.0027. The other four haven't been repeated.
+Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS, with the same text and the same llama.cpp. Qwen3-0.6B Q8_0 chose the same token in all 16 steps with a mean KL of 0.0014. In the text, 97.3% of the top choices were the same and the mean KL was 0.0016. Gemma 3 270M Q8_0 chose the same token in 14 steps, and the other two were near ties. Its mean KL was 0.0014. In the text it was 96.3% and 0.0027. The other four haven't been repeated.
 
-A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI.
+A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
 
-CI compares seven small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts. The other three are a Gemma 2, a Gemma 3 and a Granite model. The weights are made up, so they show that the math matches and not that the text is good.
+CI compares nine small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. The other three are a Gemma 2, a Gemma 3 and a Granite model. The weights are made up, so they show that the math matches and not that the text is good.
 
-A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of a made-up `qwen35moe` model is 0.000001 at most. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't.
+A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
 
 The ternary types TQ1_0 and TQ2_0 are only checked on single tensors, because in a small, fully ternary model the rounding differences grow until the comparison means nothing. MXFP4 has unit tests only.
 

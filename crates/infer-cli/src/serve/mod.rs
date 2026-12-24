@@ -181,16 +181,16 @@ fn defaults(args: &ServeArgs) -> Result<SamplerParams> {
 }
 
 /// The context window to run with, or why there is no memory for it.
-fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool) -> Result<usize> {
+fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available: u64) -> Result<usize> {
     let per_token = match kv {
         KvType::F16 => model.kv_bytes_per_token(),
         KvType::Q8_0 => model.kv_bytes_per_token() * 34 / 64,
     };
-    let free = hardware::probe().ram_available.saturating_sub(model.memory_bytes());
+    let free = available.saturating_sub(model.memory_bytes());
     let trained = model.hp.n_ctx_train;
     if args.ctx_size == 0 {
-        let plan = infer_core::plan::plan(model.file_bytes, per_token, trained, 0, free);
-        return Some(plan.max_ctx).filter(|n| *n > 0).ok_or_else(|| no_room(model.file_bytes, free));
+        let plan = infer_core::plan::plan(model.bytes_to_load(), per_token, trained, 0, free);
+        return Some(plan.max_ctx).filter(|n| *n > 0).ok_or_else(|| no_room(model.bytes_to_load(), free));
     }
     let n_ctx = args.ctx_size.min(trained);
     if n_ctx < args.ctx_size {
@@ -241,7 +241,7 @@ impl Server {
         let start = Instant::now();
         let defaults = defaults(args)?;
         let model = load(&args.model)?;
-        let n_ctx = context(args, &model, kv, on_cpu)?;
+        let n_ctx = context(args, &model, kv, on_cpu, hardware::probe().ram_available)?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let sess = worker::session(&model, n_ctx, kv)?;
         let loaded = Loaded { model: model.clone(), n_ctx, defaults };
@@ -545,6 +545,10 @@ fn new_id() -> String {
 }
 
 #[cfg(test)]
+#[path = "../../../infer-core/tests/common/mod.rs"]
+mod made_up;
+
+#[cfg(test)]
 #[path = "../../tests/tiny/mod.rs"]
 #[allow(dead_code)]
 mod tiny;
@@ -555,6 +559,30 @@ mod tests {
     use super::*;
     use clap::Parser;
     use infer_core::graph::{Decoder, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Timing};
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: ServeArgs,
+    }
+
+    #[test]
+    fn a_table_that_stays_in_the_file_takes_no_memory() {
+        let path = std::env::temp_dir().join(format!("draggy-serve-table-{}.gguf", std::process::id()));
+        std::fs::write(&path, made_up::model(&made_up::sparse()).bytes()).unwrap();
+        let model = Model::load(&path).unwrap();
+        // Windows can't remove a file that is mapped.
+        let _ = std::fs::remove_file(&path);
+        let args = Line::parse_from(["serve", "-m", "x"]).args;
+        let most = |weights: u64, available: u64| {
+            infer_core::plan::plan(weights, model.kv_bytes_per_token(), model.hp.n_ctx_train, 0, available - model.memory_bytes()).max_ctx
+        };
+        // The least memory, to a few KB, that has room for the weights without the table.
+        let least = (1..).map(|i| i * 5000 + model.memory_bytes()).find(|n| most(model.bytes_to_load(), *n) > 0).unwrap();
+        assert_eq!(most(model.file_bytes, least), 0);
+        assert!(context(&args, &model, KvType::F16, true, least).unwrap() > 0);
+        assert_eq!(context(&args, &model, KvType::F16, true, least - 5000).unwrap_err().code, Code::OutOfMemory);
+    }
 
     #[test]
     fn short_options_are_spelled_out_for_serve_only() {
@@ -636,11 +664,6 @@ mod tests {
     }
 
     fn work(server: &Arc<Server>, makes: usize) -> Error {
-        #[derive(Parser)]
-        struct Line {
-            #[command(flatten)]
-            args: ServeArgs,
-        }
         let name = format!("draggy-engine-small-{}-{makes}.gguf", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, tiny::model_file()).unwrap();
