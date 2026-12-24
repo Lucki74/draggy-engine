@@ -22,7 +22,7 @@ TEXT = "The cat sat on the mat, then it ran away in the rain. Another one ate 12
 # An accent that follows its letter, runs of spaces, line ends and digits.
 SPLITS = ["cafe\u0301 the e\u0301\u0301n", "a  the\n\n  hen 1234 it's IT'S", "<|im_start|>user\nthe<|im_end|>", "e\u0301!\u0301 \u0301x\r\n\tthe"]
 # Runs of line ends and markers, which count in Gemma 4.
-SPLITS += ["the\n\n\nhen\n\n\n\n the \n ", "<|turn>user\nthe <|tool_call>on<turn|>\n \u2581</s>"]
+SPLITS += ["it\n the\n\n\nhen\n\n\n\n the \n ", "<|turn>user\nthe <|tool_call>on<turn|>\n \u2581</s>"]
 # One token, a few, and more than the 64 that llama.cpp takes at once in a gated delta net.
 LENGTHS = [1, 2, 5, 40, 80]
 
