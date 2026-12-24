@@ -524,6 +524,95 @@ fn a_template_gets_messages_the_way_it_reads_them() {
     assert_eq!(prompt(json!({ "chat_template_kwargs": { "clear_thinking": true } })), "True True False False  ");
 }
 
+/// A server for a model with this template, and what it answers to one message.
+fn ask_template(template: &str) -> (Server, impl Fn(&Server) -> (u16, Value)) {
+    let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+    (s, |s: &Server| s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }] })))
+}
+
+/// Each step is short, and the text is twice as long after it.
+const DOUBLES: &str = "{% set n = namespace(s='x') %}{% for i in range(60) %}{% set n.s = n.s ~ n.s %}{% endfor %}y";
+
+#[test]
+fn a_template_that_fills_the_memory_is_stopped() {
+    let (s, ask) = ask_template(DOUBLES);
+    for _ in 0..2 {
+        assert!(refused(ask(&s), 400, "E2401").contains("too much memory"));
+    }
+    assert_eq!(s.get("/health").0, 200);
+}
+
+#[test]
+fn the_other_commands_stop_such_a_template_too() {
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, model_with(DOUBLES)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_draggy-engine")).arg("run").arg(&model).args(["-p", "x", "--chat"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("too much memory"));
+}
+
+#[test]
+fn a_template_that_breaks_its_program_leaves_the_server() {
+    // The text would be longer than any memory.
+    let (s, ask) = ask_template("{% if messages[0].content == 'x' %}{% set s = 'x' | indent(9999999999999999999) %}{% endif %}y");
+    assert_eq!(ask(&s).0, 400);
+    let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "z" }] }));
+    assert_eq!(v["prompt"], "y");
+}
+
+#[test]
+fn the_error_of_a_template_reaches_the_client_and_not_the_log() {
+    let (s, ask) = ask_template("{% if messages[0].content == 'x' %}{{ raise_exception('no marzipan') }}{% endif %}");
+    assert!(refused(ask(&s), 400, "E2401").contains("no marzipan"));
+    assert!(!s.log().contains("marzipan"));
+}
+
+/// Speaks to the program that renders templates, as the server does, and gives it one second for a request.
+#[test]
+fn a_template_with_long_steps_is_stopped() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_draggy-engine"))
+        .args(["render-templates", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut send = |v: Value| {
+        let text = v.to_string();
+        to.write_all(&(text.len() as u64).to_le_bytes()).unwrap();
+        to.write_all(text.as_bytes()).unwrap();
+    };
+    // Nothing here is a filter or writes, and those are where a template looks at the time itself.
+    let search = "{% for i in range(100000) %}{% for j in range(100000) %}{% if 'y' in long %}{% endif %}{% endfor %}{% endfor %}";
+    send(json!([search, "", ""]));
+    send(json!({ "messages": [], "long": "x".repeat(1_000_000) }));
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_template_program_that_ended_is_replaced() {
+    let (s, ask) = ask_template("{{ messages[0].content }}");
+    let children = || {
+        let out = Command::new("pgrep").args(["-P", &s.child.id().to_string()]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let prompt = || ask(&s).1["prompt"].clone();
+    assert_eq!(prompt(), "x");
+    let first = children();
+    // The same one takes the next request.
+    assert_eq!((prompt(), children()), (json!("x"), first.clone()));
+    assert!(Command::new("kill").args(["-9", first.trim()]).status().unwrap().success());
+    assert_eq!(prompt(), "x");
+    assert_ne!(children(), first);
+}
+
 fn light() -> Value {
     let on = json!({ "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] });
     json!([{ "type": "function", "function": { "name": "light", "description": "Switch the light", "parameters": on } }])

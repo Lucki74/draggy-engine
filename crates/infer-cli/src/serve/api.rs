@@ -2,13 +2,12 @@
 
 use super::text::{Split, END_THINK, THINK};
 use super::tools::{schema_grammar, Choice, Format, Reader, Tool};
+use crate::renderer::Renderer;
 use infer_core::generate::GenStats;
 use infer_core::grammar::{Grammar, Meter};
 use infer_core::model::Model;
 use infer_core::sampler::SamplerParams;
-use infer_core::template::ChatTemplate;
 use infer_core::{Code, Error};
-use minijinja::Value as Var;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -268,6 +267,7 @@ pub struct Served<'a> {
     pub model: &'a Model,
     pub n_ctx: usize,
     pub defaults: &'a SamplerParams,
+    pub renderer: Option<&'a Renderer>,
 }
 
 impl Served<'_> {
@@ -342,9 +342,8 @@ impl Served<'_> {
             limits.whole = Some(schema_grammar(schema, split, &limits.meter)?);
         }
         if let Some((tools, choice)) = tools {
-            let template = self.model.template.as_ref();
-            let format = Format::of(template.map_or("", |t| t.source()))?;
-            let several = flag(body, "parallel_tool_calls")?.unwrap_or_else(|| template.is_some_and(writes_several_calls));
+            let format = Format::of(self.renderer.map_or("", |r| r.template().source()))?;
+            let several = flag(body, "parallel_tool_calls")?.unwrap_or_else(|| self.renderer.is_some_and(writes_several_calls));
             let grammar = Some(format.grammar(&tools, choice, several, split, &limits.meter)?);
             let reader = Reader::new(format, &tools);
             match choice {
@@ -393,8 +392,9 @@ impl Served<'_> {
     }
 
     fn prompt(&self, body: &Map<String, Value>) -> Answer<Prompt> {
-        let template = self.model.template.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
-        let mut prompt = render(template, body)?;
+        let renderer = self.renderer.ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
+        let template = renderer.template();
+        let mut prompt = render(renderer, body)?;
         // The tokenizer adds the first token itself.
         if self.model.tok.add_bos && !template.bos_token.is_empty() {
             if let Some(rest) = prompt.text.strip_prefix(&template.bos_token) {
@@ -453,7 +453,7 @@ fn tools(body: &Map<String, Value>) -> Answer<Option<(Vec<Tool<'_>>, Choice)>> {
 
 /// Whether a template writes more than the first call of a message. As in llama-server such a model may make several unless
 /// the client says no.
-fn writes_several_calls(template: &ChatTemplate) -> bool {
+fn writes_several_calls(renderer: &Renderer) -> bool {
     let call = |name: &str| json!({ "id": "1", "type": "function", "function": { "name": name, "arguments": { "a": "b" } } });
     let messages = json!([
         { "role": "user", "content": "a" },
@@ -464,14 +464,14 @@ fn writes_several_calls(template: &ChatTemplate) -> bool {
     ]);
     let tool = json!({ "type": "function", "function": { "name": "one", "description": "e", "parameters": { "type": "object" } } });
     let vars = json!({ "messages": messages, "tools": [tool], "enable_thinking": true, "add_generation_prompt": true });
-    template.render_with(Var::from_serialize(&vars)).is_ok_and(|text| text.contains("another"))
+    renderer.render(vars).is_ok_and(|text| text.contains("another"))
 }
 
 /// Whether a template takes a message in several parts and puts nothing between them. Others only take one text.
-fn joins_parts(template: &ChatTemplate) -> bool {
+fn joins_parts(renderer: &Renderer) -> bool {
     let part = |text: &str| json!({ "type": "text", "text": text });
     let vars = json!({ "messages": [{ "role": "user", "content": [part("one"), part("another")] }] });
-    template.render_with(Var::from_serialize(&vars)).is_ok_and(|text| text.contains("oneanother"))
+    renderer.render(vars).is_ok_and(|text| text.contains("oneanother"))
 }
 
 struct Prompt {
@@ -480,14 +480,14 @@ struct Prompt {
     begun: (String, String),
 }
 
-fn render(template: &ChatTemplate, body: &Map<String, Value>) -> Answer<Prompt> {
+fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     let messages = field(body, "messages").ok_or_else(|| invalid("field 'messages' is required"))?;
     let messages = messages.as_array().ok_or_else(|| invalid("field 'messages' must be a list"))?;
     if messages.is_empty() {
         return Err(invalid("field 'messages' is empty"));
     }
     let parts = |m: &Value| m.get("content").and_then(Value::as_array).is_some_and(|parts| parts.len() > 1);
-    let between = if messages.iter().any(parts) && joins_parts(template) { "" } else { "\n" };
+    let between = if messages.iter().any(parts) && joins_parts(renderer) { "" } else { "\n" };
     let mut messages = messages.iter().map(|m| message(m, between)).collect::<Answer<Vec<_>>>()?;
 
     let mut vars = typed(body, "chat_template_kwargs", "an object", Value::as_object)?.cloned().unwrap_or_default();
@@ -534,16 +534,13 @@ fn render(template: &ChatTemplate, body: &Map<String, Value>) -> Answer<Prompt> 
     }
     let ask = continues || flag(body, "add_generation_prompt")?.unwrap_or(true);
     vars.insert("add_generation_prompt".into(), json!(ask));
-    // The template gets a copy of its own, so the first one goes before it runs.
-    let copy = Var::from_serialize(&vars);
-    drop(vars);
-    let mut text = template.render_with(copy).map_err(|e| {
+    let mut text = renderer.render(Value::Object(vars)).map_err(|e| {
         // The detail can quote the conversation, so it goes to the client and never to the log.
         let message = format!("{}: {}", e.message, e.detail);
         Refusal::from(Error::new(e.code, message))
     })?;
 
-    let thinks = template.source().contains(END_THINK);
+    let thinks = renderer.template().source().contains(END_THINK);
     let end = text.trim_end();
     let mut split = match () {
         _ if !thinks => Split::off(),

@@ -8,6 +8,7 @@ mod text;
 mod tools;
 mod worker;
 
+use crate::renderer::Renderer;
 use api::{Form, Labels, Refusal, Served};
 use clap::Args;
 use infer_core::gguf::Gguf;
@@ -111,6 +112,7 @@ struct Loaded {
     model: Arc<Model>,
     n_ctx: usize,
     defaults: SamplerParams,
+    renderer: Option<Renderer>,
 }
 
 struct Server {
@@ -246,7 +248,8 @@ impl Server {
         let n_ctx = context(args, &model, kv, on_cpu, hardware::probe().ram_available)?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let sess = worker::session(&model, n_ctx, kv)?;
-        let loaded = Loaded { model: model.clone(), n_ctx, defaults };
+        let renderer = model.template.clone().map(Renderer::new);
+        let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer };
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
         worker::run(model, sess, kv, &self.queue)
@@ -325,7 +328,7 @@ impl Server {
             return Ok(Err(Refusal::not_found()));
         }
         let Some(loaded) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
-        let served = Served { model: &loaded.model, n_ctx: loaded.n_ctx, defaults: &loaded.defaults };
+        let served = Served { model: &loaded.model, n_ctx: loaded.n_ctx, defaults: &loaded.defaults, renderer: loaded.renderer.as_ref() };
         if REPLIES.contains(&r.path.as_str()) {
             return self.generate(sock, &served, r);
         }

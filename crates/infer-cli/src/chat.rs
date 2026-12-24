@@ -1,21 +1,23 @@
 //! Chat engine shared by the TUI and the plain mode: keeps the model session,
 //! builds prompts from the stored branch and saves every message.
 
+use crate::renderer::Renderer;
 use crate::store::{Store, StoredMessage};
 use infer_core::config::Config;
 use infer_core::generate::{generate, GenStats};
 use infer_core::model::{Model, Session};
 use infer_core::reasoning::{Part, ReasoningParser};
 use infer_core::sampler::{Sampler, SamplerParams};
-use infer_core::template::Message;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
+use serde_json::json;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 pub struct Chat {
     pub model: Arc<Model>,
     pub sess: Session,
+    renderer: Option<Renderer>,
     pub store: Store,
     pub conv: i64,
     pub leaf: Option<i64>,
@@ -51,7 +53,8 @@ impl Chat {
         let sess = Session::new(model.clone(), ctx);
         let system = cfg.system_prompt.clone();
         let model_name = model.name.clone();
-        let mut c = Chat { model, sess, store, conv: 0, leaf: None, cfg, system, model_name };
+        let renderer = model.template.clone().map(Renderer::new);
+        let mut c = Chat { model, sess, renderer, store, conv: 0, leaf: None, cfg, system, model_name };
         c.new_chat()?;
         Ok(c)
     }
@@ -90,15 +93,16 @@ impl Chat {
 
     /// Prompt text for the stored branch plus a pending user message, trimmed to fit the context.
     fn prompt(&self, hist: &[StoredMessage], max_new: usize) -> Result<(Vec<u32>, bool)> {
-        let t = self.model.template.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
+        let renderer = self.renderer.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let mut from = 0;
         loop {
-            let mut msgs = Vec::new();
+            let mut messages = Vec::new();
             if !self.system.trim().is_empty() {
-                msgs.push(Message::new("system", self.system.clone()));
+                messages.push(json!({ "role": "system", "content": self.system }));
             }
-            msgs.extend(hist[from..].iter().map(|m| Message::new(&m.role, m.content.clone())));
-            let text = t.render(&msgs, true, Some(self.cfg.thinking))?;
+            messages.extend(hist[from..].iter().map(|m| json!({ "role": m.role, "content": m.content })));
+            let vars = json!({ "messages": messages, "add_generation_prompt": true, "enable_thinking": self.cfg.thinking });
+            let text = renderer.render(vars)?;
             let ids = self.model.tok.encode(&text, true, true);
             if ids.len() + max_new <= self.sess.n_ctx || hist.len() - from <= 1 {
                 let open = text.trim_end().ends_with("<think>");

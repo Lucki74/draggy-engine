@@ -63,7 +63,7 @@ These apply from the first release, not as a hardening pass at the end.
 
 **Security and privacy**
 - No telemetry, no accounts, no network access except user-requested model downloads.
-- Model files are untrusted input. The GGUF and safetensors readers are bounds-checked, fuzzed in CI, and never execute code from a model (no pickle). Chat templates run in a sandboxed template engine with no file or network access.
+- Model files are untrusted input. The GGUF and safetensors readers are bounds-checked, fuzzed in CI, and never execute code from a model (no pickle). Chat templates run in a sandboxed template engine with no file or network access. They run in a program of their own, which ends when a template takes too long or too much memory.
 - Local data stays in one documented directory and can be exported or wiped with one command.
 
 **Quality bars**
