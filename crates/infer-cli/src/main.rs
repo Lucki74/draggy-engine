@@ -187,11 +187,24 @@ enum DataCmd {
 
 fn setup_threads(n: Option<usize>) {
     infer_core::cpu::set_threads(thread_count(n, || hardware::default_threads(&hardware::probe())));
+    mark("the threads run");
 }
 
 /// The threads asked for, or `default` without a wish or with 0.
 fn thread_count(asked: Option<usize>, default: impl FnOnce() -> usize) -> usize {
     asked.filter(|n| *n > 0).unwrap_or_else(default)
+}
+
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Milliseconds since the program started.
+fn since_start() -> u128 {
+    STARTED.get_or_init(Instant::now).elapsed().as_millis()
+}
+
+/// Logs how long after its start the program got to a point on the way to the first token.
+fn mark(what: &str) {
+    log::debug!("start: {} ms until {what}", since_start());
 }
 
 static BACKEND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -213,6 +226,7 @@ pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     let start = Instant::now();
     let m = load_on_backend(p)?;
     log::debug!("load: {} ms for the whole model", start.elapsed().as_millis());
+    mark("the model is loaded");
     Ok(m)
 }
 
@@ -319,8 +333,9 @@ fn gpu_times(s: &mut Session, ids: &[u32], gen: usize) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let started = Instant::now();
+    since_start();
     config::init_logging();
+    mark("the log is open");
     let cli = Cli::parse_from(serve::long_names(std::env::args_os()));
     let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(cli.backend.as_str(), "" | "cpu");
     let _ = BACKEND.set(if on_cpu { "cpu".into() } else { cli.backend.clone() });
@@ -398,9 +413,14 @@ fn run() -> Result<()> {
             let ids = m.tok.encode(&text, true, chat);
             let mut s = Session::new(m.clone(), ctx.max(ids.len() + max_tokens).min(m.hp.n_ctx_train.max(ids.len() + max_tokens)));
             let mut sampler = Sampler::new(SamplerParams { temperature: temp, seed, ..Default::default() });
+            mark("the session has its memory");
             let mut det = Detok::new();
             let mut out = std::io::stdout();
+            let mut first = true;
             let st = generate(&mut s, &ids, &mut sampler, max_tokens, |id| {
+                if std::mem::take(&mut first) {
+                    mark("the first token");
+                }
                 let _ = write!(out, "{}", det.push(&m.tok, id, false));
                 let _ = out.flush();
                 true
@@ -434,6 +454,7 @@ fn run() -> Result<()> {
             let n_vocab = m.hp.n_vocab as u32;
             let ids: Vec<u32> = (0..prompt_len as u32).map(|i| 1000 + (i * 7919) % (n_vocab - 1000).max(1)).collect();
             let mut s = Session::new(m.clone(), prompt_len + gen + 1);
+            mark("the session has its memory");
             let mut sampler = Sampler::new(SamplerParams::greedy());
             println!("model {} ({:.2} GiB)", m.name, m.file_bytes as f64 / 1073741824.0);
             for i in 0..repeat.max(1) {
@@ -443,7 +464,8 @@ fn run() -> Result<()> {
                 let mut logits = s.forward(&ids, false)?;
                 let pre = t.elapsed();
                 if i == 0 {
-                    println!("first token {:.0} ms after the program started", started.elapsed().as_secs_f64() * 1e3);
+                    println!("first token {} ms after the program started", since_start());
+                    mark("the first token");
                 }
                 let before = s.graph_stats();
                 let t = Instant::now();

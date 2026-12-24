@@ -282,6 +282,7 @@ try {
     }
     $details += '', 'Milliseconds until the first token of a prompt of 512, median of 3 and range, and until the program has closed:', ''
     foreach ($name in $starts.Keys) {
+        $known = @(Get-Content $engineLog -ErrorAction Ignore).Count
         $line = Invoke-Part {
             $runs = if ($name -like '*waiting*') { 1 } else { 3 }
             $times = @(1..$runs | ForEach-Object { , (Measure-Start $starts[$name]) })
@@ -289,6 +290,11 @@ try {
             '{0:n0} [{1:n0}-{2:n0}], closed after {3:n0}' -f (Get-Middle $first), ($first | Measure-Object -Minimum).Minimum, ($first | Measure-Object -Maximum).Maximum, (Get-Middle @($times | ForEach-Object { $_[1] }))
         }
         $details += "- ${name}: $line"
+        # Where that time goes, as the median of the same runs.
+        $details += Get-Content $engineLog -ErrorAction Ignore | Select-Object -Skip $known | Select-String 'start: (\d+) ms (until .*)' |
+            ForEach-Object { , $_.Matches[0].Groups[1, 2].Value } | Group-Object { $_[1] } |
+            ForEach-Object { [pscustomobject]@{ Ms = Get-Middle @($_.Group | ForEach-Object { [int]$_[0] }); What = $_.Name } } |
+            Sort-Object Ms | ForEach-Object { "  - $('{0:n0}' -f $_.Ms) ms $($_.What)" }
     }
     # llama.cpp cannot be told to compile again. These settings give it kernels that this PC may never have seen, so
     # the first run compiles them and the others show how long the same takes with a warm cache.
