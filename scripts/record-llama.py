@@ -7,6 +7,7 @@
 For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite numbers`.
 For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5 minicpm5_q8 minicpm5_plain`.
 For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
+For those in tests/common/nemochonk.rs it is `--test nemochonk` and `nemochonk.json nemochonk nemochonk_plain`.
 
 For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first`.
 
