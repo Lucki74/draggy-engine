@@ -1,6 +1,6 @@
 //! Small models of Gemma 4 with made-up weights.
 
-use super::{model, split, Gguf, Meta, Rng, Tensor};
+use super::{Gguf, Meta, Rng, Tensor};
 
 pub const EMBD: usize = 64;
 pub const HEADS: usize = 4;
@@ -42,11 +42,41 @@ pub fn gemma4_plain() -> Gguf {
     build(&Parts { local, shared: 0, per_layer: false, no_values: Some(1), scales: false, tied: true }, &[2, 2], |_| 96)
 }
 
+/// Merges with spaces as in the files. "it" has a token but no merge, and three line breaks are a token that merging in
+/// pairs would miss.
+const MERGES: [&str; 9] = ["\u{2581} t", "h e", "\u{2581}t he", "i n", "e r", "a n", "o n", "\u{2581} \u{2581}", "\n \n"];
+
+/// Adds a small tokenizer and returns the number of its tokens. Q, X, 2 and every accent have no token of their own.
+fn tokenizer(g: &mut Gguf) -> usize {
+    let (normal, control, user, byte) = (1, 3, 4, 6);
+    let mut tokens: Vec<(String, i32)> = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"].map(|t| (t.into(), control)).into();
+    tokens.extend(["<|tool_call>", "<|tool_response>"].map(|t| (t.into(), user)));
+    tokens.push(("</s>".into(), normal));
+    tokens.extend((0..256).map(|b| (format!("<0x{b:02X}>"), byte)));
+    let single = (' '..='~').filter(|c| !" QX2".contains(*c)).chain(['\u{2581}', '\n']);
+    tokens.extend(single.map(|c| (c.to_string(), normal)));
+    tokens.extend(MERGES.iter().map(|m| (m.replace(' ', ""), normal)));
+    tokens.extend(["it", "\n\n\n"].map(|t| (t.into(), normal)));
+    let count = tokens.len();
+    let (tokens, kinds) = tokens.into_iter().unzip();
+    for (k, v) in [
+        ("model", Meta::Str("gemma4".into())),
+        ("tokens", Meta::Strs(tokens)),
+        ("token_type", Meta::I32s(kinds)),
+        ("merges", Meta::Strs(MERGES.map(String::from).into())),
+        ("eos_token_id", Meta::U32(1)),
+        ("bos_token_id", Meta::U32(2)),
+        // It is added in spite of this.
+        ("add_bos_token", Meta::Bool(false)),
+    ] {
+        g.set(&format!("tokenizer.ggml.{k}"), v);
+    }
+    count
+}
+
 fn build(parts: &Parts, kv_heads: &[usize; 2], n_ff: impl Fn(usize) -> usize) -> Gguf {
-    // The tokenizer is that of the other small models.
-    let mut g = Gguf { meta: model(&split()).meta, ..Gguf::default() };
-    g.meta.retain(|(k, _)| k.starts_with("tokenizer."));
-    let vocab = g.meta.iter().find_map(|(_, v)| if let Meta::Strs(t) = v { Some(t.len()) } else { None }).unwrap();
+    let mut g = Gguf::default();
+    let vocab = tokenizer(&mut g);
     g.set("general.architecture", Meta::Str("gemma4".into()));
     g.set("general.name", Meta::Str("tiny".into()));
     let layers = parts.local.len();

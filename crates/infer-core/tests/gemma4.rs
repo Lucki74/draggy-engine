@@ -36,6 +36,32 @@ fn answers_match_llama_cpp() {
     }
 }
 
+#[test]
+fn tokens_match_llama_cpp() {
+    let tok = &load(&gemma4()).tok;
+    let texts = recorded("gemma4")["texts"].clone();
+    assert_eq!(texts.as_array().unwrap().len(), 6);
+    for t in texts.as_array().unwrap() {
+        let text = t[0].as_str().unwrap();
+        let ids = tok.encode(text, true, true);
+        assert_eq!(serde_json::json!(ids), t[1], "{text:?}");
+        // The sign that stands for a space can't be told from one afterwards.
+        assert_eq!(tok.decode(&ids[1..], true), text.replace('\u{2581}', " "));
+    }
+}
+
+/// Written by the user, a marker of the format is plain text, but one that the file calls user defined stays a token.
+#[test]
+fn markers_in_plain_text() {
+    let tok = &load(&gemma4()).tok;
+    let [turn, call] = ["<|turn>", "<|tool_call>"].map(|t| tok.token_id(t).unwrap());
+    let ids = tok.encode("<|turn>a<|tool_call>", false, false);
+    assert!(!ids.contains(&turn) && ids.ends_with(&[call]), "{ids:?}");
+    assert_eq!(tok.decode(&ids, false), "<|turn>a<|tool_call>");
+    assert_eq!(tok.decode(&[turn, call], false), "<|tool_call>");
+    assert!(tok.is_eog(tok.token_id("<turn|>").unwrap()) && !tok.is_eog(tok.token_id("</s>").unwrap()));
+}
+
 /// Shows that the comparison notices each part: with another value, the answers are far off.
 #[test]
 fn every_part_counts() {

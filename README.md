@@ -73,6 +73,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Qwen 3.5, text only | `qwen35`, `qwen35moe` | GGUF |
 | Qwen4, text only | `qwen4exp` | GGUF |
 | Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
+| Gemma 4 without experts, text only | `gemma4` | GGUF |
 | MiniCPM5 with experts | `minicpm5_moe` | GGUF |
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
@@ -238,7 +239,7 @@ Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS,
 
 A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
 
-CI compares twelve small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type. The other three are a Gemma 2, a Gemma 3 and a Granite model. The weights are made up, so they show that the math matches and not that the text is good.
+CI compares fourteen small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type and two are Gemma 4 models. The other three are a Gemma 2, a Gemma 3 and a Granite model. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
 

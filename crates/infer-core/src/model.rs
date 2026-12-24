@@ -1105,8 +1105,9 @@ impl Model {
             Gemma4::load(&src, plan, [n_embd, n_head, n_vocab], freqs, off)
         });
         let gemma4 = gemma4.transpose()?;
-        let mut layers = Vec::with_capacity(n_layer);
-        for i in 0..if gemma4.is_some() { 0 } else { n_layer } {
+        let n_plain = if gemma4.is_some() { 0 } else { n_layer };
+        let mut layers = Vec::with_capacity(n_plain);
+        for i in 0..n_plain {
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
                 Some(plan) if plan.layers[i] => {

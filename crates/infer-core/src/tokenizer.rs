@@ -1,5 +1,5 @@
 //! Tokenizers. `Tokenizer::from_gguf` reads the vocabulary embedded in a GGUF
-//! (byte-level BPE and SentencePiece-style). Pre-tokenizer patterns follow
+//! (byte-level BPE, SentencePiece-style, and the mix of both in Gemma 4). Pre-tokenizer patterns follow
 //! llama.cpp's `llama-vocab.cpp` (MIT).
 
 use crate::error::{Code, Error, Result};
@@ -23,6 +23,8 @@ pub enum TokKind {
 enum Model {
     Bpe,
     Spm,
+    /// Merges like `Bpe`, over plain characters with spaces written like those of `Spm`.
+    Gemma4,
 }
 
 pub struct Tokenizer {
@@ -286,7 +288,8 @@ impl Tokenizer {
             Some(a) if a.len() == n => a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect(),
             _ => vec![0.0; n],
         };
-        let bpe = model_name == "gpt2";
+        let gemma4 = model_name == "gemma4";
+        let bpe = gemma4 || model_name == "gpt2";
         let merges = g.get("tokenizer.ggml.merges").and_then(Value::as_arr);
         // The two tables take most of the time that a tokenizer needs.
         let ids = || {
@@ -308,7 +311,7 @@ impl Tokenizer {
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| !t.is_empty())
-                .filter(|(i, _)| matches!(kinds[*i], TokKind::Control | TokKind::UserDefined))
+                .filter(|(i, _)| matches!(kinds[*i], TokKind::Control | TokKind::UserDefined) || gemma4 && kinds[*i] == TokKind::Unknown)
                 .map(|(i, t)| (t.clone(), i as u32))
                 .collect();
             s.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
@@ -356,6 +359,12 @@ impl Tokenizer {
                 tk.add_bos = true;
                 tk.add_space_prefix = true;
             }
+            "gemma4" => {
+                tk.model = Model::Gemma4;
+                tk.ranks = ranks.ok_or_else(|| missing("tokenizer.ggml.merges"))?;
+                // What has no token at all is left out.
+                tk.unknown = None;
+            }
             other => {
                 return Err(Error::new(Code::MissingTokenizer, format!("tokenizer type '{other}' is not supported")));
             }
@@ -363,6 +372,8 @@ impl Tokenizer {
         if let Some(b) = g.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool) {
             tk.add_bos = b;
         }
+        // The first files of Gemma 4 say no by mistake.
+        tk.add_bos |= gemma4;
         if let Some(b) = g.get("tokenizer.ggml.add_eos_token").and_then(Value::as_bool) {
             tk.add_eos = b;
         }
@@ -548,7 +559,15 @@ impl Tokenizer {
                 out.push(b);
             }
         }
-        let specials = if parse_special { find_specials(&self.specials, text) } else { Vec::new() };
+        let specials = match self.model {
+            _ if parse_special => find_specials(&self.specials, text),
+            Model::Gemma4 => {
+                let mut plain = self.specials.clone();
+                plain.retain(|(_, id)| self.kinds[*id as usize] == TokKind::UserDefined);
+                find_specials(&plain, text)
+            }
+            _ => Vec::new(),
+        };
         let (mut first_text, mut at) = (true, 0);
         for (start, end, special) in specials.into_iter().map(|(start, end, id)| (start, end, Some(id))).chain([(text.len(), 0, None)]) {
             let part = &text[at..start];
@@ -557,6 +576,7 @@ impl Tokenizer {
                     Model::Bpe => self.encode_bpe(part, &mut out),
                     Model::Spm if first_text && self.add_space_prefix => self.encode_spm(&format!(" {part}"), &mut out),
                     Model::Spm => self.encode_spm(part, &mut out),
+                    Model::Gemma4 => self.encode_gemma4(part, &mut out),
                 }
                 first_text = false;
             }
@@ -613,8 +633,7 @@ impl Tokenizer {
                     continue;
                 }
             }
-            let syms = merge(&mapped, |a, b| self.ranks.get(&[a, " ", b].concat()).map(|rank| Reverse(*rank)));
-            for s in syms {
+            for s in self.merge_by_rank(&mapped) {
                 match self.ids.get(s) {
                     Some(id) => out.push(*id),
                     None => {
@@ -630,6 +649,25 @@ impl Tokenizer {
         }
     }
 
+    fn merge_by_rank<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        merge(text, |a, b| self.ranks.get(&[a, " ", b].concat()).map(|rank| Reverse(*rank)))
+    }
+
+    fn encode_gemma4(&self, text: &str, out: &mut Vec<u32>) {
+        let text = text.replace(' ', "\u{2581}");
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            // Runs of line breaks and the text between them never join.
+            let breaks = rest.starts_with('\n');
+            let (piece, after) = rest.split_at(rest.find(|c| (c == '\n') != breaks).unwrap_or(rest.len()));
+            match self.ids.get(piece).filter(|_| breaks) {
+                Some(id) => out.push(*id),
+                None => self.push_symbols(self.merge_by_rank(piece), out),
+            }
+            rest = after;
+        }
+    }
+
     fn encode_spm(&self, text: &str, out: &mut Vec<u32>) {
         // SentencePiece: escape spaces, greedy highest-score merge of adjacent symbols.
         let esc: String = text.replace(' ', "\u{2581}");
@@ -637,6 +675,11 @@ impl Tokenizer {
             let id = *self.ids.get(&format!("{a}{b}"))?;
             Some(score_order(self.scores[id as usize]))
         });
+        self.push_symbols(syms, out);
+    }
+
+    /// Adds the token of each symbol, or one for each of its bytes.
+    fn push_symbols(&self, syms: Vec<&str>, out: &mut Vec<u32>) {
         for s in syms {
             if let Some(id) = self.ids.get(s) {
                 out.push(*id);
@@ -658,7 +701,7 @@ impl Tokenizer {
         let Some(t) = self.tokens.get(id as usize) else { return Vec::new() };
         match self.kinds[id as usize] {
             TokKind::Control | TokKind::UserDefined if self.model == Model::Bpe && !special => Vec::new(),
-            TokKind::Control | TokKind::Unknown | TokKind::Unused if self.model == Model::Spm => {
+            TokKind::Control | TokKind::Unknown | TokKind::Unused if self.model != Model::Bpe => {
                 if special {
                     t.as_bytes().to_vec()
                 } else {
@@ -669,7 +712,7 @@ impl Tokenizer {
             TokKind::Byte => parse_byte_token(t).map(|b| vec![b]).unwrap_or_default(),
             _ => match self.model {
                 Model::Bpe => t.chars().filter_map(|c| self.byte_dec.get(&c).copied()).collect(),
-                Model::Spm => t.replace('\u{2581}', " ").into_bytes(),
+                Model::Spm | Model::Gemma4 => t.replace('\u{2581}', " ").into_bytes(),
             },
         }
     }
