@@ -65,7 +65,7 @@ fn pre_patterns(pre: &str) -> Result<Vec<String>> {
             vec![LLAMA3]
         }
         "qwen2" | "deepseek-r1-qwen" | "stablelm2" | "hunyuan" | "megrez" | "kormo" => vec![QWEN2],
-        "qwen35" => vec![QWEN35],
+        "qwen35" | "qwen4" => vec![QWEN35],
         "gpt-2" | "gpt2" | "phi-2" | "olmo" | "mpt" | "jais" | "exaone4" | "trillion" | "jina-es" | "jina-de" | "mellum" => vec![GPT2],
         "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva-7b" => {
             vec![r"\p{N}", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"]
@@ -249,7 +249,8 @@ impl Tokenizer {
                     );
                 }
                 tk.ranks = ranks.ok_or_else(|| missing("tokenizer.ggml.merges"))?;
-                tk.ignore_merges = matches!(pre, "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "glm4" | "lfm2" | "falcon3");
+                tk.ignore_merges =
+                    matches!(pre, "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "glm4" | "lfm2" | "falcon3" | "qwen4");
                 tk.add_bos = matches!(pre, "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "lfm2" | "falcon3" | "falcon-h1");
             }
             "llama" => {

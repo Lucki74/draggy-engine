@@ -2,6 +2,7 @@
 //! minijinja, so the prompt matches what the model was trained on.
 
 use crate::error::{Code, Error, Result};
+use fancy_regex::{Captures, Regex};
 use minijinja::value::{Rest, Value as JVal};
 use minijinja::{context, filters, Environment, ErrorKind, State};
 use serde::{Deserialize, Serialize};
@@ -84,10 +85,21 @@ fn py_compact(v: &serde_json::Value) -> String {
     }
 }
 
+/// Turns `{% generation %}` blocks, which Hugging Face adds to Jinja to mark answers for training, into blocks that
+/// always apply. The marks for the space around them stay.
+fn without_generation_blocks(src: &str) -> String {
+    let tag = Regex::new(r"\{%([-+]?)\s*(end)?generation\s*([-+]?)%\}").expect("the pattern is valid");
+    let replaced = tag.replace_all(src, |c: &Captures| {
+        let inside = if c.get(2).is_some() { "endif" } else { "if true" };
+        format!("{{%{} {inside} {}%}}", &c[1], &c[3])
+    });
+    replaced.into_owned()
+}
+
 impl ChatTemplate {
     pub fn new(src: &str, bos_token: &str, eos_token: &str) -> Result<ChatTemplate> {
         let t = ChatTemplate {
-            src: src.to_string(),
+            src: without_generation_blocks(src),
             max_steps: MAX_STEPS,
             max_time: MAX_TIME,
             bos_token: bos_token.into(),
@@ -324,6 +336,13 @@ mod tests {
     fn tojson_matches_python() {
         let t = ChatTemplate::new("{{ {'a': [1, 2], 'b': 'x'} | tojson }}", "", "").unwrap();
         assert_eq!(t.render(&[], false, None).unwrap(), r#"{"a": [1, 2], "b": "x"}"#);
+    }
+
+    #[test]
+    fn generation_blocks_add_nothing() {
+        let src = "{% for m in messages %}\n  {%- generation -%}\n  {{ m.content }}\n  {% endgeneration %}\n generation\n{% endfor %}";
+        let t = ChatTemplate::new(src, "", "").unwrap();
+        assert_eq!(t.render(&[Message::new("assistant", "hi")], false, None).unwrap(), "hi\n generation\n");
     }
 
     #[test]
