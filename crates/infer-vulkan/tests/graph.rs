@@ -110,7 +110,14 @@ impl Rng {
                 for _ in 0..elements / 256 {
                     out.extend(scale(d));
                     out.extend(scale(d * half));
-                    out.extend(self.bytes(12).iter().map(|b| 16 + b % 32));
+                    // Eight scales of 6 bits and eight offsets close to them. The upper two bits of the last four are
+                    // in the bytes of the first four.
+                    let scales: Vec<u8> = self.bytes(8).iter().map(|b| 18 + b % 28).collect();
+                    let offsets: Vec<u8> = self.bytes(8).iter().zip(&scales).map(|(b, s)| s - 2 + b % 5).collect();
+                    for v in [&scales, &offsets] {
+                        out.extend((0..4).map(|i| v[i] | v[i + 4] >> 4 << 6));
+                    }
+                    out.extend((0..4).map(|i| scales[i + 4] & 15 | offsets[i + 4] << 4));
                     out.extend(self.bytes(bytes));
                 }
             }
