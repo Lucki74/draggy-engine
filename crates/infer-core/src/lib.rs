@@ -6,6 +6,7 @@ mod block_index;
 pub mod config;
 pub mod cpu;
 mod delta_net;
+pub mod embed;
 pub mod error;
 mod gate;
 mod gemma4;
@@ -32,5 +33,8 @@ pub mod simd;
 pub mod template;
 pub mod threads;
 pub mod tokenizer;
+#[rustfmt::skip]
+mod word_chars;
+mod wordpiece;
 
 pub use error::{Code, Error, Result};
