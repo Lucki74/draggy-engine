@@ -37,8 +37,8 @@ pub fn cpu_features() -> Vec<&'static str> {
     f
 }
 
-/// Everything about this computer. This takes most of a second on Windows, where sysinfo starts the counters for the load of
-/// the processor to learn its name. `physical_cores` and `ram_available` don't.
+/// Everything about this computer. This takes about 240 ms on a Windows machine with few cores, because sysinfo starts the
+/// counters for the load of the processor to learn its name. `physical_cores` and `ram_available` take 0.1 ms.
 pub fn probe() -> HardwareInfo {
     let mut sys = System::new();
     sys.refresh_memory();
