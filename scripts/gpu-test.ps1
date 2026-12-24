@@ -279,6 +279,7 @@ try {
         'engine, first start, waiting for all kernels'             = 'driver-cache,background'
         'engine, kernels in the cache'                             = ''
         'engine, kernels in the cache, no workgroup matrices'      = 'nv-matrix'
+        'engine, kernels in the cache, one file handle'            = 'own-handles'
     }
     $details += '', 'Milliseconds until the first token of a prompt of 512, median of 3 and range, and until the program has closed:', ''
     foreach ($name in $starts.Keys) {

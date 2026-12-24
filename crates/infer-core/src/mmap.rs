@@ -4,11 +4,11 @@
 use crate::error::Result;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 enum Inner {
-    Mapped(memmap2::Mmap, File),
+    Mapped(memmap2::Mmap, File, PathBuf),
     Owned(Vec<u8>),
 }
 
@@ -26,7 +26,7 @@ impl Bytes {
         // process while mapped can fault; every reader bounds-checks against the
         // length captured at open, and model files are not modified in place.
         let m = unsafe { memmap2::Mmap::map(&f)? };
-        Ok(Arc::new(Bytes(Inner::Mapped(m, f))))
+        Ok(Arc::new(Bytes(Inner::Mapped(m, f, path.to_path_buf()))))
     }
 
     pub fn from_vec(v: Vec<u8>) -> Arc<Bytes> {
@@ -35,7 +35,7 @@ impl Bytes {
 
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
-            Inner::Mapped(m, _) => m,
+            Inner::Mapped(m, ..) => m,
             Inner::Owned(v) => v,
         }
     }
@@ -44,7 +44,7 @@ impl Bytes {
     /// proceeds in the background; elsewhere one byte per page is touched, which faults
     /// the pages in on the calling thread. Out-of-range requests are clamped.
     pub fn prefetch(&self, start: usize, len: usize) {
-        let Inner::Mapped(m, _) = &self.0 else { return };
+        let Inner::Mapped(m, ..) = &self.0 else { return };
         let start = start.min(m.len());
         let len = len.min(m.len() - start);
         if len == 0 {
@@ -67,8 +67,22 @@ impl Bytes {
     /// Fills `out` with the bytes from `start` on. It reads the file and leaves the mapping alone, whose pages come in
     /// one fault at a time and then count as memory of this process.
     pub fn read(&self, start: usize, out: &mut [u8]) -> io::Result<()> {
+        self.read_through(None, start, out)
+    }
+
+    /// Opens the file once more, for a thread to read through a handle of its own. `None` when there is no file or
+    /// another one has taken its place.
+    pub fn reopen(&self) -> Option<File> {
+        let Inner::Mapped(_, old, path) = &self.0 else { return None };
+        let new = File::open(path).ok()?;
+        let of = |f: &File| f.metadata().ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        (of(old)? == of(&new)?).then_some(new)
+    }
+
+    /// Like `read`, but through a handle from `reopen`.
+    pub fn read_through(&self, own: Option<&File>, start: usize, out: &mut [u8]) -> io::Result<()> {
         match &self.0 {
-            Inner::Mapped(_, f) => read_at(f, start as u64, out),
+            Inner::Mapped(_, f, _) => read_at(own.unwrap_or(f), start as u64, out),
             Inner::Owned(v) => {
                 let from = start.checked_add(out.len()).and_then(|end| v.get(start..end));
                 out.copy_from_slice(from.ok_or(io::ErrorKind::UnexpectedEof)?);
@@ -116,12 +130,25 @@ mod tests {
                 let mut out = vec![0; len];
                 b.read(start, &mut out).unwrap();
                 assert_eq!(out, b.as_slice()[start..start + len]);
+                out.fill(0);
+                b.read_through(b.reopen().as_ref(), start, &mut out).unwrap();
+                assert_eq!(out, b.as_slice()[start..start + len]);
             }
             for start in [49_999, 1 << 40] {
                 assert_eq!(b.read(start, &mut [0; 2]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             }
         }
+        let b = Bytes::open(&p).unwrap();
+        assert!(b.reopen().is_some());
+        let other = p.with_extension("new");
+        std::fs::write(&other, &data[1..]).unwrap();
+        // Windows may refuse to replace a mapped file.
+        if std::fs::rename(&other, &p).is_ok() {
+            assert!(b.reopen().is_none(), "another file has taken its place");
+        }
+        drop(b);
         let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&other);
     }
 
     #[test]

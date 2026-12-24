@@ -83,6 +83,8 @@ pub struct Traits {
     pub half_sums: bool,
     /// Those kernels may take over while the model already runs. See `late.rs`.
     pub background: bool,
+    /// Every thread that copies weights reads the file through its own handle.
+    pub own_handles: bool,
     /// Goes into every kernel, so that the driver does not know it from an earlier run.
     pub mark: Option<u32>,
     /// Runs those kernels on a card without the extension. See `emulate.rs`.
@@ -150,6 +152,8 @@ pub struct Without {
     pub nv_hardware: bool,
     /// Finishes the kernels that compile in the background before a model counts as loaded.
     pub background: bool,
+    /// Reads the model file through one handle for all threads.
+    pub own_handles: bool,
     /// Changes the kernels a little, so that the driver finds none in its cache and compiles them all.
     pub driver_cache: bool,
     /// See `Traits::wrong_order`.
@@ -585,6 +589,7 @@ impl Gpu {
             decode_vector: (decode_vector || without.nv_hardware) && !without.decode_vector,
             half_sums: !without.half_sums,
             background: !without.background,
+            own_handles: !without.own_handles,
             mark: without.driver_cache.then(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_micros() as u32)),
             emulate: without.nv_hardware,
             offset_sums: amd_own,
