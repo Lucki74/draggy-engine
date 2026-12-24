@@ -550,8 +550,8 @@ fn kernels_for_few_tokens_take_over_later() {
 }
 
 /// Tokens that a pass read and that were then taken back must not change anything that follows. Attention with float
-/// matrices is left out: a Radeon adds the values of two cache rows in one step, and there the row after the last one
-/// changes how the sum is rounded, although its weight is 0.
+/// matrices is left out: on a Radeon the signs of the values in the row after the last one change how the sums are
+/// rounded, although the weight of that row is 0. The size of the values and the keys change nothing.
 #[test]
 fn guesses_taken_back_leave_nothing_behind() {
     if no_gpu() {
