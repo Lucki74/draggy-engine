@@ -1,7 +1,7 @@
 //! Reads the JSON of requests and writes the JSON of replies, in the shape llama-server uses.
 
 use super::text::{Split, END_THINK, THINK};
-use super::tools::{schema_grammar, Choice, Format, Tool};
+use super::tools::{schema_grammar, Choice, Format, Reader, Tool};
 use infer_core::generate::GenStats;
 use infer_core::grammar::{Grammar, Meter};
 use infer_core::model::Model;
@@ -257,8 +257,8 @@ pub struct Generation {
 pub struct Limits {
     /// The grammar of the reply from its first token on.
     pub whole: Option<Grammar>,
-    /// How to read tool calls, and the grammar of the reply from the first call on if `whole` does not cover it.
-    pub calls: Option<(&'static Format, Option<Grammar>)>,
+    /// What reads tool calls, and the grammar of the reply from the first call on if `whole` does not cover it.
+    pub calls: Option<(Reader, Option<Grammar>)>,
     /// What all of it may still cost.
     pub meter: Meter,
 }
@@ -274,12 +274,12 @@ impl Served<'_> {
     /// Stops early once `cancel` is set.
     pub fn chat(&self, body: &Map<String, Value>, cancel: &Arc<AtomicBool>) -> Answer<Generation> {
         refuse_what_we_cannot(body)?;
-        let prompt = self.prompt(body)?;
+        let mut prompt = self.prompt(body)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::new(Code::Cancelled, "cancelled").into());
         }
         let tokens = self.encode(&prompt.text)?;
-        let limits = self.limits(body, &prompt.split, cancel)?;
+        let limits = self.limits(body, &mut prompt.split, cancel)?;
         let options = field(body, "stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool);
         let mut generation = self.generation(body, tokens, prompt.split, false, options.unwrap_or(false))?;
         generation.begun = prompt.begun;
@@ -294,7 +294,7 @@ impl Served<'_> {
             return Err(unsupported("field 'tools' is only supported in chats"));
         }
         let tokens = self.encode(prompt)?;
-        let limits = self.limits(body, &Split::off(), cancel)?;
+        let limits = self.limits(body, &mut Split::off(), cancel)?;
         let mut generation = self.generation(body, tokens, Split::off(), true, false)?;
         generation.limits = limits;
         Ok(generation)
@@ -327,7 +327,7 @@ impl Served<'_> {
         })
     }
 
-    fn limits(&self, body: &Map<String, Value>, split: &Split, cancel: &Arc<AtomicBool>) -> Answer<Limits> {
+    fn limits(&self, body: &Map<String, Value>, split: &mut Split, cancel: &Arc<AtomicBool>) -> Answer<Limits> {
         let grammar = text(body, "grammar")?.filter(|g| !g.trim().is_empty());
         let schema = schema(body)?;
         let tools = tools(body)?;
@@ -346,9 +346,14 @@ impl Served<'_> {
             let format = Format::of(template.map_or("", |t| t.source()))?;
             let several = flag(body, "parallel_tool_calls")?.unwrap_or_else(|| template.is_some_and(writes_several_calls));
             let grammar = Some(format.grammar(&tools, choice, several, split, &limits.meter)?);
+            let reader = Reader::new(format, &tools);
             match choice {
-                Choice::Auto => limits.calls = Some((format, grammar)),
-                Choice::Must => (limits.whole, limits.calls) = (grammar, Some((format, None))),
+                Choice::Auto => {
+                    limits.calls = Some((reader, grammar));
+                    // Under a grammar for the whole reply only `</think>` can end the reasoning.
+                    split.also_ends_at(format.ends_reasoning());
+                }
+                Choice::Must => (limits.whole, limits.calls) = (grammar, Some((reader, None))),
             }
         }
         Ok(limits)
@@ -462,6 +467,13 @@ fn writes_several_calls(template: &ChatTemplate) -> bool {
     template.render_with(Var::from_serialize(&vars)).is_ok_and(|text| text.contains("another"))
 }
 
+/// Whether a template takes a message in several parts and puts nothing between them. Others only take one text.
+fn joins_parts(template: &ChatTemplate) -> bool {
+    let part = |text: &str| json!({ "type": "text", "text": text });
+    let vars = json!({ "messages": [{ "role": "user", "content": [part("one"), part("another")] }] });
+    template.render_with(Var::from_serialize(&vars)).is_ok_and(|text| text.contains("oneanother"))
+}
+
 struct Prompt {
     text: String,
     split: Split,
@@ -474,13 +486,25 @@ fn render(template: &ChatTemplate, body: &Map<String, Value>) -> Answer<Prompt> 
     if messages.is_empty() {
         return Err(invalid("field 'messages' is empty"));
     }
-    let mut messages = messages.iter().map(message).collect::<Answer<Vec<_>>>()?;
+    let parts = |m: &Value| m.get("content").and_then(Value::as_array).is_some_and(|parts| parts.len() > 1);
+    let between = if messages.iter().any(parts) && joins_parts(template) { "" } else { "\n" };
+    let mut messages = messages.iter().map(|m| message(m, between)).collect::<Answer<Vec<_>>>()?;
 
     let mut vars = typed(body, "chat_template_kwargs", "an object", Value::as_object)?.cloned().unwrap_or_default();
     let mut thinking = flag(&vars, "enable_thinking")?;
     if let Some(effort) = text(body, "reasoning_effort")? {
         thinking = thinking.or((effort == "none").then_some(false));
         vars.entry("reasoning_effort").or_insert_with(|| json!(effort));
+    }
+    if let Some(effort) = field(&vars, "reasoning_effort").cloned() {
+        vars.entry("reasoning_strength").or_insert(effort);
+    }
+    // Earlier reasoning stays in the prompt, as in llama-server. Each template has its own name for that.
+    let keep = flag(&vars, "preserve_reasoning")?.unwrap_or(true);
+    for (name, value) in
+        [("preserve_thinking", keep), ("clear_thinking", !keep), ("truncate_history_thinking", !keep), ("drop_thinking", !keep)]
+    {
+        vars.entry(name).or_insert(json!(value));
     }
 
     // A last message from the assistant is the start of the reply, and the model continues it.
@@ -522,7 +546,8 @@ fn render(template: &ChatTemplate, body: &Map<String, Value>) -> Answer<Prompt> 
     let thinks = template.source().contains(END_THINK);
     let end = text.trim_end();
     let mut split = match () {
-        _ if !thinks || end.ends_with(END_THINK) => Split::off(),
+        _ if !thinks => Split::off(),
+        _ if end.ends_with(END_THINK) => Split::after(),
         _ if end.ends_with(THINK) => Split::inside(),
         _ => Split::maybe(),
     };
@@ -544,19 +569,20 @@ fn render(template: &ChatTemplate, body: &Map<String, Value>) -> Answer<Prompt> 
     Ok(Prompt { text, split, begun })
 }
 
-/// A message with the fields that templates read, and its content as one text.
-fn message(m: &Value) -> Answer<Map<String, Value>> {
+/// A message with the fields that templates read, and its content as one text with `between` between its parts.
+fn message(m: &Value, between: &str) -> Answer<Map<String, Value>> {
     let m = m.as_object().ok_or_else(|| invalid("a message must be an object"))?;
     let role = text(m, "role")?.ok_or_else(|| invalid("a message has no 'role'"))?;
     let calls = typed(m, "tool_calls", "a list", Value::as_array)?.filter(|c| !c.is_empty());
+    let reasoning = text(m, "reasoning_content")?.or(text(m, "thinking")?);
     let content = match m.get("content") {
         None if role != "assistant" => return Err(invalid("a message has no 'content'")),
-        None | Some(Value::Null) if role == "assistant" && calls.is_none() && field(m, "reasoning_content").is_none() => {
+        None | Some(Value::Null) if role == "assistant" && calls.is_none() && reasoning.is_none() => {
             return Err(invalid("an assistant message needs 'content' or 'tool_calls'"))
         }
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts.iter().map(part).collect::<Answer<Vec<_>>>()?.join("\n"),
+        Some(Value::Array(parts)) => parts.iter().map(part).collect::<Answer<Vec<_>>>()?.join(between),
         Some(_) => return Err(invalid("a message's 'content' must be text or a list of parts")),
     };
     // Few templates know the newer name.
@@ -564,7 +590,13 @@ fn message(m: &Value) -> Answer<Map<String, Value>> {
     let mut out = Map::new();
     out.insert("role".into(), json!(role));
     out.insert("content".into(), json!(content));
-    for name in ["reasoning_content", "name", "tool_call_id"] {
+    // Templates know the reasoning by one of these names.
+    for name in ["reasoning_content", "thinking"] {
+        if let Some(reasoning) = reasoning {
+            out.insert(name.into(), json!(reasoning));
+        }
+    }
+    for name in ["name", "tool_call_id"] {
         if let Some(value) = text(m, name)? {
             out.insert(name.into(), json!(value));
         }

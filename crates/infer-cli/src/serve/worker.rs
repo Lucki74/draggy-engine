@@ -340,7 +340,7 @@ fn answer(sess: &mut Session, model: &Model, vocab: &OnceCell<Vocab>, job: Job) 
     if !job.reuse {
         let _ = sess.truncate(0);
     }
-    let (format, call_grammar) = job.limits.calls.unzip();
+    let (calls, call_grammar) = job.limits.calls.unzip();
     let grammar = match job.limits.whole.map(|g| Matcher::within(g, job.limits.meter.clone())).transpose() {
         Ok(grammar) => grammar,
         Err(e) => return Ok(Err(e)),
@@ -362,7 +362,7 @@ fn answer(sess: &mut Session, model: &Model, vocab: &OnceCell<Vocab>, job: Job) 
         vocab,
         grammar,
         call_grammar: call_grammar.flatten(),
-        calls: format.map(Reader::new),
+        calls,
         failed: None,
     };
     reply.check_budget();

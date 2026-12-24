@@ -2,6 +2,7 @@
 //! then the optional ones, each in the order of the schema.
 
 use crate::error::{Code, Error, Result};
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -77,6 +78,122 @@ const TIME: &str =
     r#"([01] [0-9] | "2" [0-3]) (":" [0-5] [0-9]){2} ("." [0-9]{3})? ("Z" | [+\-] ([01] [0-9] | "2" [0-3]) ":" [0-5] [0-9])"#;
 const UUID: &str = r#"[0-9a-fA-F]{8} ("-" [0-9a-fA-F]{4}){3} "-" [0-9a-fA-F]{12}"#;
 
+/// The kinds of value that a schema allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Types(u8);
+
+impl Types {
+    pub const ANY: Types = Types(63);
+    const NAMES: [&'static str; 6] = ["string", "null", "boolean", "number", "object", "array"];
+    /// Schemas looked at for one answer. References can bring in more than anyone would write.
+    const MOST: usize = 1000;
+
+    fn named(name: &str) -> Types {
+        let name = if name == "integer" { "number" } else { name };
+        Types::NAMES.iter().position(|n| *n == name).map_or(Types::ANY, |i| Types(1 << i))
+    }
+
+    fn of_value(value: &Value) -> Types {
+        Types::named(match value {
+            Value::String(_) => "string",
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::Object(_) => "object",
+            Value::Array(_) => "array",
+        })
+    }
+
+    /// The kind of the value in `json`, or None if that is not JSON. A number may be larger than Rust can hold.
+    pub fn of_json(json: &str) -> Option<Types> {
+        serde_json::from_str::<IgnoredAny>(json).ok()?;
+        Some(Types::named(match json.trim_start().as_bytes()[0] {
+            b'"' => "string",
+            b'n' => "null",
+            b't' | b'f' => "boolean",
+            b'{' => "object",
+            b'[' => "array",
+            _ => "number",
+        }))
+    }
+
+    /// `schema` is a part of `root`, where its references point.
+    pub fn of(root: &Value, schema: &Value, left: &mut Allowance) -> Result<Types> {
+        Types::look(root, schema, &mut { Types::MOST }, left)
+    }
+
+    fn look(root: &Value, schema: &Value, steps: &mut usize, left: &mut Allowance) -> Result<Types> {
+        left.take(1, 0)?;
+        if *steps == 0 {
+            return Ok(Types::ANY);
+        }
+        *steps -= 1;
+        let any_of = |all: &mut dyn Iterator<Item = Types>| all.fold(Types(0), |a, b| Types(a.0 | b.0));
+        let list = |word: &str| schema.get(word).and_then(Value::as_array);
+        if let Some(target) = schema.get("$ref") {
+            let target = target.as_str().unwrap_or_default();
+            left.take(0, target.len())?;
+            return target_of(root, target).map_or(Ok(Types::ANY), |s| Types::look(root, s, steps, left));
+        }
+        if let Some(value) = schema.get("const") {
+            return Ok(Types::of_value(value));
+        }
+        if let Some(values) = list("enum") {
+            left.take(values.len(), 0)?;
+            return Ok(any_of(&mut values.iter().map(Types::of_value)));
+        }
+        let own = match schema.get("type") {
+            Some(Value::String(name)) => Types::named(name),
+            Some(Value::Array(names)) => {
+                left.take(names.len(), 0)?;
+                any_of(&mut names.iter().filter_map(Value::as_str).map(Types::named))
+            }
+            _ if schema.get("properties").is_some() => Types::named("object"),
+            _ if schema.get("items").or(schema.get("prefixItems")).is_some() => Types::named("array"),
+            _ => match list("anyOf").or(list("oneOf")) {
+                Some(branches) => {
+                    branches.iter().try_fold(Types(0), |all, s| Ok::<_, Error>(Types(all.0 | Types::look(root, s, steps, left)?.0)))?
+                }
+                None => Types::ANY,
+            },
+        };
+        list("allOf").into_iter().flatten().try_fold(own, |all, s| Ok(Types(all.0 & Types::look(root, s, steps, left)?.0)))
+    }
+
+    /// The texts a schema chooses from, if it allows nothing else.
+    pub fn texts<'a>(root: &'a Value, schema: &'a Value, left: &mut Allowance) -> Result<Option<Vec<&'a str>>> {
+        let mut schema = schema;
+        for _ in 0..MAX_DEPTH {
+            let Some(target) = schema.get("$ref") else { break };
+            let target = target.as_str().unwrap_or_default();
+            left.take(1, target.len())?;
+            let Some(next) = target_of(root, target) else { return Ok(None) };
+            schema = next;
+        }
+        let one = schema.get("const").map(std::slice::from_ref);
+        let values = one.or(schema.get("enum").and_then(Value::as_array).map(Vec::as_slice)).unwrap_or_default();
+        left.take(values.len(), 0)?;
+        Ok(values.iter().map(Value::as_str).collect::<Option<Vec<_>>>().filter(|texts| !texts.is_empty()))
+    }
+
+    pub fn has_text(self) -> bool {
+        self.meets(Types::named("string"))
+    }
+
+    pub fn only_text(self) -> bool {
+        self == Types::named("string")
+    }
+
+    /// Whether some value fits both.
+    pub fn meets(self, other: Types) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+fn target_of<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    reference.strip_prefix('#').and_then(|path| root.pointer(path))
+}
+
 /// What the schemas of one request may still turn into, all of them together. A short schema can bring in the same part any
 /// number of times.
 pub struct Allowance {
@@ -93,7 +210,7 @@ impl Default for Allowance {
 }
 
 impl Allowance {
-    fn take(&mut self, parts: usize, text: usize) -> Result<()> {
+    pub fn take(&mut self, parts: usize, text: usize) -> Result<()> {
         match (self.parts.checked_sub(parts), self.text.checked_sub(text)) {
             (Some(parts), Some(text)) => *self = Allowance { parts, text },
             _ => {
@@ -169,6 +286,11 @@ impl<'a> Rules<'a> {
     pub fn new(root: &'a Value, strict: bool, prefix: String, left: &'a mut Allowance) -> Rules<'a> {
         let (out, refs, skipped) = (String::new(), HashMap::new(), BTreeSet::new());
         Rules { out, paid: 0, left, count: 0, prefix, root, refs, strict, depth: 0, skipped }
+    }
+
+    /// What is left for more rules, and for what the caller writes itself.
+    pub fn allowance(&mut self) -> &mut Allowance {
+        self.left
     }
 
     /// The words so far that the grammar does not follow.
@@ -283,8 +405,7 @@ impl<'a> Rules<'a> {
 
     fn target(&mut self, reference: &str) -> Result<&'a Value> {
         self.left.take(0, reference.len())?;
-        let found = reference.strip_prefix('#').and_then(|path| self.root.pointer(path));
-        found.ok_or_else(|| unsupported("$ref to another document"))
+        target_of(self.root, reference).ok_or_else(|| unsupported("$ref to another document"))
     }
 
     /// The parts of an `allOf` and what stands next to it as one schema.
@@ -620,6 +741,52 @@ mod tests {
         let value = rules.value(schema).unwrap();
         let skipped = rules.skipped().iter().copied().collect();
         (format!("root ::= {value}\n{}{BASE}", rules.finish()), skipped)
+    }
+
+    #[test]
+    fn tells_which_kinds_of_value_fit() {
+        let root =
+            json!({ "$defs": { "mode": { "enum": ["r", "w"] }, "a": { "anyOf": [{ "$ref": "#/$defs/a" }, { "$ref": "#/$defs/a" }] } } });
+        let fits = |schema: Value| {
+            let types = Types::of(&root, &schema, &mut Allowance::default()).unwrap();
+            let values = [json!("x"), json!(null), json!(true), json!(1.5), json!({}), json!([])];
+            values.iter().zip("tnbdoa".chars()).filter(|(v, _)| types.meets(Types::of_value(v))).map(|(_, c)| c).collect::<String>()
+        };
+        for (schema, expected) in [
+            (json!({ "type": "string" }), "t"),
+            (json!({ "type": ["integer", "null"] }), "nd"),
+            (json!({ "anyOf": [{ "type": "string" }, { "properties": {} }] }), "to"),
+            (json!({ "enum": ["a", 1, null] }), "tnd"),
+            (json!({ "$ref": "#/$defs/mode" }), "t"),
+            (json!({ "items": {} }), "a"),
+            (json!({ "allOf": [{ "type": ["string", "null"] }, { "type": ["null", "array"] }] }), "n"),
+            (json!({ "description": "d" }), "tnbdoa"),
+            (json!({ "$ref": "#/$defs/a" }), "tnbdoa"),
+        ] {
+            assert_eq!(fits(schema.clone()), expected, "{schema}");
+        }
+        let texts = |schema: Value| Types::texts(&root, &schema, &mut Allowance::default()).unwrap().map(|texts| texts.join(" "));
+        assert_eq!(texts(json!({ "$ref": "#/$defs/mode" })), Some("r w".into()));
+        assert_eq!(texts(json!({ "enum": ["a", 1] })), None);
+    }
+
+    #[test]
+    fn looking_at_kinds_of_values_counts() {
+        let many = |part: Value| vec![part; 10_000];
+        let root = json!({ "$defs": {
+            "enum": { "enum": many(json!("a")) }, "type": { "type": many(json!("null")) }, "anyOf": { "anyOf": many(json!({})) },
+            "allOf": { "allOf": many(json!({})) },
+        } });
+        for (word, _) in root["$defs"].as_object().unwrap() {
+            let schema = json!({ "$ref": format!("#/$defs/{word}") });
+            let mut left = Allowance::default();
+            let times = (0..100).take_while(|_| Types::of(&root, &schema, &mut left).is_ok()).count();
+            assert!((5..10).contains(&times), "{word} {times}");
+        }
+        let schema = json!({ "$ref": "#/$defs/enum" });
+        let mut left = Allowance::default();
+        let times = (0..100).take_while(|_| Types::texts(&root, &schema, &mut left).is_ok()).count();
+        assert!((5..10).contains(&times), "{times}");
     }
 
     #[test]

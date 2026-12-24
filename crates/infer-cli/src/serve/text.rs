@@ -57,22 +57,34 @@ enum At {
 pub struct Split {
     at: At,
     held: String,
+    /// Words of the answer that end the reasoning without `</think>`.
+    or: Option<&'static str>,
 }
 
 impl Split {
     /// For a prompt that ends inside a reasoning block.
     pub fn inside() -> Split {
-        Split { at: At::Reasoning, held: String::new() }
+        Split { at: At::Reasoning, held: String::new(), or: None }
     }
 
     /// For a model that opens the block itself.
     pub fn maybe() -> Split {
-        Split { at: At::Start, held: String::new() }
+        Split { at: At::Start, held: String::new(), or: None }
+    }
+
+    /// For a prompt that ends right after a reasoning block.
+    pub fn after() -> Split {
+        Split { at: At::Closed, held: String::new(), or: None }
     }
 
     /// Everything is the answer.
     pub fn off() -> Split {
-        Split { at: At::Answer, held: String::new() }
+        Split { at: At::Answer, held: String::new(), or: None }
+    }
+
+    /// Lets `words` end the reasoning too. They belong to the answer.
+    pub fn also_ends_at(&mut self, words: Option<&'static str>) {
+        self.or = words;
     }
 
     pub fn is_reasoning(&self) -> bool {
@@ -122,14 +134,22 @@ impl Split {
                     self.at = if self.at == At::Opened { At::Reasoning } else { At::Answer };
                 }
                 At::Reasoning => {
-                    if let Some(i) = self.held.find(END_THINK) {
+                    let (end, or) = (self.held.find(END_THINK), self.or.and_then(|or| self.held.find(or)));
+                    if let Some(i) = or.filter(|i| end.is_none_or(|end| *i < end)) {
+                        let rest = self.held.split_off(i);
+                        emit(Part::Reasoning, std::mem::replace(&mut self.held, rest));
+                        self.at = At::Answer;
+                        continue;
+                    }
+                    if let Some(i) = end {
                         let rest = self.held.split_off(i + END_THINK.len());
                         self.held.truncate(i);
                         emit(Part::Reasoning, std::mem::replace(&mut self.held, rest));
                         self.at = At::Closed;
                         continue;
                     }
-                    let keep = if last { 0 } else { partial(&self.held, END_THINK) };
+                    let held = |word| partial(&self.held, word);
+                    let keep = if last { 0 } else { held(END_THINK).max(self.or.map_or(0, held)) };
                     let tail = self.held.split_off(self.held.len() - keep);
                     emit(Part::Reasoning, std::mem::replace(&mut self.held, tail));
                     break;
@@ -178,7 +198,23 @@ mod tests {
         assert_eq!(split(Split::maybe, "<think>abc"), pair("abc", ""));
         assert_eq!(split(Split::inside, "\nabc</think>é</think>"), pair("\nabc", "é</think>"));
         assert_eq!(split(Split::inside, "a < b </thi"), pair("a < b </thi", ""));
+        assert_eq!(split(Split::after, "\n\nhi\n"), pair("", "hi\n"));
+        assert_eq!(split(Split::after, "\n"), pair("", ""));
+        assert_eq!(split(Split::off, "\nhi"), pair("", "\nhi"));
         assert_eq!(split(Split::off, "<think>abc</think>\n\nhi"), pair("", "<think>abc</think>\n\nhi"));
+    }
+
+    #[test]
+    fn a_call_can_end_the_reasoning() {
+        let new = || {
+            let mut s = Split::inside();
+            s.also_ends_at(Some("<tool_call>"));
+            s
+        };
+        assert_eq!(split(new, "a <tool\n<tool_call>\n</think>"), pair("a <tool\n", "<tool_call>\n</think>"));
+        assert_eq!(split(new, "a</think>\n<tool_call>"), pair("a", "<tool_call>"));
+        assert_eq!(split(new, "a <tool"), pair("a <tool", ""));
+        assert_eq!(split(Split::inside, "a <tool_call>"), pair("a <tool_call>", ""));
     }
 
     #[test]
