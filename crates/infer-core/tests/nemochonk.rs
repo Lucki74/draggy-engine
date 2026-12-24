@@ -79,6 +79,23 @@ fn every_part_counts() {
     assert!(missed.borrow().is_empty(), "{missed:#?}");
 }
 
+/// As in llama.cpp, only a value below 0 is a limit.
+#[test]
+fn a_limit_on_fading_is_below_zero() {
+    let toks = prompt(&recorded("nemochonk"));
+    let scores = |limit: Option<f32>| {
+        let mut g = nemochonk();
+        g.remove("nemochonk.ssm.decay_min");
+        limit.iter().for_each(|v| g.set("nemochonk.ssm.decay_min", Meta::F32(*v)));
+        read(&mut Session::new(load(&g), 128), &toks, 64)
+    };
+    let without = scores(None);
+    for limit in [0.0, -0.0, 0.5] {
+        assert_eq!(scores(Some(limit)), without, "{limit}");
+    }
+    assert_ne!(scores(Some(-0.3)), without);
+}
+
 #[test]
 fn pieces_and_cuts_give_the_same_answers() {
     for (name, g) in ALL {

@@ -180,6 +180,8 @@ impl Plan {
         let number = |s: &str| g.get_f64(&key(s)).filter(|v| v.is_finite()).ok_or_else(|| bad(s)).map(|v| v as f32);
         number("attention.layer_norm_rms_epsilon")?;
         let decay_min = if g.get(&key("ssm.decay_min")).is_some() { Some(number("ssm.decay_min")?) } else { None };
+        // Only a value below 0 is a limit.
+        let decay_min = decay_min.filter(|v| *v < 0.0);
         let routing = Routing {
             experts: need("expert_count")?,
             latent: need("moe_latent_size")?,
