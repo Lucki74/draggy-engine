@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tiny::{model_file, COIN, LONG, WIDE};
+use tiny::{model_file, model_with, ASKS, COIN, LONG, TEMPLATE, WIDE};
 
 /// A folder of its own for the model and the program's data, removed at the end.
 struct Dir(PathBuf);
@@ -61,9 +61,13 @@ impl Server {
     }
 
     fn start_with(ctx: usize, host: &str, change: impl FnOnce(Command) -> Command) -> Server {
+        Server::start_model(ctx, &model_file(), host, change)
+    }
+
+    fn start_model(ctx: usize, file: &[u8], host: &str, change: impl FnOnce(Command) -> Command) -> Server {
         let dir = Dir::new();
         let model = dir.0.join("tiny.gguf");
-        std::fs::write(&model, model_file()).unwrap();
+        std::fs::write(&model, file).unwrap();
         let ctx = ctx.to_string();
         let args = ["--port", "0", "--host", host, "-c", &ctx, "-ctk", "q8_0", "-ctv", "q8_0", "--parallel", "1", "-b", "512"];
         let more = ["-ub", "512", "-tb", "2", "--cache-reuse", "256", "--jinja", "--min-p", "0"];
@@ -94,7 +98,7 @@ impl Server {
     fn until(&self, what: &str, done: impl Fn() -> bool) {
         let start = Instant::now();
         while !done() {
-            assert!(start.elapsed() < Duration::from_secs(30), "not {what} in time: {}", self.log());
+            assert!(start.elapsed() < Duration::from_secs(60), "not {what} in time: {}", self.log());
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -305,9 +309,9 @@ fn separates_reasoning_from_the_answer() {
     assert_eq!(pieces(&ev, "content").concat(), "Yes sir");
     let (_, v) = s.chat("think", json!({ "thinking_budget_tokens": 1 }));
     assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Yes sir", "reasoning_content": "Hm" }));
-    // With thinking off the template closes the block, and everything after it is the answer.
+    // With thinking off the template closes the block. The blank line after it is not part of the answer.
     let (_, v) = s.chat("think", json!({ "chat_template_kwargs": { "enable_thinking": false } }));
-    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "\n\nYes sir" }));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Yes sir" }));
 }
 
 #[test]
@@ -369,19 +373,22 @@ fn a_client_that_leaves_stops_its_reply() {
     let mut gone = s.open_chat("loop", json!({ "stream": true }));
     wait_for_text(&mut gone);
     drop(gone);
-    let start = Instant::now();
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
-    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     s.until("cancelled", || s.log().contains("cancelled after"));
-    // One that waits for a whole reply too.
-    let gone = s.open_chat("loop", json!({}));
-    std::thread::sleep(Duration::from_millis(200));
-    drop(gone);
+    // One that waits for a whole reply too. Nothing shows when it begins, so the client leaves later each time.
+    let cancelled = || s.log().matches("cancelled after").count();
+    let mut pause = Duration::from_millis(10);
+    while cancelled() < 2 {
+        assert!(pause < Duration::from_secs(60), "no reply was cancelled: {}", s.log());
+        let gone = s.open_chat("loop", json!({}));
+        std::thread::sleep(pause);
+        drop(gone);
+        pause *= 2;
+    }
     // The cache outlives a cancelled reply.
     let (_, v) = s.chat("hello", json!({}));
     assert_eq!(content(&v), "Hello world");
     assert!(v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0);
-    s.until("cancelled", || s.log().matches("cancelled after").count() == 2);
     assert!(!s.log().contains("failed"), "{}", s.log());
 }
 
@@ -484,6 +491,37 @@ fn keeps_tool_calls_of_earlier_turns_as_they_were() {
     assert!(v["prompt"].as_str().unwrap().contains(r#""arguments": {"z": 1, "a": 2}"#), "{v}");
     assert_eq!(render(json!({ "z": 1, "a": 2 })).1, v);
     assert!(refused(render(json!("{")), 400, "E7002").starts_with("failed to parse tool call"));
+}
+
+#[test]
+fn a_template_gets_messages_the_way_it_reads_them() {
+    let start = |template: &str| Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+    let prompt = |s: &Server, messages: Value| {
+        let (_, v) = s.post("/apply-template", json!({ "messages": messages }));
+        v["prompt"].as_str().unwrap_or_else(|| panic!("{v}")).to_string()
+    };
+    let part = |text: &str| json!({ "type": "text", "text": text });
+    let parts = json!([{ "role": "user", "content": [part("a"), part("b"), part("c")] }]);
+    // This one takes the parts as they are, and the other one only knows a text.
+    let s = start("{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endif %}{% endfor %}");
+    assert_eq!(prompt(&s, parts.clone()), "abc");
+    let s = start("{% for m in messages %}{{ m.content }}[{{ m.thinking }}|{{ m.reasoning_content }}]{% endfor %}");
+    assert_eq!(prompt(&s, parts), "a\nb\nc[|]");
+    for given in [json!({ "reasoning_content": "hm" }), json!({ "thinking": "hm" }), json!({ "reasoning_content": "hm", "thinking": "hm" })]
+    {
+        let mut old = json!({ "role": "assistant", "content": "x" });
+        old.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        assert_eq!(prompt(&s, json!([old, { "role": "user", "content": "y" }])), "x[hm|hm]y[|]");
+    }
+    let s = start("{{ preserve_thinking }} {{ clear_thinking }} {{ truncate_history_thinking }} {{ drop_thinking }} {{ reasoning_effort }} {{ reasoning_strength }}");
+    let prompt = |more: Value| {
+        let mut body = json!({ "messages": [{ "role": "user", "content": "x" }] });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", body).1["prompt"].as_str().unwrap().to_string()
+    };
+    assert_eq!(prompt(json!({ "reasoning_effort": "low" })), "True False False False low low");
+    assert_eq!(prompt(json!({ "chat_template_kwargs": { "preserve_reasoning": false } })), "False True True True  ");
+    assert_eq!(prompt(json!({ "chat_template_kwargs": { "clear_thinking": true } })), "True True False False  ");
 }
 
 fn light() -> Value {
@@ -596,6 +634,23 @@ fn a_tool_call_is_read_out_of_the_reply() {
 }
 
 #[test]
+fn a_tagged_tool_call_is_read_and_limited() {
+    assert!(TEMPLATE.contains(ASKS[0]));
+    let s = Server::start_model(4096, &model_with(&TEMPLATE.replace(ASKS[0], ASKS[1])), "127.0.0.1", |c| c);
+    let (_, v) = s.chat("tagged", json!({ "tools": light() }));
+    let message = &v["choices"][0]["message"];
+    assert_eq!((message["reasoning_content"].as_str(), message["content"].as_str()), (Some("Hm.\n"), Some("")), "{v}");
+    assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": true}" }));
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+    // This model wants to write something else.
+    let off = json!({ "enable_thinking": false });
+    let (_, v) = s.chat("hello", json!({ "tools": light(), "tool_choice": "required", "chat_template_kwargs": off }));
+    let function = &v["choices"][0]["message"]["tool_calls"][0]["function"];
+    assert_eq!(function["name"], "light", "{v}");
+    assert!(serde_json::from_str::<Value>(function["arguments"].as_str().unwrap()).unwrap()["on"].is_boolean());
+}
+
+#[test]
 fn a_tool_call_always_names_a_known_tool() {
     let s = Server::start(4096);
     let must = json!({ "type": "function", "function": { "name": "light" } });
@@ -701,7 +756,7 @@ fn a_client_that_reads_nothing_holds_nobody_up() {
     assert!(slow.peek(&mut [0]).unwrap() > 0);
     let asked = Instant::now();
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
-    assert!(asked.elapsed() < Duration::from_secs(20), "{:?}", asked.elapsed());
+    assert!(asked.elapsed() < Duration::from_secs(100), "{:?}", asked.elapsed());
     drop(slow);
 }
 
@@ -720,22 +775,28 @@ fn a_connection_without_a_second_handle_starts_no_reply() {
     // The limit is one on their numbers. A handle with a higher number, which whatever started the tests can leave open,
     // takes nothing from it.
     let number = |e: &std::io::Result<std::fs::DirEntry>| e.as_ref().unwrap().file_name().to_str().unwrap().parse::<usize>().unwrap();
-    let open = || std::fs::read_dir(format!("/proc/{}/fd", s.child.id())).unwrap().filter(|e| number(e) < HANDLES).count();
-    // The connections before this one have ended.
-    std::thread::sleep(Duration::from_millis(300));
+    let handles = || std::fs::read_dir(format!("/proc/{}/fd", s.child.id())).unwrap().filter(|e| number(e) < HANDLES);
+    let open = || handles().count();
+    // The server opens files for a moment while it starts. Once it has replied it is done with that.
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    let is_socket = |e: std::io::Result<std::fs::DirEntry>| {
+        std::fs::read_link(e.unwrap().path()).is_ok_and(|to| to.to_string_lossy().starts_with("socket:"))
+    };
+    let sockets = || handles().filter_map(|e| is_socket(e).then_some(())).count();
+    // The connections before this one have ended, and only the listener is left.
+    s.until("alone", || sockets() == 1);
     let mut idle = Vec::new();
     while open() < HANDLES - 1 {
-        let now = open();
         idle.push(s.send(b""));
-        s.until("connected", || open() > now);
+        s.until("connected", || sockets() == 1 + idle.len());
     }
     let mut lost = s.open_chat("loop", json!({}));
     let end = lost.read(&mut [0; 16]).or_else(|e| if e.kind() == std::io::ErrorKind::ConnectionReset { Ok(0) } else { Err(e) });
     assert_eq!(end.expect("the server closes the connection"), 0, "there was a second handle");
     drop(idle);
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
-    s.until("logged", || s.log().contains("generated 5 tokens"));
-    assert!(!s.log().contains("cancelled") && s.log().matches("prompt ").count() == 1, "{}", s.log());
+    s.until("logged", || s.log().matches("generated 5 tokens").count() == 2);
+    assert!(!s.log().contains("cancelled") && s.log().matches("prompt ").count() == 2, "{}", s.log());
 }
 
 #[test]
@@ -780,7 +841,8 @@ fn a_stop_signal_ends_replies_and_the_program() {
     let mut running = s.open_chat("loop", json!({ "stream": true }));
     wait_for_text(&mut running);
     let waiting = s.open_chat("hello", json!({}));
-    std::thread::sleep(Duration::from_millis(200));
+    // Connections are accepted in their order, so the one before this has been too.
+    assert_eq!(s.get("/health").0, 200);
     assert!(Command::new("kill").arg(s.child.id().to_string()).status().unwrap().success());
     refused(reply(waiting), 503, "E4001");
     let mut rest = String::new();

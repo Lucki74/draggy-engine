@@ -48,6 +48,8 @@ GLSL lives in `crates/infer-vulkan/shaders/ggml`. After changing it run `crates/
 
 `scripts/gpu-test.ps1` compares speed and answers with llama.cpp on an NVIDIA card. It stops at the first lost device and always writes `report.md`. CI keeps it with a Windows build as the `gpu-test-windows` artifact.
 
+`DRAGGY_EXPERT_LOG=<file>` makes every session on the CPU add a line to that file for each token and layer with experts: the position, the layer and the experts it chose. That shows how often a cache of some size would hold the right ones.
+
 `scripts/cpu-test.ps1` compares the answers on the CPU with llama.cpp for a model file that is already there, such as Qwen4-35B-A3B. It checks the free memory first and stops at the first error or after 15 minutes. It is in the same artifact.
 
 ## Code rules

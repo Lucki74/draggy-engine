@@ -26,7 +26,7 @@ In scope:
 Draggy uses these parts of llama.cpp for text chat today, so the engine needs them before Draggy can switch a model over:
 
 - A local HTTP server with the API Draggy already calls. This is `draggy-engine serve`. Draggy does not start it yet.
-- Tool calls whose output is limited to a fixed format. `serve` does this for the formats of Qwen 2.5, Qwen 3 and Llama 3.1. Other formats are missing.
+- Tool calls whose output is limited to a fixed format. `serve` does this for the formats of Qwen 2.5 to Qwen 4 and Llama 3.1. Other formats are missing.
 - A second small model running next to the chat model, for summaries and small sub-agents.
 
 Text models only for now. Vision, audio, embeddings, and image and video generation are outside this plan. Draggy uses llama.cpp for document search (embeddings) and for pictures in chat with local models, and section 13 lists what happens to those two as an open question.

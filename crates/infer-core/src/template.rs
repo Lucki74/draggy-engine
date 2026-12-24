@@ -41,7 +41,14 @@ pub struct ChatTemplate {
 fn tojson(v: JVal, kwargs: minijinja::value::Kwargs) -> std::result::Result<JVal, minijinja::Error> {
     let indent: Option<usize> = kwargs.get("indent")?;
     let sort: Option<bool> = kwargs.get("sort_keys")?;
+    let ascii: Option<bool> = kwargs.get("ensure_ascii")?;
+    let separators: Option<Vec<String>> = kwargs.get("separators")?;
     kwargs.assert_all_used()?;
+    let (item, key) = match separators.as_deref() {
+        None => (", ", ": "),
+        Some([item, key]) if indent.is_none() => (item.as_str(), key.as_str()),
+        Some(_) => return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson cannot use these separators")),
+    };
     let mut json: serde_json::Value =
         serde_json::to_value(&v).map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
     if sort.unwrap_or(false) {
@@ -57,9 +64,21 @@ fn tojson(v: JVal, kwargs: minijinja::value::Kwargs) -> std::result::Result<JVal
             serde::Serialize::serialize(&json, &mut ser).map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
             String::from_utf8_lossy(&out).into_owned()
         }
-        None => py_compact(&json),
+        None => py_compact(&json, item, key),
     };
-    Ok(JVal::from_safe_string(s))
+    Ok(JVal::from_safe_string(if ascii.unwrap_or(false) { escaped(&s) } else { s }))
+}
+
+/// Only the texts in JSON can hold such characters.
+fn escaped(json: &str) -> String {
+    let mut out = String::new();
+    for c in json.chars() {
+        match c.is_ascii() {
+            true => out.push(c),
+            false => c.encode_utf16(&mut [0; 2]).iter().for_each(|unit| out.push_str(&format!("\\u{unit:04x}"))),
+        }
+    }
+    out
 }
 
 fn sorted(v: serde_json::Value) -> serde_json::Value {
@@ -74,12 +93,15 @@ fn sorted(v: serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn py_compact(v: &serde_json::Value) -> String {
+fn py_compact(v: &serde_json::Value, item: &str, key: &str) -> String {
     match v {
-        serde_json::Value::Array(a) => format!("[{}]", a.iter().map(py_compact).collect::<Vec<_>>().join(", ")),
+        serde_json::Value::Array(a) => format!("[{}]", a.iter().map(|v| py_compact(v, item, key)).collect::<Vec<_>>().join(item)),
         serde_json::Value::Object(m) => format!(
             "{{{}}}",
-            m.iter().map(|(k, v)| format!("{}: {}", serde_json::to_string(k).unwrap(), py_compact(v))).collect::<Vec<_>>().join(", ")
+            m.iter()
+                .map(|(k, v)| format!("{}{key}{}", serde_json::to_string(k).unwrap(), py_compact(v, item, key)))
+                .collect::<Vec<_>>()
+                .join(item)
         ),
         o => serde_json::to_string(o).unwrap(),
     }
@@ -336,6 +358,18 @@ mod tests {
     fn tojson_matches_python() {
         let t = ChatTemplate::new("{{ {'a': [1, 2], 'b': 'x'} | tojson }}", "", "").unwrap();
         assert_eq!(t.render(&[], false, None).unwrap(), r#"{"a": [1, 2], "b": "x"}"#);
+    }
+
+    #[test]
+    fn tojson_takes_the_options_of_python() {
+        let t = |options: &str| {
+            let t = ChatTemplate::new(&format!("{{{{ {{'é': [1, '🙂']}} | tojson({options}) }}}}"), "", "").unwrap();
+            t.render(&[], false, None).map_err(|e| e.code)
+        };
+        assert_eq!(t("ensure_ascii=false").unwrap(), r#"{"é": [1, "🙂"]}"#);
+        assert_eq!(t("ensure_ascii=true").unwrap(), r#"{"\u00e9": [1, "\ud83d\ude42"]}"#);
+        assert_eq!(t("separators=(',', ':')").unwrap(), r#"{"é":[1,"🙂"]}"#);
+        assert_eq!(t("colour=1").unwrap_err(), Code::Template);
     }
 
     #[test]

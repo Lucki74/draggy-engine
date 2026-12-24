@@ -20,6 +20,8 @@ use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
 use crate::safetensors::{Checkpoint, Dtype};
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1365,6 +1367,8 @@ pub(crate) struct Worker {
     cpu: Cpu,
     pub pool: &'static Pool,
     encoded: Vec<u8>,
+    /// The experts chosen so far, when someone wants to know: `n_expert_used` for each token of a layer.
+    chosen: Option<Vec<usize>>,
 }
 
 /// Tokens that a task of an element-wise step takes.
@@ -1372,7 +1376,7 @@ const TOKENS: usize = 8;
 
 impl Worker {
     fn new() -> Worker {
-        Worker { cpu: Cpu::get(), pool: crate::cpu::pool(), encoded: Vec::new() }
+        Worker { cpu: Cpu::get(), pool: crate::cpu::pool(), encoded: Vec::new(), chosen: None }
     }
 
     pub fn cpu(&self) -> Cpu {
@@ -1490,6 +1494,8 @@ pub struct Session {
     memory: Option<Memory>,
     /// What the CPU does around the graph.
     times: Times,
+    /// Gets a line for each token and layer with experts: the position, the layer and the chosen experts.
+    expert_log: Option<File>,
     pub tokens: Vec<u32>,
     pub cancel: Arc<AtomicBool>,
 }
@@ -1497,7 +1503,19 @@ pub struct Session {
 impl Session {
     pub fn new(model: Arc<Model>, n_ctx: usize) -> Session {
         let kv = std::env::var("DRAGGY_KV").ok().and_then(|s| KvType::parse(&s)).unwrap_or_default();
-        Session::with_kv(model, n_ctx, kv)
+        let mut session = Session::with_kv(model, n_ctx, kv);
+        if let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") {
+            match File::options().create(true).append(true).open(&path) {
+                Ok(f) => session.log_experts(f),
+                Err(e) => log::warn!("cannot write to DRAGGY_EXPERT_LOG: {e}"),
+            }
+        }
+        session
+    }
+
+    /// Writes the experts that every token uses to `to` from now on. Only the CPU backend does this.
+    pub fn log_experts(&mut self, to: File) {
+        self.expert_log = Some(to);
     }
 
     /// Like `new` with a chosen cache type. Q8_0 needs the head size to be a multiple of 32
@@ -1514,6 +1532,7 @@ impl Session {
             graph,
             memory: Memory::new(model.linear_layers()),
             times: Times::default(),
+            expert_log: None,
             tokens: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             model,
@@ -1662,6 +1681,7 @@ impl Session {
             return Ok(());
         }
         let mut w = Worker::new();
+        w.chosen = self.expert_log.is_some().then(Vec::new);
         let mut x = vec![0f32; n * d];
         m.embed(toks, &mut x);
         // Every stream starts with the embedding.
@@ -1747,6 +1767,21 @@ impl Session {
             }
             w.mul(vec![Job { mat: &a.wo, x: &attn, out: &mut proj }]);
             finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
+        }
+
+        if let (Some(to), Some(chosen)) = (&mut self.expert_log, w.chosen.take()) {
+            let layers = m.layers.iter().enumerate().filter(|(_, l)| matches!(l.ffn, Ffn::Moe(_))).map(|(i, _)| i);
+            let rows = layers.flat_map(|l| (pos0..pos0 + n).map(move |pos| (pos, l)));
+            let mut lines = String::new();
+            for ((pos, l), experts) in rows.zip(chosen.chunks_exact(hp.n_expert_used.max(1))) {
+                lines += &format!("{pos} {l}");
+                experts.iter().for_each(|e| lines += &format!(" {e}"));
+                lines.push('\n');
+            }
+            if let Err(e) = to.write_all(lines.as_bytes()) {
+                log::warn!("cannot write down the experts: {e}");
+                self.expert_log = None;
+            }
         }
 
         let first = if all { 0 } else { n - 1 };
@@ -1844,6 +1879,7 @@ fn moe_ffn(w: &mut Worker, moe: &Moe, hp: &Hparams, xn: &[f32], out: &mut [f32])
     let mut routed: Vec<Routed> = (0..ne).map(|e| (e, Vec::new())).collect();
     for (t, logits) in rl.chunks_exact(ne).enumerate() {
         for (e, weight) in route_token(&moe.route, logits, hp.n_expert_used) {
+            w.chosen.iter_mut().for_each(|c| c.push(e));
             routed[e].1.push((t, weight));
         }
     }
