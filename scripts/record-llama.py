@@ -4,7 +4,7 @@
     DRAGGY_WRITE_MODELS=$PWD/models cargo test --release -p infer-core --test qwen35 -- --ignored
     python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts sparse joined_sparse
 
-For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite numbers`.
+For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 gemma2_bare granite numbers`.
 For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5 minicpm5_q8 minicpm5_plain`.
 For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
 
@@ -15,12 +15,12 @@ Uses llama.cpp's CPU code with unquantized caches. Needs only the Python standar
 
 import contextlib
 import json
+import socket
 import subprocess
 import sys
 import time
 import urllib.request
 
-PORT = 18997
 TEXT = "The cat sat on the mat, then it ran away in the rain. Another one ate 12 of them; the hen (in a tin) sang on!"
 # An accent that follows its letter, runs of spaces, line ends and digits.
 SPLITS = ["cafe\u0301 the e\u0301\u0301n", "a  the\n\n  hen 1234 it's IT'S", "<|im_start|>user\nthe<|im_end|>", "e\u0301!\u0301 \u0301x\r\n\tthe"]
@@ -35,60 +35,68 @@ TEXTS = ["", "cat", "The cat sat on the mat.", "Caf\u00e9 CAFE\u0301 na\u00efve"
 TEXTS += ["if (x != 0) {\n\treturn a+b;\n}", TEXT, "the " * 61, "the " * 62, "the " * 63, TEXT * 4]
 
 
-def post(path, body):
-    request = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", json.dumps(body).encode(), {"Content-Type": "application/json"})
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def post(url, body):
+    request = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
     return json.load(urllib.request.urlopen(request, timeout=60))
 
 
-def tokens(text):
-    return post("/tokenize", {"content": text, "add_special": True, "parse_special": True})["tokens"]
+def tokens(url, text):
+    return post(f"{url}/tokenize", {"content": text, "add_special": True, "parse_special": True})["tokens"]
 
 
-def scores(ids, vocab, letter):
+def scores(url, ids, vocab, letter):
     # The server leaves the scores out when it picks a token that is only a part of a character, so it has to pick a letter.
     # The scores are from before that.
     body = {"prompt": ids, "n_predict": 1, "n_probs": vocab, "logit_bias": [[letter, 1000]], "cache_prompt": False}
-    top = post("/completion", body)["completion_probabilities"][0]["top_logprobs"]
+    top = post(f"{url}/completion", body)["completion_probabilities"][0]["top_logprobs"]
     by_id = {t["id"]: round(t["logprob"], 5) for t in top}
     return [by_id[i] for i in range(vocab)]
 
 
 @contextlib.contextmanager
 def server(folder, model, *more):
-    args = ["-m", model, "--port", str(PORT), "-ngl", "0", "--device", "none", "--no-warmup", "-t", "2", "-fit", "off", *more]
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    args = ["-m", model, "--port", str(port), "-ngl", "0", "--device", "none", "--no-warmup", "-t", "2", "-fit", "off", *more]
     process = subprocess.Popen([f"{folder}/llama-server", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(300):
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=1)
+                urllib.request.urlopen(f"{url}/health", timeout=1)
                 break
             except OSError:
                 if process.poll() is not None:
                     sys.exit(f"llama-server stopped while loading {model}")
                 time.sleep(0.1)
-        yield
+        yield url
     finally:
         process.kill()
         process.wait()
 
 
 def record(folder, model):
-    with server(folder, model, "-c", "1024"):
-        vocab = json.load(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/v1/models"))["data"][0]["meta"]["n_vocab"]
-        ids = tokens(TEXT)
-        *_, letter = tokens("a")
-        return {"texts": [[t, tokens(t)] for t in SPLITS], "prompt": ids, "scores": [[n, scores(ids[:n], vocab, letter)] for n in LENGTHS]}
+    with server(folder, model, "-c", "1024") as url:
+        vocab = json.load(urllib.request.urlopen(f"{url}/v1/models"))["data"][0]["meta"]["n_vocab"]
+        ids = tokens(url, TEXT)
+        *_, letter = tokens(url, "a")
+        return {"texts": [[t, tokens(url, t)] for t in SPLITS], "prompt": ids, "scores": [[n, scores(url, ids[:n], vocab, letter)] for n in LENGTHS]}
 
 
-def vector(text):
-    [row] = post("/v1/embeddings", {"input": text})["data"]
+def vector(url, text):
+    [row] = post(f"{url}/v1/embeddings", {"input": text})["data"]
     return [round(v, 7) for v in row["embedding"]]
 
 
 def record_vectors(folder, model):
     # Like Draggy starts it.
-    with server(folder, model, "--embedding", "-c", "8192", "--parallel", "4", "-b", "2048", "-ub", "2048"):
-        return [[t, tokens(t), vector(t)] for t in TEXTS]
+    with server(folder, model, "--embedding", "-c", "8192", "--parallel", "4", "-b", "2048", "-ub", "2048") as url:
+        return [[t, tokens(url, t), vector(url, t)] for t in TEXTS]
 
 
 llama, models, out, *names = sys.argv[1:]
