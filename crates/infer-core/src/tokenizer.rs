@@ -399,15 +399,16 @@ impl Tokenizer {
         }
         let vocab = m.get("vocab").and_then(|v| v.as_object()).ok_or_else(|| bad("no vocab"))?;
         let added = tj.get("added_tokens").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let mut size = n_vocab;
-        for (_, id) in vocab.iter() {
-            size = size.max(id.as_u64().ok_or_else(|| bad("bad id"))? as usize + 1);
-        }
-        for a in &added {
-            size = size.max(a.get("id").and_then(|v| v.as_u64()).ok_or_else(|| bad("bad added id"))? as usize + 1);
-        }
-        if size > 4_000_000 {
+        const MOST: usize = 4_000_000;
+        if n_vocab > MOST {
             return Err(bad("vocabulary too large"));
+        }
+        // Without the weights of a model, nothing says how many tokens there are.
+        let ids = if n_vocab > 0 { n_vocab } else { MOST } as u64;
+        let mut size = n_vocab;
+        for id in vocab.values().map(Some).chain(added.iter().map(|a| a.get("id"))) {
+            let id = id.and_then(|v| v.as_u64()).filter(|id| *id < ids).ok_or_else(|| bad("a token has no possible id"))?;
+            size = size.max(id as usize + 1);
         }
         let mut tokens: Vec<String> = (0..size).map(|i| format!("<unused_{i}>")).collect();
         let mut kinds = vec![TokKind::Unused; size];
