@@ -1224,6 +1224,7 @@ impl Model {
             let long = rope_frequencies(rope_base, n_rot, Some(&long), RopeScaling::None).0;
             long_rope = Some((x.orig_ctx.unwrap_or(n_ctx_train), long));
         }
+        known::OTHER_TASKS.iter().for_each(|name| src.skip(name));
         known::weights(&src, n_layer)?;
         let local_base = x.local_base.unwrap_or(rope_base);
         let inv_freq_local = rope_frequencies(local_base, n_rot, None, RopeScaling::None).0;

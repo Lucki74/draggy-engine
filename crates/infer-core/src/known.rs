@@ -38,7 +38,7 @@ pub(crate) fn without(g: &Gguf, names: &[&str]) -> Result<()> {
 
 /// Weights that llama.cpp accepts too and that have no part in writing text: they turn the output into scores or into an
 /// embedding.
-const OTHER_TASKS: [&str; 5] = ["cls.output.weight", "cls.output.bias", "dense_2.weight", "dense_2.bias", "dense_3.weight"];
+pub(crate) const OTHER_TASKS: [&str; 5] = ["cls.output.weight", "cls.output.bias", "dense_2.weight", "dense_2.bias", "dense_3.weight"];
 
 /// Refuses a model with weights that nobody has read. To be called when a model with `n_layer` layers is complete. It
 /// needs no list, so it holds for a new type as well.
@@ -50,7 +50,7 @@ pub(crate) fn weights(src: &Src, n_layer: usize) -> Result<()> {
             let blocks = g.get_u64(&format!("{arch}.block_count")).unwrap_or(0) as usize;
             let layer = |name: &str| name.strip_prefix("blk.")?.split_once('.')?.0.parse::<usize>().ok();
             let ahead = |name: &str| layer(name).is_some_and(|i| (n_layer..blocks).contains(&i));
-            g.unread().map(|t| &t.name).find(|name| !OTHER_TASKS.contains(&name.as_str()) && !ahead(name))
+            g.unread().map(|t| &t.name).find(|name| !ahead(name))
         }
         // Old checkpoints store the frequencies of the rotary positions, which follow from the config.
         Src::St(c) => c.unread().find(|name| !name.ends_with(".rotary_emb.inv_freq")),

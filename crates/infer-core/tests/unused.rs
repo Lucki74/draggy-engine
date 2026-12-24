@@ -3,11 +3,13 @@
 mod common;
 
 use common::decoder::{gemma2, gemma3, granite};
+use common::encoder::{nomic, nomic_first};
 use common::gemma4::{gemma4, gemma4_plain};
 use common::*;
+use infer_core::embed::Embedder;
 use infer_core::model::{Model, Session};
 use infer_core::{Code, Error};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -21,11 +23,15 @@ impl Drop for File {
 }
 
 fn load(g: &Gguf) -> Result<Model, Error> {
+    on_disk(g, Model::load)
+}
+
+fn on_disk<T>(g: &Gguf, load: impl Fn(&Path) -> T) -> T {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let name = format!("draggy-unused-{}-{}.gguf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
     let file = File(std::env::temp_dir().join(name));
     std::fs::write(&file.0, g.bytes()).unwrap();
-    Model::load(&file.0)
+    load(&file.0)
 }
 
 fn with(mut g: Gguf, name: &str) -> Gguf {
@@ -56,6 +62,22 @@ fn weights_for_other_tasks_are_left_out() {
         for name in ["cls.output.weight", "cls.output.bias", "dense_2.weight", "dense_2.bias", "dense_3.weight"] {
             load(&with(g.clone(), name)).unwrap();
         }
+    }
+}
+
+/// An embedding needs the weights that a chat model leaves out.
+#[test]
+fn every_weight_of_an_embedding_model_is_used_or_refused() {
+    for g in [nomic(), nomic_first()] {
+        let load = |g: &Gguf| on_disk(g, Embedder::load);
+        load(&g).unwrap();
+        for name in ["dense_2.weight", "blk.0.ffn_down.bias", "blk.9.attn_output.weight", "new.weight"] {
+            let e = load(&with(g.clone(), name)).err().unwrap();
+            assert!(e.code == Code::UnsupportedArch && e.message.ends_with(&format!(": {name}")), "{e}");
+        }
+        let mut g = g.clone();
+        g.set("prism.hadamard.version", Meta::U32(1));
+        assert_eq!(load(&g).err().unwrap().code, Code::UnsupportedArch);
     }
 }
 
