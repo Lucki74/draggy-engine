@@ -3,13 +3,13 @@
 mod common;
 
 use common::compare::{divergence, largest_gap, load, prompt, read, LIMIT, SAME};
-use common::decoder::{gemma2, gemma3, granite, HEADS, HEAD_DIM};
+use common::decoder::{gemma2, gemma3, granite, numbers, HEADS, HEAD_DIM};
 use common::{Gguf, Meta, Tensor};
 use infer_core::model::{KvType, Session};
 use std::path::PathBuf;
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 3] = [("gemma3", gemma3), ("gemma2", gemma2), ("granite", granite)];
+const ALL: [Named; 4] = [("gemma3", gemma3), ("gemma2", gemma2), ("granite", granite), ("numbers", numbers)];
 
 /// Writes the models for `scripts/record-llama.py`.
 #[test]
@@ -32,6 +32,17 @@ fn answers_match_llama_cpp() {
         let kl = divergence(&load(&g()), &recorded(name));
         println!("{name}: {kl:.8}");
         assert!(kl.abs() < LIMIT, "{name}: {kl}");
+    }
+}
+
+#[test]
+fn tokens_match_llama_cpp() {
+    for (name, g) in ALL {
+        let m = load(&g());
+        for text in recorded(name)["texts"].as_array().unwrap() {
+            let s = text[0].as_str().unwrap();
+            assert_eq!(serde_json::json!(m.tok.encode(s, true, true)), text[1], "{name}: {s:?}");
+        }
     }
 }
 
@@ -106,7 +117,8 @@ fn a_quantized_cache_changes_little() {
         let want = read(&mut Session::new(m.clone(), 128), &toks, 64);
         let gap = largest_gap(&want, &read(&mut Session::with_kv(m, 128, KvType::Q8_0), &toks, 64));
         println!("{name}: {gap}");
-        assert!(gap > 0.0 && gap < 0.3, "{name}: {gap}");
+        // The plain Llama has the largest, as nothing in it makes the attention or the scores smaller.
+        assert!(gap > 0.0 && gap < 0.5, "{name}: {gap}");
     }
 }
 

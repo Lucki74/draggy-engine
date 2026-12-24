@@ -4,7 +4,7 @@
     DRAGGY_WRITE_MODELS=$PWD/models cargo test --release -p infer-core --test qwen35 -- --ignored
     python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts sparse joined_sparse
 
-For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite`.
+For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite numbers`.
 For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5 minicpm5_q8 minicpm5_plain`.
 For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
 
@@ -26,6 +26,8 @@ TEXT = "The cat sat on the mat, then it ran away in the rain. Another one ate 12
 SPLITS = ["cafe\u0301 the e\u0301\u0301n", "a  the\n\n  hen 1234 it's IT'S", "<|im_start|>user\nthe<|im_end|>", "e\u0301!\u0301 \u0301x\r\n\tthe"]
 # Runs of line ends and markers, which count in Gemma 4.
 SPLITS += ["it\n the\n\n\nhen\n\n\n\n the \n ", "<|turn>user\nthe <|tool_call>on<turn|>\n \u2581</s>"]
+# Numbers of many lengths, which NemoChonk cuts into groups of three digits from their end.
+SPLITS += ["1 12 123 1234 12345678 x1234567.8901 \u0663\u0664\u0665\u0666 45\u0301678"]
 # One token, a few, and more than the 64 that llama.cpp takes at once in a gated delta net.
 LENGTHS = [1, 2, 5, 40, 80]
 # For models that turn a text into a vector: nothing, a word, accents, other alphabets, special tokens, and 63 tokens and more.
