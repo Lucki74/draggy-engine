@@ -19,6 +19,8 @@ mod hyper;
 #[rustfmt::skip]
 mod iq_tables;
 mod known;
+mod lfm3;
+mod memory;
 mod minicpm5;
 pub mod mmap;
 pub mod model;
@@ -29,6 +31,7 @@ pub mod reasoning;
 pub mod safetensors;
 pub mod sampler;
 pub mod schema;
+mod short_conv;
 pub mod simd;
 pub mod template;
 pub mod threads;

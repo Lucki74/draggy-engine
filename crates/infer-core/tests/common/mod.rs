@@ -66,7 +66,7 @@ impl Gguf {
 
     /// Whether llama-quantize would also quantize this tensor.
     fn quantized(&self, t: &Tensor) -> bool {
-        self.q8 && t.dims.len() >= 2 && !t.name.contains("conv1d") && !t.name.contains("ffn_gate_inp")
+        self.q8 && t.dims.len() >= 2 && t.dims[0] % 32 == 0 && !t.name.contains("conv1d") && !t.name.contains("ffn_gate_inp")
     }
 
     /// The same weights, rounded as in a Q8_0 file, but stored as F32.

@@ -9,6 +9,7 @@
 use crate::cpu::math;
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
+use crate::memory::{Sizes, State};
 use crate::model::{Job, Mat, Src, Worker};
 use crate::ngram::Ngrams;
 
@@ -151,6 +152,16 @@ impl DeltaNet {
         })
     }
 
+    /// What this layer keeps: the inputs of the convolution, a square matrix per value head, and the n-grams.
+    pub fn keeps(&self) -> Sizes {
+        let s = self.shape;
+        Sizes {
+            conv: (s.kernel - 1) * s.channels(),
+            heads: s.head_dim * s.head_dim * s.value_heads,
+            ngrams: self.ngrams.as_ref().map_or(0, |n| n.memory()),
+        }
+    }
+
     /// Runs the tokens of `x` one after the other from the memory `before`, which leaves `after`, and writes the
     /// output of each to `out`.
     pub fn forward(&self, w: &mut Worker, x: &[f32], eps: f32, before: &State, after: &mut State, out: &mut [f32]) {
@@ -211,95 +222,6 @@ impl DeltaNet {
             }
         });
         w.mul(vec![Job { mat: &self.out, x: &gated, out }]);
-    }
-}
-
-/// What one layer remembers. Empty for layers with full attention.
-#[derive(Clone, Default)]
-pub(crate) struct State {
-    /// Inputs of the convolution for the last `kernel - 1` tokens, the oldest first.
-    conv: Vec<f32>,
-    /// A square matrix per value head.
-    heads: Vec<f32>,
-    pub ngrams: Vec<f32>,
-}
-
-impl State {
-    fn new(net: Option<&DeltaNet>) -> State {
-        let [conv, heads, ngrams] = net.map_or([0; 3], State::sizes).map(|n| vec![0.0; n]);
-        State { conv, heads, ngrams }
-    }
-
-    fn sizes(net: &DeltaNet) -> [usize; 3] {
-        let s = net.shape;
-        [(s.kernel - 1) * s.channels(), s.head_dim * s.head_dim * s.value_heads, net.ngrams.as_ref().map_or(0, |n| n.memory())]
-    }
-
-    fn clear(&mut self) {
-        self.conv.fill(0.0);
-        self.heads.fill(0.0);
-        self.ngrams.fill(0.0);
-    }
-}
-
-/// Copies of the memory that a session keeps to go back to.
-const CHECKPOINTS: usize = 2;
-
-/// What the linear attention layers of a session remember of its tokens.
-pub(crate) struct Memory {
-    now: Vec<State>,
-    /// Written by a run, and swapped with `now` once the whole run succeeded. A run that fails or is cancelled
-    /// leaves some layers ahead of others.
-    next: Vec<State>,
-    /// The memory after some number of tokens, in ascending order.
-    checkpoints: Vec<(usize, Vec<State>)>,
-}
-
-impl Memory {
-    /// `None` when no layer has linear attention.
-    pub fn new<'a>(layers: impl Iterator<Item = Option<&'a DeltaNet>> + Clone) -> Option<Memory> {
-        layers.clone().any(|l| l.is_some()).then(|| {
-            let now: Vec<State> = layers.map(State::new).collect();
-            Memory { next: now.clone(), now, checkpoints: Vec::new() }
-        })
-    }
-
-    /// Bytes that a session needs besides its key/value cache.
-    pub fn bytes<'a>(layers: impl Iterator<Item = Option<&'a DeltaNet>>) -> u64 {
-        let values: usize = layers.flatten().flat_map(State::sizes).sum();
-        (values * size_of::<f32>() * (2 + CHECKPOINTS)) as u64
-    }
-
-    pub fn layer(&mut self, i: usize) -> (&State, &mut State) {
-        (&self.now[i], &mut self.next[i])
-    }
-
-    pub fn commit(&mut self) {
-        std::mem::swap(&mut self.now, &mut self.next);
-    }
-
-    /// Keeps a copy of the memory, which holds `n` tokens.
-    pub fn save(&mut self, n: usize) {
-        self.checkpoints.retain(|(at, _)| *at < n);
-        if self.checkpoints.len() == CHECKPOINTS {
-            self.checkpoints.remove(0);
-        }
-        self.checkpoints.push((n, self.now.clone()));
-    }
-
-    /// Goes back to the latest checkpoint within the first `n` tokens, or to the start, and returns its position.
-    pub fn rewind(&mut self, n: usize) -> usize {
-        self.checkpoints.retain(|(at, _)| *at <= n);
-        match self.checkpoints.last() {
-            Some((at, states)) => {
-                self.now.clone_from(states);
-                *at
-            }
-            None => {
-                self.now.iter_mut().for_each(State::clear);
-                0
-            }
-        }
     }
 }
 
