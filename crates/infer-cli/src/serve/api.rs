@@ -1,13 +1,17 @@
 //! Reads the JSON of requests and writes the JSON of replies, in the shape llama-server uses.
 
 use super::text::{Split, END_THINK, THINK};
+use super::tools::{schema_grammar, Choice, Format, Tool};
 use infer_core::generate::GenStats;
+use infer_core::grammar::{Grammar, Meter};
 use infer_core::model::Model;
 use infer_core::sampler::SamplerParams;
 use infer_core::template::ChatTemplate;
 use infer_core::{Code, Error};
 use minijinja::Value as Var;
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Why a request is not answered.
 #[derive(Debug)]
@@ -122,9 +126,9 @@ const CANNOT: &[(&str, &[&str])] = &[
     ("echo", &[]),
     ("function_call", &["\"none\"", "\"auto\""]),
     ("functions", &[]),
-    ("grammar", &[]),
+    ("grammar_lazy", &[]),
+    ("grammar_triggers", &[]),
     ("ignore_eos", &[]),
-    ("json_schema", &[]),
     ("logit_bias", &[]),
     ("logprobs", &["0"]),
     ("lora", &[]),
@@ -137,11 +141,9 @@ const CANNOT: &[(&str, &[&str])] = &[
     ("n_keep", &["0"]),
     ("n_probs", &["0"]),
     ("reasoning_format", &["\"auto\"", "\"deepseek\""]),
-    ("response_format", &["{\"type\":\"text\"}"]),
     ("samplers", &[]),
     ("suffix", &[]),
     ("t_max_predict_ms", &["0", "-1"]),
-    ("tools", &[]),
     ("top_logprobs", &["0"]),
     ("web_search_options", &[]),
 ];
@@ -180,8 +182,14 @@ fn sampling(body: &Map<String, Value>, defaults: &SamplerParams) -> Answer<Sampl
             *slot = n;
         }
     }
-    if p.repeat_penalty <= 0.0 {
-        return Err(invalid("field 'repeat_penalty' must be above 0"));
+    // Beyond these a penalty no longer weighs tokens against each other, and larger ones leave the range of numbers.
+    if !(0.01..=100.0).contains(&p.repeat_penalty) {
+        return Err(invalid("field 'repeat_penalty' must be between 0.01 and 100"));
+    }
+    for (name, penalty) in [("presence_penalty", p.presence_penalty), ("frequency_penalty", p.frequency_penalty)] {
+        if penalty.abs() > 100.0 {
+            return Err(invalid(format!("field '{name}' must be between -100 and 100")));
+        }
     }
     if let Some(k) = whole(body, "top_k")? {
         p.top_k = k.clamp(0, u32::MAX as i64) as u32;
@@ -198,6 +206,8 @@ fn sampling(body: &Map<String, Value>, defaults: &SamplerParams) -> Answer<Sampl
 
 fn stops(body: &Map<String, Value>) -> Answer<Vec<String>> {
     const MOST: usize = 64;
+    // The end of the reply is compared with each of them again after every token.
+    const LONGEST: usize = 1000;
     let words: Vec<String> = match field(body, "stop") {
         None => Vec::new(),
         Some(Value::String(s)) => vec![s.clone()],
@@ -210,6 +220,9 @@ fn stops(body: &Map<String, Value>) -> Answer<Vec<String>> {
     };
     if words.len() > MOST {
         return Err(invalid(format!("field 'stop' holds more than {MOST} texts")));
+    }
+    if words.iter().any(|w| w.len() > LONGEST) {
+        return Err(invalid(format!("field 'stop' holds a text of more than {LONGEST} bytes")));
     }
     Ok(words.into_iter().filter(|w| !w.is_empty()).collect())
 }
@@ -234,8 +247,20 @@ pub struct Generation {
     pub reuse: bool,
     pub split: Split,
     pub budget: Option<usize>,
+    pub limits: Limits,
     /// The start of the reply that the client wrote itself: reasoning and answer.
     pub begun: (String, String),
+}
+
+/// What the reply has to look like.
+#[derive(Default)]
+pub struct Limits {
+    /// The grammar of the reply from its first token on.
+    pub whole: Option<Grammar>,
+    /// How to read tool calls, and the grammar of the reply from the first call on if `whole` does not cover it.
+    pub calls: Option<(&'static Format, Option<Grammar>)>,
+    /// What all of it may still cost.
+    pub meter: Meter,
 }
 
 /// What requests are checked against.
@@ -246,45 +271,42 @@ pub struct Served<'a> {
 }
 
 impl Served<'_> {
-    pub fn chat(&self, body: &Map<String, Value>) -> Answer<Generation> {
+    /// Stops early once `cancel` is set.
+    pub fn chat(&self, body: &Map<String, Value>, cancel: &Arc<AtomicBool>) -> Answer<Generation> {
         refuse_what_we_cannot(body)?;
         let prompt = self.prompt(body)?;
-        let tokens = self.encode(&prompt.text);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::new(Code::Cancelled, "cancelled").into());
+        }
+        let tokens = self.encode(&prompt.text)?;
+        let limits = self.limits(body, &prompt.split, cancel)?;
         let options = field(body, "stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool);
-        self.generation(body, tokens, prompt.split, prompt.begun, false, options.unwrap_or(false))
+        let mut generation = self.generation(body, tokens, prompt.split, false, options.unwrap_or(false))?;
+        generation.begun = prompt.begun;
+        generation.limits = limits;
+        Ok(generation)
     }
 
-    pub fn completion(&self, body: &Map<String, Value>) -> Answer<Generation> {
+    pub fn completion(&self, body: &Map<String, Value>, cancel: &Arc<AtomicBool>) -> Answer<Generation> {
         refuse_what_we_cannot(body)?;
         let prompt = text(body, "prompt")?.ok_or_else(|| invalid("field 'prompt' is required"))?;
-        let tokens = self.model.tok.encode(prompt, true, true);
-        self.generation(body, tokens, Split::off(), Default::default(), true, false)
+        if field(body, "tools").is_some() {
+            return Err(unsupported("field 'tools' is only supported in chats"));
+        }
+        let tokens = self.encode(prompt)?;
+        let limits = self.limits(body, &Split::off(), cancel)?;
+        let mut generation = self.generation(body, tokens, Split::off(), true, false)?;
+        generation.limits = limits;
+        Ok(generation)
     }
 
-    fn generation(
-        &self,
-        body: &Map<String, Value>,
-        prompt: Vec<u32>,
-        split: Split,
-        begun: (String, String),
-        legacy: bool,
-        usage: bool,
-    ) -> Answer<Generation> {
-        if prompt.is_empty() {
-            return Err(invalid("the prompt is empty"));
-        }
-        let (n, ctx) = (prompt.len(), self.n_ctx);
-        if n >= ctx {
-            // Draggy and its users know this sentence from llama-server.
-            let message = format!("request ({n} tokens) exceeds the available context size ({ctx} tokens), try increasing it");
-            return Err(Refusal { status: 400, error: Error::new(Code::ContextOverflow, message), overflow: Some((n, ctx)) });
-        }
+    fn generation(&self, body: &Map<String, Value>, prompt: Vec<u32>, split: Split, legacy: bool, usage: bool) -> Answer<Generation> {
         let limit = match whole(body, "max_completion_tokens")? {
             Some(n) => Some(n),
             None => whole(body, "max_tokens")?.or(whole(body, "n_predict")?),
         };
         // No limit, or a negative one, runs until the context is full.
-        let max_new = limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).min(ctx - n);
+        let max_new = limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).min(self.n_ctx - prompt.len());
         Ok(Generation {
             form: Form {
                 legacy,
@@ -300,8 +322,36 @@ impl Served<'_> {
             split,
             // A negative budget is no budget.
             budget: whole(body, "thinking_budget_tokens")?.and_then(|n| usize::try_from(n).ok()),
-            begun,
+            limits: Limits::default(),
+            begun: Default::default(),
         })
+    }
+
+    fn limits(&self, body: &Map<String, Value>, split: &Split, cancel: &Arc<AtomicBool>) -> Answer<Limits> {
+        let grammar = text(body, "grammar")?.filter(|g| !g.trim().is_empty());
+        let schema = schema(body)?;
+        let tools = tools(body)?;
+        if usize::from(grammar.is_some()) + usize::from(schema.is_some()) + usize::from(tools.is_some()) > 1 {
+            return Err(invalid("a request can have only one of 'grammar', a JSON schema and 'tools'"));
+        }
+        let mut limits = Limits { meter: Meter::new(cancel.clone()), ..Default::default() };
+        if let Some(grammar) = grammar {
+            limits.whole = Some(Grammar::parse_within(grammar, &limits.meter)?);
+        }
+        if let Some(schema) = schema {
+            limits.whole = Some(schema_grammar(schema, split, &limits.meter)?);
+        }
+        if let Some((tools, choice)) = tools {
+            let template = self.model.template.as_ref();
+            let format = Format::of(template.map_or("", |t| t.source()))?;
+            let several = flag(body, "parallel_tool_calls")?.unwrap_or_else(|| template.is_some_and(writes_several_calls));
+            let grammar = Some(format.grammar(&tools, choice, several, split, &limits.meter)?);
+            match choice {
+                Choice::Auto => limits.calls = Some((format, grammar)),
+                Choice::Must => (limits.whole, limits.calls) = (grammar, Some((format, None))),
+            }
+        }
+        Ok(limits)
     }
 
     pub fn tokenize(&self, body: &Map<String, Value>) -> Answer<Value> {
@@ -322,8 +372,19 @@ impl Served<'_> {
         Ok(json!({ "prompt": self.prompt(body)?.text }))
     }
 
-    fn encode(&self, prompt: &str) -> Vec<u32> {
-        self.model.tok.encode(prompt, true, true)
+    /// The tokens of a prompt that leaves room for a reply.
+    fn encode(&self, prompt: &str) -> Answer<Vec<u32>> {
+        let tokens = self.model.tok.encode(prompt, true, true);
+        let (n, ctx) = (tokens.len(), self.n_ctx);
+        if n == 0 {
+            return Err(invalid("the prompt is empty"));
+        }
+        if n >= ctx {
+            // Draggy and its users know this sentence from llama-server.
+            let message = format!("request ({n} tokens) exceeds the available context size ({ctx} tokens), try increasing it");
+            return Err(Refusal { status: 400, error: Error::new(Code::ContextOverflow, message), overflow: Some((n, ctx)) });
+        }
+        Ok(tokens)
     }
 
     fn prompt(&self, body: &Map<String, Value>) -> Answer<Prompt> {
@@ -337,6 +398,68 @@ impl Served<'_> {
         }
         Ok(prompt)
     }
+}
+
+/// The JSON schema the reply has to fit, under any of its three names.
+fn schema(body: &Map<String, Value>) -> Answer<Option<&Value>> {
+    static ANY_OBJECT: OnceLock<Value> = OnceLock::new();
+    let own = field(body, "json_schema");
+    let Some(format) = typed(body, "response_format", "an object", Value::as_object)? else { return Ok(own) };
+    let named = match format.get("type").and_then(Value::as_str) {
+        Some("text") => None,
+        Some("json_object") => Some(field(format, "schema").unwrap_or_else(|| ANY_OBJECT.get_or_init(|| json!({ "type": "object" })))),
+        Some("json_schema") => {
+            let schema = field(format, "json_schema").and_then(|s| s.get("schema"));
+            Some(schema.ok_or_else(|| invalid("field 'response_format' has no schema"))?)
+        }
+        _ => return Err(unsupported("field 'response_format' has an unknown type")),
+    };
+    if own.is_some() && named.is_some() {
+        return Err(invalid("a request can have only one JSON schema"));
+    }
+    Ok(own.or(named))
+}
+
+/// The tools the model may call, and whether it has to. None when there are none or the client forbids calls.
+fn tools(body: &Map<String, Value>) -> Answer<Option<(Vec<Tool<'_>>, Choice)>> {
+    let Some(list) = typed(body, "tools", "a list", Value::as_array)?.filter(|t| !t.is_empty()) else { return Ok(None) };
+    let mut tools = Vec::new();
+    for tool in list {
+        let function = tool.get("function").and_then(Value::as_object).ok_or_else(|| invalid("a tool has no 'function'"))?;
+        let name = text(function, "name")?.ok_or_else(|| invalid("a tool has no name"))?;
+        tools.push(Tool { name, parameters: field(function, "parameters") });
+    }
+    match field(body, "tool_choice") {
+        None => Ok(Some((tools, Choice::Auto))),
+        Some(Value::String(s)) if s == "auto" => Ok(Some((tools, Choice::Auto))),
+        Some(Value::String(s)) if s == "required" => Ok(Some((tools, Choice::Must))),
+        Some(Value::String(s)) if s == "none" => Ok(None),
+        Some(choice) => {
+            let name = choice.get("function").and_then(|f| f.get("name")).and_then(Value::as_str);
+            let name = name.ok_or_else(|| invalid("field 'tool_choice' must be auto, none, required or a function"))?;
+            tools.retain(|t| t.name == name);
+            if tools.is_empty() {
+                return Err(invalid("field 'tool_choice' names a tool that is not in 'tools'"));
+            }
+            Ok(Some((tools, Choice::Must)))
+        }
+    }
+}
+
+/// Whether a template writes more than the first call of a message. As in llama-server such a model may make several unless
+/// the client says no.
+fn writes_several_calls(template: &ChatTemplate) -> bool {
+    let call = |name: &str| json!({ "id": "1", "type": "function", "function": { "name": name, "arguments": { "a": "b" } } });
+    let messages = json!([
+        { "role": "user", "content": "a" },
+        { "role": "assistant", "content": "", "tool_calls": [call("one"), call("another")] },
+        { "role": "tool", "tool_call_id": "1", "content": "b" },
+        { "role": "assistant", "content": "c" },
+        { "role": "user", "content": "d" },
+    ]);
+    let tool = json!({ "type": "function", "function": { "name": "one", "description": "e", "parameters": { "type": "object" } } });
+    let vars = json!({ "messages": messages, "tools": [tool], "enable_thinking": true, "add_generation_prompt": true });
+    template.render_with(Var::from_serialize(&vars)).is_ok_and(|text| text.contains("another"))
 }
 
 struct Prompt {
@@ -380,6 +503,11 @@ fn render(template: &ChatTemplate, body: &Map<String, Value>) -> Answer<Prompt> 
 
     vars.insert("enable_thinking".into(), json!(thinking.unwrap_or(true)));
     vars.insert("messages".into(), Value::Array(messages.into_iter().map(Value::Object).collect()));
+    // A model that may not call a tool is not told about any.
+    vars.remove("tools");
+    if tools(body)?.is_some() {
+        vars.insert("tools".into(), body["tools"].clone());
+    }
     let ask = continues || flag(body, "add_generation_prompt")?.unwrap_or(true);
     vars.insert("add_generation_prompt".into(), json!(ask));
     // The template gets a copy of its own, so the first one goes before it runs.
@@ -510,8 +638,11 @@ impl Labels {
         self.object("chat.completion.chunk", json!([]))
     }
 
-    pub fn whole_chat(&self, reasoning: &str, content: &str, finish: &str) -> Value {
+    pub fn whole_chat(&self, reasoning: &str, content: &str, calls: Vec<Value>, finish: &str) -> Value {
         let mut message = json!({ "role": "assistant", "content": content });
+        if !calls.is_empty() {
+            message["tool_calls"] = calls.into();
+        }
         if !reasoning.is_empty() {
             message["reasoning_content"] = json!(reasoning);
         }

@@ -381,7 +381,7 @@ fn a_client_that_leaves_stops_its_reply() {
     let (_, v) = s.chat("hello", json!({}));
     assert_eq!(content(&v), "Hello world");
     assert!(v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0);
-    assert_eq!(s.log().matches("cancelled after").count(), 2);
+    s.until("cancelled", || s.log().matches("cancelled after").count() == 2);
     assert!(!s.log().contains("failed"), "{}", s.log());
 }
 
@@ -421,12 +421,12 @@ fn a_slow_reader_holds_nobody_up() {
 
 #[test]
 fn refuses_what_it_cannot_do() {
-    let s = Server::start(64);
+    let s = Server::start(256);
     let tool = json!([{ "type": "function", "function": { "name": "f" } }]);
     for more in [
-        json!({ "tools": tool }),
-        json!({ "grammar": "root ::= \"a\"" }),
-        json!({ "response_format": { "type": "json_object" } }),
+        json!({ "tools": tool, "functions": tool }),
+        json!({ "response_format": { "type": "xml" } }),
+        json!({ "json_schema": { "type": "string", "minLength": 9999 } }),
         json!({ "logit_bias": { "5": 1 } }),
         json!({ "n": 2 }),
         json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "file:///etc/passwd" } }] }] }),
@@ -441,7 +441,18 @@ fn refuses_what_it_cannot_do() {
         json!({ "max_tokens": "ten" }),
         json!({ "temperature": "hot" }),
         json!({ "stop": 5 }),
+        json!({ "stop": "x".repeat(1001) }),
         json!({ "repeat_penalty": 0 }),
+        json!({ "repeat_penalty": 1e9 }),
+        json!({ "presence_penalty": 1e30 }),
+        json!({ "frequency_penalty": -101 }),
+        json!({ "grammar": "root ::=" , "json_schema": {} }),
+        json!({ "grammar": "root ::= (" }),
+        json!({ "response_format": { "type": "json_schema" } }),
+        json!({ "tools": [{ "type": "function" }] }),
+        json!({ "tools": tool, "tool_choice": "maybe" }),
+        json!({ "tools": tool, "tool_choice": { "type": "function", "function": { "name": "g" } } }),
+        json!({ "tools": tool, "grammar": "root ::= \"a\"" }),
     ] {
         refused(s.chat("hello", more), 400, "E7002");
     }
@@ -449,11 +460,11 @@ fn refuses_what_it_cannot_do() {
     let more = json!({ "tools": [], "n": 1, "response_format": { "type": "text" }, "options": { "num_ctx": 1 }, "think": false });
     assert_eq!(content(&s.chat("hello", more).1), "Hello world");
 
-    let (status, v) = s.chat(&"x ".repeat(100), json!({ "stream": true }));
-    assert_eq!((status, &v["error"]["type"], &v["error"]["n_ctx"]), (400, &json!("exceed_context_size_error"), &json!(64)));
+    let (status, v) = s.chat(&"x ".repeat(300), json!({ "stream": true }));
+    assert_eq!((status, &v["error"]["type"], &v["error"]["n_ctx"]), (400, &json!("exceed_context_size_error"), &json!(256)));
     let n = v["error"]["n_prompt_tokens"].as_u64().unwrap();
     let message = refused((status, v), 400, "E2202");
-    assert_eq!(message, format!("request ({n} tokens) exceeds the available context size (64 tokens), try increasing it"));
+    assert_eq!(message, format!("request ({n} tokens) exceeds the available context size (256 tokens), try increasing it"));
 
     refused(reply(s.open("POST", "/v1/chat/completions", "{\"a\":")), 400, "E7002");
     refused(reply(s.open("POST", "/v1/chat/completions", "[]")), 400, "E7002");
@@ -473,6 +484,145 @@ fn keeps_tool_calls_of_earlier_turns_as_they_were() {
     assert!(v["prompt"].as_str().unwrap().contains(r#""arguments": {"z": 1, "a": 2}"#), "{v}");
     assert_eq!(render(json!({ "z": 1, "a": 2 })).1, v);
     assert!(refused(render(json!("{")), 400, "E7002").starts_with("failed to parse tool call"));
+}
+
+fn light() -> Value {
+    let on = json!({ "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] });
+    json!([{ "type": "function", "function": { "name": "light", "description": "Switch the light", "parameters": on } }])
+}
+
+#[test]
+fn a_grammar_decides_what_can_be_written() {
+    let s = Server::start(2048);
+    let get = |more: Value| content(&s.chat("hello", more).1).to_string();
+    // This model has no opinion about any other text, so it must not be offered to think first, which it would never end.
+    let off = json!({ "enable_thinking": false });
+    // The model wants to write "Hello world".
+    assert_eq!(get(json!({ "grammar": "root ::= \"Hel\" [k-m] \"p\"" })), "Helkp");
+    assert_eq!(get(json!({ "grammar": "root ::= [a-zA-Z ]+" })), "Hello world");
+    let schema = json!({ "type": "object", "properties": { "a": { "enum": ["né"] } }, "required": ["a"] });
+    for more in [
+        json!({ "json_schema": schema, "chat_template_kwargs": off }),
+        json!({ "response_format": { "type": "json_schema", "json_schema": { "name": "x", "schema": schema } }, "chat_template_kwargs": off }),
+    ] {
+        assert_eq!(serde_json::from_str::<Value>(&get(more)).unwrap(), json!({ "a": "né" }));
+    }
+    assert_eq!(get(json!({ "response_format": { "type": "json_object" }, "chat_template_kwargs": off, "max_tokens": 1 })), "{");
+    let (_, v) = s.post("/v1/completions", json!({ "prompt": "<|hello|>", "grammar": "root ::= \"no\"" }));
+    assert_eq!(v["choices"][0]["text"], "no");
+    let message = refused(s.chat("hello", json!({ "grammar": "root ::= x" })), 400, "E7002");
+    assert!(message.contains("failed to parse grammar"));
+}
+
+#[test]
+fn a_grammar_is_kept_to_the_end() {
+    let s = Server::start(2048);
+    let get = |word: &str, more: Value| content(&s.chat(word, more).1).to_string();
+    // The model wants to end before the text is complete.
+    assert_eq!(get("hello", json!({ "grammar": "root ::= \"Hello world!\"" })), "Hello world!");
+    // It wants to write a control token whose name would fit, but nobody would see it.
+    assert_eq!(get("sign", json!({})), "!");
+    assert_eq!(get("sign", json!({ "grammar": "root ::= \"<s>\"" })), "<s>");
+    // Reasoning ends with its budget here too, and the answer has to fit after it.
+    let (_, v) = s.chat("think", json!({ "json_schema": { "const": 17 }, "thinking_budget_tokens": 1 }));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "17", "reasoning_content": "Hm" }));
+    // The strongest penalties there are.
+    let hard = json!({ "grammar": "root ::= [a-c]{40}", "temperature": 1, "presence_penalty": 100, "frequency_penalty": 100, "repeat_penalty": 100 });
+    let text = get("hello", hard);
+    assert!(text.len() == 40 && text.bytes().all(|b| (b'a'..=b'c').contains(&b)), "{text}");
+}
+
+#[test]
+fn a_grammar_that_fails_leaves_the_cache_alone() {
+    let s = Server::start(2048);
+    let cached = || s.chat("hello", json!({})).1["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+    assert_eq!(cached(), 0);
+    let before = cached();
+    assert!(before > 0);
+    // Each rule is fine alone. After the x there are too many ways to go on.
+    let ways: String = (0..20).map(|i| format!(" | \"x\" word \"{i}\"")).collect();
+    let words: String = (0..4000).map(|i| format!(" | \"q{i}\"")).collect();
+    let grammar = format!("root ::= \"y\"{{0}} (\"x\" word{ways})\nword ::= \"q\"{words}");
+    refused(s.chat("hello", json!({ "grammar": grammar })), 400, "E7002");
+    assert_eq!(cached(), before);
+}
+
+#[test]
+fn work_ends_for_a_client_that_left_before_its_reply() {
+    let s = Server::start(4096);
+    let arguments: serde_json::Map<_, _> = (0..1000).map(|i| (format!("a{i}"), json!({ "type": "integer" }))).collect();
+    let tool = |i| json!({ "type": "function", "function": { "name": format!("t{i}"), "parameters": { "type": "object", "properties": arguments } } });
+    let tools: Vec<Value> = (0..40).map(tool).collect();
+    drop(s.open_chat("hello", json!({ "tools": tools })));
+    s.until("given up", || s.log().contains("a client left before its request was ready"));
+}
+
+#[test]
+fn a_reply_ends_with_a_turn_that_waits_for_a_tool() {
+    let s = Server::start(2048);
+    let (_, v) = s.chat("turn", json!({}));
+    assert_eq!((content(&v), v["choices"][0]["finish_reason"].as_str()), ("so", Some("stop")));
+}
+
+#[test]
+fn a_tool_call_is_read_out_of_the_reply() {
+    let s = Server::start(4096);
+    let (_, v) = s.chat("call", json!({ "tools": light() }));
+    let message = &v["choices"][0]["message"];
+    assert_eq!((message["content"].as_str(), v["choices"][0]["finish_reason"].as_str()), (Some("On it.\n"), Some("tool_calls")));
+    assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(message["tool_calls"][0]["type"], "function");
+    assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": true}" }));
+
+    let ev = s.stream("call", json!({ "tools": light(), "parallel_tool_calls": true }));
+    assert_eq!(pieces(&ev, "content").concat(), "On it.\n");
+    let calls: Vec<_> = ev.iter().filter_map(|e| e["choices"][0]["delta"].get("tool_calls")).map(|c| &c[0]).collect();
+    assert_eq!((&calls[0]["index"], &calls[0]["function"]["name"]), (&json!(0), &json!("light")));
+    assert!(calls[0]["id"].as_str().unwrap().len() > 8);
+    let arguments: String = calls.iter().map(|c| c["function"]["arguments"].as_str().unwrap()).collect();
+    assert_eq!(arguments, "{\"on\": true}");
+    assert!(calls[1..].iter().all(|c| c["index"] == 0 && c.get("id").is_none()));
+    assert_eq!(ev.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
+
+    // This template writes several calls of a message, so the model may make several.
+    let number = |more: Value| s.chat("both", more).1["choices"][0]["message"]["tool_calls"].as_array().unwrap().len();
+    assert_eq!(number(json!({ "tools": light() })), 2);
+    assert_eq!(number(json!({ "tools": light(), "parallel_tool_calls": false })), 1);
+
+    // Without tools the same reply is only text.
+    let text = content(&s.chat("call", json!({ "tools": light(), "tool_choice": "none" })).1).to_string();
+    assert!(text.contains("<tool_call>") && text.contains("</tool_call>"), "{text}");
+    assert_eq!(content(&s.chat("hello", json!({ "tools": light() })).1), "Hello world");
+}
+
+#[test]
+fn a_tool_call_always_names_a_known_tool() {
+    let s = Server::start(4096);
+    let must = json!({ "type": "function", "function": { "name": "light" } });
+    for (word, more) in [
+        ("wrong", json!({ "tools": light() })),
+        ("hello", json!({ "tools": light(), "tool_choice": "required", "chat_template_kwargs": { "enable_thinking": false } })),
+        ("think", json!({ "tools": light(), "tool_choice": must })),
+    ] {
+        let (_, v) = s.chat(word, more);
+        let function = &v["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(function["name"], "light", "{v}");
+        let arguments: Value = serde_json::from_str(function["arguments"].as_str().unwrap()).unwrap();
+        assert!(arguments["on"].is_boolean());
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        if word == "think" {
+            assert_eq!(v["choices"][0]["message"]["reasoning_content"], "Hm ok");
+        }
+    }
+    // Text that only looked like a call is shown.
+    assert_eq!(content(&s.chat("almost", json!({ "tools": light() })).1), "See <tool_ca");
+    let (_, v) = s.chat("call", json!({ "tools": light(), "max_tokens": 3 }));
+    assert_eq!(v["choices"][0]["finish_reason"], "length");
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "On it.\n<tool_call>\n{\"name\": \"light\", " }));
+    // A reply that is cut in the middle of a call says so.
+    let (_, v) = s.chat("call", json!({ "tools": light(), "max_tokens": 4 }));
+    assert_eq!(v["choices"][0]["finish_reason"], "length");
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{\"on\"");
 }
 
 #[test]

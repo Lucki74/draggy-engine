@@ -8,6 +8,7 @@ mod delta_net;
 pub mod error;
 pub mod generate;
 pub mod gguf;
+pub mod grammar;
 pub mod graph;
 pub mod hardware;
 #[rustfmt::skip]
@@ -19,6 +20,7 @@ pub mod quant;
 pub mod reasoning;
 pub mod safetensors;
 pub mod sampler;
+pub mod schema;
 pub mod simd;
 pub mod template;
 pub mod threads;

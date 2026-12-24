@@ -181,7 +181,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 
 It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
 
-The server only listens on this computer. It refuses requests from web pages and never writes their text to the log. Tool calls, grammars, JSON schemas, images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
+A request can limit what the model writes with a GBNF `grammar`, a JSON schema or `tools`. The engine then only picks tokens that fit, so a tool call always names a tool you sent and its arguments are valid JSON. As in `llama-server`, a model whose template can write several calls may make several, unless `parallel_tool_calls` is `false`. Tool calls work with chat templates in the format of Qwen 2.5 and Qwen 3 or of Llama 3.1 and later. Other models answer a request with `tools` with `E7003`.
+
+A schema is followed as far as `llama-server` follows it: types, properties, `required`, `enum`, `const`, `anyOf`, `allOf`, `$ref`, lengths, the limits of whole numbers, and the formats `date`, `time`, `date-time` and `uuid`. Other keywords, such as `multipleOf` and `pattern`, are left out, and the log names them. If the schemas of many tools are too large together, the largest ones aren't checked, and the log says how many.
+
+The server only listens on this computer. It refuses requests from web pages and never writes their text to the log. Images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
 
 ## How correctness is checked
 

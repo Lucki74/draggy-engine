@@ -26,7 +26,7 @@ In scope:
 Draggy uses these parts of llama.cpp for text chat today, so the engine needs them before Draggy can switch a model over:
 
 - A local HTTP server with the API Draggy already calls. This is `draggy-engine serve`. Draggy does not start it yet.
-- Tool calls whose output is limited to a fixed format.
+- Tool calls whose output is limited to a fixed format. `serve` does this for the formats of Qwen 2.5, Qwen 3 and Llama 3.1. Other formats are missing.
 - A second small model running next to the chat model, for summaries and small sub-agents.
 
 Text models only for now. Vision, audio, embeddings, and image and video generation are outside this plan. Draggy uses llama.cpp for document search (embeddings) and for pictures in chat with local models, and section 13 lists what happens to those two as an open question.
@@ -132,7 +132,7 @@ Strategy, per the kernel research:
 
 ### 5.6 Sampling
 
-Pipeline order follows llama.cpp: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, temperature. Mirostat is a standalone mode. Top-k runs on the device and only k logits cross to the CPU. Grammar and JSON-schema constrained decoding (llguidance) arrives with tools, not in the first release.
+Pipeline order follows llama.cpp: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, temperature. Mirostat is a standalone mode. Top-k runs on the device and only k logits cross to the CPU. Grammars and JSON schemas are followed by `grammar.rs` and `schema.rs` in `infer-core`. They check the sampled token, and rule out the tokens that do not fit only when it fails. llguidance was the first idea. Its Rust crate does not read GBNF, which is what Draggy sends.
 
 ### 5.7 Tokenizers and chat templates
 
