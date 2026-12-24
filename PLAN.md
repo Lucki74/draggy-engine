@@ -261,7 +261,7 @@ No part of the engine may assume that all weights sit in one buffer or on one de
 
 Macs and older cards come after the speed work. Image generation (sd-server in Draggy) comes much later.
 
-**Draggy's suggested models.** The list is in Draggy's `app/src/modelRecommendations.ts`, as proposed in [pull request 630](https://github.com/Lucki74/draggy/pull/630), and may still change. The types come from the files on Hugging Face on 2026-12-24. The missing parts come from reading llama.cpp's code for each type at commit 4ad6576. The engine runs two of these eight types today, `qwen35` and `qwen4exp`, on the CPU and for text only. Tiny made-up models of both and the text part of MiniCPM-OCR 1.0, which has the type `qwen35`, match llama.cpp. Qwen3.5-2B Q4_K_M does too, with a mean KL of 0.0036. Qwen4-35B-A3B has had a first short run (item 4 above). The tokenizers and chat templates of the other six have not been checked.
+**Draggy's suggested models.** The list is in Draggy's `app/src/modelRecommendations.ts`, as proposed in [pull request 630](https://github.com/Lucki74/draggy/pull/630), and may still change. The types come from the files on Hugging Face on 2026-12-24. The missing parts come from reading llama.cpp's code for each type at commit 4ad6576. The engine runs two of these eight types today, `qwen35` and `qwen4exp`, on the CPU and for text only. Tiny made-up models of both and the text part of MiniCPM-OCR 1.0, which has the type `qwen35`, match llama.cpp. Qwen3.5-2B Q4_K_M does too. On an Intel Core i9-14900HX it chose the same token as llama.cpp b13648 in all 16 greedy steps with a mean KL of 0.0036, and over 510 tokens of text the mean KL was 0.0041. That was a build from before the CPU kernels were rewritten. The 4B file on this list has not been run yet. Qwen4-35B-A3B has had a first short run (item 4 above). The tokenizers and chat templates of the other six have not been checked.
 
 | Model | Type | What the engine lacks |
 | --- | --- | --- |
@@ -301,7 +301,7 @@ Speed targets are set per backend after the first measurements, against llama.cp
 
 ## 11. Correctness and testing
 
-- **Reference comparison.** Run each model in llama.cpp and in the new engine, dump final logits for fixed prompts, and compare. `llama-perplexity` can save base logits and report KL divergence, top-p agreement and RMS change (`--kl-divergence-base`). KL divergence per quantization type is the headline metric. Thresholds come from the first measurements, not guesses made now.
+- **Reference comparison.** Run each model in llama.cpp and in the new engine, dump final logits for fixed prompts, and compare. `llama-perplexity` can save base logits and report KL divergence, top-p agreement and RMS change (`--kl-divergence-base`). KL divergence per quantization type is the headline metric. Thresholds come from the first measurements, not guesses made now. The README lists the models compared so far.
 - **Layer diffing.** Per-layer activation dumps for finding where a model diverges.
 - **Golden tests.** Fixed prompt, greedy decoding, expected first N tokens, for every supported family.
 - **Kernel tests.** Every kernel against the CPU reference on random inputs, per quant type and shape, in the spirit of llama.cpp's `test-backend-ops`.
