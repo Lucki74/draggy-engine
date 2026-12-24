@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod decoder;
+pub mod gated;
 
 use infer_core::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
 

@@ -5,6 +5,7 @@
     python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts sparse joined_sparse
 
 For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite`.
+For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5 minicpm5_q8 minicpm5_plain`.
 
 Uses llama.cpp's CPU code with unquantized caches. Needs only the Python standard library.
 """

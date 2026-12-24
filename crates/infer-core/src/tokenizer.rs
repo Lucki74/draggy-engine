@@ -71,6 +71,8 @@ fn pre_patterns(pre: &str) -> Result<Vec<String>> {
         }
         "qwen2" | "deepseek-r1-qwen" | "stablelm2" | "hunyuan" | "megrez" | "kormo" => vec![QWEN2],
         "qwen35" | "qwen4" => vec![QWEN35],
+        // llama.cpp cuts numbers from the text first, so a space before one never counts as the start of what follows.
+        "minicpm5" => vec![r"\p{N}{1,3}", LLAMA3],
         "gpt-2" | "gpt2" | "phi-2" | "olmo" | "mpt" | "jais" | "exaone4" | "trillion" | "jina-es" | "jina-de" | "mellum" => vec![GPT2],
         "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva-7b" => {
             vec![r"\p{N}", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"]
@@ -343,8 +345,10 @@ impl Tokenizer {
                     );
                 }
                 tk.ranks = ranks.ok_or_else(|| missing("tokenizer.ggml.merges"))?;
-                tk.ignore_merges =
-                    matches!(pre, "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "glm4" | "lfm2" | "falcon3" | "qwen4");
+                tk.ignore_merges = matches!(
+                    pre,
+                    "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "glm4" | "lfm2" | "falcon3" | "qwen4" | "minicpm5"
+                );
                 tk.add_bos = matches!(pre, "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "lfm2" | "falcon3" | "falcon-h1");
             }
             "llama" => {
@@ -763,7 +767,7 @@ mod tests {
     fn a_run_of_one_character_never_blocks_the_split() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for name in ["gpt2", "llama3", "qwen2", "qwen35", "tekken", "deepseek-v3", "default"] {
+            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "deepseek-v3", "default"] {
                 let pre: Vec<Regex> = pre_patterns(name).unwrap().iter().map(|p| Regex::new(p).unwrap()).collect();
                 for c in [" ", "a", "!", "\n", "1", "é"] {
                     let text = format!("Hi {} there", c.repeat(1_200_000));
@@ -774,6 +778,17 @@ mod tests {
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(60)).expect("it ends and loses no text");
+    }
+
+    #[test]
+    fn minicpm5_cuts_numbers_before_anything_else() {
+        let split = |name: &str, text: &'static str| {
+            let pre: Vec<Regex> = pre_patterns(name).unwrap().iter().map(|p| Regex::new(p).unwrap()).collect();
+            Tokenizer::pre_split(&pre, text)
+        };
+        assert_eq!(split("minicpm5", "a  1234 b"), ["a", "  ", "123", "4", " b"]);
+        // The other types leave the last space before a number on its own.
+        assert_eq!(split("llama3", "a  1234 b"), ["a", " ", " ", "123", "4", " b"]);
     }
 
     #[test]
