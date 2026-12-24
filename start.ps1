@@ -13,7 +13,6 @@ Everything else goes to the engine unchanged. With no engine args it runs `chat`
   ./start.ps1 probe
 #>
 $ErrorActionPreference = 'Stop'
-Set-Location $PSScriptRoot
 
 $backend = $null
 $build = $true
@@ -32,30 +31,38 @@ if ($backend -and $backend -notin 'cpu', 'cuda', 'vulkan', 'vulkan-graph', 'auto
     throw "Invalid backend '$backend'. Use cpu, cuda, vulkan, vulkan-graph or auto, or add a card as in cuda:N, vulkan:N and vulkan-graph:N."
 }
 
-$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
-if (($env:PATH -split [IO.Path]::PathSeparator) -notcontains $cargoBin) {
-    $env:PATH += "$([IO.Path]::PathSeparator)$cargoBin"
-}
-
-if ($build) {
-    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw 'cargo not found. Install Rust from https://rustup.rs'
+# The folder and PATH belong to the whole PowerShell session, so they go back to what they were.
+$path = $env:PATH
+Push-Location $PSScriptRoot
+try {
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    if (($env:PATH -split [IO.Path]::PathSeparator) -notcontains $cargoBin) {
+        $env:PATH += "$([IO.Path]::PathSeparator)$cargoBin"
     }
-    cargo build --release -p infer-cli
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
 
-$exe = Join-Path $PSScriptRoot 'target\release\draggy-engine.exe'
-if (-not (Test-Path $exe)) {
-    throw "Binary not found at $exe. Run without --no-build."
-}
+    if ($build) {
+        if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            throw 'cargo not found. Install Rust from https://rustup.rs'
+        }
+        cargo build --release -p infer-cli
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 
-if ($backend) { $env:DRAGGY_BACKEND = $backend }
-if ($engineArgs.Count -eq 0) { $engineArgs.Add('chat') }
+    $exe = Join-Path $PSScriptRoot 'target\release\draggy-engine.exe'
+    if (-not (Test-Path $exe)) {
+        throw "Binary not found at $exe. Run without --no-build."
+    }
 
-if ($MyInvocation.ExpectingInput) {
-    $input | & $exe @engineArgs
-} else {
-    & $exe @engineArgs
+    if ($engineArgs.Count -eq 0) { $engineArgs.Add('chat') }
+    if ($backend) { $engineArgs.InsertRange(0, [string[]]('--backend', $backend)) }
+
+    if ($MyInvocation.ExpectingInput) {
+        $input | & $exe @engineArgs
+    } else {
+        & $exe @engineArgs
+    }
+    exit $LASTEXITCODE
+} finally {
+    Pop-Location
+    $env:PATH = $path
 }
-exit $LASTEXITCODE

@@ -60,6 +60,7 @@ jobs:
         run: |
           ./start.ps1 --backend vulkan-graph probe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:DRAGGY_BACKEND) { throw 'start.ps1 left DRAGGY_BACKEND set' }
           ./start.ps1 --no-build run .local/models/smollm2-Q8_0.gguf -p "Hello" -n 8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./target/release/draggy-engine data path
