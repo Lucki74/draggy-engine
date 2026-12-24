@@ -600,7 +600,7 @@ mod tests {
     use super::text::Split;
     use super::*;
     use clap::Parser;
-    use infer_core::graph::{Decoder, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Timing};
+    use infer_core::graph::{Decoder, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Timing};
 
     #[derive(Parser)]
     struct Line {
@@ -690,7 +690,7 @@ mod tests {
             &mut self.1
         }
 
-        fn forward(&mut self, _: usize, _: usize, _: bool, _: &mut Vec<f32>) -> std::result::Result<(), String> {
+        fn forward(&mut self, _: usize, _: usize, _: bool, _: &mut Vec<f32>, _: &mut Experts) -> std::result::Result<(), String> {
             Err("lost".into())
         }
 

@@ -10,7 +10,10 @@ mod spirv;
 mod vk;
 
 use check::Wrong;
-use infer_core::graph::{part, Decoder, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight};
+use infer_core::graph::{
+    part, Decoder, DecoderFfn, DecoderLayer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times,
+    Timing, Weight,
+};
 use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
 use late::Late;
@@ -243,6 +246,7 @@ struct Kernels {
     attention_rows: usize,
     attention_reduce: Arc<Pipeline>,
     swiglu: Arc<Pipeline>,
+    add: Arc<Pipeline>,
     tiles: Tiles,
     vectors: HashMap<VectorKind, Vector>,
 }
@@ -301,6 +305,7 @@ impl Kernels {
             attention_rows,
             attention_reduce: make(spv!("attention_reduce"), 3, 6, 0, &[64, 8])?,
             swiglu: make(spv!("swiglu"), 3, 27, 0, &[])?,
+            add: make(spv!("add"), 3, 29, 0, &[1])?,
             tiles: Tiles::listed(&list, &types(mats))?,
             vectors,
         };
@@ -411,9 +416,44 @@ struct Layer {
     wv: Mat,
     wo: Mat,
     ffn_norm: Slice,
-    gate: Mat,
-    up: Mat,
-    down: Mat,
+    ffn: Ffn,
+}
+
+enum Ffn {
+    Dense {
+        gate: Mat,
+        up: Mat,
+        down: Mat,
+    },
+    /// The CPU computes them.
+    Experts,
+}
+
+impl Layer {
+    fn mats(&self) -> impl Iterator<Item = &Mat> {
+        let ffn = match &self.ffn {
+            Ffn::Dense { gate, up, down } => vec![gate, up, down],
+            Ffn::Experts => vec![],
+        };
+        [&self.wq, &self.wk, &self.wv, &self.wo].into_iter().chain(ffn)
+    }
+
+    fn mats_mut(&mut self) -> impl Iterator<Item = &mut Mat> {
+        let ffn = match &mut self.ffn {
+            Ffn::Dense { gate, up, down } => vec![gate, up, down],
+            Ffn::Experts => vec![],
+        };
+        [&mut self.wq, &mut self.wk, &mut self.wv, &mut self.wo].into_iter().chain(ffn)
+    }
+}
+
+/// The matrices of a layer that go to the card.
+fn weights<'a>(l: &DecoderLayer<'a>) -> Vec<Weight<'a>> {
+    let mut all = vec![l.wq, l.wk, l.wv, l.wo];
+    if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
+        all.extend([*gate, *up, *down]);
+    }
+    all
 }
 
 /// Weights, kernels and shape of a loaded model.
@@ -431,6 +471,7 @@ struct Net {
     rope_factors: Slice,
     rope_mscale: f32,
     n_embd: usize,
+    /// 0 if every layer has experts.
     n_ff: usize,
     n_head: usize,
     n_head_kv: usize,
@@ -563,8 +604,7 @@ impl Net {
                 d.n_head, d.head_dim, d.n_head_kv
             ));
         }
-        let mats = |l: &infer_core::graph::DecoderLayer| [l.wq, l.wk, l.wv, l.wo, l.gate, l.up, l.down].map(|w| (w.ty, w.rows, w.cols));
-        let mut mats: Vec<_> = d.layers.iter().flat_map(mats).chain([(d.out.ty, d.out.rows, d.out.cols)]).collect();
+        let mut mats: Vec<_> = d.layers.iter().flat_map(weights).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
         mats.sort_by_key(|(ty, rows, cols)| (ty.name(), *rows, *cols));
         mats.dedup();
         // The smallest kernels compute 16 rows per workgroup, and Vulkan promises 65535 workgroups.
@@ -579,11 +619,8 @@ impl Net {
         let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
 
         let mut p = Packer { gpu, left: 0, buf: None, weights: Vec::new() };
-        let weights = |l: &infer_core::graph::DecoderLayer| {
-            [l.wq, l.wk, l.wv, l.wo, l.gate, l.up, l.down].iter().map(|w| w.data.len()).collect::<Vec<_>>()
-        };
         let floats = [d.n_embd * 4; 2];
-        let sizes = d.layers.iter().flat_map(|l| weights(l).into_iter().chain(floats));
+        let sizes = d.layers.iter().flat_map(|l| weights(l).into_iter().map(|w| w.data.len()).chain(floats));
         p.left = sizes.chain([d.out.data.len(), d.n_embd * 4, d.inv_freq.len() * 4]).map(|n| p.padded(n)).sum();
         let mut layers = Vec::with_capacity(d.layers.len());
         for l in &d.layers {
@@ -594,9 +631,10 @@ impl Net {
                 wv: p.mat(&l.wv)?,
                 wo: p.mat(&l.wo)?,
                 ffn_norm: p.floats(l.ffn_norm)?,
-                gate: p.mat(&l.gate)?,
-                up: p.mat(&l.up)?,
-                down: p.mat(&l.down)?,
+                ffn: match &l.ffn {
+                    DecoderFfn::Dense { gate, up, down } => Ffn::Dense { gate: p.mat(gate)?, up: p.mat(up)?, down: p.mat(down)? },
+                    DecoderFfn::Experts => Ffn::Experts,
+                },
             });
         }
         let mut net = Arc::new(Net {
@@ -607,10 +645,10 @@ impl Net {
             gpu: gpu.clone(),
             kernels,
             late: late.as_ref().map(Late::slot),
+            n_ff: if layers.iter().any(|l| matches!(l.ffn, Ffn::Dense { .. })) { d.n_ff } else { 0 },
             layers,
             rope_mscale: d.rope_mscale,
             n_embd: d.n_embd,
-            n_ff: d.n_ff,
             n_head: d.n_head,
             n_head_kv: d.n_head_kv,
             head_dim: d.head_dim,
@@ -660,7 +698,7 @@ impl Net {
         }
         n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, mats)?;
         for l in &mut n.layers {
-            for m in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.gate, &mut l.up, &mut l.down] {
+            for m in l.mats_mut() {
                 m.kind = vector_kind(t, m.ty, m.rows, m.cols);
             }
         }
@@ -687,7 +725,17 @@ impl Net {
     }
 
     fn mats(&self) -> impl Iterator<Item = &Mat> {
-        self.layers.iter().flat_map(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.gate, &l.up, &l.down]).chain([&self.out])
+        self.layers.iter().flat_map(Layer::mats).chain([&self.out])
+    }
+
+    /// How many of `n` tokens leave a layer. With `all` every token gets logits, otherwise the last layer drops the
+    /// others as soon as their keys and values are stored.
+    fn leaving(&self, layer: usize, n: usize, all: bool) -> usize {
+        if layer + 1 == self.layers.len() && !all {
+            1
+        } else {
+            n
+        }
     }
 
     /// Splits of the cache one query token is spread over, and the rows in each. Two workgroups
@@ -723,6 +771,7 @@ impl GraphModel for Loaded {
             (!t.wide_vectors && t.subgroup >= 32, "narrow vectors"),
             (t.card_inputs, "inputs in card memory"),
             (t.card_logits, "logits in card memory"),
+            (self.net.layers.iter().any(|l| matches!(l.ffn, Ffn::Experts)), "experts on the CPU"),
         ];
         how.extend(rare.iter().filter(|(on, _)| *on).map(|(_, what)| what.to_string()));
         format!("{}, {}", t.name, how.join(", "))
@@ -735,6 +784,24 @@ impl GraphModel for Loaded {
     fn measure_kernels(&self) -> Result<Vec<StepTime>, String> {
         measure::kernels(&self.net)
     }
+}
+
+/// What the card does in one go: up to the next experts, or up to the logits.
+struct Leg {
+    steps: Vec<Step>,
+    copy: Option<(Slice, Slice)>,
+}
+
+/// How the experts that the CPU computes get their inputs and return their results.
+struct Exchange {
+    /// The layers with experts.
+    layers: Vec<usize>,
+    /// Their normalized inputs, which the card writes.
+    down: Arc<Buffer>,
+    up: Input,
+    /// The same in memory that the CPU reads and writes fast.
+    inputs: Vec<f32>,
+    sums: Vec<f32>,
 }
 
 /// Buffers of one session. Those with a row per token hold `BATCH` rows.
@@ -762,14 +829,19 @@ struct State {
     card_logits: Option<Arc<Buffer>>,
     /// Keys, then values, of each layer.
     cache: Vec<(Arc<Buffer>, Arc<Buffer>)>,
-    /// Of single tokens, by the cache rows they see.
-    recordings: HashMap<usize, Recording>,
-    /// The last batch: its tokens, the cache rows they see, whether all of them get logits and whether the kernels were
-    /// the late ones. Few prompts have the length of an earlier one, so the next batch is recorded into the same memory.
-    batch: (Option<(usize, usize, bool, bool)>, Recording),
+    experts: Option<Exchange>,
+    /// Of single tokens, by the cache rows they see. There is one recording for each leg.
+    recordings: HashMap<usize, Vec<Recording>>,
+    /// The last batch and its legs. Few prompts have the length of an earlier one, so the next batch is recorded into the
+    /// same memory.
+    batch: (Option<Batch>, Vec<Recording>),
     stats: GraphStats,
     times: Times,
 }
+
+/// What the recordings of a batch are for: its tokens, the cache rows they see, whether all of them get logits and whether
+/// the kernels are the late ones.
+type Batch = (usize, usize, bool, bool);
 
 /// Byte offset of the per-token positions, past any binding alignment Vulkan allows.
 const POSITIONS: u64 = 256;
@@ -794,6 +866,7 @@ impl State {
         // The mask of attention adds a large negative number to the scores of empty rows, which leaves a NaN there
         // a NaN, so rows must not hold what another program left in the memory.
         g.clear(&cache.iter().flat_map(|(k, v)| [k, v]).collect::<Vec<_>>())?;
+        let layers: Vec<usize> = (0..net.layers.len()).filter(|i| matches!(net.layers[*i].ffn, Ffn::Experts)).collect();
         Ok(State {
             n_kv,
             pos: g.buffer(POSITIONS + BATCH as u64 * 4, Place::Input)?,
@@ -816,7 +889,17 @@ impl State {
             },
             cache,
             recordings: HashMap::new(),
-            batch: (None, Recording::new(g)?),
+            batch: (None, (0..=layers.len()).map(|_| Recording::new(g)).collect::<Result<_, _>>()?),
+            experts: match layers.is_empty() {
+                true => None,
+                false => Some(Exchange {
+                    layers,
+                    down: g.buffer((BATCH * net.n_embd * 4) as u64, Place::Host)?,
+                    up: Input::new(g, BATCH * net.n_embd)?,
+                    inputs: Vec::new(),
+                    sums: Vec::new(),
+                }),
+            },
             stats: GraphStats::default(),
             times: Times::default(),
             net: net.clone(),
@@ -824,9 +907,8 @@ impl State {
         })
     }
 
-    /// The steps for `n` tokens that see `n_kv` cache rows. With `all` every token gets logits,
-    /// otherwise the last layer drops the others as soon as their keys and values are stored.
-    fn steps(&self, tiles: &Tiles, n: usize, n_kv: usize, all: bool) -> Vec<Step> {
+    /// The steps for `n` tokens that see `n_kv` cache rows.
+    fn legs(&self, tiles: &Tiles, n: usize, n_kv: usize, all: bool) -> Vec<Leg> {
         let net = &*self.net;
         let mut b = Builder { net, tiles, steps: Vec::new(), tile: None };
         let acts = |f: Slice, n: usize| Acts { f, q: self.xq.all(), h: self.xh.all(), n };
@@ -835,13 +917,11 @@ impl State {
         let last_pos = self.pos.at(0, 4);
         let every_pos = self.pos.at(POSITIONS, n as u64 * 4);
         let heads = Heads { q: self.q.all(), out: self.attn.all(), splits: self.splits.all() };
-        let n_layer = net.layers.len();
+        let mut legs = Vec::new();
         let mut m = n;
         for (i, (l, (kc, vc))) in net.layers.iter().zip(&self.cache).enumerate() {
-            // `m` tokens leave this layer: all `n`, or the last one.
-            let one = n == 1 || (i + 1 == n_layer && !all);
-            m = if one { 1 } else { n };
-            let pos = if one { &last_pos } else { &every_pos };
+            m = net.leaving(i, n, all);
+            let pos = if m == 1 { &last_pos } else { &every_pos };
 
             let xn = self.xn.at(0, n as u64 * row);
             b.norm(&x, &l.attn_norm, &xn, n);
@@ -863,14 +943,24 @@ impl State {
 
             let xn = self.xn.at(0, m as u64 * row);
             b.norm(&to, &l.ffn_norm, &xn, m);
-            let xq = acts(xn, m);
-            b.convert(&xq, &[(&l.gate, m), (&l.up, m)]);
-            b.mat(&l.gate, &xq, m, Out::Plain(&self.gate.all()));
-            b.mat(&l.up, &xq, m, Out::Plain(&self.up.all()));
-            b.swiglu(&self.gate.all(), &self.up.all(), m * net.n_ff);
-            let g = acts(self.gate.all(), m);
-            b.convert(&g, &[(&l.down, m)]);
-            b.mat(&l.down, &g, m, Out::Add(&to, &to));
+            match &l.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    let xq = acts(xn, m);
+                    b.convert(&xq, &[(gate, m), (up, m)]);
+                    b.mat(gate, &xq, m, Out::Plain(&self.gate.all()));
+                    b.mat(up, &xq, m, Out::Plain(&self.up.all()));
+                    b.swiglu(&self.gate.all(), &self.up.all(), m * net.n_ff);
+                    let g = acts(self.gate.all(), m);
+                    b.convert(&g, &[(down, m)]);
+                    b.mat(down, &g, m, Out::Add(&to, &to));
+                }
+                Ffn::Experts => {
+                    let e = self.experts.as_ref().expect("made for models with experts");
+                    let copy = Some((xn, e.down.at(0, m as u64 * row)));
+                    legs.push(Leg { steps: std::mem::take(&mut b.steps), copy });
+                    b.add(&to, &e.up.all().part(0, m as u64 * row), m * net.n_embd);
+                }
+            }
             x = to;
         }
         let xn = self.xn.at(0, m as u64 * row);
@@ -878,7 +968,10 @@ impl State {
         let xq = acts(xn, m);
         b.convert(&xq, &[(&net.out, m)]);
         b.mat(&net.out, &xq, m, Out::Plain(&self.card_logits.as_ref().unwrap_or(&self.logits).all()));
-        b.steps
+        let bytes = (m * net.n_vocab * 4) as u64;
+        let copy = self.card_logits.as_ref().map(|c| (c.at(0, bytes), self.logits.at(0, bytes)));
+        legs.push(Leg { steps: b.steps, copy });
+        legs
     }
 
     /// Rows `first` to `first + m` of the residual stream `x`.
@@ -901,7 +994,7 @@ impl GraphSession for State {
         self.input.floats(n * self.net.n_embd)
     }
 
-    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>) -> Result<(), String> {
+    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String> {
         assert!((1..=self.max_batch(all)).contains(&n) && pos + n <= self.n_kv, "batch does not fit the session");
         self.times.lap(None);
         self.pos.write(0, &((pos + n - 1) as u32).to_le_bytes());
@@ -910,37 +1003,54 @@ impl GraphSession for State {
         let all = all && n > 1;
         let n_logits = if all { n } else { 1 } * self.net.n_vocab;
         let rows = (pos + n).next_multiple_of(KV_STEP);
-        let copy = || self.card_logits.as_ref().map(|c| (c.at(0, n_logits as u64 * 4), self.logits.at(0, n_logits as u64 * 4)));
         let timing = self.times.timing;
-        let mut recorded = None;
+        let mut start = Instant::now();
+        let mut new = Vec::new();
         let net = self.net.clone();
         let tiles = net.tiles();
         let batch = (n, rows, all, tiles.traits.nv_matrix);
         if n > 1 && self.batch.0 != Some(batch) {
-            let start = Instant::now();
             self.batch.0 = None;
-            let (steps, copy) = (self.steps(tiles, n, rows, all), copy());
-            self.batch.1.record(steps, copy, timing, true)?;
-            self.batch.0 = Some(batch);
-            recorded = Some(self.batch.1.began - start);
+            new = self.legs(tiles, n, rows, all);
         } else if n == 1 && !self.recordings.contains_key(&rows) {
-            let start = Instant::now();
             if self.recordings.len() >= RECORDINGS {
                 self.recordings.clear();
             }
-            let r = self.net.gpu.record(self.steps(tiles, n, rows, all), copy(), timing)?;
-            self.recordings.insert(rows, r);
-            recorded = Some(start.elapsed());
+            let legs = self.legs(tiles, n, rows, all).into_iter();
+            let made = legs.map(|l| self.net.gpu.record(l.steps, l.copy, timing)).collect::<Result<_, _>>()?;
+            self.recordings.insert(rows, made);
+            if timing == Timing::Whole {
+                self.times.add(part::RECORD, start.elapsed().as_secs_f64() * 1e3);
+            }
         }
-        if let (Some(t), Timing::Whole) = (recorded, timing) {
-            self.times.add(part::RECORD, t.as_secs_f64() * 1e3);
+        let recordings = if n > 1 { &mut self.batch.1 } else { self.recordings.get_mut(&rows).expect("inserted above") };
+        let mut new = new.into_iter();
+        for (i, r) in recordings.iter_mut().enumerate() {
+            if let Some(leg) = new.next() {
+                r.record(leg.steps, leg.copy, timing, true)?;
+                if timing == Timing::Whole {
+                    self.times.add(part::RECORD, (r.began - start).as_secs_f64() * 1e3);
+                }
+            }
+            r.run()?;
+            self.stats.submits += r.submits() as u64;
+            self.stats.dispatches += r.dispatches() as u64;
+            for (label, ns) in r.times()? {
+                self.times.add(label, ns / 1e6);
+            }
+            let Some((e, layer)) = self.experts.as_mut().and_then(|e| e.layers.get(i).copied().map(|l| (e, l))) else { continue };
+            self.times.lap(None);
+            let floats = net.leaving(layer, n, all) * net.n_embd;
+            e.inputs.clear();
+            e.down.read_f32(floats, &mut e.inputs);
+            e.sums.resize(floats, 0.0);
+            experts(layer, &e.inputs, &mut e.sums)?;
+            e.up.floats(floats).copy_from_slice(&e.sums);
+            self.times.lap(Some(part::EXPERTS));
+            start = Instant::now();
         }
-        let r = if n > 1 { &mut self.batch.1 } else { self.recordings.get_mut(&rows).expect("inserted above") };
-        r.run()?;
-        self.stats.submits += r.submits() as u64;
-        self.stats.dispatches += r.dispatches() as u64;
-        for (label, ns) in r.times()? {
-            self.times.add(label, ns / 1e6);
+        if n > 1 {
+            self.batch.0 = Some(batch);
         }
         self.times.lap(None);
         self.logits.read_f32(n_logits, logits);
@@ -1181,6 +1291,16 @@ impl Builder<'_> {
             let bind = vec![(splits, Use::Read), (q, Use::Read), (attn, Use::Write)];
             self.push("attention sum", &k.attention_reduce, bind, vec![hd, h, 1, 1, k_num, 0], [h, hd.div_ceil(64), 1]);
         }
+    }
+
+    /// `x += y` over `n` values.
+    fn add(&mut self, x: &Slice, y: &Slice, n: usize) {
+        let t = n as u32;
+        let mut p = vec![t];
+        p.extend([t, 1, 1, 1, 1, t, t, t].repeat(3)); // the shape and strides of both inputs and the output
+        p.extend([0; 4]); // misalign_offsets, param1 to param3
+        let bind = vec![(x.clone(), Use::Read), (y.clone(), Use::Read), (x.clone(), Use::Write)];
+        self.push("add", &self.net.kernels.add, bind, p, by_512(n));
     }
 
     /// `gate = silu(gate) * up` over `n` values.
