@@ -4,8 +4,9 @@ use super::format::Tags;
 use infer_core::schema::{literal, Allowance, Rules, Types};
 use infer_core::{Code, Error, Result};
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
+use std::str::Chars;
 
 /// Qwen does not always keep the order of the schema. Up to this many parameters may come in any order and only once, which
 /// takes a rule for each set of them.
@@ -25,22 +26,26 @@ fn in_set(c: char) -> String {
 /// The rule `name`: any text up to and with `tag`.
 pub fn until(name: &str, tag: &str) -> String {
     let tag: Vec<char> = tag.chars().collect();
-    let all: BTreeSet<char> = tag.iter().copied().collect();
     let mut out = String::new();
     // Each rule stands for how much of the tag has just been written.
     let rule = |seen: usize| if seen == 0 { name.to_string() } else { format!("{name}-{seen}") };
-    for seen in 0..tag.len() {
+    // For each rule, how much of the tag stands there after each next character that is part of it.
+    let mut rows: Vec<BTreeMap<char, usize>> = Vec::new();
+    // The rule for the same text without its first character.
+    let mut back = 0;
+    for (seen, c) in tag.iter().enumerate() {
+        let mut row = rows.get(back).cloned().unwrap_or_default();
+        back = if seen == 0 { 0 } else { row.get(c).copied().unwrap_or(0) };
+        row.insert(*c, seen + 1);
         let mut others = String::new();
         let mut next = String::new();
-        for c in &all {
-            let now: Vec<char> = tag[..seen].iter().chain([c]).copied().collect();
-            let kept = (1..=now.len()).rev().find(|n| now.ends_with(&tag[..*n]));
-            let Some(kept) = kept else { continue };
+        for (c, kept) in &row {
             others += &in_set(*c);
-            let after = if kept == tag.len() { String::new() } else { rule(kept) };
+            let after = if *kept == tag.len() { String::new() } else { rule(*kept) };
             let _ = write!(next, " | {} {after}", literal(&c.to_string()));
         }
         let _ = writeln!(out, "{} ::= [^{others}] {name}{next}", rule(seen));
+        rows.push(row);
     }
     out
 }
@@ -179,10 +184,7 @@ pub fn python(raw: &str) -> String {
             "True" => out.push_str("true"),
             "False" => out.push_str("false"),
             "None" => out.push_str("null"),
-            _ if c == '\'' => {
-                let inside = word[1..].strip_suffix('\'').unwrap_or(&word[1..]);
-                out.push_str(&format!("\"{}\"", inside.replace("\\'", "'").replace("\\\"", "\"").replace('"', "\\\"")));
-            }
+            _ if c == '\'' || c == '"' && Types::of_json(word).is_none() => out.push_str(&Value::from(unquoted(word)).to_string()),
             _ => out.push_str(word),
         }
         rest = after;
@@ -191,6 +193,56 @@ pub fn python(raw: &str) -> String {
         Some(_) => out,
         None => Value::from(raw).to_string(),
     }
+}
+
+/// What a text in quotes stands for in Python.
+fn unquoted(word: &str) -> String {
+    // The number of a character, if that many hexadecimal digits come next.
+    fn number(chars: &mut Chars, digits: usize) -> Option<u32> {
+        let text = chars.as_str().get(..digits).filter(|t| t.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        chars.nth(digits - 1);
+        u32::from_str_radix(text, 16).ok()
+    }
+    let inside = &word[1..];
+    let mut chars = inside.strip_suffix(&word[..1]).unwrap_or(inside).chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        let Some(escaped) = (c == '\\').then(|| chars.next()).flatten() else {
+            out.push(c);
+            continue;
+        };
+        let digits = match escaped {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            _ => 0,
+        };
+        let simple = match escaped {
+            '\\' | '\'' | '"' => Some(escaped),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            '0' => Some('\0'),
+            _ => None,
+        };
+        if let Some(simple) = simple {
+            out.push(simple);
+        } else if let Some(mut code) = (digits > 0).then(|| number(&mut chars, digits)).flatten() {
+            // JSON writes characters with large numbers as two of them.
+            let mut ahead = chars.clone();
+            if (0xD800..0xDC00).contains(&code) && ahead.next() == Some('\\') && ahead.next() == Some('u') {
+                if let Some(low) = number(&mut ahead, 4).filter(|low| (0xDC00..0xE000).contains(low)) {
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                    chars = ahead;
+                }
+            }
+            out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+        } else {
+            // Python leaves the others as they are.
+            out.extend([c, escaped]);
+        }
+    }
+    out
 }
 
 /// A value that should be JSON, or a text if it is not.
@@ -272,9 +324,9 @@ mod tests {
     #[test]
     fn a_text_ends_at_the_first_tag() {
         for tag in ["aab", "</p>", "abab c", "x"] {
-            let grammar = Grammar::parse(&format!("root ::= t\n{}", until("t", tag))).unwrap();
+            let grammar = format!("root ::= t\n{}", until("t", tag));
             let takes = |text: &str| {
-                let mut m = Matcher::new(grammar.clone()).unwrap();
+                let mut m = Matcher::new(Grammar::parse(&grammar).unwrap()).unwrap();
                 m.advance(text.as_bytes()).unwrap() && m.may_end()
             };
             for before in ["", "a", "aa", "aaa", "ab", "aba", "abab", "<", "<</", "</p", "é"] {

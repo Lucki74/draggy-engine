@@ -556,7 +556,7 @@ mod tests {
     use serde_json::json;
 
     fn listed(template: &str) -> Arc<Format> {
-        Arc::new(Format::listed(template).unwrap())
+        Arc::new(Format::listed(template, &["<|tool_call_start|>".into()]).unwrap())
     }
 
     fn tags() -> Arc<Format> {

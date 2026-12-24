@@ -78,6 +78,12 @@ impl Tags {
         &self.text_open[..common(&self.text_open, &self.other_open)]
     }
 
+    fn texts(&self) -> Vec<&str> {
+        let mut all = vec![&*self.before, &self.text_open, &self.text_end, &self.other_open, &self.other_end, &self.between];
+        all.extend(self.wrap.iter().flat_map(|(open, end)| [&**open, end]));
+        all
+    }
+
     /// Whether nothing but the value shows what it is.
     pub fn alike(&self) -> bool {
         !self.python && self.text_open == self.other_open && self.text_end == self.other_end
@@ -88,11 +94,13 @@ const fn text(s: &'static str) -> Text {
     Cow::Borrowed(s)
 }
 
-/// Formats and the words of a chat template that ask for them.
-const FORMATS: &[(&[&str], Format)] = &[
+/// Formats, each with the words of a chat template that ask for it and with a token that the model has to have too, where
+/// those words are not enough.
+const FORMATS: &[(&[&str], Option<&str>, Format)] = &[
     // Qwen 2.5, Qwen 3, Hermes
     (
         &[r#"{"name": <function-name>, "arguments": <args-"#],
+        None,
         Format {
             open: text("<tool_call>"),
             alone: false,
@@ -104,6 +112,7 @@ const FORMATS: &[(&[&str], Format)] = &[
     // Qwen 3.5, Qwen 4, Qwen 3 Coder, Nemotron 3, LFM3. Qwen 3.5 sometimes begins a call without `</think>` before it.
     (
         &["<tool_call>\n<function=", "<parameter="],
+        None,
         Format {
             open: text("<tool_call>"),
             alone: false,
@@ -130,6 +139,7 @@ const FORMATS: &[(&[&str], Format)] = &[
     // LFM2 and LFM2.5, whose templates don't all write calls themselves
     (
         &["List of tools: "],
+        Some("<|tool_call_start|>"),
         Format {
             open: text("<|tool_call_start|>"),
             alone: false,
@@ -156,6 +166,7 @@ const FORMATS: &[(&[&str], Format)] = &[
     // Llama 3.1 and later
     (
         &[r#"{"name": function name, "parameters": dictionary"#],
+        None,
         Format {
             open: text("{\"name\":"),
             alone: true,
@@ -167,16 +178,17 @@ const FORMATS: &[(&[&str], Format)] = &[
 ];
 
 impl Format {
-    /// The listed format that a template asks for.
-    pub fn listed(template: &str) -> Option<Format> {
+    /// The listed format that a template asks for. `tokens` are those of the model.
+    pub fn listed(template: &str, tokens: &[String]) -> Option<Format> {
         let template = template.replace("\\\"", "\"").replace("\\n", "\n");
-        let asked = FORMATS.iter().find(|(asks, _)| asks.iter().all(|words| template.contains(words)));
-        asked.map(|(_, format)| format.clone())
+        let known = |token: &Option<&str>| token.is_none_or(|token| tokens.iter().any(|t| t == token));
+        let asked = FORMATS.iter().find(|(asks, token, _)| asks.iter().all(|words| template.contains(words)) && known(token));
+        asked.map(|(.., format)| format.clone())
     }
 
     /// The format of a model. `ends` are the texts that end a reply. None if nobody can tell how it writes a call.
-    pub fn of(template: &str, render: Render, ends: &[&str]) -> Option<Format> {
-        let Some(mut format) = Format::listed(template) else { return derived(render, ends) };
+    pub fn of(template: &str, render: Render, ends: &[&str], tokens: &[String]) -> Option<Format> {
+        let Some(mut format) = Format::listed(template, tokens) else { return derived(render, ends) };
         format.several |= writes_several(render);
         Some(format)
     }
@@ -192,10 +204,7 @@ impl Format {
                 Body::Json { close, .. } => within(&[close]),
                 Body::Exact(e) => {
                     within(&[&e.before, &e.after, &e.end, e.again.as_deref().unwrap_or("")])
-                        || e.tags.as_ref().is_some_and(|t| {
-                            within(&[&t.before, &t.text_open, &t.text_end, &t.other_open, &t.other_end, &t.between])
-                                || t.wrap.as_ref().is_some_and(|(open, end)| within(&[open, end]))
-                        })
+                        || e.tags.as_ref().is_some_and(|t| within(&t.texts()))
                 }
             }
     }
@@ -354,7 +363,8 @@ fn derived(render: Render, ends: &[&str]) -> Option<Format> {
     }
     // The line break after the last call belongs to the message.
     let end = end.trim_end().to_string();
-    let texts = [before, &after, &end, again.as_deref().unwrap_or("")];
+    let mut texts = vec![before, &after, &end, again.as_deref().unwrap_or("")];
+    texts.extend(tags.iter().flat_map(Tags::texts));
     if texts.iter().any(|t| t.len() > MAX_TEXT) {
         return None;
     }
@@ -422,7 +432,8 @@ fn tagged(rest: &str, fewer: &str) -> Option<(String, Tags, String)> {
     let mut open = text_open;
     let python = quote.is_some();
     if python {
-        (open, text_end) = (&text_open[..text_open.len() - 1], text_end - 1);
+        // The last text can lack its quote, and then there is nothing in common.
+        (open, text_end) = (&text_open[..text_open.len() - 1], text_end.checked_sub(1)?);
         if (open, &text_next[1..=text_end]) != (other_open, &other_next[..other_end]) {
             return None;
         }
@@ -554,7 +565,8 @@ pub mod tests {
     /// read back as it was.
     pub fn round_trip(template: &str, bos: &str, ends: &[&str]) -> std::result::Result<Format, String> {
         let t = ChatTemplate::new(template, bos, ends.first().unwrap_or(&"")).map_err(|e| e.to_string())?;
-        let format = Arc::new(Format::of(t.source(), &|vars| render(&t, vars), ends).ok_or("no format")?);
+        let tokens = ["<|tool_call_start|>".to_string()];
+        let format = Arc::new(Format::of(t.source(), &|vars| render(&t, vars), ends, &tokens).ok_or("no format")?);
         let schema = json!({ "type": "object", "properties": {
             "path": { "type": "string" }, "line": { "type": "integer" }, "all": { "type": "boolean" },
             "mode": { "enum": ["fast", "slow"] }, "list": { "type": "array", "items": { "type": "integer" } }, "any": {},
@@ -642,7 +654,7 @@ pub mod tests {
     fn a_template_without_a_format_has_none() {
         let of = |template: &str| {
             let t = ChatTemplate::new(template, "", "").unwrap();
-            Format::of(template, &|vars| render(&t, vars), &["<|end|>"])
+            Format::of(template, &|vars| render(&t, vars), &["<|end|>"], &[])
         };
         // It leaves calls out, refuses them, and writes the name into the head of the message.
         assert_eq!(of("{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"), None);
@@ -674,6 +686,15 @@ pub mod tests {
         // Nothing would end the name or a value.
         assert_eq!(of(&template("", "<call>{{ f.name }}{{ f.arguments | tojson }}", "", "")), None);
         assert_eq!(of(&template("", &format!("<call>{{{{ f.name }}}}: {}", named("", "={{ v }}", "")), "", "")), None);
+    }
+
+    #[test]
+    fn common_words_alone_do_not_pick_a_listed_format() {
+        let own = template("List of tools: ", "<call>{{ f.name }}: {{ f.arguments | tojson }}</call>", "", "");
+        let t = ChatTemplate::new(&own, "", "").unwrap();
+        let of = |tokens: &[String]| Format::of(&own, &|vars| render(&t, vars), &["<|end|>"], tokens).map(|f| f.open.to_string());
+        assert_eq!(of(&["<|tool_call_start|>".into()]).unwrap(), "<|tool_call_start|>");
+        assert_ne!(of(&["<call>".into()]), Some("<|tool_call_start|>".into()));
     }
 
     #[test]

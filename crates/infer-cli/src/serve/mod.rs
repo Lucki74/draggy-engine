@@ -256,7 +256,7 @@ impl Server {
         let format = renderer.as_ref().and_then(|r| {
             let ends: Vec<&str> =
                 (0..model.tok.tokens.len()).filter(|id| model.tok.is_eog(*id as u32)).map(|id| &*model.tok.tokens[id]).collect();
-            Format::of(r.template().source(), &|vars| r.render(vars).ok(), &ends).map(Arc::new)
+            Format::of(r.template().source(), &|vars| r.render(vars).ok(), &ends, &model.tok.tokens).map(Arc::new)
         });
         let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, format: format.clone() };
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
