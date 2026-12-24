@@ -13,7 +13,8 @@ use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
 use crate::gguf::Gguf;
 use crate::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times,
+    Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::minicpm5;
@@ -1344,10 +1345,7 @@ impl Model {
             };
             layers.push(DecoderLayer {
                 attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
-                wq: a.wq.weight(),
-                wk: a.wk.weight(),
-                wv: a.wv.weight(),
-                wo: a.wo.weight(),
+                mixer: DecoderMixer::Attention { wq: a.wq.weight(), wk: a.wk.weight(), wv: a.wv.weight(), wo: a.wo.weight() },
                 ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
                 ffn,
             });

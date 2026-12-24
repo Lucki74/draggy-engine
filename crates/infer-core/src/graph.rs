@@ -28,12 +28,14 @@ impl Weight<'_> {
 
 pub struct DecoderLayer<'a> {
     pub attn_norm: &'a [f32],
-    pub wq: Weight<'a>,
-    pub wk: Weight<'a>,
-    pub wv: Weight<'a>,
-    pub wo: Weight<'a>,
+    pub mixer: DecoderMixer<'a>,
     pub ffn_norm: &'a [f32],
     pub ffn: DecoderFfn<'a>,
+}
+
+/// What follows the first norm of a layer.
+pub enum DecoderMixer<'a> {
+    Attention { wq: Weight<'a>, wk: Weight<'a>, wv: Weight<'a>, wo: Weight<'a> },
 }
 
 /// What follows the second norm of a layer.
