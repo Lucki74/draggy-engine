@@ -474,10 +474,17 @@ fn whole_token_backends_never_get_the_model() {
     for (name, s) in MEMORIES {
         let mut m = open(&model(&s()).bytes(), None).unwrap();
         let Err(LoadError::Unsupported(why)) = m.use_graph(&WholeTokens) else { panic!("no refusal") };
-        assert!(why.contains("linear attention"), "{why}");
+        assert!(why.contains("rotary positions on split halves"), "{why}");
         // It still runs on the CPU.
         assert!(divergence(&Arc::new(m), &recorded(name)).abs() < LIMIT_F32);
     }
+    // Linear attention alone could run there, but not with a table of n-grams.
+    let mut s = sparse();
+    s.layers.fill(true);
+    s.qwen4.as_mut().unwrap().table.as_mut().unwrap().layer = 0;
+    let mut m = open(&model(&s).bytes(), None).unwrap();
+    let Err(LoadError::Unsupported(why)) = m.use_graph(&WholeTokens) else { panic!("no refusal") };
+    assert!(why.contains("n-gram table"), "{why}");
     // A model that only has the streams and the index of Qwen4 is refused as well.
     let mut s = sparse();
     s.layers.fill(false);

@@ -1,0 +1,44 @@
+// The RMS norm of what linear attention read from its memory, times the output gate.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// A workgroup computes one head of one token.
+layout(constant_id = 0) const uint HEAD_DIM = 128;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint heads;
+    // Tokens at the start of the first buffer that the gate has no rows for.
+    uint skipped;
+    float eps;
+    // The gate becomes a factor through a sigmoid. Otherwise it is SiLU.
+    uint sigmoid_gate;
+};
+
+layout(binding = 0) readonly buffer SrcBuf  { float data_src[];  };
+layout(binding = 1) readonly buffer NormBuf { float data_norm[]; };
+layout(binding = 2) buffer GateBuf          { float data_gate[]; };
+
+shared float parts[HEAD_DIM];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint at = (gl_WorkGroupID.y * heads + gl_WorkGroupID.x) * HEAD_DIM + i;
+    const float x = data_src[at + skipped * heads * HEAD_DIM];
+
+    const float part = subgroupAdd(x * x);
+    if (subgroupElect()) {
+        parts[gl_SubgroupID] = part;
+    }
+    barrier();
+    float squares = 0.0;
+    for (uint p = 0; p < gl_NumSubgroups; p++) {
+        squares += parts[p];
+    }
+
+    const float g = data_gate[at];
+    const float opens = (sigmoid_gate != 0 ? 1.0 : g) / (1.0 + exp(-g));
+    data_gate[at] = opens * x * inversesqrt(squares / float(HEAD_DIM) + eps) * data_norm[i];
+}

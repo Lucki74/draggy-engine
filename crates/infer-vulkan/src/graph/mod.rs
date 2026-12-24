@@ -2,21 +2,29 @@
 //! is recorded once per batch size and cache length, and each token is one submit. The key/value
 //! cache stays on the card. The kernels are llama.cpp's Vulkan shaders (see `shaders/`).
 
+macro_rules! spv {
+    ($name:literal) => {
+        ($name, include_bytes!(concat!("../../shaders/spv/", $name, ".spv")).as_slice())
+    };
+}
+
 mod check;
 mod emulate;
 mod late;
+mod linear;
 mod measure;
 mod spirv;
 mod vk;
 
 use check::Wrong;
 use infer_core::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime,
-    Times, Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LinearShape,
+    LoadError, StepTime, Times, Timing, Weight,
 };
 use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
 use late::Late;
+use linear::Linear;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -97,12 +105,6 @@ impl GraphDevice for Device {
             Err(e) => Err(LoadError::Unsupported(e)),
         }
     }
-}
-
-macro_rules! spv {
-    ($name:literal) => {
-        ($name, include_bytes!(concat!("../../shaders/spv/", $name, ".spv")).as_slice())
-    };
 }
 
 /// The form in which a kernel reads activations.
@@ -265,6 +267,7 @@ struct Kernels {
     /// Tokens per workgroup of `attention`.
     attention_rows: usize,
     attention_reduce: Arc<Pipeline>,
+    linear: Option<linear::Kernels>,
     swiglu: Arc<Pipeline>,
     add: Arc<Pipeline>,
     tiles: Tiles,
@@ -274,7 +277,14 @@ struct Kernels {
 impl Kernels {
     /// Kernels for matrices of these types, rows and columns, and heads of `head_dim` of which `share` use the
     /// same keys.
-    fn new(gpu: &Arc<Gpu>, t: &Traits, head_dim: u32, share: u32, mats: &[(GgmlType, usize, usize)]) -> Result<Kernels, String> {
+    fn new(
+        gpu: &Arc<Gpu>,
+        t: &Traits,
+        head_dim: u32,
+        share: u32,
+        linear: Option<LinearShape>,
+        mats: &[(GgmlType, usize, usize)],
+    ) -> Result<Kernels, String> {
         let list = List::new(gpu, t);
         let make: &Make = &|spv, bindings, push, subgroup, consts| list.add(spv, bindings, push, subgroup, consts);
         // Row block, column block, head sizes, subgroup layout and flags of ggml's flash attention.
@@ -332,6 +342,7 @@ impl Kernels {
             attention,
             attention_rows,
             attention_reduce: make(spv!("attention_reduce"), 3, 6, 0, &[64, 8])?,
+            linear: linear.map(|s| linear::Kernels::new(s, sub, make)).transpose()?,
             swiglu: make(spv!("swiglu"), 3, 27, 0, &[])?,
             add: make(spv!("add"), 3, 29, 0, &[1])?,
             tiles: Tiles::listed(&list, &types(mats))?,
@@ -461,6 +472,7 @@ struct Layer {
 
 enum Mixer {
     Attention { wq: Mat, wk: Mat, wv: Mat, wo: Mat },
+    Linear(Linear),
 }
 
 enum Ffn {
@@ -477,6 +489,7 @@ impl Layer {
     fn mats(&self) -> impl Iterator<Item = &Mat> {
         let mixer = match &self.mixer {
             Mixer::Attention { wq, wk, wv, wo } => vec![wq, wk, wv, wo],
+            Mixer::Linear(l) => l.mats().into(),
         };
         let ffn = match &self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
@@ -488,6 +501,7 @@ impl Layer {
     fn mats_mut(&mut self) -> impl Iterator<Item = &mut Mat> {
         let mixer = match &mut self.mixer {
             Mixer::Attention { wq, wk, wv, wo } => vec![wq, wk, wv, wo],
+            Mixer::Linear(l) => l.mats_mut().into(),
         };
         let ffn = match &mut self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
@@ -501,6 +515,7 @@ impl Layer {
 fn weights<'a>(l: &DecoderLayer<'a>) -> Vec<Weight<'a>> {
     let mut all = match &l.mixer {
         DecoderMixer::Attention { wq, wk, wv, wo } => vec![*wq, *wk, *wv, *wo],
+        DecoderMixer::Linear(l) => vec![l.qkv, l.gate, l.beta, l.alpha, l.out],
     };
     if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
         all.extend([*gate, *up, *down]);
@@ -516,6 +531,8 @@ struct Net {
     kernels: Kernels,
     /// Better kernels for many tokens, which may come later.
     late: Option<late::Slot>,
+    /// Sizes of linear attention, when a layer has it.
+    linear: Option<LinearShape>,
     layers: Vec<Layer>,
     out_norm: Slice,
     out: Mat,
@@ -656,6 +673,14 @@ impl Net {
                 d.n_head, d.head_dim, d.n_head_kv
             ));
         }
+        // Every layer has the same.
+        let linear = d.layers.iter().find_map(|l| if let DecoderMixer::Linear(l) = &l.mixer { Some(l.shape) } else { None });
+        if let Some(s) = linear.filter(|s| !linear::supports(*s, t.subgroup)) {
+            return Err(format!(
+                "the whole-token graph does not support linear attention with {} heads of size {} over {} tokens",
+                s.value_heads, s.head_dim, s.kernel
+            ));
+        }
         let mut mats: Vec<_> = d.layers.iter().flat_map(weights).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
         mats.sort_by_key(|(ty, rows, cols)| (ty.name(), *rows, *cols));
         mats.dedup();
@@ -667,13 +692,16 @@ impl Net {
         let start = Instant::now();
         let special =
             (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| has_nv_tiles(m.0))).then(|| Traits { nv_matrix: true, ..t.clone() });
-        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, &mats)?;
+        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, linear, &mats)?;
         log::debug!("kernels: {} ms to compile with {}", start.elapsed().as_millis(), t.matrices());
         let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
 
         let mut p = Packer { gpu, left: 0, buf: None, weights: Vec::new() };
-        let floats = [d.n_embd * 4; 2];
-        let sizes = d.layers.iter().flat_map(|l| weights(l).into_iter().map(|w| w.data.len()).chain(floats));
+        let sizes = d.layers.iter().flat_map(|l| {
+            let more = if let DecoderMixer::Linear(l) = &l.mixer { linear::vectors(l).to_vec() } else { vec![] };
+            let floats = more.into_iter().chain([d.n_embd; 2]).map(|n| n * 4);
+            weights(l).into_iter().map(|w| w.data.len()).chain(floats)
+        });
         p.left = sizes.chain([d.out.data.len(), d.n_embd * 4, d.inv_freq.len() * 4]).map(|n| p.padded(n)).sum();
         let mut layers = Vec::with_capacity(d.layers.len());
         for l in &d.layers {
@@ -683,6 +711,7 @@ impl Net {
                     DecoderMixer::Attention { wq, wk, wv, wo } => {
                         Mixer::Attention { wq: p.mat(wq)?, wk: p.mat(wk)?, wv: p.mat(wv)?, wo: p.mat(wo)? }
                     }
+                    DecoderMixer::Linear(l) => Mixer::Linear(Linear::load(&mut p, l)?),
                 },
                 ffn_norm: p.floats(l.ffn_norm)?,
                 ffn: match &l.ffn {
@@ -698,6 +727,7 @@ impl Net {
             rope_factors: p.floats(&d.inv_freq.iter().map(|f| 1.0 / f).collect::<Vec<_>>())?,
             gpu: gpu.clone(),
             kernels,
+            linear,
             late: late.as_ref().map(Late::slot),
             n_ff: if layers.iter().any(|l| matches!(l.ffn, Ffn::Dense { .. })) { d.n_ff } else { 0 },
             layers,
@@ -750,7 +780,7 @@ impl Net {
         if !t.float_matrix && n.head_dim % 32 != 0 {
             return Err(format!("{} has no working attention kernel for heads of size {}", t.name, n.head_dim));
         }
-        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, mats)?;
+        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, n.linear, mats)?;
         for l in &mut n.layers {
             for m in l.mats_mut() {
                 m.kind = vector_kind(t, m.ty, m.rows, m.cols);
@@ -825,6 +855,7 @@ impl GraphModel for Loaded {
             (!t.wide_vectors && t.subgroup >= 32, "narrow vectors"),
             (t.card_inputs, "inputs in card memory"),
             (t.card_logits, "logits in card memory"),
+            (self.net.linear.is_some(), "linear attention"),
             (self.net.layers.iter().any(|l| matches!(l.ffn, Ffn::Experts)), "experts on the CPU"),
         ];
         how.extend(rare.iter().filter(|(on, _)| *on).map(|(_, what)| what.to_string()));
@@ -881,11 +912,13 @@ struct State {
     logits: Arc<Buffer>,
     /// Where the kernel writes the logits when it does not write to `logits` itself.
     card_logits: Option<Arc<Buffer>>,
-    /// Keys, then values, of each layer.
+    /// Keys, then values, of each layer with full attention.
     cache: Vec<(Arc<Buffer>, Arc<Buffer>)>,
+    /// Room for linear attention, and what it remembers.
+    linear: Option<(linear::Rooms, linear::Memory)>,
     experts: Option<Exchange>,
-    /// Of single tokens, by the cache rows they see. There is one recording for each leg.
-    recordings: HashMap<usize, Vec<Recording>>,
+    /// Of single tokens. There is one recording for each leg.
+    recordings: HashMap<Reach, Vec<Recording>>,
     /// The last batch and its legs. Few prompts have the length of an earlier one, so the next batch is recorded into the
     /// same memory.
     batch: (Option<Batch>, Vec<Recording>),
@@ -893,9 +926,13 @@ struct State {
     times: Times,
 }
 
-/// What the recordings of a batch are for: its tokens, the cache rows they see, whether all of them get logits and whether
-/// the kernels are the late ones.
-type Batch = (usize, usize, bool, bool);
+/// What a run reads of earlier tokens: the cache rows, and which of the two memories of linear attention. The last number
+/// is the memory that it writes.
+type Reach = (usize, usize, usize);
+
+/// What the recordings of a batch are for: its tokens, what they see, whether all of them get logits and whether the
+/// kernels are the late ones.
+type Batch = (usize, Reach, bool, bool);
 
 /// Byte offset of the per-token positions, past any binding alignment Vulkan allows.
 const POSITIONS: u64 = 256;
@@ -906,7 +943,7 @@ impl State {
         let n_kv = n_ctx.next_multiple_of(KV_STEP);
         let rows = |n: usize| g.buffer((BATCH * n * 4) as u64, Place::Device);
         let (qd, kvd) = (net.n_head * net.head_dim, net.n_head_kv * net.head_dim);
-        let widest = net.n_embd.max(qd).max(net.n_ff);
+        let widest = net.n_embd.max(qd).max(net.n_ff).max(net.linear.map_or(0, |s| s.value_dim()));
         let kv_bytes = (n_kv * kvd * 2) as u64;
         if kv_bytes > g.max_range() {
             return Err(format!("a context of {n_ctx} tokens is more than {} can bind", g.name()));
@@ -915,6 +952,7 @@ impl State {
         let cache = net
             .layers
             .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Attention { .. }))
             .map(|_| Ok((g.buffer(kv_bytes, Place::Device)?, g.buffer(kv_bytes, Place::Device)?)))
             .collect::<Result<Vec<_>, String>>()?;
         // The mask of attention adds a large negative number to the scores of empty rows, which leaves a NaN there
@@ -942,6 +980,7 @@ impl State {
                 false => None,
             },
             cache,
+            linear: net.linear.map(|s| Ok::<_, String>((linear::Rooms::new(s, rows)?, linear::Memory::new(net, s)?))).transpose()?,
             recordings: HashMap::new(),
             batch: (None, (0..=layers.len()).map(|_| Recording::new(g)).collect::<Result<_, _>>()?),
             experts: match layers.is_empty() {
@@ -961,8 +1000,8 @@ impl State {
         })
     }
 
-    /// The steps for `n` tokens that see `n_kv` cache rows.
-    fn legs(&self, tiles: &Tiles, n: usize, n_kv: usize, all: bool) -> Vec<Leg> {
+    /// The steps for `n` tokens.
+    fn legs(&self, tiles: &Tiles, n: usize, (n_kv, before, after): Reach, all: bool) -> Vec<Leg> {
         let net = &*self.net;
         let mut b = Builder { net, tiles, steps: Vec::new(), tile: None };
         let acts = |f: Slice, n: usize| Acts { f, q: self.xq.all(), h: self.xh.all(), n };
@@ -973,16 +1012,19 @@ impl State {
         let heads = Heads { q: self.q.all(), out: self.attn.all(), splits: self.splits.all() };
         let mut legs = Vec::new();
         let mut m = n;
-        for (i, (l, (kc, vc))) in net.layers.iter().zip(&self.cache).enumerate() {
+        let (mut cache, mut memories) = (self.cache.iter(), 0..);
+        for (i, l) in net.layers.iter().enumerate() {
             m = net.leaving(i, n, all);
             let pos = if m == 1 { &last_pos } else { &every_pos };
 
             let xn = self.xn.at(0, n as u64 * row);
             b.norm(&x, &l.attn_norm, &xn, n);
             let xq = acts(xn, n);
+            let left = self.row_of(&x, n - m, m);
             let to = self.x.at(0, m as u64 * row);
             match &l.mixer {
                 Mixer::Attention { wq, wk, wv, wo } => {
+                    let (kc, vc) = cache.next().expect("one for each layer with full attention");
                     b.convert(&xq, &[(wq, m), (wk, n), (wv, n)]);
                     b.mat(wq, &xq, m, Out::Plain(&self.q.all()));
                     b.mat(wk, &xq, n, Out::Plain(&self.k.all()));
@@ -992,10 +1034,14 @@ impl State {
                     b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, true);
                     b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv);
 
-                    let from = self.row_of(&x, n - m, m);
                     let a = acts(self.attn.all(), m);
                     b.convert(&a, &[(wo, m)]);
-                    b.mat(wo, &a, m, Out::Add(&to, &from));
+                    b.mat(wo, &a, m, Out::Add(&to, &left));
+                }
+                Mixer::Linear(l) => {
+                    let (rooms, memory) = self.linear.as_ref().expect("made for models with linear attention");
+                    let past = memories.next().map(|i| [before, after].map(|which| memory.layer(which, i, l.rest.shape))).expect("endless");
+                    b.linear(l, &xq, rooms, &past, m, acts, Out::Add(&to, &left));
                 }
             }
 
@@ -1066,22 +1112,24 @@ impl GraphSession for State {
         let mut new = Vec::new();
         let net = self.net.clone();
         let tiles = net.tiles();
-        let batch = (n, rows, all, tiles.traits.nv_matrix);
+        let (from, to) = self.linear.as_ref().map_or((0, 0), |(_, m)| (m.from(pos), m.to()));
+        let reach = (rows, from, to);
+        let batch = (n, reach, all, tiles.traits.nv_matrix);
         if n > 1 && self.batch.0 != Some(batch) {
             self.batch.0 = None;
-            new = self.legs(tiles, n, rows, all);
-        } else if n == 1 && !self.recordings.contains_key(&rows) {
+            new = self.legs(tiles, n, reach, all);
+        } else if n == 1 && !self.recordings.contains_key(&reach) {
             if self.recordings.len() >= RECORDINGS {
                 self.recordings.clear();
             }
-            let legs = self.legs(tiles, n, rows, all).into_iter();
+            let legs = self.legs(tiles, n, reach, all).into_iter();
             let made = legs.map(|l| self.net.gpu.record(l.steps, l.copy, timing)).collect::<Result<_, _>>()?;
-            self.recordings.insert(rows, made);
+            self.recordings.insert(reach, made);
             if timing == Timing::Whole {
                 self.times.add(part::RECORD, start.elapsed().as_secs_f64() * 1e3);
             }
         }
-        let recordings = if n > 1 { &mut self.batch.1 } else { self.recordings.get_mut(&rows).expect("inserted above") };
+        let recordings = if n > 1 { &mut self.batch.1 } else { self.recordings.get_mut(&reach).expect("inserted above") };
         let mut new = new.into_iter();
         for (i, r) in recordings.iter_mut().enumerate() {
             if let Some(leg) = new.next() {
@@ -1114,6 +1162,20 @@ impl GraphSession for State {
         self.logits.read_f32(n_logits, logits);
         self.times.lap(Some(part::LOGITS));
         Ok(())
+    }
+
+    fn commit(&mut self, n: usize) {
+        if let Some((_, m)) = &mut self.linear {
+            m.commit(n);
+        }
+    }
+
+    fn checkpoint(&mut self) -> Result<(), String> {
+        self.linear.as_mut().map_or(Ok(()), |(_, m)| m.save())
+    }
+
+    fn rewind(&mut self, n: usize) -> Result<usize, String> {
+        self.linear.as_mut().map_or(Ok(n), |(_, m)| m.rewind(n))
     }
 
     fn stats(&self) -> GraphStats {
