@@ -1,0 +1,258 @@
+//! Element-wise steps between the matrix products. They are written as plain loops and compiled
+//! once per processor level.
+
+use super::Cpu;
+#[cfg(target_arch = "x86_64")]
+use super::Level;
+use crate::quant::{quantize_act, ActFmt};
+
+/// `a * b + c`, fused where the level has the instruction. Without it `mul_add` is a slow call.
+#[inline(always)]
+pub(super) fn fma<const F: bool>(a: f32, b: f32, c: f32) -> f32 {
+    if F {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// Below this `exp` returns 0.
+const LOWEST: f32 = -87.3;
+
+/// e to the power `x`, for `x` up to 88, to about two units in the last place.
+#[inline(always)]
+pub(super) fn exp<const F: bool>(x: f32) -> f32 {
+    const ROUND: f32 = 12_582_912.0;
+    let v = x.clamp(LOWEST, 88.0);
+    // Adding 1.5 * 2^23 leaves the rounded number in the low bits.
+    let z = fma::<F>(v, std::f32::consts::LOG2_E, ROUND);
+    let n = z - ROUND;
+    let r = fma::<F>(n, -1.428_606_8e-6, fma::<F>(n, -0.693_145_75, v));
+    let mut p = 1.0 / 720.0;
+    for c in [1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
+        p = fma::<F>(p, r, c);
+    }
+    let two_n = f32::from_bits((z.to_bits() << 23).wrapping_add(0x3f80_0000));
+    if x < LOWEST {
+        0.0
+    } else {
+        p * two_n
+    }
+}
+
+/// Compiles a function body once per level and picks the version for `cpu`. The body is generic over
+/// whether multiply-add is fused.
+macro_rules! per_level {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident = $body:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
+        $(#[$doc])*
+        $vis fn $name(cpu: Cpu, $($arg: $ty),*) $(-> $ret)? {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2,fma,f16c")]
+                unsafe fn avx2($($arg: $ty),*) $(-> $ret)? {
+                    $body::<true>($($arg),*)
+                }
+                #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma,f16c")]
+                unsafe fn avx512($($arg: $ty),*) $(-> $ret)? {
+                    $body::<true>($($arg),*)
+                }
+                match cpu.level() {
+                    Level::Plain => {}
+                    // SAFETY: `cpu` proves the instructions, and the body is safe code.
+                    Level::Avx512 => return unsafe { avx512($($arg),*) },
+                    // SAFETY: as above.
+                    _ => return unsafe { avx2($($arg),*) },
+                }
+            }
+            let _ = cpu;
+            $body::<{ cfg!(target_arch = "aarch64") }>($($arg),*)
+        }
+    };
+}
+pub(super) use per_level;
+
+per_level! {
+    /// `x = x / rms(x) * w`.
+    pub fn rmsnorm = rmsnorm_body(x: &mut [f32], w: &[f32], eps: f32)
+}
+
+#[inline(always)]
+fn rmsnorm_body<const F: bool>(x: &mut [f32], w: &[f32], eps: f32) {
+    let mut sums = [0f32; 16];
+    let (parts, rest) = x.as_chunks::<16>();
+    let rest: f32 = rest.iter().map(|v| v * v).sum();
+    for p in parts {
+        for i in 0..16 {
+            sums[i] = fma::<F>(p[i], p[i], sums[i]);
+        }
+    }
+    let mean = (sums.iter().sum::<f32>() + rest) / x.len() as f32;
+    let s = 1.0 / (mean + eps).sqrt();
+    for (x, w) in x.iter_mut().zip(w) {
+        *x = *x * s * w;
+    }
+}
+
+per_level! {
+    /// `g = silu(g) * u`, or with the tanh form of GELU.
+    pub fn gated_act = gated_act_body(g: &mut [f32], u: &[f32], gelu: bool)
+}
+
+#[inline(always)]
+fn gated_act_body<const F: bool>(g: &mut [f32], u: &[f32], gelu: bool) {
+    if gelu {
+        // (1 + tanh(t)) / 2 is 1 / (1 + exp(-2t)), and 2t is sqrt(8 / pi) * (x + 0.044715 x^3).
+        for (a, b) in g.iter_mut().zip(u) {
+            let t = 1.595_769 * (*a + 0.044715 * *a * *a * *a);
+            *a = *a / (1.0 + exp::<F>(-t)) * b;
+        }
+    } else {
+        for (a, b) in g.iter_mut().zip(u) {
+            *a = *a / (1.0 + exp::<F>(-*a)) * b;
+        }
+    }
+}
+
+per_level! {
+    /// Turns the pairs of a head by the angles whose cosines and sines are given. A pair is two
+    /// neighbours, or with `halves` the same place of both halves of the first `2 * cos.len()` values.
+    pub fn rotate = rotate_body(x: &mut [f32], cos: &[f32], sin: &[f32], halves: bool)
+}
+
+#[inline(always)]
+fn rotate_body<const F: bool>(x: &mut [f32], cos: &[f32], sin: &[f32], halves: bool) {
+    let n = cos.len();
+    if halves {
+        let (a, b) = x[..2 * n].split_at_mut(n);
+        for (((a, b), c), s) in a.iter_mut().zip(b).zip(cos).zip(sin) {
+            (*a, *b) = (*a * c - *b * s, *a * s + *b * c);
+        }
+    } else {
+        for ((p, c), s) in x[..2 * n].as_chunks_mut::<2>().0.iter_mut().zip(cos).zip(sin) {
+            *p = [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
+        }
+    }
+}
+
+per_level! {
+    /// `x += y * s`.
+    pub fn add_scaled = add_scaled_body(x: &mut [f32], y: &[f32], s: f32)
+}
+
+#[inline(always)]
+fn add_scaled_body<const F: bool>(x: &mut [f32], y: &[f32], s: f32) {
+    for (a, b) in x.iter_mut().zip(y) {
+        *a = fma::<F>(*b, s, *a);
+    }
+}
+
+/// `quantize_act` with a faster Q8_K encoder where the processor has one.
+pub fn quantize(cpu: Cpu, fmt: ActFmt, x: &[f32], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if fmt == ActFmt::Q8K && cpu.level() != Level::Plain {
+        for (x, o) in x.chunks_exact(256).zip(out.chunks_exact_mut(292)) {
+            // SAFETY: every level above plain has AVX2 and FMA, and the chunks have the sizes asked for.
+            if !unsafe { super::x86::quantize_q8k(x.as_ptr(), o.as_mut_ptr()) } {
+                o.fill(0);
+            }
+        }
+        return;
+    }
+    let _ = cpu;
+    quantize_act(fmt, x, out);
+}
+
+/// Converts f16 bits to f32.
+pub fn from_f16(cpu: Cpu, x: &[u16], out: &mut [f32]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(target_arch = "x86_64")]
+    if cpu.level() != Level::Plain {
+        // SAFETY: every level above plain has F16C, and both slices have the same length.
+        unsafe { super::x86::from_f16(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    let _ = cpu;
+    for (o, v) in out.iter_mut().zip(x) {
+        *o = half::f16::from_bits(*v).to_f32();
+    }
+}
+
+/// Converts f32 to f16 bits, rounding to the nearest.
+pub fn to_f16(cpu: Cpu, x: &[f32], out: &mut [u16]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(target_arch = "x86_64")]
+    if cpu.level() != Level::Plain {
+        // SAFETY: every level above plain has F16C, and both slices have the same length.
+        unsafe { super::x86::to_f16(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    let _ = cpu;
+    for (o, v) in out.iter_mut().zip(x) {
+        *o = half::f16::from_f32(*v).to_bits();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wave(n: usize, seed: usize) -> Vec<f32> {
+        (0..n).map(|i| ((i * 37 + seed * 11) % 101) as f32 * 0.13 - 6.5 + (i % 7) as f32 * 0.01).collect()
+    }
+
+    #[test]
+    fn exp_is_close_over_its_whole_range() {
+        for i in -9000..8800 {
+            let x = i as f32 * 0.01;
+            for got in [exp::<true>(x), exp::<false>(x)] {
+                let want = if x < LOWEST { 0.0 } else { x.exp() };
+                assert!((got - want).abs() <= want * 3e-7, "{x}: {got} {want}");
+            }
+        }
+        assert_eq!(exp::<false>(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn every_level_agrees_with_plain() {
+        let near = |a: &[f32], b: &[f32], what: &str| {
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert!((x - y).abs() <= 1e-5 * y.abs().max(1e-3), "{what} {i}: {x} {y}");
+            }
+        };
+        let plain = Cpu::all()[0];
+        for cpu in Cpu::all() {
+            for n in [1usize, 15, 64, 300, 2048] {
+                let (x, w) = (wave(n, 1), wave(n, 2));
+                let run = |cpu| {
+                    let (mut norm, mut near, mut far) = (x.clone(), x.clone(), x.clone());
+                    rmsnorm(cpu, &mut norm, &w, 1e-5);
+                    rotate(cpu, &mut near, &w[..n / 2], &x[..n / 2], false);
+                    rotate(cpu, &mut far, &w[..n / 2], &x[..n / 2], true);
+                    let (mut silu, mut gelu, mut sum) = (x.clone(), x.clone(), x.clone());
+                    gated_act(cpu, &mut silu, &w, false);
+                    gated_act(cpu, &mut gelu, &w, true);
+                    add_scaled(cpu, &mut sum, &w, 0.3);
+                    let mut half = vec![0u16; n];
+                    to_f16(cpu, &x, &mut half);
+                    let mut back = vec![0f32; n];
+                    from_f16(cpu, &half, &mut back);
+                    ([norm, near, far, silu, gelu, sum], half, back)
+                };
+                let (a, b) = (run(cpu), run(plain));
+                for (name, (a, b)) in ["norm", "near pairs", "far pairs", "silu", "gelu", "sum"].iter().zip(a.0.iter().zip(&b.0)) {
+                    near(a, b, name);
+                }
+                assert_eq!(a.1, b.1);
+                assert_eq!(a.2, b.2);
+            }
+            let mut x = wave(1024, 3);
+            x[256..512].fill(0.0);
+            x[700] = -9.0;
+            x[701] = 9.0;
+            let (mut a, mut b) = (vec![1u8; 4 * 292], vec![2u8; 4 * 292]);
+            quantize(cpu, ActFmt::Q8K, &x, &mut a);
+            quantize(plain, ActFmt::Q8K, &x, &mut b);
+            assert_eq!(a, b, "{}", cpu.name());
+        }
+    }
+}

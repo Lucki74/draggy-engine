@@ -1,0 +1,61 @@
+#requires -Version 7
+<#
+Builds draggy-engine in release mode and starts it.
+
+Usage: ./start.ps1 [--backend cpu|cuda|vulkan|auto] [--no-build] [engine args...]
+
+Everything else goes to the engine unchanged. With no engine args it runs `chat`.
+
+  ./start.ps1                                   chat with the first model in the library
+  ./start.ps1 --backend auto                    pick the best GPU backend
+  ./start.ps1 chat .local/models/smollm2-Q8_0.gguf --plain
+  ./start.ps1 run .local/models/smollm2-Q8_0.gguf "Hello" -n 32
+  ./start.ps1 probe
+#>
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
+
+$backend = $null
+$build = $true
+$engineArgs = [System.Collections.Generic.List[string]]::new()
+for ($i = 0; $i -lt $args.Count; $i++) {
+    switch ($args[$i]) {
+        '--backend' {
+            if (++$i -ge $args.Count) { throw '--backend needs a value' }
+            $backend = $args[$i]
+        }
+        '--no-build' { $build = $false }
+        default { $engineArgs.Add([string]$args[$i]) }
+    }
+}
+if ($backend -and $backend -notin 'cpu', 'cuda', 'vulkan', 'auto' -and $backend -notmatch '^(cuda|vulkan):\d+$') {
+    throw "Invalid backend '$backend'. Use cpu, cuda, vulkan, cuda:N, vulkan:N or auto."
+}
+
+$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+if (($env:PATH -split [IO.Path]::PathSeparator) -notcontains $cargoBin) {
+    $env:PATH += "$([IO.Path]::PathSeparator)$cargoBin"
+}
+
+if ($build) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw 'cargo not found. Install Rust from https://rustup.rs'
+    }
+    cargo build --release -p infer-cli -q
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+$exe = Join-Path $PSScriptRoot 'target\release\draggy-engine.exe'
+if (-not (Test-Path $exe)) {
+    throw "Binary not found at $exe. Run without --no-build."
+}
+
+if ($backend) { $env:DRAGGY_BACKEND = $backend }
+if ($engineArgs.Count -eq 0) { $engineArgs.Add('chat') }
+
+if ($MyInvocation.ExpectingInput) {
+    $input | & $exe @engineArgs
+} else {
+    & $exe @engineArgs
+}
+exit $LASTEXITCODE

@@ -1,0 +1,254 @@
+//! safetensors reader (single files and sharded checkpoints). Tensor extents are
+//! validated against the file length and against each other; no code is ever
+//! executed from a model.
+
+use crate::error::{st_err, Result};
+use crate::mmap::Bytes;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const MAX_HEADER: u64 = 100 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dtype {
+    F64,
+    F32,
+    F16,
+    Bf16,
+    I64,
+    I32,
+    I16,
+    I8,
+    U8,
+    Bool,
+    F8E4M3,
+    F8E5M2,
+}
+
+impl Dtype {
+    fn parse(s: &str) -> Option<Dtype> {
+        Some(match s {
+            "F64" => Dtype::F64,
+            "F32" => Dtype::F32,
+            "F16" => Dtype::F16,
+            "BF16" => Dtype::Bf16,
+            "I64" => Dtype::I64,
+            "I32" => Dtype::I32,
+            "I16" => Dtype::I16,
+            "I8" => Dtype::I8,
+            "U8" => Dtype::U8,
+            "BOOL" => Dtype::Bool,
+            "F8_E4M3" => Dtype::F8E4M3,
+            "F8_E5M2" => Dtype::F8E5M2,
+            _ => return None,
+        })
+    }
+    pub fn size(self) -> u64 {
+        match self {
+            Dtype::F64 | Dtype::I64 => 8,
+            Dtype::F32 | Dtype::I32 => 4,
+            Dtype::F16 | Dtype::Bf16 | Dtype::I16 => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StTensor {
+    pub name: String,
+    pub dtype: Dtype,
+    /// Row-major shape (last dimension fastest), the safetensors convention.
+    pub shape: Vec<u64>,
+    /// Absolute byte range in the file.
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct SafeTensorsFile {
+    bytes: Arc<Bytes>,
+    pub tensors: Vec<StTensor>,
+    index: HashMap<String, usize>,
+    pub metadata: HashMap<String, String>,
+}
+
+impl SafeTensorsFile {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::parse(Bytes::open(path)?)
+    }
+
+    pub fn parse(bytes: Arc<Bytes>) -> Result<Self> {
+        let b = bytes.as_slice();
+        if b.len() < 8 {
+            return Err(st_err("file shorter than header length field"));
+        }
+        let hlen = u64::from_le_bytes(b[0..8].try_into().unwrap());
+        if hlen > MAX_HEADER || hlen > (b.len() - 8) as u64 {
+            return Err(st_err(format!("header length {hlen} out of range")));
+        }
+        let data_start = 8 + hlen as usize;
+        let header: Value = serde_json::from_slice(&b[8..data_start]).map_err(|e| st_err(format!("header json: {e}")))?;
+        let obj = header.as_object().ok_or_else(|| st_err("header is not an object"))?;
+        let data_len = (b.len() - data_start) as u64;
+        let mut tensors = Vec::new();
+        let mut metadata = HashMap::new();
+        for (k, v) in obj {
+            if k == "__metadata__" {
+                if let Some(m) = v.as_object() {
+                    for (mk, mv) in m {
+                        if let Some(s) = mv.as_str() {
+                            metadata.insert(mk.clone(), s.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
+            let dtype = v
+                .get("dtype")
+                .and_then(Value::as_str)
+                .and_then(Dtype::parse)
+                .ok_or_else(|| st_err(format!("tensor {k}: unknown dtype")))?;
+            let shape: Vec<u64> = v
+                .get("shape")
+                .and_then(Value::as_array)
+                .ok_or_else(|| st_err(format!("tensor {k}: missing shape")))?
+                .iter()
+                .map(|d| d.as_u64().ok_or_else(|| st_err(format!("tensor {k}: bad dimension"))))
+                .collect::<Result<_>>()?;
+            if shape.len() > 8 {
+                return Err(st_err(format!("tensor {k}: too many dimensions")));
+            }
+            let offs = v
+                .get("data_offsets")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| st_err(format!("tensor {k}: missing data_offsets")))?;
+            let (s, e) = (offs[0].as_u64().ok_or_else(|| st_err("bad offset"))?, offs[1].as_u64().ok_or_else(|| st_err("bad offset"))?);
+            let mut n: u64 = 1;
+            for d in &shape {
+                n = n.checked_mul(*d).ok_or_else(|| st_err(format!("tensor {k}: element count overflow")))?;
+            }
+            let want = n.checked_mul(dtype.size()).ok_or_else(|| st_err(format!("tensor {k}: size overflow")))?;
+            if e < s || e > data_len || e - s != want {
+                return Err(st_err(format!(
+                    "tensor {k}: data_offsets [{s},{e}] inconsistent with shape (need {want} bytes, data is {data_len})"
+                )));
+            }
+            tensors.push(StTensor { name: k.clone(), dtype, shape, start: data_start + s as usize, end: data_start + e as usize });
+        }
+        tensors.sort_by_key(|t| t.start);
+        for w in tensors.windows(2) {
+            if w[1].start < w[0].end {
+                return Err(st_err(format!("tensors {} and {} overlap", w[0].name, w[1].name)));
+            }
+        }
+        let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+        Ok(SafeTensorsFile { bytes, tensors, index, metadata })
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<&StTensor> {
+        self.index.get(name).map(|i| &self.tensors[*i])
+    }
+
+    pub fn bytes(&self) -> &Arc<Bytes> {
+        &self.bytes
+    }
+
+    pub fn data(&self, t: &StTensor) -> &[u8] {
+        &self.bytes.as_slice()[t.start..t.end]
+    }
+}
+
+/// A checkpoint made of one or more safetensors shards.
+pub struct Checkpoint {
+    pub shards: Vec<SafeTensorsFile>,
+    weight_map: HashMap<String, usize>,
+}
+
+impl Checkpoint {
+    /// `path` is either a `.safetensors` file or a `model.safetensors.index.json`.
+    pub fn open(path: &Path) -> Result<Checkpoint> {
+        let is_index = path.extension().map(|e| e == "json").unwrap_or(false);
+        if !is_index {
+            let f = SafeTensorsFile::open(path)?;
+            let weight_map = f.tensors.iter().map(|t| (t.name.clone(), 0)).collect();
+            return Ok(Checkpoint { shards: vec![f], weight_map });
+        }
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let idx: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let wm = idx.get("weight_map").and_then(Value::as_object).ok_or_else(|| st_err("index.json has no weight_map"))?;
+        let mut files: Vec<String> = Vec::new();
+        let mut weight_map = HashMap::new();
+        for (name, f) in wm {
+            let f = f.as_str().ok_or_else(|| st_err("weight_map value is not a string"))?;
+            if f.contains("..") || f.contains('/') || f.contains('\\') {
+                return Err(st_err(format!("shard path {f} escapes the model directory")));
+            }
+            let i = match files.iter().position(|x| x == f) {
+                Some(i) => i,
+                None => {
+                    files.push(f.to_string());
+                    files.len() - 1
+                }
+            };
+            weight_map.insert(name.clone(), i);
+        }
+        let mut shards = Vec::new();
+        for f in &files {
+            let p: PathBuf = dir.join(f);
+            shards.push(SafeTensorsFile::open(&p)?);
+        }
+        for (name, i) in &weight_map {
+            if shards[*i].tensor(name).is_none() {
+                return Err(st_err(format!("tensor {name} listed in index but absent from {}", files[*i])));
+            }
+        }
+        Ok(Checkpoint { shards, weight_map })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.weight_map.keys()
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<(&SafeTensorsFile, &StTensor)> {
+        let i = *self.weight_map.get(name)?;
+        let s = &self.shards[i];
+        s.tensor(name).map(|t| (s, t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(header: &str, data: &[u8]) -> Vec<u8> {
+        let mut v = (header.len() as u64).to_le_bytes().to_vec();
+        v.extend_from_slice(header.as_bytes());
+        v.extend_from_slice(data);
+        v
+    }
+
+    #[test]
+    fn parses_valid() {
+        let h = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"__metadata__":{"x":"y"}}"#;
+        let f = SafeTensorsFile::parse(Bytes::from_vec(build(h, &[0; 8]))).unwrap();
+        assert_eq!(f.tensor("a").unwrap().shape, vec![2]);
+        assert_eq!(f.metadata["x"], "y");
+    }
+
+    #[test]
+    fn rejects_bad_extents() {
+        let h = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,9]}}"#;
+        assert!(SafeTensorsFile::parse(Bytes::from_vec(build(h, &[0; 9]))).is_err());
+        let h = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+        assert!(SafeTensorsFile::parse(Bytes::from_vec(build(h, &[0; 4]))).is_err());
+        assert!(SafeTensorsFile::parse(Bytes::from_vec(vec![255; 16])).is_err());
+    }
+
+    #[test]
+    fn rejects_overlap() {
+        let h = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#;
+        assert!(SafeTensorsFile::parse(Bytes::from_vec(build(h, &[0; 12]))).is_err());
+    }
+}

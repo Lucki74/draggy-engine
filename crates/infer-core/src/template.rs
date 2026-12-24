@@ -1,0 +1,340 @@
+//! Chat templates: renders the Jinja template stored in the model with
+//! minijinja, so the prompt matches what the model was trained on.
+
+use crate::error::{Code, Error, Result};
+use minijinja::value::{Rest, Value as JVal};
+use minijinja::{context, filters, Environment, ErrorKind, State};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+}
+
+impl Message {
+    pub fn new(role: &str, content: impl Into<String>) -> Self {
+        Message { role: role.into(), content: content.into() }
+    }
+}
+
+/// Steps a template may take, so that one with an endless loop ends after some seconds. The heaviest template measured
+/// takes 29 million for a chat of 2,000 messages.
+const MAX_STEPS: u64 = 500_000_000;
+/// One step can sort a long list, so the time counts too. It is looked at before each filter and each piece of output.
+const MAX_TIME: Duration = Duration::from_secs(20);
+/// Bytes of a prompt. The largest request has 16 MiB.
+const MAX_TEXT: usize = 64 << 20;
+const TOO_LONG: &str = "the chat template takes too long, or the chat has too many messages for it";
+
+pub struct ChatTemplate {
+    src: String,
+    max_steps: u64,
+    max_time: Duration,
+    pub bos_token: String,
+    pub eos_token: String,
+}
+
+fn tojson(v: JVal, kwargs: minijinja::value::Kwargs) -> std::result::Result<JVal, minijinja::Error> {
+    let indent: Option<usize> = kwargs.get("indent")?;
+    let sort: Option<bool> = kwargs.get("sort_keys")?;
+    kwargs.assert_all_used()?;
+    let mut json: serde_json::Value =
+        serde_json::to_value(&v).map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
+    if sort.unwrap_or(false) {
+        json = sorted(json);
+    }
+    // Python's json.dumps separators: ", " and ": " and no ASCII escaping when ensure_ascii=False
+    let s = match indent {
+        Some(n) => {
+            let pad = vec![b' '; n];
+            let fmt = serde_json::ser::PrettyFormatter::with_indent(&pad);
+            let mut out = Vec::new();
+            let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
+            serde::Serialize::serialize(&json, &mut ser).map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
+            String::from_utf8_lossy(&out).into_owned()
+        }
+        None => py_compact(&json),
+    };
+    Ok(JVal::from_safe_string(s))
+}
+
+fn sorted(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut keys: Vec<_> = m.into_iter().collect();
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Object(keys.into_iter().map(|(k, v)| (k, sorted(v))).collect())
+        }
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(sorted).collect()),
+        o => o,
+    }
+}
+
+fn py_compact(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Array(a) => format!("[{}]", a.iter().map(py_compact).collect::<Vec<_>>().join(", ")),
+        serde_json::Value::Object(m) => format!(
+            "{{{}}}",
+            m.iter().map(|(k, v)| format!("{}: {}", serde_json::to_string(k).unwrap(), py_compact(v))).collect::<Vec<_>>().join(", ")
+        ),
+        o => serde_json::to_string(o).unwrap(),
+    }
+}
+
+impl ChatTemplate {
+    pub fn new(src: &str, bos_token: &str, eos_token: &str) -> Result<ChatTemplate> {
+        let t = ChatTemplate {
+            src: src.to_string(),
+            max_steps: MAX_STEPS,
+            max_time: MAX_TIME,
+            bos_token: bos_token.into(),
+            eos_token: eos_token.into(),
+        };
+        t.env(Instant::now())?;
+        Ok(t)
+    }
+
+    /// The Jinja source as the model stores it.
+    pub fn source(&self) -> &str {
+        &self.src
+    }
+
+    fn env(&self, end: Instant) -> Result<Environment<'static>> {
+        let mut env = Environment::new();
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.set_fuel(Some(self.max_steps));
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function("raise_exception", |msg: String| -> std::result::Result<JVal, minijinja::Error> {
+            Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
+        });
+        env.add_function("strftime_now", |fmt: String| -> String { strftime(&fmt) });
+        // Those whose work grows with the value they get.
+        for (name, filter) in [
+            ("dictsort", JVal::from_function(filters::dictsort)),
+            ("groupby", JVal::from_function(filters::groupby)),
+            ("indent", JVal::from_function(filters::indent)),
+            ("items", JVal::from_function(filters::items)),
+            ("join", JVal::from_function(filters::join)),
+            ("list", JVal::from_function(filters::list)),
+            ("lower", JVal::from_function(filters::lower)),
+            ("map", JVal::from_function(filters::map)),
+            ("max", JVal::from_function(filters::max)),
+            ("min", JVal::from_function(filters::min)),
+            ("reject", JVal::from_function(filters::reject)),
+            ("rejectattr", JVal::from_function(filters::rejectattr)),
+            ("replace", JVal::from_function(filters::replace)),
+            ("reverse", JVal::from_function(filters::reverse)),
+            ("select", JVal::from_function(filters::select)),
+            ("selectattr", JVal::from_function(filters::selectattr)),
+            ("sort", JVal::from_function(filters::sort)),
+            ("split", JVal::from_function(filters::split)),
+            ("string", JVal::from_function(filters::string)),
+            ("sum", JVal::from_function(filters::sum)),
+            ("tojson", JVal::from_function(tojson)),
+            ("trim", JVal::from_function(filters::trim)),
+            ("unique", JVal::from_function(filters::unique)),
+            ("upper", JVal::from_function(filters::upper)),
+        ] {
+            env.add_filter(name, move |state: &State, args: Rest<JVal>| {
+                if Instant::now() > end {
+                    return Err(ErrorKind::OutOfFuel.into());
+                }
+                filter.call(state, &args)
+            });
+        }
+        env.add_template_owned("chat".to_string(), self.src.clone())
+            .map_err(|e| Error::new(Code::Template, "chat template does not parse").with_detail(e.to_string()))?;
+        Ok(env)
+    }
+
+    /// Renders messages to a prompt string. `thinking` is passed as
+    /// `enable_thinking` for templates that read it.
+    pub fn render(&self, messages: &[Message], add_generation_prompt: bool, thinking: Option<bool>) -> Result<String> {
+        self.render_with(context! {
+            messages => messages,
+            add_generation_prompt => add_generation_prompt,
+            enable_thinking => thinking.unwrap_or(true),
+        })
+    }
+
+    /// Renders with the variables of `vars`, which hold at least `messages`. The BOS and EOS text comes from the model.
+    pub fn render_with(&self, vars: JVal) -> Result<String> {
+        let end = Instant::now() + self.max_time;
+        let env = self.env(end)?;
+        let tpl = env.get_template("chat").map_err(|e| Error::new(Code::Template, e.to_string()))?;
+        let ctx = context! { bos_token => self.bos_token, eos_token => self.eos_token, ..vars };
+        let mut page = Page { text: Vec::new(), end, stopped: None };
+        let done = tpl.render_captured_to(ctx, &mut page).map(drop);
+        if let Some(why) = page.stopped {
+            return Err(Error::new(Code::Template, why));
+        }
+        done.map_err(|e| {
+            if e.kind() == ErrorKind::OutOfFuel {
+                return Error::new(Code::Template, TOO_LONG);
+            }
+            let mut m = e.to_string();
+            let mut src = std::error::Error::source(&e);
+            while let Some(s) = src {
+                m.push_str(&format!(": {s}"));
+                src = s.source();
+            }
+            Error::new(Code::Template, "chat template failed").with_detail(m)
+        })?;
+        Ok(String::from_utf8(page.text).expect("minijinja writes text"))
+    }
+}
+
+/// The output of a template, which ends at a size and at a time.
+struct Page {
+    text: Vec<u8>,
+    end: Instant,
+    /// Why it ended early.
+    stopped: Option<&'static str>,
+}
+
+impl io::Write for Page {
+    fn write(&mut self, part: &[u8]) -> io::Result<usize> {
+        if self.text.len() + part.len() > MAX_TEXT {
+            self.stopped = Some("the chat template writes too much text");
+        } else if Instant::now() > self.end {
+            self.stopped = Some(TOO_LONG);
+        }
+        if let Some(why) = self.stopped {
+            return Err(io::Error::other(why));
+        }
+        self.text.extend(part);
+        Ok(part.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn strftime(fmt: &str) -> String {
+    // civil date from the system clock (UTC)
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (y, m, d) = civil(days);
+    const MONTHS: [&str; 12] =
+        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let mut out = String::new();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('Y') => out.push_str(&y.to_string()),
+            Some('m') => out.push_str(&format!("{m:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('B') => out.push_str(MONTHS[(m - 1) as usize]),
+            Some('b') => out.push_str(&MONTHS[(m - 1) as usize][..3]),
+            Some('H') => out.push_str(&format!("{:02}", rem / 3600)),
+            Some('M') => out.push_str(&format!("{:02}", rem % 3600 / 60)),
+            Some('S') => out.push_str(&format!("{:02}", rem % 60)),
+            Some('%') => out.push('%'),
+            Some(o) => {
+                out.push('%');
+                out.push(o);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// Days since 1970-01-01 to (year, month, day).
+fn civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// ChatML fallback for models that ship no template.
+pub const CHATML: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_chatml() {
+        let t = ChatTemplate::new(CHATML, "", "").unwrap();
+        let s = t.render(&[Message::new("user", "hi")], true, None).unwrap();
+        assert_eq!(s, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+    }
+
+    #[test]
+    fn raise_exception_surfaces() {
+        let t = ChatTemplate::new("{{ raise_exception('bad roles') }}", "", "").unwrap();
+        let e = t.render(&[], false, None).unwrap_err();
+        assert_eq!(e.code, Code::Template);
+        assert!(e.detail.contains("bad roles"));
+    }
+
+    #[test]
+    fn a_template_that_does_not_end_is_stopped() {
+        let mut t = ChatTemplate::new("{% for a in range(3000) %}{% for b in range(3000) %}{% endfor %}{% endfor %}x", "", "").unwrap();
+        t.max_steps = 100_000;
+        let e = t.render(&[], false, None).unwrap_err();
+        assert!(e.code == Code::Template && e.message.contains("too long"), "{e}");
+        // Each render starts from the full number.
+        let mut t = ChatTemplate::new(CHATML, "", "").unwrap();
+        t.max_steps = 1000;
+        (0..100).for_each(|_| drop(t.render(&[Message::new("user", "hi")], true, None).unwrap()));
+    }
+
+    #[test]
+    fn a_template_has_only_so_much_time() {
+        // Few steps, but each of them is long.
+        let sorts = "{% set l = range(100000) | list %}{% for i in range(10000) %}{% if l | sort %}{% endif %}{% endfor %}";
+        let writes = "{% for i in range(100000) %}{% for j in range(100000) %}x{% endfor %}{% endfor %}";
+        for src in [sorts, writes] {
+            let mut t = ChatTemplate::new(src, "", "").unwrap();
+            t.max_time = Duration::from_millis(50);
+            let start = Instant::now();
+            let e = t.render(&[], false, None).unwrap_err();
+            assert!(e.code == Code::Template && e.message.contains("too long"), "{e}");
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_template_writes_only_so_much() {
+        let src = format!("{{% for i in range(100000) %}}{}{{% endfor %}}", "x".repeat(10_000));
+        let e = ChatTemplate::new(&src, "", "").unwrap().render(&[], false, None).unwrap_err();
+        assert!(e.code == Code::Template && e.message.contains("too much text"), "{e}");
+    }
+
+    #[test]
+    fn tojson_matches_python() {
+        let t = ChatTemplate::new("{{ {'a': [1, 2], 'b': 'x'} | tojson }}", "", "").unwrap();
+        assert_eq!(t.render(&[], false, None).unwrap(), r#"{"a": [1, 2], "b": "x"}"#);
+    }
+
+    #[test]
+    fn python_string_methods() {
+        let t = ChatTemplate::new("{{ 'abc'.startswith('a') }}{{ ' x '.strip() }}", "", "").unwrap();
+        assert_eq!(t.render(&[], false, None).unwrap(), "Truex");
+    }
+
+    #[test]
+    fn civil_date() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(19723), (2024, 1, 1));
+    }
+}

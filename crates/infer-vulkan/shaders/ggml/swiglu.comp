@@ -1,0 +1,13 @@
+// From llama.cpp, ggml/src/ggml-vulkan/vulkan-shaders/swiglu.comp
+// at commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f.
+// MIT License, Copyright (c) 2023-2026 The ggml authors. Full text in LICENSE in this folder.
+// Changes are marked "draggy-engine".
+#version 450
+
+#include "glu_head.glsl"
+
+float op(float a, float b) {
+    return a / (1.0f + exp(-a)) * b;
+}
+
+#include "glu_main.glsl"

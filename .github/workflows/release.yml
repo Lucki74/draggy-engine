@@ -1,0 +1,54 @@
+name: release
+on:
+  push:
+    tags: ['b-*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, ext: zip }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: tar.gz }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: tar.gz }
+          # TODO: re-enable macOS
+          # - { os: macos-latest, target: aarch64-apple-darwin, ext: tar.gz }
+          # - { os: macos-13, target: x86_64-apple-darwin, ext: tar.gz }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p infer-cli
+      - name: Package
+        shell: bash
+        run: |
+          name="draggy-engine-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir "$name"
+          bin=target/${{ matrix.target }}/release/draggy-engine
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          cp "$bin" LICENSE NOTICE "$name/"
+          if [ "${{ matrix.ext }}" = zip ]; then 7z a "$name.zip" "$name"; else tar czf "$name.tar.gz" "$name"; fi
+          (sha256sum "$name.${{ matrix.ext }}" 2>/dev/null || shasum -a 256 "$name.${{ matrix.ext }}") > "$name.${{ matrix.ext }}.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: draggy-engine-*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: draggy-engine-*

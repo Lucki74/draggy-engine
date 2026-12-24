@@ -1,0 +1,67 @@
+//! Hardware probe: CPU features and topology, RAM, OS. GPU probing lives in the
+//! backend crates and is merged by the CLI.
+
+use serde::Serialize;
+use sysinfo::System;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HardwareInfo {
+    pub os: String,
+    pub arch: String,
+    pub cpu_name: String,
+    pub physical_cores: usize,
+    pub logical_cores: usize,
+    pub cpu_features: Vec<&'static str>,
+    /// The kernels the CPU backend uses: plain, avx2, avx-vnni or avx512.
+    pub cpu_kernels: &'static str,
+    pub ram_total: u64,
+    pub ram_available: u64,
+}
+
+pub fn cpu_features() -> Vec<&'static str> {
+    let mut f = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! chk {
+            ($($n:tt),*) => { $( if std::arch::is_x86_feature_detected!($n) { f.push($n); } )* };
+        }
+        chk!("sse4.2", "avx", "avx2", "fma", "f16c", "avx512f", "avx512bw", "avx512vl", "avx512vnni", "avxvnni", "bmi2");
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        macro_rules! chk {
+            ($($n:tt),*) => { $( if std::arch::is_aarch64_feature_detected!($n) { f.push($n); } )* };
+        }
+        chk!("neon", "dotprod", "fp16", "i8mm", "sve", "bf16");
+    }
+    f
+}
+
+pub fn probe() -> HardwareInfo {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    sys.refresh_cpu_all();
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    HardwareInfo {
+        os: System::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_string()),
+        arch: std::env::consts::ARCH.to_string(),
+        cpu_name: sys.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
+        physical_cores: sys.physical_core_count().unwrap_or(logical),
+        logical_cores: logical,
+        cpu_features: cpu_features(),
+        cpu_kernels: crate::cpu::Cpu::get().name(),
+        ram_total: sys.total_memory(),
+        ram_available: sys.available_memory(),
+    }
+}
+
+/// Thread count for decode. Decode is memory bound, so physical cores win.
+pub fn default_threads(hw: &HardwareInfo) -> usize {
+    hw.physical_cores.max(1)
+}
+
+/// Free bytes on the volume that holds `path`, if it can be read. Queries only that volume.
+pub fn free_disk(path: &std::path::Path) -> Option<u64> {
+    let dir = if path.exists() { path } else { path.parent()? };
+    fs4::available_space(dir).ok()
+}

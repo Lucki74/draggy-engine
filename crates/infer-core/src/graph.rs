@@ -1,0 +1,185 @@
+//! Hook for backends that run the whole decoder on a device instead of one matrix product at a
+//! time (`accel`). The device holds the weights and the key/value cache, and one call runs every
+//! layer for a batch of tokens.
+
+use crate::mmap::Bytes;
+use crate::quant::GgmlType;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// A weight matrix as it lies in the model file: `rows` rows of `cols` elements.
+#[derive(Clone, Copy)]
+pub struct Weight<'a> {
+    pub ty: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+    pub data: &'a [u8],
+    pub(crate) file: &'a Bytes,
+    pub(crate) start: usize,
+}
+
+impl Weight<'_> {
+    /// Fills `out` with the weight's bytes from `at` on, straight from the file.
+    pub fn read(&self, at: usize, out: &mut [u8]) -> std::io::Result<()> {
+        self.file.read(self.start + at, out)
+    }
+}
+
+pub struct DecoderLayer<'a> {
+    pub attn_norm: &'a [f32],
+    pub wq: Weight<'a>,
+    pub wk: Weight<'a>,
+    pub wv: Weight<'a>,
+    pub wo: Weight<'a>,
+    pub ffn_norm: &'a [f32],
+    pub gate: Weight<'a>,
+    pub up: Weight<'a>,
+    pub down: Weight<'a>,
+}
+
+/// A plain Llama decoder: pre-norm, rotary positions on adjacent pairs, grouped-query attention
+/// over the whole context and a SiLU-gated feed-forward network, without biases.
+pub struct Decoder<'a> {
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub n_vocab: usize,
+    pub eps: f32,
+    pub attn_scale: f32,
+    pub inv_freq: &'a [f32],
+    pub rope_mscale: f32,
+    pub layers: Vec<DecoderLayer<'a>>,
+    pub out_norm: &'a [f32],
+    pub out: Weight<'a>,
+}
+
+/// Why a model cannot run on a device, in plain words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    /// Another backend may run it.
+    Unsupported(String),
+    /// The device stopped working, and other work on it would fail or make things worse.
+    Lost(String),
+}
+
+impl From<String> for LoadError {
+    fn from(why: String) -> LoadError {
+        LoadError::Unsupported(why)
+    }
+}
+
+pub trait GraphDevice: Send + Sync {
+    /// Copies the weights to the device.
+    fn load(&self, dec: &Decoder) -> Result<Arc<dyn GraphModel>, LoadError>;
+}
+
+pub trait GraphModel: Send + Sync {
+    /// The device and how the model runs on it, for example which kernels were chosen.
+    fn name(&self) -> String;
+    /// Allocates a cache for `n_ctx` positions.
+    fn session(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String>;
+    /// Runs each matrix kernel the card could use on the model's matrices, and returns the median time of each.
+    fn measure_kernels(&self) -> Result<Vec<StepTime>, String>;
+}
+
+/// Work done by a session since it was opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphStats {
+    pub submits: u64,
+    pub dispatches: u64,
+}
+
+/// What a session measures with the device's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Timing {
+    #[default]
+    Off,
+    /// The time from the first step of a batch to its last, as `part::GPU`, and what the CPU does around it.
+    Whole,
+    /// Each step on its own. Steps that would overlap wait for each other, so the sum is longer than `Whole`.
+    Each,
+}
+
+/// Where the time of one `Session::forward` goes with `Timing::Whole`, by the names in its `StepTime`s.
+pub mod part {
+    pub const EMBED: &str = "embeddings";
+    pub const INPUTS: &str = "positions";
+    /// Until the first submit. The rest of a prompt is recorded while the GPU works.
+    pub const RECORD: &str = "recording";
+    /// From the submit call to the first step.
+    pub const START: &str = "until the GPU starts";
+    /// From the last step until the CPU knows.
+    pub const END: &str = "after the GPU ends";
+    /// Both, where the driver can't tell them apart.
+    pub const AROUND: &str = "before and after the GPU's work";
+    pub const LOGITS: &str = "reading logits";
+    pub const CHECK: &str = "checking logits";
+    /// The only one that the device's clock measures.
+    pub const GPU: &str = "GPU";
+}
+
+/// Milliseconds by name, and how often each was added.
+#[derive(Default)]
+pub struct Times {
+    pub timing: Timing,
+    last: Option<Instant>,
+    sums: HashMap<String, (u64, f64)>,
+}
+
+impl Times {
+    pub fn new(timing: Timing) -> Times {
+        Times { timing, ..Times::default() }
+    }
+
+    pub fn add(&mut self, name: &str, ms: f64) {
+        match self.sums.get_mut(name) {
+            Some(t) => *t = (t.0 + 1, t.1 + ms),
+            None => _ = self.sums.insert(name.into(), (1, ms)),
+        }
+    }
+
+    /// With `Timing::Whole`, gives the time since the last call to `name`, or to nothing without a name.
+    pub fn lap(&mut self, name: Option<&str>) {
+        if self.timing == Timing::Whole {
+            let now = Instant::now();
+            if let (Some(name), Some(last)) = (name, self.last) {
+                self.add(name, (now - last).as_secs_f64() * 1e3);
+            }
+            self.last = Some(now);
+        }
+    }
+
+    /// Everything since the last call, longest first.
+    pub fn take(&mut self) -> Vec<StepTime> {
+        let mut v: Vec<_> = self.sums.drain().map(|(name, (count, ms))| StepTime { name, count, ms }).collect();
+        v.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+        v
+    }
+}
+
+/// Steps of one kind since the last look: what they are called, how many ran, and their milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepTime {
+    pub name: String,
+    pub count: u64,
+    pub ms: f64,
+}
+
+pub trait GraphSession: Send {
+    /// Most tokens one `forward` call takes; with `all` it may take fewer.
+    fn max_batch(&self, all: bool) -> usize;
+    /// Where the embeddings of the next `n` tokens go, `n_embd` values each. It holds what was there before.
+    fn input(&mut self, n: usize) -> &mut [f32];
+    /// Runs the `n` tokens in `input` at the positions from `pos` and appends the logits of the last
+    /// token, or of every token with `all`, to `logits`. Cache rows from `pos` on are overwritten, so
+    /// cutting a conversation short needs no call.
+    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>) -> Result<(), String>;
+    fn stats(&self) -> GraphStats;
+    /// Measures from the next `forward` on, and forgets what was measured before.
+    fn set_timing(&mut self, timing: Timing);
+    /// What was measured since the last call, longest first.
+    fn take_times(&mut self) -> Vec<StepTime>;
+}

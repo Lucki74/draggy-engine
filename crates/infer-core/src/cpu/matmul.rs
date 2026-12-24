@@ -1,0 +1,269 @@
+//! Matrix products. A step computes a list of them together: the three of an attention layer, the two
+//! at the start of a feed-forward layer, or those of any set of experts.
+
+use super::kquant::{Kernel, Panel, PANEL, STRIP};
+use super::{Cpu, Parts, Pool};
+use crate::quant::{act_format, vec_dot, GgmlType};
+use std::cell::RefCell;
+
+/// `out[t * rows + r]` becomes weight row `r` times activation row `t`.
+pub struct Product<'a> {
+    pub ty: GgmlType,
+    pub cols: usize,
+    /// The weight rows, one after the other.
+    pub weights: &'a [u8],
+    /// Activation rows encoded in `act_format(ty)`.
+    pub act: &'a [u8],
+    pub out: &'a mut [f32],
+}
+
+/// From this many activation rows on it pays to unpack the weights into panels.
+const PACK_FROM: usize = 3;
+/// Rows a task takes with panels, unless they are so long that the panels would not fit the cache of a core.
+const PANEL_ROWS: usize = 64;
+const PANEL_BYTES: usize = 384 << 10;
+
+/// A `Product` cut into tasks of `step` rows.
+struct Cut<'a> {
+    ty: GgmlType,
+    kernel: Option<Kernel>,
+    cols: usize,
+    row_bytes: usize,
+    weights: &'a [u8],
+    act_bytes: usize,
+    act: &'a [u8],
+    rows: usize,
+    n: usize,
+    step: usize,
+    out: Parts<'a, f32>,
+    /// Number of the first task.
+    first: usize,
+}
+
+/// Computes all products on the threads of `pool`.
+pub fn products(cpu: Cpu, pool: &Pool, list: Vec<Product>) {
+    products_beside(cpu, pool, list, || ())
+}
+
+/// Like `products`, while the calling thread first does `here`, for example driving a GPU.
+pub fn products_beside<R>(cpu: Cpu, pool: &Pool, list: Vec<Product>, here: impl FnOnce() -> R) -> R {
+    let mut tasks = 0;
+    let cuts: Vec<Cut> = list.into_iter().map(|p| cut(cpu, pool.threads(), p, &mut tasks)).collect();
+    let task = |i: usize| {
+        let c = &cuts[cuts.partition_point(|c| c.first <= i) - 1];
+        let from = (i - c.first) * c.step;
+        c.run(from, (from + c.step).min(c.rows));
+    };
+    pool.run_beside(tasks, task, here)
+}
+
+fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'a> {
+    let row_bytes = p.ty.row_bytes(p.cols);
+    let rows = p.weights.len() / row_bytes;
+    let act_bytes = act_format(p.ty).row_bytes(p.cols);
+    let n = p.act.len() / act_bytes;
+    assert!(p.weights.len() == rows * row_bytes && p.act.len() == n * act_bytes && p.out.len() == n * rows);
+    let kernel = Kernel::new(cpu, p.ty);
+    let step = if kernel.is_some() && n >= PACK_FROM {
+        let panel = p.cols / 256 * std::mem::size_of::<Panel>();
+        (PANEL_BYTES / panel * PANEL).clamp(PANEL, PANEL_ROWS)
+    } else {
+        (rows / (threads * 4)).clamp(8, 64)
+    };
+    let first = *tasks;
+    *tasks += rows.div_ceil(step);
+    Cut {
+        ty: p.ty,
+        kernel,
+        cols: p.cols,
+        row_bytes,
+        weights: p.weights,
+        act_bytes,
+        act: p.act,
+        rows,
+        n,
+        step,
+        out: Parts::new(p.out),
+        first,
+    }
+}
+
+thread_local! {
+    static PANELS: RefCell<Vec<Panel>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Cut<'_> {
+    fn run(&self, from: usize, to: usize) {
+        match self.kernel {
+            Some(k) if self.n >= PACK_FROM => PANELS.with_borrow_mut(|p| self.run_panels(k, p, from, to)),
+            _ => {
+                for r in from..to {
+                    let w = &self.weights[r * self.row_bytes..(r + 1) * self.row_bytes];
+                    for (t, a) in self.act.chunks_exact(self.act_bytes).enumerate() {
+                        let v = match self.kernel {
+                            Some(k) => k.dot(w, a),
+                            None => vec_dot(self.ty, w, a, self.cols),
+                        };
+                        // SAFETY: only the task that has row `r` writes to it.
+                        unsafe { self.out.slice(t * self.rows + r, 1)[0] = v };
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_panels(&self, k: Kernel, panels: &mut Vec<Panel>, from: usize, to: usize) {
+        let blocks = self.cols / 256;
+        let count = (to - from).div_ceil(PANEL);
+        if panels.len() < count * blocks {
+            panels.resize(count * blocks, Panel::ZERO);
+        }
+        for (i, p) in panels.chunks_exact_mut(blocks).take(count).enumerate() {
+            let r = from + i * PANEL;
+            k.pack(&self.weights[r * self.row_bytes..(r + PANEL).min(to) * self.row_bytes], self.row_bytes, p);
+        }
+        for (s, act) in self.act.chunks(STRIP * self.act_bytes).enumerate() {
+            let mut out = [[0f32; PANEL]; STRIP];
+            let out = &mut out[..act.len() / self.act_bytes];
+            for (i, p) in panels.chunks_exact(blocks).take(count).enumerate() {
+                k.strip(p, act, out);
+                let r = from + i * PANEL;
+                let rows = PANEL.min(to - r);
+                for (t, o) in out.iter().enumerate() {
+                    // SAFETY: only the task that has these rows writes to them.
+                    let to = unsafe { self.out.slice((s * STRIP + t) * self.rows + r, rows) };
+                    to.copy_from_slice(&o[..rows]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::math::quantize;
+    use super::*;
+
+    /// Random weight rows with small scales, and activations.
+    fn data(ty: GgmlType, rows: usize, cols: usize, n: usize) -> (Vec<u8>, Vec<f32>) {
+        let mut seed = 77u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut w: Vec<u8> = (0..rows * ty.row_bytes(cols)).map(|_| next()).collect();
+        let scales: &[usize] = match ty {
+            GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
+            GgmlType::Q6K => &[208],
+            _ => &[0],
+        };
+        for (i, b) in w.chunks_exact_mut(ty.type_size()).enumerate() {
+            for (j, at) in scales.iter().enumerate() {
+                let d = half::f16::from_f32(0.001 * (1 + (i * 3 + j) % 9) as f32);
+                b[*at..at + 2].copy_from_slice(&d.to_le_bytes());
+            }
+        }
+        (w, (0..n * cols).map(|_| next() as f32 * 0.02 - 2.5).collect())
+    }
+
+    #[test]
+    fn every_level_agrees_with_plain() {
+        let pool = Pool::new(3);
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+            for (rows, cols, n) in [(1, 256, 1), (37, 512, 1), (70, 768, 2), (16, 256, 3), (131, 512, 15), (65, 2048, 22)] {
+                let (w, x) = data(ty, rows, cols, n);
+                let fmt = act_format(ty);
+                let mut act = vec![0u8; n * fmt.row_bytes(cols)];
+                quantize(Cpu::all()[0], fmt, &x, &mut act);
+                for cpu in Cpu::all() {
+                    let mut out = vec![f32::NAN; n * rows];
+                    products(cpu, &pool, vec![Product { ty, cols, weights: &w, act: &act, out: &mut out }]);
+                    for t in 0..n {
+                        let a = &act[t * fmt.row_bytes(cols)..][..fmt.row_bytes(cols)];
+                        for r in 0..rows {
+                            let row = &w[r * ty.row_bytes(cols)..][..ty.row_bytes(cols)];
+                            let (got, want) = (out[t * rows + r], vec_dot(ty, row, a, cols));
+                            let near = (got - want).abs() <= 1e-4 * want.abs().max(1.0);
+                            assert!(near, "{} {} {rows}x{cols}x{n} row {r} token {t}: {got} {want}", cpu.name(), ty.name());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The largest products of every type, where a 16-bit sum would overflow first.
+    #[test]
+    fn extreme_values_do_not_overflow() {
+        let pool = Pool::new(1);
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+            let (rows, cols) = (16, 512);
+            let mut w = vec![0xffu8; rows * ty.row_bytes(cols)];
+            let one = half::f16::from_f32(1e-3).to_le_bytes();
+            for b in w.chunks_exact_mut(ty.type_size()) {
+                match ty {
+                    GgmlType::Q6K => {
+                        b[192..208].fill(0x7f);
+                        b[208..].copy_from_slice(&one);
+                    }
+                    _ => {
+                        b[..2].copy_from_slice(&one);
+                        b[2..4].copy_from_slice(&one);
+                    }
+                }
+            }
+            for sign in [1.0f32, -1.0] {
+                // All 127, or all -127 apart from the first, which fixes the sign of the scale.
+                let x: Vec<f32> = (0..8 * cols).map(|i| if i % 256 == 0 { -1.0 } else { sign }).collect();
+                let mut act = vec![0u8; 8 * 584];
+                quantize(Cpu::all()[0], act_format(ty), &x, &mut act);
+                for cpu in Cpu::all() {
+                    let mut out = vec![0f32; 8 * rows];
+                    products(cpu, &pool, vec![Product { ty, cols, weights: &w, act: &act, out: &mut out }]);
+                    let want = vec_dot(ty, &w[..ty.row_bytes(cols)], &act[..584], cols);
+                    assert!(out.iter().all(|v| (v - want).abs() <= 1e-5 * want.abs()), "{} {}: {want} {out:?}", cpu.name(), ty.name());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_runs_as_one_step_beside_other_work() {
+        let pool = Pool::new(4);
+        let cpu = Cpu::get();
+        let shapes = [(40usize, 256usize, 1usize), (200, 512, 5), (3, 256, 9), (64, 1024, 1)];
+        let data: Vec<_> = shapes
+            .iter()
+            .map(|(rows, cols, n)| {
+                let (w, x) = data(GgmlType::Q4K, *rows, *cols, *n);
+                let mut act = vec![0u8; n * cols / 256 * 292];
+                quantize(cpu, act_format(GgmlType::Q4K), &x, &mut act);
+                (w, act)
+            })
+            .collect();
+        let new = || shapes.map(|(rows, _, n)| vec![0f32; rows * n]);
+        let list = |outs: &mut [Vec<f32>]| -> usize {
+            let mut done = 0;
+            for alone in [true, false] {
+                let list: Vec<Product> = outs
+                    .iter_mut()
+                    .zip(&data)
+                    .zip(shapes)
+                    .map(|((out, (w, act)), (_, cols, _))| Product { ty: GgmlType::Q4K, cols, weights: w, act, out })
+                    .collect();
+                if alone {
+                    list.into_iter().for_each(|p| products(cpu, &pool, vec![p]));
+                } else {
+                    done = products_beside(cpu, &pool, list, || 7);
+                }
+            }
+            done
+        };
+        let (mut once, mut both) = (new(), new());
+        assert_eq!(list(&mut both), 7);
+        for ((out, (w, act)), (_, cols, _)) in once.iter_mut().zip(&data).zip(shapes) {
+            products(cpu, &pool, vec![Product { ty: GgmlType::Q4K, cols, weights: w, act, out }]);
+        }
+        assert_eq!(once, both);
+    }
+}

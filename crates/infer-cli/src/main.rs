@@ -1,0 +1,582 @@
+//! draggy-engine command line.
+
+mod chat;
+mod models;
+mod parity;
+mod plain;
+mod serve;
+mod store;
+mod tui;
+
+use clap::{Args, Parser, Subcommand};
+use infer_core::config;
+use infer_core::generate::generate;
+use infer_core::graph::{part, GraphDevice, LoadError, StepTime, Timing};
+use infer_core::hardware;
+use infer_core::model::{Model, Session};
+use infer_core::sampler::{Sampler, SamplerParams};
+use infer_core::template::Message;
+use infer_core::tokenizer::Detok;
+use infer_core::{Code, Error, Result};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "draggy-engine", version, about = "Local LLM inference engine")]
+struct Cli {
+    /// Compute backend: cpu, cuda, vulkan (metal on macOS), cuda:N or vulkan:N (device index), or auto.
+    /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest
+    #[arg(long, global = true, env = "DRAGGY_BACKEND", default_value = "cpu")]
+    backend: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args, Clone)]
+struct Common {
+    /// Path to a .gguf model
+    model: PathBuf,
+    /// Worker threads (default: physical cores)
+    #[arg(long)]
+    threads: Option<usize>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show CPU, memory and OS details
+    Probe {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show model metadata
+    Info { model: PathBuf },
+    /// Print token ids for a text
+    Tokenize {
+        model: PathBuf,
+        text: String,
+        /// Parse special token text such as <|im_end|>
+        #[arg(long)]
+        special: bool,
+        /// Do not add BOS/EOS
+        #[arg(long)]
+        no_add: bool,
+    },
+    /// Generate text from a prompt
+    Run {
+        #[command(flatten)]
+        c: Common,
+        #[arg(short, long)]
+        prompt: String,
+        /// Wrap the prompt with the model's chat template
+        #[arg(long)]
+        chat: bool,
+        #[arg(short = 'n', long, default_value_t = 128)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temp: f32,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+    },
+    /// Print the top next-token logits for a prompt
+    Logits {
+        #[command(flatten)]
+        c: Common,
+        #[arg(short, long)]
+        prompt: String,
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
+    /// Measure prompt processing and generation speed
+    Bench {
+        #[command(flatten)]
+        c: Common,
+        #[arg(long, default_value_t = 128)]
+        prompt_len: usize,
+        #[arg(short = 'n', long, default_value_t = 64)]
+        gen: usize,
+        /// Times to run the prompt and the generation. A GPU that sat idle is slower on the first.
+        #[arg(long, default_value_t = 1)]
+        repeat: usize,
+        /// Then measure how long the GPU works, as a whole and per kernel (whole-token graph only)
+        #[arg(long)]
+        times: bool,
+        /// Then measure every matrix kernel the card could use for 512 tokens (whole-token graph only)
+        #[arg(long)]
+        kernels: bool,
+    },
+    /// Compare logits and tokens against a llama.cpp build
+    Parity {
+        #[command(flatten)]
+        c: Common,
+        /// Folder containing llama-server
+        #[arg(long)]
+        llama_dir: PathBuf,
+        #[arg(short, long, default_value = "The capital of France is")]
+        prompt: String,
+        #[arg(long, default_value_t = 16)]
+        steps: usize,
+        /// Compare over this text file instead of continuing the prompt
+        #[arg(long)]
+        text: Option<PathBuf>,
+        /// Pieces of 512 tokens to take from the text; 255 tokens of each are compared
+        #[arg(long, default_value_t = 9)]
+        pieces: usize,
+        /// Fail when mean KL exceeds this
+        #[arg(long, default_value_t = 0.02)]
+        max_kl: f64,
+    },
+    /// Chat with a model (full-screen UI, or line mode with --plain)
+    Chat {
+        /// Model file (default: the first one in the library)
+        model: Option<PathBuf>,
+        /// Read lines from stdin and print the answer, no full-screen UI
+        #[arg(long)]
+        plain: bool,
+        /// Worker threads (default: physical cores)
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Continue the most recent chat
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Answer requests over HTTP on this computer, the way llama-server does for Draggy
+    Serve(serve::ServeArgs),
+    /// Manage stored data
+    Data {
+        #[command(subcommand)]
+        action: DataCmd,
+    },
+    /// Local model library and downloads
+    Models {
+        #[command(subcommand)]
+        action: ModelsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// List models in the library
+    List,
+    /// Search Hugging Face for GGUF models
+    Search { query: String },
+    /// List the files of a Hugging Face repository
+    Files { repo: String },
+    /// Download one file of a repository (resumes, verifies SHA-256)
+    Pull { repo: String, file: String },
+    /// Delete a model file from the library
+    Rm { file: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum DataCmd {
+    /// Print the data directory
+    Path,
+    /// Copy settings and chats (not models) to a folder
+    Export { dest: PathBuf },
+    /// Delete everything stored, including downloaded models
+    Wipe {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn setup_threads(n: Option<usize>) {
+    infer_core::cpu::set_threads(n.unwrap_or_else(|| hardware::default_threads(&hardware::probe())));
+}
+
+static BACKEND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Resolves the `--backend` choice to an accelerator. `auto` falls back to the CPU quietly;
+/// an explicit `vulkan` that cannot start is an error.
+pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>>> {
+    let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
+    match kind {
+        "" | "cpu" => Ok(None),
+        "vulkan" | "metal" | "gpu" => infer_vulkan::open(arg).map(Some).map_err(|e| Error::new(Code::Io, e)),
+        "cuda" => infer_cuda::open(arg).map(Some).map_err(|e| Error::new(Code::Io, e)),
+        "auto" => Ok(infer_cuda::open("auto").or_else(|_| infer_vulkan::open("auto")).ok()),
+        o => Err(Error::new(Code::Io, format!("unknown backend '{o}' (cpu, cuda, vulkan, metal, vulkan:N, auto)"))),
+    }
+}
+
+pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
+    let start = Instant::now();
+    let m = load_on_backend(p)?;
+    log::debug!("load: {} ms for the whole model", start.elapsed().as_millis());
+    Ok(m)
+}
+
+fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
+    let spec = BACKEND.get().map(|s| s.as_str()).unwrap_or("cpu");
+    let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
+    if kind == "vulkan-graph" {
+        // Opening the card and reading the file's header and vocabulary don't need each other.
+        let (m, dev) = std::thread::scope(|s| {
+            let dev = s.spawn(|| open_graph(arg));
+            (Model::load(p), dev.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+        });
+        let mut m = m?;
+        match dev.map_err(LoadError::from).and_then(|d| m.use_graph(d.as_ref())) {
+            Ok(name) => {
+                eprintln!("backend: {name} (vulkan-graph)");
+                return Ok(Arc::new(m));
+            }
+            Err(LoadError::Unsupported(e)) => eprintln!("vulkan-graph cannot run this model: {e}. Using vulkan."),
+            // The vulkan backend would start more work on the same card.
+            Err(LoadError::Lost(e)) => {
+                return Err(Error::new(Code::Backend, "the GPU stopped working while the model loaded").with_detail(e))
+            }
+        }
+    }
+    let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
+    if let Some(a) = &acc {
+        eprintln!("backend: {}", a.name());
+    }
+    Ok(Arc::new(Model::load_with(p, acc)?))
+}
+
+/// Opens a GPU that runs whole tokens.
+#[cfg(not(target_os = "macos"))]
+fn open_graph(arg: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
+    infer_vulkan::graph::open(arg)
+}
+
+#[cfg(target_os = "macos")]
+fn open_graph(_: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
+    Err("macOS has no Vulkan driver".into())
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+fn no_graph() -> Error {
+    Error::new(Code::Invalid, "only the vulkan-graph backend measures its kernels")
+}
+
+/// Runs the prompt and the generation again with the GPU's clock on: once to compare the whole with the time that
+/// passes outside, and once to list the kernels, which then run one after the other. Times are
+/// medians, as whatever else uses the card can disturb a run.
+fn gpu_times(s: &mut Session, ids: &[u32], gen: usize) -> Result<()> {
+    let mut logits = Vec::new();
+    for timing in [Timing::Whole, Timing::Each] {
+        s.set_graph_timing(timing);
+        for (what, part, before, n) in
+            [("new prompt length", ids, 0, 1), ("prompt", ids, 0, 12), ("generated token", &ids[..1], ids.len(), gen)]
+        {
+            let mut wall = Vec::new();
+            let mut times: Vec<(StepTime, Vec<f64>)> = Vec::new();
+            for i in 0..n {
+                let _ = s.truncate(before + i * (ids.len() - part.len()).min(1));
+                let t = Instant::now();
+                s.forward_into(part, false, &mut logits)?;
+                wall.push(t.elapsed().as_secs_f64() * 1e3);
+                let run = s.take_graph_times();
+                if run.is_empty() {
+                    return Err(no_graph());
+                }
+                for t in run {
+                    match times.iter_mut().find(|(o, _)| o.name == t.name) {
+                        Some((_, ms)) => ms.push(t.ms),
+                        None => times.push((t.clone(), vec![t.ms])),
+                    }
+                }
+            }
+            // A part that some runs lack took no time in them.
+            let mut times: Vec<_> = times
+                .into_iter()
+                .map(|(t, mut ms)| {
+                    ms.resize(n, 0.0);
+                    (t, median(ms))
+                })
+                .collect();
+            times.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if timing == Timing::Whole {
+                let busy = times.iter().find(|(t, _)| t.name == part::GPU).map_or(0.0, |t| t.1);
+                println!("{what}: {:.3} ms, of which the GPU works {busy:.3}", median(wall));
+                for (t, ms) in times.iter().filter(|(t, _)| t.name != part::GPU) {
+                    println!("  {ms:>9.3} ms {}", t.name);
+                }
+                continue;
+            }
+            let busy: f64 = times.iter().map(|t| t.1).sum();
+            println!("{what} by kernel, {busy:.3} ms in all:");
+            for (t, ms) in times {
+                println!("  {ms:>9.3} ms {:>5.1}%  {:>4} x {}", ms / busy * 100.0, t.count, t.name);
+            }
+        }
+    }
+    s.set_graph_timing(Timing::Off);
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let started = Instant::now();
+    config::init_logging();
+    let cli = Cli::parse_from(serve::long_names(std::env::args_os()));
+    let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(cli.backend.as_str(), "" | "cpu");
+    let _ = BACKEND.set(if on_cpu { "cpu".into() } else { cli.backend.clone() });
+    match cli.cmd {
+        Cmd::Serve(args) => {
+            setup_threads(args.threads);
+            if let Err(e) = serve::run(args, on_cpu, load_model) {
+                // Draggy shows the lines with this word when the server does not start.
+                eprintln!("error: {}", e.logged());
+                std::process::exit(1);
+            }
+        }
+        Cmd::Probe { json } => {
+            let hw = hardware::probe();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hw)?);
+            } else {
+                println!("os        {}", hw.os);
+                println!("cpu       {} ({} cores, {} threads)", hw.cpu_name, hw.physical_cores, hw.logical_cores);
+                println!("features  {}", hw.cpu_features.join(" "));
+                println!("kernels   {}", hw.cpu_kernels);
+                println!(
+                    "memory    {:.1} GiB total, {:.1} GiB available",
+                    hw.ram_total as f64 / 1073741824.0,
+                    hw.ram_available as f64 / 1073741824.0
+                );
+            }
+        }
+        Cmd::Info { model } => {
+            if model.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+                let g = infer_core::gguf::Gguf::open(&model)?;
+                let mut keys: Vec<_> = g.meta.iter().filter(|(k, _)| !k.starts_with("tokenizer.ggml.") || k.ends_with("_id")).collect();
+                keys.sort_by(|a, b| a.0.cmp(b.0));
+                for (k, v) in keys {
+                    let s = format!("{v:?}");
+                    println!("{k} = {}", if s.len() > 120 { format!("{}…", &s[..120]) } else { s });
+                }
+                let mut counts = std::collections::BTreeMap::new();
+                for t in &g.tensors {
+                    *counts.entry(t.ty.name()).or_insert(0usize) += 1;
+                }
+                println!("tensors: {} {:?}", g.tensors.len(), counts);
+            }
+            let m = load_model(&model)?;
+            let hw = infer_core::hardware::probe();
+            let p = infer_core::plan::plan(
+                m.file_bytes,
+                m.kv_bytes_per_token(),
+                m.hp.n_ctx_train,
+                0,
+                hw.ram_available.saturating_sub(m.memory_bytes()),
+            );
+            println!(
+                "memory plan: weights {} MiB, kv {} KiB/token, max context {} tokens, fits: {}",
+                p.weights >> 20,
+                p.kv_per_token >> 10,
+                p.max_ctx,
+                p.fits
+            );
+        }
+        Cmd::Tokenize { model, text, special, no_add } => {
+            let tk = infer_core::tokenizer::Tokenizer::open(&model)?;
+            let ids = tk.encode(&text, !no_add, special);
+            println!("{}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
+        }
+        Cmd::Run { c, prompt, chat, max_tokens, temp, seed, ctx } => {
+            setup_threads(c.threads);
+            let m = load_model(&c.model)?;
+            let text = if chat {
+                let t = m.template.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
+                t.render(&[Message::new("user", prompt)], true, None)?
+            } else {
+                prompt
+            };
+            let ids = m.tok.encode(&text, true, chat);
+            let mut s = Session::new(m.clone(), ctx.max(ids.len() + max_tokens).min(m.hp.n_ctx_train.max(ids.len() + max_tokens)));
+            let mut sampler = Sampler::new(SamplerParams { temperature: temp, seed, ..Default::default() });
+            let mut det = Detok::new();
+            let mut out = std::io::stdout();
+            let st = generate(&mut s, &ids, &mut sampler, max_tokens, |id| {
+                let _ = write!(out, "{}", det.push(&m.tok, id, false));
+                let _ = out.flush();
+                true
+            })?;
+            println!("{}", det.flush());
+            eprintln!(
+                "prompt {} tok ({:.1} t/s)  generated {} tok ({:.1} t/s)  stop {:?}",
+                st.prompt_tokens,
+                st.prefill_tps(),
+                st.new_tokens,
+                st.decode_tps(),
+                st.stop
+            );
+        }
+        Cmd::Logits { c, prompt, top } => {
+            setup_threads(c.threads);
+            let m = load_model(&c.model)?;
+            let ids = m.tok.encode(&prompt, true, true);
+            let mut s = Session::new(m.clone(), ids.len() + 1);
+            let l = s.forward(&ids, false)?;
+            let mut idx: Vec<usize> = (0..l.len()).collect();
+            idx.sort_by(|a, b| l[*b].partial_cmp(&l[*a]).unwrap());
+            println!("tokens: {ids:?}");
+            for i in idx.into_iter().take(top) {
+                println!("{:>8} {:>10.4} {:?}", i, l[i], m.tok.decode(&[i as u32], true));
+            }
+        }
+        Cmd::Bench { c, prompt_len, gen, repeat, times, kernels } => {
+            setup_threads(c.threads);
+            let m = load_model(&c.model)?;
+            let n_vocab = m.hp.n_vocab as u32;
+            let ids: Vec<u32> = (0..prompt_len as u32).map(|i| 1000 + (i * 7919) % (n_vocab - 1000).max(1)).collect();
+            let mut s = Session::new(m.clone(), prompt_len + gen + 1);
+            let mut sampler = Sampler::new(SamplerParams::greedy());
+            println!("model {} ({:.2} GiB)", m.name, m.file_bytes as f64 / 1073741824.0);
+            for i in 0..repeat.max(1) {
+                let _ = s.truncate(0);
+                // ignore end tokens so the run always produces `gen` tokens
+                let t = Instant::now();
+                let mut logits = s.forward(&ids, false)?;
+                let pre = t.elapsed();
+                if i == 0 {
+                    println!("first token {:.0} ms after the program started", started.elapsed().as_secs_f64() * 1e3);
+                }
+                let before = s.graph_stats();
+                let t = Instant::now();
+                for _ in 0..gen {
+                    let id = sampler.sample(&mut logits);
+                    s.forward_into(&[id], false, &mut logits)?;
+                }
+                let dec = t.elapsed();
+                println!("prompt   {:>4} tok  {:>8.1} t/s", prompt_len, prompt_len as f64 / pre.as_secs_f64());
+                println!("generate {:>4} tok  {:>8.1} t/s", gen, gen as f64 / dec.as_secs_f64());
+                if let (Some(a), Some(b)) = (before, s.graph_stats()) {
+                    let per = |n: u64| n as f64 / gen.max(1) as f64;
+                    println!(
+                        "submits {:.1}  dispatches {:.0} per generated token",
+                        per(b.submits - a.submits),
+                        per(b.dispatches - a.dispatches)
+                    );
+                }
+            }
+            if times {
+                gpu_times(&mut s, &ids, gen.max(1))?;
+            }
+            if kernels {
+                println!("each matrix kernel, median:");
+                for t in m.measure_kernels()?.ok_or_else(no_graph)? {
+                    println!("  {:>9.3} ms {}", t.ms, t.name);
+                }
+            }
+        }
+        Cmd::Parity { c, llama_dir, prompt, steps, text, pieces, max_kl } => {
+            setup_threads(c.threads);
+            match text {
+                Some(t) => parity::run_text(&c.model, &llama_dir, &t, pieces, max_kl)?,
+                None => parity::run(&c.model, &llama_dir, &prompt, steps, max_kl)?,
+            }
+        }
+        Cmd::Chat { model, plain, threads, resume } => {
+            setup_threads(threads);
+            let cfg = config::Config::load()?;
+            let path = match model {
+                Some(p) => p,
+                None => {
+                    let lib = models::library(&cfg.models_dir());
+                    lib.iter()
+                        .find(|m| {
+                            infer_core::gguf::Gguf::open(&m.path).map(|g| g.get_str("tokenizer.chat_template").is_some()).unwrap_or(false)
+                        })
+                        .or_else(|| lib.first())
+                        .map(|m| m.path.clone())
+                        .ok_or_else(|| Error::new(Code::NotFound, "no models found; pass a model file or run `models pull`"))?
+                }
+            };
+            let m = load_model(&path)?;
+            let dir = config::data_dir();
+            config::ensure_dir(&dir)?;
+            let store = store::Store::open(&dir.join("chats.db"))?;
+            let last = if resume { store.conversations()?.into_iter().next().map(|c| c.id) } else { None };
+            let mut chat = chat::Chat::new(m, store, cfg)?;
+            if let Some(id) = last {
+                chat.open(id)?;
+            }
+            if plain {
+                plain::run(&mut chat, std::io::stdin().lock(), std::io::stdout(), std::io::stderr())?;
+            } else {
+                tui::run(chat)?;
+            }
+        }
+        Cmd::Models { action } => {
+            let dir = config::Config::load()?.models_dir();
+            match action {
+                ModelsCmd::List => {
+                    for m in models::library(&dir) {
+                        println!("{:>8.2} GiB  {:<10} {:<10} {}", m.size as f64 / 1073741824.0, m.quant, m.arch, m.path.display());
+                    }
+                }
+                ModelsCmd::Search { query } => {
+                    for m in models::search(models::HF_BASE, &query, 20)? {
+                        println!("{:<60} {:>10} downloads {:>6} likes", m.id, m.downloads, m.likes);
+                    }
+                }
+                ModelsCmd::Files { repo } => {
+                    for f in models::repo_files(models::HF_BASE, &repo)? {
+                        println!("{:>8.2} GiB  {}", f.size as f64 / 1073741824.0, f.path);
+                    }
+                }
+                ModelsCmd::Pull { repo, file } => {
+                    let files = models::repo_files(models::HF_BASE, &repo)?;
+                    let f = files
+                        .iter()
+                        .find(|f| f.path == file)
+                        .ok_or_else(|| Error::new(Code::NotFound, "that file is not in the repository"))?;
+                    let mut shown = 0;
+                    let dest = models::pull(models::HF_BASE, &repo, f, &dir, |done, total| {
+                        let pct = (done * 100).checked_div(total).unwrap_or(0);
+                        if pct != shown {
+                            shown = pct;
+                            eprint!("\r{pct:>3}%  {} MiB", done >> 20);
+                        }
+                    })?;
+                    eprintln!();
+                    println!("saved {}", dest.display());
+                }
+                ModelsCmd::Rm { file } => {
+                    for f in models::remove(&dir, &file)? {
+                        println!("deleted {}", f.display());
+                    }
+                }
+            }
+        }
+        Cmd::Data { action } => match action {
+            DataCmd::Path => println!("{}", config::data_dir().display()),
+            DataCmd::Export { dest } => {
+                let n = config::export_data(&dest)?;
+                println!("copied {n} files to {}", dest.display());
+            }
+            DataCmd::Wipe { yes } => {
+                if !yes {
+                    return Err(Error::new(
+                        Code::Invalid,
+                        format!("this deletes everything in {}; run again with --yes", config::data_dir().display()),
+                    ));
+                }
+                config::wipe_data()?;
+                println!("deleted {}", config::data_dir().display());
+            }
+        },
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        if !e.detail.is_empty() {
+            log::error!("{e}: {}", e.detail);
+        }
+        std::process::exit(1);
+    }
+}

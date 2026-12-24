@@ -1,0 +1,692 @@
+//! `serve`: a local HTTP server with the part of llama-server's API that Draggy uses.
+
+mod api;
+mod http;
+mod room;
+mod text;
+mod worker;
+
+use api::{Form, Generation, Labels, Refusal, Served};
+use clap::Args;
+use infer_core::gguf::Gguf;
+use infer_core::hardware;
+use infer_core::model::{KvType, Model};
+use infer_core::reasoning::Part;
+use infer_core::sampler::SamplerParams;
+use infer_core::{Code, Error, Result};
+use room::Room;
+use serde_json::{json, Value};
+use std::fmt::Arguments;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use worker::{Event, Job, Queue};
+
+/// Connections served at once. As many again are told that the server is busy, and the rest are dropped.
+const MAX_CONNECTIONS: usize = 64;
+/// How long running replies get to end when the server stops.
+const STOP_TIME: Duration = Duration::from_secs(2);
+
+/// The arguments Draggy starts llama-server with, under the same names.
+#[derive(Args, Clone)]
+pub struct ServeArgs {
+    /// Path to a .gguf model
+    #[arg(short, long)]
+    model: PathBuf,
+    /// Loopback address to listen on
+    #[arg(long, default_value = "127.0.0.1")]
+    host: IpAddr,
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// Context window in tokens, up to what the model was trained on. 0 takes the largest that fits
+    #[arg(short, long, default_value_t = 0)]
+    ctx_size: usize,
+    /// Type of the key cache: f16 or q8_0 [also -ctk]
+    #[arg(long, default_value = "f16")]
+    cache_type_k: String,
+    /// Type of the value cache, the same as for the keys [also -ctv]
+    #[arg(long, default_value = "f16")]
+    cache_type_v: String,
+    /// 0 keeps the model on the CPU. Anything else leaves the choice to --backend [also -ngl]
+    #[arg(long, allow_hyphen_values = true)]
+    pub n_gpu_layers: Option<String>,
+    /// Worker threads (default: physical cores)
+    #[arg(short, long)]
+    pub threads: Option<usize>,
+    /// Default min-p for requests that name none
+    #[arg(long)]
+    min_p: Option<f32>,
+    /// Replies written at once. Only 1: more requests wait their turn [also -np]
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=1))]
+    parallel: u8,
+    /// Accepted for llama-server's sake and always on
+    #[arg(long)]
+    jinja: bool,
+    /// Accepted for llama-server's sake, without effect. So are the next three: they only tune its speed
+    #[arg(short, long)]
+    batch_size: Option<usize>,
+    /// Without effect [also -ub]
+    #[arg(long)]
+    ubatch_size: Option<usize>,
+    /// Without effect [also -tb]
+    #[arg(long)]
+    threads_batch: Option<usize>,
+    /// Without effect. The start that two prompts share is always reused
+    #[arg(long)]
+    cache_reuse: Option<usize>,
+}
+
+/// Spells out llama-server's short options of several letters, which clap cannot name.
+pub fn long_names(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<_> = args.collect();
+    if args.iter().skip(1).any(|a| a == "serve") {
+        for a in &mut args {
+            let long = match a.to_str() {
+                Some("-ctk") => "--cache-type-k",
+                Some("-ctv") => "--cache-type-v",
+                Some("-ngl") => "--n-gpu-layers",
+                Some("-np") => "--parallel",
+                Some("-ub") => "--ubatch-size",
+                Some("-tb") => "--threads-batch",
+                _ => continue,
+            };
+            *a = long.into();
+        }
+    }
+    args
+}
+
+/// A line for whoever started the server. It never holds text of a request. Nobody may be reading it any more.
+fn say(line: Arguments) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
+struct Loaded {
+    model: Arc<Model>,
+    n_ctx: usize,
+    defaults: SamplerParams,
+}
+
+struct Server {
+    address: SocketAddr,
+    path: String,
+    loaded: OnceLock<Loaded>,
+    queue: Queue,
+    connections: AtomicUsize,
+    room: Room,
+    stopping: AtomicBool,
+}
+
+/// Loads the model and answers until the program is told to stop.
+pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<()> {
+    let kv = match (KvType::parse(&args.cache_type_k), args.cache_type_k == args.cache_type_v) {
+        (Some(kv), true) => kv,
+        _ => {
+            return Err(Error::new(
+                Code::Unsupported,
+                format!("cache types {} and {} are not supported: use f16 or q8_0 for both", args.cache_type_k, args.cache_type_v),
+            ))
+        }
+    };
+    if !args.host.is_loopback() {
+        return Err(Error::new(Code::Refused, "the server only listens on this computer: use --host 127.0.0.1"));
+    }
+    let listener = TcpListener::bind((args.host, args.port)).map_err(|e| {
+        let message = format!("couldn't bind HTTP server socket to {}:{}: {e}", args.host, args.port);
+        Error::new(Code::Io, message)
+    })?;
+    let server = Arc::new(Server::new(listener.local_addr()?, &args.model));
+    // A panic message can quote the text it failed on.
+    std::panic::set_hook(Box::new(|info| {
+        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        say(format_args!("internal error at {at}"));
+    }));
+    let s = server.clone();
+    ctrlc::set_handler(move || s.stop())
+        .map_err(|e| Error::new(Code::Io, "cannot listen for the stop signal").with_detail(e.to_string()))?;
+    let s = server.clone();
+    std::thread::Builder::new().name("accept".into()).spawn(move || s.accept(listener))?;
+    say(format_args!("listening on http://{}", server.address));
+    let end = server.work(&args, kv, on_cpu, load);
+    server.close();
+    end
+}
+
+/// llama-server's defaults, then what the model file recommends, then the command line.
+fn defaults(args: &ServeArgs) -> Result<SamplerParams> {
+    let mut p = SamplerParams { temperature: 0.8, ..Default::default() };
+    if args.model.is_file() && args.model.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+        let g = Gguf::open(&args.model)?;
+        let get = |k: &str| g.get_f64(&format!("general.sampling.{k}")).map(|v| v as f32).filter(|v| v.is_finite());
+        for (name, slot) in [
+            ("temp", &mut p.temperature),
+            ("top_p", &mut p.top_p),
+            ("min_p", &mut p.min_p),
+            ("xtc_probability", &mut p.xtc_probability),
+            ("xtc_threshold", &mut p.xtc_threshold),
+        ] {
+            *slot = get(name).unwrap_or(*slot);
+        }
+        p.repeat_penalty = get("penalty_repeat").filter(|v| *v > 0.0).unwrap_or(p.repeat_penalty);
+        let whole = |k: &str| g.get(&format!("general.sampling.{k}")).and_then(|v| v.as_i64());
+        p.top_k = whole("top_k").map_or(p.top_k, |k| k.clamp(0, u32::MAX as i64) as u32);
+        p.penalty_last_n = whole("penalty_last_n").map_or(p.penalty_last_n, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    }
+    p.min_p = args.min_p.unwrap_or(p.min_p);
+    Ok(p)
+}
+
+/// The context window to run with, or why there is no memory for it.
+fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool) -> Result<usize> {
+    let per_token = match kv {
+        KvType::F16 => model.kv_bytes_per_token(),
+        KvType::Q8_0 => model.kv_bytes_per_token() * 34 / 64,
+    };
+    let free = hardware::probe().ram_available.saturating_sub(model.memory_bytes());
+    let trained = model.hp.n_ctx_train;
+    if args.ctx_size == 0 {
+        let plan = infer_core::plan::plan(model.file_bytes, per_token, trained, 0, free);
+        return Some(plan.max_ctx).filter(|n| *n > 0).ok_or_else(|| no_room(model.file_bytes, free));
+    }
+    let n_ctx = args.ctx_size.min(trained);
+    if n_ctx < args.ctx_size {
+        say(format_args!("the model was trained on {trained} tokens, so the context is no larger"));
+    }
+    // The weights are read from the file as needed, but the cache has to be in memory.
+    let cache = per_token.saturating_mul(n_ctx as u64);
+    if on_cpu && cache > free {
+        return Err(no_room(cache, free));
+    }
+    Ok(n_ctx)
+}
+
+fn no_room(need: u64, free: u64) -> Error {
+    let message = format!(
+        "not enough memory: {} MiB needed and {} MiB free. Choose a smaller context or model, or close other programs",
+        need >> 20,
+        free >> 20
+    );
+    Error::new(Code::OutOfMemory, message)
+}
+
+/// Counts a connection for as long as it lives.
+struct Place<'a>(&'a AtomicUsize);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Server {
+    fn new(address: SocketAddr, model: &Path) -> Server {
+        Server {
+            address,
+            path: model.to_string_lossy().into_owned(),
+            loaded: OnceLock::new(),
+            queue: Queue::default(),
+            connections: AtomicUsize::new(0),
+            // Room for one of the largest, or for many of the usual ones.
+            room: Room::new(http::MAX_BODY),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    /// Loads the model and writes replies until that is no longer possible.
+    fn work(&self, args: &ServeArgs, kv: KvType, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<()> {
+        let start = Instant::now();
+        let defaults = defaults(args)?;
+        let model = load(&args.model)?;
+        let n_ctx = context(args, &model, kv, on_cpu)?;
+        // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
+        let sess = worker::session(&model, n_ctx, kv)?;
+        let loaded = Loaded { model: model.clone(), n_ctx, defaults };
+        say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
+        let _ = self.loaded.set(loaded);
+        worker::run(model, sess, kv, &self.queue)
+    }
+
+    /// Ends the replies and gives them a moment to say so.
+    fn close(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.queue.stop();
+        let start = Instant::now();
+        while self.connections.load(Ordering::SeqCst) > 0 && start.elapsed() < STOP_TIME {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Runs on the signal's own thread and ends the program.
+    fn stop(&self) {
+        self.close();
+        say(format_args!("stopped"));
+        std::process::exit(0);
+    }
+
+    fn accept(self: Arc<Self>, listener: TcpListener) {
+        loop {
+            let sock = match listener.accept() {
+                Ok((sock, _)) => sock,
+                Err(_) => {
+                    // Out of file handles, most likely. It passes when connections end.
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+            let others = self.connections.fetch_add(1, Ordering::SeqCst);
+            let server = self.clone();
+            let serve = move || {
+                let _place = Place(&server.connections);
+                // An error here is a client that left.
+                let _ = server.connection(sock, others >= MAX_CONNECTIONS);
+            };
+            let spare = others < 2 * MAX_CONNECTIONS && !self.stopping.load(Ordering::SeqCst);
+            if !spare || std::thread::Builder::new().name("connection".into()).spawn(serve).is_err() {
+                // The closure was dropped with the socket in it, so nothing counted this connection down.
+                self.connections.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn connection(&self, mut sock: TcpStream, full: bool) -> io::Result<()> {
+        http::prepare(&sock)?;
+        let outcome = if full {
+            Err(Error::new(Code::Busy, "too many connections; try again in a moment").into())
+        } else {
+            match http::read(&mut sock, self.address)? {
+                Ok(request) => self.route(&mut sock, request)?,
+                Err(refusal) => Err(refusal),
+            }
+        };
+        if let Err(refusal) = outcome {
+            http::reply(&mut sock, refusal.status, &refusal.body().to_string())?;
+            http::close_after_refusal(&mut sock);
+        }
+        Ok(())
+    }
+
+    /// Answers a request, or says why it is refused. An I/O error means that the client left.
+    fn route(&self, sock: &mut TcpStream, r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
+        const POSTS: [&str; 4] = ["/tokenize", "/apply-template", "/v1/chat/completions", "/v1/completions"];
+        let is = |method: &str, path: &str| r.method == method && r.path == path;
+        if is("GET", "/models/sse") {
+            return self.follow_load(sock, r.chunked).map(Ok);
+        }
+        let known = r.method == "GET" && ["/health", "/props", "/v1/models"].contains(&r.path.as_str())
+            || r.method == "POST" && POSTS.contains(&r.path.as_str());
+        if !known {
+            return Ok(Err(Refusal::not_found()));
+        }
+        let Some(loaded) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
+        let served = Served { model: &loaded.model, n_ctx: loaded.n_ctx, defaults: &loaded.defaults };
+        // What a body turns into can take 90 times its size.
+        let room = self.room.take(r.body.len());
+        let body = match r.path.as_str() {
+            "/health" => Ok(json!({ "status": "ok" })),
+            "/props" => Ok(api::props(&served, &self.path)),
+            "/v1/models" => Ok(api::models(&served, &self.path, now())),
+            "/tokenize" => api::parse_body(&r.body).and_then(|b| served.tokenize(&b)),
+            "/apply-template" => api::parse_body(&r.body).and_then(|b| served.apply_template(&b)),
+            path => {
+                let wanted = api::parse_body(&r.body).and_then(|b| match path {
+                    "/v1/completions" => served.completion(&b),
+                    _ => served.chat(&b),
+                });
+                drop((room, r.body));
+                return match wanted {
+                    Ok(generation) => self.generate(sock, generation, r.chunked),
+                    Err(refusal) => Ok(Err(refusal)),
+                };
+            }
+        };
+        let body = body.map(|b| b.to_string());
+        // A client that reads its reply slowly, or never, keeps no room from the others.
+        drop((room, r.body));
+        match body {
+            Ok(body) => http::reply(sock, 200, &body).map(Ok),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// Reports the load as it happens and ends with it. The loader cannot tell how far it is, so there is only a start
+    /// and an end.
+    fn follow_load(&self, sock: &mut TcpStream, chunked: bool) -> io::Result<()> {
+        let mut events = http::Events::start(sock, chunked)?;
+        if self.loaded.get().is_none() {
+            events.send(&api::load_event(&self.path, Some(0.0)).to_string())?;
+            while self.loaded.get().is_none() {
+                if self.stopping.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        events.send(&api::load_event(&self.path, None).to_string())?;
+        events.finish()
+    }
+
+    fn generate(&self, sock: &mut TcpStream, g: Generation, chunked: bool) -> io::Result<std::result::Result<(), Refusal>> {
+        let (tx, events) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            prompt: g.prompt,
+            sampling: g.sampling,
+            max_new: g.max_new,
+            stops: g.stops,
+            reuse: g.reuse,
+            split: g.split,
+            budget: g.budget,
+            events: tx,
+            cancel: cancel.clone(),
+        };
+        // A client that leaves closes its end, which the read below notices at once. The timeout is for Windows, where the
+        // shutdown at the end does not wake a read.
+        sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let mut ear = sock.try_clone()?;
+        // Nothing before this may fail once the job is in the queue, or it would run for nobody.
+        if let Err(e) = self.queue.push(job) {
+            return Ok(Err(e.into()));
+        }
+        let gone = cancel.clone();
+        let listener = std::thread::Builder::new().name("client".into()).spawn(move || {
+            use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+            let mut rest = [0; 1024];
+            while !gone.load(Ordering::Relaxed) {
+                match ear.read(&mut rest) {
+                    Ok(n) if n > 0 => {}
+                    Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => {}
+                    _ => gone.store(true, Ordering::Relaxed),
+                }
+            }
+        });
+        let labels = Labels { id: new_id(), created: now(), model: self.path.clone() };
+        let next = Incoming { events, cancel: &cancel };
+        let outcome = match &listener {
+            Err(_) => Ok(Err(Error::new(Code::Busy, "too many threads are running").into())),
+            Ok(_) if g.form.stream => stream(sock, &labels, &g.form, &next, chunked),
+            Ok(_) => whole(sock, &labels, &g.form, &next, g.begun),
+        };
+        cancel.store(true, Ordering::Relaxed);
+        if matches!(outcome, Ok(Err(_))) {
+            // The refusal is still to be written, and the listener leaves when the client does.
+            return outcome;
+        }
+        let _ = sock.shutdown(Shutdown::Both);
+        if let Ok(listener) = listener {
+            let _ = listener.join();
+        }
+        outcome
+    }
+}
+
+/// The events of one reply, for as long as the client is there.
+struct Incoming<'a> {
+    events: Receiver<Event>,
+    cancel: &'a AtomicBool,
+}
+
+impl Incoming<'_> {
+    fn next(&self) -> io::Result<Event> {
+        loop {
+            match self.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(event) => return Ok(event),
+                Err(RecvTimeoutError::Timeout) if !self.cancel.load(Ordering::Relaxed) => {}
+                Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            }
+        }
+    }
+}
+
+fn finish_reason(cut: bool) -> &'static str {
+    if cut {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
+fn whole(
+    sock: &mut TcpStream,
+    labels: &Labels,
+    form: &Form,
+    events: &Incoming,
+    begun: (String, String),
+) -> io::Result<std::result::Result<(), Refusal>> {
+    // As in llama-server the reply starts with the part that the client wrote.
+    let (mut reasoning, mut content) = begun;
+    if !reasoning.is_empty() && !content.is_empty() {
+        reasoning.push('\n');
+    }
+    loop {
+        match events.next()? {
+            Event::Prompt { .. } => {}
+            Event::Text(Part::Reasoning, t) => reasoning.push_str(&t),
+            Event::Text(Part::Answer, t) => content.push_str(&t),
+            Event::Failed(e) => return Ok(Err(e.into())),
+            Event::Done { stats, cut } => {
+                let finish = finish_reason(cut);
+                let mut body =
+                    if form.legacy { labels.text(&content, Some(finish)) } else { labels.whole_chat(&reasoning, &content, finish) };
+                body["usage"] = api::usage(&stats);
+                body["timings"] = api::timings(&stats);
+                return http::reply(sock, 200, &body.to_string()).map(Ok);
+            }
+        }
+    }
+}
+
+fn stream(
+    sock: &mut TcpStream,
+    labels: &Labels,
+    form: &Form,
+    events: &Incoming,
+    chunked: bool,
+) -> io::Result<std::result::Result<(), Refusal>> {
+    // The status is sent with the first event, so that a reply that fails before it gets a proper one.
+    let mut event = events.next()?;
+    if let Event::Failed(e) = event {
+        return Ok(Err(e.into()));
+    }
+    let mut out = http::Events::start(sock, chunked)?;
+    let mut send = |v: &Value| out.send(&v.to_string());
+    let mut begun = form.legacy;
+    loop {
+        if !begun && !matches!(event, Event::Prompt { .. } | Event::Failed(_)) {
+            send(&labels.role_event())?;
+            begun = true;
+        }
+        match event {
+            Event::Prompt { cached, processed, ms, total } if form.progress && !form.legacy => {
+                let mut v = labels.role_event();
+                v["prompt_progress"] = json!({ "total": total, "cache": cached, "processed": processed, "time_ms": ms });
+                send(&v)?;
+            }
+            Event::Prompt { .. } => {}
+            Event::Text(_, t) if form.legacy => send(&labels.text(&t, None))?,
+            Event::Text(Part::Reasoning, t) => send(&labels.chat_event(json!({ "reasoning_content": t }), None))?,
+            Event::Text(Part::Answer, t) => send(&labels.chat_event(json!({ "content": t }), None))?,
+            Event::Failed(e) => {
+                send(&Refusal::from(e).body())?;
+                break;
+            }
+            Event::Done { stats, cut } => {
+                let finish = Some(finish_reason(cut));
+                let mut v = if form.legacy { labels.text("", finish) } else { labels.chat_event(json!({}), finish) };
+                if form.usage {
+                    send(&v)?;
+                    v = labels.usage_event();
+                }
+                if form.usage || form.legacy {
+                    v["usage"] = api::usage(&stats);
+                }
+                v["timings"] = api::timings(&stats);
+                send(&v)?;
+                out.send("[DONE]")?;
+                break;
+            }
+        }
+        event = events.next()?;
+    }
+    out.finish().map(Ok)
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn new_id() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    let part = || RandomState::new().build_hasher().finish();
+    format!("chatcmpl-{:016x}{:016x}", part(), part())
+}
+
+#[cfg(test)]
+#[path = "../../tests/tiny/mod.rs"]
+#[allow(dead_code)]
+mod tiny;
+
+#[cfg(test)]
+mod tests {
+    use super::text::Split;
+    use super::*;
+    use clap::Parser;
+    use infer_core::graph::{Decoder, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Timing};
+
+    #[test]
+    fn short_options_are_spelled_out_for_serve_only() {
+        let run = |line: &str| {
+            let out = long_names(line.split(' ').map(Into::into));
+            out.iter().map(|a| a.to_str().unwrap()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(run("x serve -ngl 0 -tb 4 -t 2"), "x serve --n-gpu-layers 0 --threads-batch 4 -t 2");
+        assert_eq!(run("x run m -p -ngl"), "x run m -p -ngl");
+    }
+
+    /// A device with room for one session, which fails at the first token. No session can be made after `makes` of them.
+    #[derive(Clone)]
+    struct Small {
+        live: Arc<AtomicUsize>,
+        makes: Arc<AtomicUsize>,
+    }
+
+    struct SmallSession(Small, Vec<f32>);
+
+    impl Drop for SmallSession {
+        fn drop(&mut self) {
+            self.0.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl GraphDevice for Small {
+        fn load(&self, _: &Decoder) -> std::result::Result<Arc<dyn GraphModel>, LoadError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    impl GraphModel for Small {
+        fn name(&self) -> String {
+            "small".into()
+        }
+
+        fn session(&self, _: usize) -> std::result::Result<Box<dyn GraphSession>, String> {
+            // Only the worker makes sessions, so nothing happens between the two steps.
+            if self.makes.load(Ordering::SeqCst) == 0 {
+                return Err("no room".into());
+            }
+            self.makes.fetch_sub(1, Ordering::SeqCst);
+            if self.live.load(Ordering::SeqCst) > 0 {
+                return Err("no room".into());
+            }
+            self.live.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(SmallSession(self.clone(), Vec::new())))
+        }
+
+        fn measure_kernels(&self) -> std::result::Result<Vec<StepTime>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl GraphSession for SmallSession {
+        fn max_batch(&self, _: bool) -> usize {
+            64
+        }
+
+        fn input(&mut self, n: usize) -> &mut [f32] {
+            self.1.resize(n * 4096, 0.0);
+            &mut self.1
+        }
+
+        fn forward(&mut self, _: usize, _: usize, _: bool, _: &mut Vec<f32>) -> std::result::Result<(), String> {
+            Err("lost".into())
+        }
+
+        fn stats(&self) -> GraphStats {
+            GraphStats::default()
+        }
+
+        fn set_timing(&mut self, _: Timing) {}
+
+        fn take_times(&mut self) -> Vec<StepTime> {
+            Vec::new()
+        }
+    }
+
+    fn work(server: &Arc<Server>, makes: usize) -> Error {
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: ServeArgs,
+        }
+        let name = format!("draggy-engine-small-{}-{makes}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, tiny::model_file()).unwrap();
+        let args = Line::parse_from(["x", "-c", "256", "-m", path.to_str().unwrap()]).args;
+        let small = Small { live: Arc::default(), makes: Arc::new(makes.into()) };
+        let load = move |path: &Path| {
+            let mut model = Model::load(path)?;
+            model.use_graph(&small).unwrap_or_else(|_| panic!("the device takes every model"));
+            Ok(Arc::new(model))
+        };
+        let (server, (tx, rx)) = (server.clone(), channel());
+        std::thread::spawn(move || tx.send(server.work(&args, KvType::F16, false, load)));
+        let end = rx.recv_timeout(Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+        end.expect("it goes on without a session").expect_err("the device is broken")
+    }
+
+    #[test]
+    fn a_server_without_room_for_a_session_is_never_ready() {
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x")));
+        let e = work(&server, 0);
+        assert!(e.code == Code::Backend && e.detail == "no room", "{e}");
+        assert!(server.loaded.get().is_none());
+    }
+
+    #[test]
+    fn a_failed_session_goes_before_the_next_one_comes() {
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x")));
+        let (events, replies) = channel();
+        for _ in 0..3 {
+            let job = Job {
+                prompt: vec![1, 2],
+                sampling: SamplerParams::greedy(),
+                max_new: 1,
+                stops: Vec::new(),
+                reuse: true,
+                split: Split::off(),
+                budget: None,
+                events: events.clone(),
+                cancel: Arc::default(),
+            };
+            server.queue.push(job).unwrap();
+        }
+        let e = work(&server, 3);
+        assert_eq!((e.code, e.detail.as_str()), (Code::Backend, "no room"));
+        let failures = replies.try_iter().filter(|e| matches!(e, Event::Failed(e) if e.detail == "lost")).count();
+        assert_eq!(failures, 3, "each job had a session of its own");
+    }
+}

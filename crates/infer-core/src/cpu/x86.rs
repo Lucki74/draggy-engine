@@ -1,0 +1,508 @@
+//! Integer kernels for K-quants on x86-64. A weight row is unpacked block by block into one form,
+//! bytes with a scale and an offset per 16 weights, so each type needs only its unpacking here.
+//! The 256-bit kernels exist twice because AVX-VNNI adds an instruction and changes nothing else.
+
+// The loops count registers and places in several arrays at once.
+#![allow(clippy::needless_range_loop)]
+
+use super::kquant::{Block, Panel, PANEL};
+use std::arch::x86_64::*;
+
+/// Encodes 256 activations as `quantize_act` does. False when the block is all zeros.
+///
+/// # Safety
+/// Needs AVX2. `x` holds 256 floats and `out` has room for a Q8_K block of 292 bytes.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn quantize_q8k(x: *const f32, out: *mut u8) -> bool {
+    let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let mut top = _mm256_setzero_ps();
+    for i in 0..32 {
+        top = _mm256_max_ps(top, _mm256_and_ps(abs, _mm256_loadu_ps(x.add(i * 8))));
+    }
+    let mut lanes = [0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), top);
+    let amax = lanes.iter().fold(0f32, |a, b| a.max(*b));
+    if amax == 0.0 {
+        return false;
+    }
+    let mut max = amax;
+    for i in 0..32 {
+        let v = _mm256_loadu_ps(x.add(i * 8));
+        let hit = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>(_mm256_and_ps(abs, v), _mm256_set1_ps(amax)));
+        if hit != 0 {
+            max = *x.add(i * 8 + hit.trailing_zeros() as usize);
+            break;
+        }
+    }
+    let iscale = -127.0 / max;
+    (out as *mut f32).write_unaligned(1.0 / iscale);
+    let s = _mm256_set1_ps(iscale);
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let at = |i: usize| _mm256_cvtps_epi32(_mm256_mul_ps(s, _mm256_loadu_ps(x.add(i))));
+    for i in 0..8 {
+        let ab = _mm256_packs_epi32(at(i * 32), at(i * 32 + 8));
+        let cd = _mm256_packs_epi32(at(i * 32 + 16), at(i * 32 + 24));
+        let q = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(ab, cd), order);
+        _mm256_storeu_si256(out.add(4 + i * 32) as *mut __m256i, q);
+        let pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), q);
+        let fours = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+        let halves = _mm256_hadd_epi32(fours, fours);
+        let halves = _mm256_hadd_epi32(halves, halves);
+        (out.add(260 + i * 4) as *mut i16).write_unaligned(_mm256_extract_epi32::<0>(halves) as i16);
+        (out.add(262 + i * 4) as *mut i16).write_unaligned(_mm256_extract_epi32::<4>(halves) as i16);
+    }
+    true
+}
+
+/// Turns the 12 packed bytes of Q4_K and Q5_K into 8 scales and 8 offsets, each twice.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn scales_k4(w: *const u8, b: &mut Block) {
+    const M1: u32 = 0x3f3f_3f3f;
+    const M2: u32 = 0x0f0f_0f0f;
+    const M3: u32 = 0x0303_0303;
+    let at = |i: usize| (w.add(4 + i * 4) as *const u32).read_unaligned();
+    let (a, m, h) = (at(0), at(1), at(2));
+    let scales = (a & M1) as u64 | (((h & M2) | ((a >> 6 & M3) << 4)) as u64) << 32;
+    let mins = (m & M1) as u64 | (((h >> 4 & M2) | ((m >> 6 & M3) << 4)) as u64) << 32;
+    let twice = |v: u64| {
+        let v = _mm_cvtsi64_si128(v as i64);
+        _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(v, v))
+    };
+    _mm256_store_si256(b.scales.0.as_mut_ptr() as *mut __m256i, twice(scales));
+    _mm256_store_si256(b.offsets.0.as_mut_ptr() as *mut __m256i, twice(mins));
+    let d = _mm_cvtph_ps(_mm_cvtsi32_si128((w as *const i32).read_unaligned()));
+    b.d = _mm_cvtss_f32(d);
+    b.d_offset = _mm_cvtss_f32(_mm_movehdup_ps(d));
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds a Q4_K block of 144 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_q4k(w: *const u8, b: &mut Block) {
+    scales_k4(w, b);
+    let low = _mm256_set1_epi8(15);
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    for i in 0..4 {
+        let v = _mm256_loadu_si256(w.add(16 + i * 32) as *const __m256i);
+        _mm256_store_si256(q.add(i * 2), _mm256_and_si256(v, low));
+        _mm256_store_si256(q.add(i * 2 + 1), _mm256_and_si256(_mm256_srli_epi16::<4>(v), low));
+    }
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds a Q5_K block of 176 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_q5k(w: *const u8, b: &mut Block) {
+    scales_k4(w, b);
+    let low = _mm256_set1_epi8(15);
+    let bit = _mm256_set1_epi8(16);
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let mut high = _mm256_loadu_si256(w.add(16) as *const __m256i);
+    for i in 0..4 {
+        let v = _mm256_loadu_si256(w.add(48 + i * 32) as *const __m256i);
+        let a = _mm256_and_si256(_mm256_slli_epi16::<4>(high), bit);
+        let c = _mm256_and_si256(_mm256_slli_epi16::<3>(high), bit);
+        _mm256_store_si256(q.add(i * 2), _mm256_or_si256(_mm256_and_si256(v, low), a));
+        _mm256_store_si256(q.add(i * 2 + 1), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(v), low), c));
+        high = _mm256_srli_epi16::<2>(high);
+    }
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds a Q6_K block of 210 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_q6k(w: *const u8, b: &mut Block) {
+    let low = _mm256_set1_epi8(15);
+    let top = _mm256_set1_epi8(0x30);
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    for i in 0..2 {
+        let l0 = _mm256_loadu_si256(w.add(i * 64) as *const __m256i);
+        let l1 = _mm256_loadu_si256(w.add(i * 64 + 32) as *const __m256i);
+        let h = _mm256_loadu_si256(w.add(128 + i * 32) as *const __m256i);
+        let put = |at: usize, l: __m256i, h: __m256i| {
+            _mm256_store_si256(q.add(i * 4 + at), _mm256_or_si256(_mm256_and_si256(l, low), _mm256_and_si256(h, top)));
+        };
+        put(0, l0, _mm256_slli_epi16::<4>(h));
+        put(1, l1, _mm256_slli_epi16::<2>(h));
+        put(2, _mm256_srli_epi16::<4>(l0), h);
+        put(3, _mm256_srli_epi16::<4>(l1), _mm256_srli_epi16::<2>(h));
+    }
+    let s = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(192) as *const __m128i));
+    _mm256_store_si256(b.scales.0.as_mut_ptr() as *mut __m256i, s);
+    _mm256_store_si256(b.offsets.0.as_mut_ptr() as *mut __m256i, _mm256_slli_epi16::<5>(s));
+    b.d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((w.add(208) as *const u16).read_unaligned() as i32)));
+    b.d_offset = b.d;
+}
+
+/// Adds up a register of floats.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sum(v: __m256) -> f32 {
+    let v = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    _mm_cvtss_f32(_mm_add_ss(v, _mm_movehdup_ps(v)))
+}
+
+/// A weight row times one activation row.
+macro_rules! dot {
+    ($name:ident, $unpack:ident, $size:expr) => {
+        /// # Safety
+        /// Needs AVX2, FMA and F16C. `w` and `a` hold `blocks` weight and Q8_K blocks.
+        #[target_feature(enable = "avx2,fma,f16c")]
+        pub unsafe fn $name(w: *const u8, a: *const u8, blocks: usize) -> f32 {
+            let mut b = Block::default();
+            let mut total = _mm256_setzero_ps();
+            for i in 0..blocks {
+                let (w, a) = (w.add(i * $size), a.add(i * 292));
+                // The next blocks may be on a page the processor does not fetch ahead by itself.
+                _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1024) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1088) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1152) as *const i8);
+                $unpack(w, &mut b);
+                let mut acc = _mm256_setzero_si256();
+                let scales = b.scales.0.as_ptr();
+                for j in 0..8 {
+                    let q = _mm256_load_si256((b.q.0.as_ptr() as *const __m256i).add(j));
+                    let v = _mm256_loadu_si256(a.add(4 + j * 32) as *const __m256i);
+                    let s = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(_mm_set1_epi16(*scales.add(j * 2))),
+                        _mm_set1_epi16(*scales.add(j * 2 + 1)),
+                    );
+                    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(q, v), s));
+                }
+                let sums = _mm256_loadu_si256(a.add(260) as *const __m256i);
+                let off = _mm256_madd_epi16(sums, _mm256_load_si256(b.offsets.0.as_ptr() as *const __m256i));
+                let d = (a as *const f32).read_unaligned();
+                total = _mm256_fmadd_ps(_mm256_set1_ps(d * b.d), _mm256_cvtepi32_ps(acc), total);
+                total = _mm256_fnmadd_ps(_mm256_set1_ps(d * b.d_offset), _mm256_cvtepi32_ps(off), total);
+            }
+            sum(total)
+        }
+    };
+}
+dot!(dot_q4k, unpack_q4k, 144);
+dot!(dot_q5k, unpack_q5k, 176);
+dot!(dot_q6k, unpack_q6k, 210);
+
+/// The same with 512-bit registers.
+macro_rules! dot_512 {
+    ($name:ident, $unpack:ident, $size:expr) => {
+        /// # Safety
+        /// Needs AVX-512 F, BW, VL and VNNI besides AVX2, FMA and F16C. `w` and `a` hold `blocks`
+        /// weight and Q8_K blocks.
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+        pub unsafe fn $name(w: *const u8, a: *const u8, blocks: usize) -> f32 {
+            let mut b = Block::default();
+            let mut total = _mm512_setzero_ps();
+            for i in 0..blocks {
+                let (w, a) = (w.add(i * $size), a.add(i * 292));
+                _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1024) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1088) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1152) as *const i8);
+                $unpack(w, &mut b);
+                let mut acc = _mm512_setzero_si512();
+                let scales = _mm512_broadcast_i64x4(_mm256_load_si256(b.scales.0.as_ptr() as *const __m256i));
+                // Lane k of quarter j repeats scale 4j + k.
+                let mut pick = _mm512_set_epi64(PICK * 3, PICK * 3, PICK * 2, PICK * 2, PICK, PICK, 0, 0);
+                for j in 0..4 {
+                    let q = _mm512_load_si512((b.q.0.as_ptr() as *const __m512i).add(j));
+                    let v = _mm512_loadu_si512(a.add(4 + j * 64) as *const __m512i);
+                    acc = _mm512_dpwssd_epi32(acc, _mm512_maddubs_epi16(q, v), _mm512_permutexvar_epi16(pick, scales));
+                    pick = _mm512_add_epi16(pick, _mm512_set1_epi16(4));
+                }
+                let sums = _mm256_loadu_si256(a.add(260) as *const __m256i);
+                let off = _mm256_madd_epi16(sums, _mm256_load_si256(b.offsets.0.as_ptr() as *const __m256i));
+                let d = (a as *const f32).read_unaligned();
+                total = _mm512_fmadd_ps(_mm512_set1_ps(d * b.d), _mm512_cvtepi32_ps(acc), total);
+                total = _mm512_fnmadd_ps(_mm512_set1_ps(d * b.d_offset), _mm512_cvtepi32_ps(_mm512_zextsi256_si512(off)), total);
+            }
+            _mm512_reduce_add_ps(total)
+        }
+    };
+}
+/// The number 1 in each 16-bit part.
+const PICK: i64 = 0x0001_0001_0001_0001;
+dot_512!(dot_q4k_512, unpack_q4k, 144);
+dot_512!(dot_q5k_512, unpack_q5k, 176);
+dot_512!(dot_q6k_512, unpack_q6k, 210);
+
+/// Moves 16 unpacked rows into a panel, four neighbouring weights of a row at a time.
+///
+/// # Safety
+/// Needs AVX2. `rows` holds `PANEL` blocks.
+#[target_feature(enable = "avx2")]
+pub unsafe fn interleave(rows: &[Block; PANEL], out: &mut Panel) {
+    for half in 0..2 {
+        for part in 0..8 {
+            // An 8 x 8 transpose of 32-bit groups.
+            let r = |i: usize| _mm256_load_si256((rows[half * 8 + i].q.0.as_ptr() as *const __m256i).add(part));
+            let lo = |a, b| _mm256_unpacklo_epi32(a, b);
+            let hi = |a, b| _mm256_unpackhi_epi32(a, b);
+            let (a0, a1, a2, a3) = (lo(r(0), r(1)), hi(r(0), r(1)), lo(r(2), r(3)), hi(r(2), r(3)));
+            let (a4, a5, a6, a7) = (lo(r(4), r(5)), hi(r(4), r(5)), lo(r(6), r(7)), hi(r(6), r(7)));
+            let l = |a, b| _mm256_unpacklo_epi64(a, b);
+            let h = |a, b| _mm256_unpackhi_epi64(a, b);
+            let top = [l(a0, a2), h(a0, a2), l(a1, a3), h(a1, a3)];
+            let low = [l(a4, a6), h(a4, a6), l(a5, a7), h(a5, a7)];
+            let q = out.q.0.as_mut_ptr() as *mut __m256i;
+            for k in 0..4 {
+                _mm256_store_si256(q.add((part * 8 + k) * 2 + half), _mm256_permute2x128_si256::<0x20>(top[k], low[k]));
+                _mm256_store_si256(q.add((part * 8 + k + 4) * 2 + half), _mm256_permute2x128_si256::<0x31>(top[k], low[k]));
+            }
+        }
+    }
+}
+
+/// Reads the four activations of one group, or two neighbouring sums, as one number.
+#[inline(always)]
+unsafe fn four(a: *const u8, at: usize) -> i32 {
+    (a.add(at) as *const i32).read_unaligned()
+}
+
+/// Multiplies a panel of 16 rows with `T` activation rows. `SUB` weights share a scale.
+///
+/// # Safety
+/// Needs AVX-512 F, BW, VL and VNNI. `a` points to `T` rows of as many Q8_K blocks as `panel` has,
+/// `stride` bytes apart.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma")]
+pub unsafe fn panel_512<const T: usize, const SUB: usize>(panel: &[Panel], a: *const u8, stride: usize, out: &mut [[f32; PANEL]]) {
+    let mut total = [_mm512_setzero_ps(); T];
+    for (i, p) in panel.iter().enumerate() {
+        let a = a.add(i * 292);
+        let q = p.q.0.as_ptr() as *const __m512i;
+        let mut acc = [_mm512_setzero_si512(); T];
+        for j in 0..256 / SUB {
+            let mut part = [_mm512_setzero_si512(); T];
+            for g in 0..SUB / 4 {
+                let w = _mm512_load_si512(q.add(j * (SUB / 4) + g));
+                for (t, part) in part.iter_mut().enumerate() {
+                    let v = _mm512_set1_epi32(four(a.add(t * stride), 4 + j * SUB + g * 4));
+                    *part = _mm512_dpbusd_epi32(*part, w, v);
+                }
+            }
+            let s = _mm512_load_si512(p.scales.0[j].as_ptr() as *const __m512i);
+            for t in 0..T {
+                acc[t] = _mm512_add_epi32(acc[t], _mm512_mullo_epi32(part[t], s));
+            }
+        }
+        let d = _mm512_load_ps(p.d.0.as_ptr());
+        let d_offset = _mm512_load_ps(p.d_offset.0.as_ptr());
+        for t in 0..T {
+            let a = a.add(t * stride);
+            let mut off = _mm512_setzero_si512();
+            for k in 0..8 {
+                let m = _mm512_load_si512(p.offsets.0[k].as_ptr() as *const __m512i);
+                off = _mm512_dpwssd_epi32(off, m, _mm512_set1_epi32(four(a, 260 + k * 4)));
+            }
+            let x = _mm512_set1_ps((a as *const f32).read_unaligned());
+            total[t] = _mm512_fmadd_ps(_mm512_mul_ps(x, d), _mm512_cvtepi32_ps(acc[t]), total[t]);
+            total[t] = _mm512_fnmadd_ps(_mm512_mul_ps(x, d_offset), _mm512_cvtepi32_ps(off), total[t]);
+        }
+    }
+    for t in 0..T {
+        _mm512_storeu_ps(out[t].as_mut_ptr(), total[t]);
+    }
+}
+
+/// `panel_512` with 256-bit registers. `KEEP` groups of products fit 16 bits before they have to be
+/// widened, which happens in the same step as the scaling.
+///
+/// # Safety
+/// Needs AVX2 and FMA. The rest is as for `panel_512`.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn panel_256<const T: usize, const SUB: usize, const KEEP: usize>(
+    panel: &[Panel],
+    a: *const u8,
+    stride: usize,
+    out: &mut [[f32; PANEL]],
+) {
+    for half in 0..2 {
+        let mut total = [_mm256_setzero_ps(); T];
+        for (i, p) in panel.iter().enumerate() {
+            let a = a.add(i * 292);
+            let q = p.q.0.as_ptr() as *const __m256i;
+            let mut acc = [_mm256_setzero_si256(); T];
+            for j in 0..256 / SUB {
+                // Scales are below 2^15, so the pair (scale, scale) is this product.
+                let s = _mm256_load_si256((p.scales.0[j].as_ptr() as *const __m256i).add(half));
+                let s = _mm256_or_si256(_mm256_and_si256(s, _mm256_set1_epi32(0xffff)), _mm256_slli_epi32::<16>(s));
+                for k in 0..SUB / 4 / KEEP {
+                    let mut part = [_mm256_setzero_si256(); T];
+                    for g in 0..KEEP {
+                        let g = k * KEEP + g;
+                        let w = _mm256_load_si256(q.add((j * (SUB / 4) + g) * 2 + half));
+                        for (t, part) in part.iter_mut().enumerate() {
+                            let v = _mm256_set1_epi32(four(a.add(t * stride), 4 + j * SUB + g * 4));
+                            *part = _mm256_add_epi16(*part, _mm256_maddubs_epi16(w, v));
+                        }
+                    }
+                    for t in 0..T {
+                        acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(part[t], s));
+                    }
+                }
+            }
+            finish_256(p, a, stride, half, &acc, &mut total);
+        }
+        for t in 0..T {
+            _mm256_storeu_ps(out[t].as_mut_ptr().add(half * 8), total[t]);
+        }
+    }
+}
+
+/// `panel_256` with the AVX-VNNI instruction that multiplies and adds up bytes in one step.
+///
+/// # Safety
+/// Needs AVX-VNNI, AVX2 and FMA. The rest is as for `panel_512`.
+#[target_feature(enable = "avxvnni,avx2,fma")]
+pub unsafe fn panel_vnni<const T: usize, const SUB: usize>(panel: &[Panel], a: *const u8, stride: usize, out: &mut [[f32; PANEL]]) {
+    for half in 0..2 {
+        let mut total = [_mm256_setzero_ps(); T];
+        for (i, p) in panel.iter().enumerate() {
+            let a = a.add(i * 292);
+            let q = p.q.0.as_ptr() as *const __m256i;
+            let mut acc = [_mm256_setzero_si256(); T];
+            for j in 0..256 / SUB {
+                let mut part = [_mm256_setzero_si256(); T];
+                for g in 0..SUB / 4 {
+                    let w = _mm256_load_si256(q.add((j * (SUB / 4) + g) * 2 + half));
+                    for (t, part) in part.iter_mut().enumerate() {
+                        let v = _mm256_set1_epi32(four(a.add(t * stride), 4 + j * SUB + g * 4));
+                        *part = _mm256_dpbusd_avx_epi32(*part, w, v);
+                    }
+                }
+                let s = _mm256_load_si256((p.scales.0[j].as_ptr() as *const __m256i).add(half));
+                for t in 0..T {
+                    acc[t] = _mm256_add_epi32(acc[t], _mm256_mullo_epi32(part[t], s));
+                }
+            }
+            finish_256(p, a, stride, half, &acc, &mut total);
+        }
+        for t in 0..T {
+            _mm256_storeu_ps(out[t].as_mut_ptr().add(half * 8), total[t]);
+        }
+    }
+}
+
+/// Applies the offsets and the float scales of one block to half a panel.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn finish_256<const T: usize>(p: &Panel, a: *const u8, stride: usize, half: usize, acc: &[__m256i; T], total: &mut [__m256; T]) {
+    let d = _mm256_load_ps(p.d.0.as_ptr().add(half * 8));
+    let d_offset = _mm256_load_ps(p.d_offset.0.as_ptr().add(half * 8));
+    for t in 0..T {
+        let a = a.add(t * stride);
+        let mut off = _mm256_setzero_si256();
+        for k in 0..8 {
+            let m = _mm256_load_si256((p.offsets.0[k].as_ptr() as *const __m256i).add(half));
+            off = _mm256_add_epi32(off, _mm256_madd_epi16(m, _mm256_set1_epi32(four(a, 260 + k * 4))));
+        }
+        let x = _mm256_set1_ps((a as *const f32).read_unaligned());
+        total[t] = _mm256_fmadd_ps(_mm256_mul_ps(x, d), _mm256_cvtepi32_ps(acc[t]), total[t]);
+        total[t] = _mm256_fnmadd_ps(_mm256_mul_ps(x, d_offset), _mm256_cvtepi32_ps(off), total[t]);
+    }
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `x` and `out` hold `n` values.
+#[target_feature(enable = "avx2,f16c")]
+pub unsafe fn from_f16(x: *const u16, out: *mut f32, n: usize) {
+    let whole = n / 8 * 8;
+    for i in (0..whole).step_by(8) {
+        _mm256_storeu_ps(out.add(i), _mm256_cvtph_ps(_mm_loadu_si128(x.add(i) as *const __m128i)));
+    }
+    for i in whole..n {
+        *out.add(i) = half::f16::from_bits(*x.add(i)).to_f32();
+    }
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `x` and `out` hold `n` values.
+#[target_feature(enable = "avx2,f16c")]
+pub unsafe fn to_f16(x: *const f32, out: *mut u16, n: usize) {
+    let whole = n / 8 * 8;
+    for i in (0..whole).step_by(8) {
+        let v = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(x.add(i)));
+        _mm_storeu_si128(out.add(i) as *mut __m128i, v);
+    }
+    for i in whole..n {
+        *out.add(i) = half::f16::from_f32(*x.add(i)).to_bits();
+    }
+}
+
+/// Adds `n` rows of `width` floats, each times its weight, to `out`. The sums of 64 columns stay in registers.
+///
+/// # Safety
+/// The processor needs AVX2 and FMA. `out` has `width` floats, `rows` `n * width` and `weights` `n`.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn add_rows_avx2(out: *mut f32, rows: *const f32, width: usize, weights: *const f32, n: usize) {
+    let mut at = 0;
+    while at + 64 <= width {
+        let mut s: [__m256; 8] = std::array::from_fn(|i| _mm256_loadu_ps(out.add(at + i * 8)));
+        for r in 0..n {
+            let (w, row) = (_mm256_broadcast_ss(&*weights.add(r)), rows.add(r * width + at));
+            s = [
+                _mm256_fmadd_ps(w, _mm256_loadu_ps(row), s[0]),
+                _mm256_fmadd_ps(w, _mm256_loadu_ps(row.add(8)), s[1]),
+                _mm256_fmadd_ps(w, _mm256_loadu_ps(row.add(16)), s[2]),
+                _mm256_fmadd_ps(w, _mm256_loadu_ps(row.add(24)), s[3]),
+                _mm256_fmadd_ps(w, _mm256_loadu_ps(row.add(32)), s[4]),
+                _mm256_fmadd_ps(w, _mm256_loadu_ps(row.add(40)), s[5]),
+                _mm256_fmadd_ps(w, _mm256_loadu_ps(row.add(48)), s[6]),
+                _mm256_fmadd_ps(w, _mm256_loadu_ps(row.add(56)), s[7]),
+            ];
+        }
+        for (i, s) in s.into_iter().enumerate() {
+            _mm256_storeu_ps(out.add(at + i * 8), s);
+        }
+        at += 64;
+    }
+    while at + 8 <= width {
+        let mut s = _mm256_loadu_ps(out.add(at));
+        for r in 0..n {
+            s = _mm256_fmadd_ps(_mm256_broadcast_ss(&*weights.add(r)), _mm256_loadu_ps(rows.add(r * width + at)), s);
+        }
+        _mm256_storeu_ps(out.add(at), s);
+        at += 8;
+    }
+    for at in at..width {
+        *out.add(at) = (0..n).fold(*out.add(at), |s, r| (*weights.add(r)).mul_add(*rows.add(r * width + at), s));
+    }
+}
+
+/// `add_rows_avx2` with AVX-512.
+///
+/// # Safety
+/// The processor needs AVX-512 F. The pointers are as for `add_rows_avx2`.
+#[target_feature(enable = "avx512f")]
+pub unsafe fn add_rows_avx512(out: *mut f32, rows: *const f32, width: usize, weights: *const f32, n: usize) {
+    let mut at = 0;
+    while at + 64 <= width {
+        let mut s: [__m512; 4] = std::array::from_fn(|i| _mm512_loadu_ps(out.add(at + i * 16)));
+        for r in 0..n {
+            let (w, row) = (_mm512_set1_ps(*weights.add(r)), rows.add(r * width + at));
+            s = [
+                _mm512_fmadd_ps(w, _mm512_loadu_ps(row), s[0]),
+                _mm512_fmadd_ps(w, _mm512_loadu_ps(row.add(16)), s[1]),
+                _mm512_fmadd_ps(w, _mm512_loadu_ps(row.add(32)), s[2]),
+                _mm512_fmadd_ps(w, _mm512_loadu_ps(row.add(48)), s[3]),
+            ];
+        }
+        for (i, s) in s.into_iter().enumerate() {
+            _mm512_storeu_ps(out.add(at + i * 16), s);
+        }
+        at += 64;
+    }
+    while at < width {
+        let part = ((1u32 << (width - at).min(16)) - 1) as __mmask16;
+        let mut s = _mm512_maskz_loadu_ps(part, out.add(at));
+        for r in 0..n {
+            s = _mm512_fmadd_ps(_mm512_set1_ps(*weights.add(r)), _mm512_maskz_loadu_ps(part, rows.add(r * width + at)), s);
+        }
+        _mm512_mask_storeu_ps(out.add(at), part, s);
+        at += 16;
+    }
+}

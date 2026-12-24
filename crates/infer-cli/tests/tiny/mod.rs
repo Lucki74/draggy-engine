@@ -1,0 +1,149 @@
+//! A tiny model whose replies are known in advance.
+//!
+//! The model has one layer that adds nothing, so its output depends on the last token alone, and the output matrix is a
+//! table of which token follows which. Each script below is one path through that table, started by the last word of the
+//! prompt.
+
+/// The word that starts a script, then the tokens of the reply. `@` repeats the last token without end, and `#` is a
+/// token of [`WIDE`] characters.
+pub const SCRIPTS: &[(&str, &[&str])] = &[
+    ("hello", &["Hel", "lo", " wor", "ld"]),
+    ("euro", &["<0xE2>", "<0x82>", "<0xAC>", "5"]),
+    ("think", &["<think>", "\nHm", " ok", "</think>", "\n\nYes", " sir"]),
+    ("loop", &["la", "@"]),
+    ("flood", &["#", "@"]),
+];
+pub const WIDE: usize = 4000;
+/// A script with two equally likely replies.
+pub const COIN: (&str, [&str; 2]) = ("coin", ["heads", "tails"]);
+/// Long enough that a reply of the "loop" script never ends during a test.
+pub const LONG: usize = 200_000;
+
+const TEMPLATE: &str = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% if m.tool_calls %}{{ m.tool_calls | tojson }}\n{% endif %}{% endfor %}\
+    {% if add_generation_prompt %}{% if messages[-1].role == 'user' %}<|{{ messages[-1].content.split(' ')[-1] }}|>{% endif %}{% if not enable_thinking %}<think></think>{% endif %}{% endif %}";
+
+fn text(v: &mut Vec<u8>, s: &str) {
+    v.extend((s.len() as u64).to_le_bytes());
+    v.extend(s.as_bytes());
+}
+
+pub fn model_file() -> Vec<u8> {
+    const NORMAL: i32 = 1;
+    const CONTROL: i32 = 3;
+    let mut tokens: Vec<(String, i32)> = vec![("<unk>".into(), 2), ("<s>".into(), CONTROL), ("</s>".into(), CONTROL)];
+    tokens.extend((0..256).map(|b| (format!("<0x{b:02X}>"), 6)));
+    let end = 2;
+    let mut follows: Vec<(usize, usize)> = Vec::new();
+    for (word, reply) in SCRIPTS {
+        tokens.push((format!("<|{word}|>"), CONTROL));
+        let mut last = tokens.len() - 1;
+        for piece in *reply {
+            if *piece == "@" {
+                follows.push((last, last));
+                last = usize::MAX;
+                break;
+            }
+            // Byte tokens have their own place in the vocabulary.
+            let id = tokens.iter().position(|(t, _)| t == piece).unwrap_or_else(|| {
+                let text = if *piece == "#" { "#".repeat(WIDE) } else { piece.to_string() };
+                tokens.push((text, if piece.ends_with("think>") { CONTROL } else { NORMAL }));
+                tokens.len() - 1
+            });
+            follows.push((last, id));
+            last = id;
+        }
+        if last != usize::MAX {
+            follows.push((last, end));
+        }
+    }
+    tokens.push((format!("<|{}|>", COIN.0), CONTROL));
+    let coin = tokens.len() - 1;
+    for side in COIN.1 {
+        tokens.push((side.into(), NORMAL));
+        follows.push((coin, tokens.len() - 1));
+        follows.push((tokens.len() - 1, end));
+    }
+
+    let n = tokens.len();
+    let head = 32;
+    let table = |cells: &[(usize, usize)]| {
+        let mut v = vec![0u8; n * n * 4];
+        for (from, to) in cells {
+            v[(to * n + from) * 4..][..4].copy_from_slice(&1f32.to_le_bytes());
+        }
+        v
+    };
+    let ones = || 1f32.to_le_bytes().repeat(n);
+    let zeros = || vec![0u8; n * head * 4];
+    let same: Vec<_> = (0..n).map(|i| (i, i)).collect();
+    let tensors: Vec<(&str, Vec<usize>, Vec<u8>)> = vec![
+        ("token_embd.weight", vec![n, n], table(&same)),
+        ("output.weight", vec![n, n], table(&follows)),
+        ("output_norm.weight", vec![n], ones()),
+        ("blk.0.attn_norm.weight", vec![n], ones()),
+        ("blk.0.ffn_norm.weight", vec![n], ones()),
+        ("blk.0.attn_q.weight", vec![n, head], zeros()),
+        ("blk.0.attn_k.weight", vec![n, head], zeros()),
+        ("blk.0.attn_v.weight", vec![n, head], zeros()),
+        ("blk.0.attn_output.weight", vec![head, n], zeros()),
+        ("blk.0.ffn_gate.weight", vec![n, head], zeros()),
+        ("blk.0.ffn_up.weight", vec![n, head], zeros()),
+        ("blk.0.ffn_down.weight", vec![head, n], zeros()),
+    ];
+
+    let mut keys = Vec::new();
+    let mut count = 0u64;
+    let mut key = |name: &str, kind: u32, value: &[u8]| {
+        text(&mut keys, name);
+        keys.extend(kind.to_le_bytes());
+        keys.extend(value);
+        count += 1;
+    };
+    let word = |s: &str| {
+        let mut v = Vec::new();
+        text(&mut v, s);
+        v
+    };
+    key("general.architecture", 8, &word("llama"));
+    key("tokenizer.ggml.model", 8, &word("llama"));
+    key("tokenizer.chat_template", 8, &word(TEMPLATE));
+    key("tokenizer.ggml.add_space_prefix", 7, &[0]);
+    for (name, value) in [
+        ("llama.block_count", 1),
+        ("llama.embedding_length", n),
+        ("llama.feed_forward_length", head),
+        ("llama.attention.head_count", 1),
+        ("llama.attention.head_count_kv", 1),
+        ("llama.attention.key_length", head),
+        ("llama.attention.value_length", head),
+        ("llama.rope.dimension_count", head),
+        ("llama.context_length", LONG),
+        ("tokenizer.ggml.bos_token_id", 1),
+        ("tokenizer.ggml.eos_token_id", end),
+    ] {
+        key(name, 4, &(value as u32).to_le_bytes());
+    }
+    let list = |kind: u32, items: Vec<Vec<u8>>| [kind.to_le_bytes().to_vec(), (n as u64).to_le_bytes().to_vec(), items.concat()].concat();
+    key("tokenizer.ggml.tokens", 9, &list(8, tokens.iter().map(|(t, _)| word(t)).collect()));
+    key("tokenizer.ggml.token_type", 9, &list(5, tokens.iter().map(|(_, k)| k.to_le_bytes().to_vec()).collect()));
+
+    let mut v = b"GGUF".to_vec();
+    v.extend(3u32.to_le_bytes());
+    v.extend((tensors.len() as u64).to_le_bytes());
+    v.extend(count.to_le_bytes());
+    v.extend(keys);
+    let mut at = 0u64;
+    for (name, dims, data) in &tensors {
+        text(&mut v, name);
+        v.extend((dims.len() as u32).to_le_bytes());
+        dims.iter().for_each(|d| v.extend((*d as u64).to_le_bytes()));
+        v.extend(0u32.to_le_bytes());
+        v.extend(at.to_le_bytes());
+        at += (data.len() as u64).next_multiple_of(32);
+    }
+    for (_, _, data) in tensors {
+        v.resize(v.len().next_multiple_of(32), 0);
+        v.extend(data);
+    }
+    v
+}

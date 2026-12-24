@@ -1,0 +1,442 @@
+//! Model manager: local library, Hugging Face search, resumable downloads with
+//! SHA-256 verification. Network access happens only when the user asks for it.
+
+use infer_core::gguf::{split_files, Gguf};
+use infer_core::{Code, Error, Result};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const HF_BASE: &str = "https://huggingface.co";
+
+#[derive(Debug, Clone)]
+pub struct LocalModel {
+    pub path: PathBuf,
+    pub size: u64,
+    /// Dominant tensor type for GGUF files, "safetensors" otherwise.
+    pub quant: String,
+    pub arch: String,
+}
+
+/// Lists models directly inside `dir` and one level below. One that is split into several files counts once.
+pub fn library(dir: &Path) -> Vec<LocalModel> {
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() && depth < 2 {
+                stack.push((p, depth + 1));
+                continue;
+            }
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            match ext.as_str() {
+                "gguf" => {
+                    let (quant, arch, size) = match Gguf::open(&p) {
+                        Ok(g) => {
+                            let mut counts = std::collections::HashMap::new();
+                            for t in &g.tensors {
+                                *counts.entry(t.ty.name()).or_insert(0usize) += t.n_elements() as usize;
+                            }
+                            let q = counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k.to_string()).unwrap_or_default();
+                            (q, g.get_str("general.architecture").unwrap_or("").to_string(), g.size())
+                        }
+                        Err(_) => ("unreadable".into(), String::new(), md.len()),
+                    };
+                    out.push(LocalModel { path: p, size, quant, arch });
+                }
+                "safetensors" => out.push(LocalModel { path: p, size: md.len(), quant: "safetensors".into(), arch: String::new() }),
+                _ => {}
+            }
+        }
+    }
+    let rest: Vec<PathBuf> = out.iter().filter_map(|m| split_files(&m.path)).flat_map(|f| f.into_iter().skip(1)).collect();
+    out.retain(|m| !rest.contains(&m.path));
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// Deletes one model, with all of its files if `file` is the first of several. Refuses paths outside `models_dir`.
+pub fn remove(models_dir: &Path, file: &Path) -> Result<Vec<PathBuf>> {
+    let root = std::fs::canonicalize(models_dir)?;
+    let target = std::fs::canonicalize(file)?;
+    if !target.starts_with(&root) || target == root {
+        return Err(Error::new(Code::Invalid, "that file is not inside the models folder"));
+    }
+    let files = split_files(&target).unwrap_or_else(|| vec![target]);
+    let there: Vec<PathBuf> = files.into_iter().filter(|f| f.is_file()).collect();
+    there.iter().try_for_each(std::fs::remove_file)?;
+    Ok(there)
+}
+
+fn net_err(e: impl std::fmt::Display) -> Error {
+    Error::new(Code::Download, "network request failed, check your connection").with_detail(e.to_string())
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .user_agent("draggy-engine")
+        .build()
+}
+
+#[derive(Debug, Clone)]
+pub struct HubModel {
+    pub id: String,
+    pub downloads: u64,
+    pub likes: u64,
+}
+
+pub fn search(base: &str, query: &str, limit: usize) -> Result<Vec<HubModel>> {
+    let url = format!("{base}/api/models");
+    let v: Value = agent()
+        .get(&url)
+        .query("search", query)
+        .query("filter", "gguf")
+        .query("sort", "downloads")
+        .query("direction", "-1")
+        .query("limit", &limit.to_string())
+        .call()
+        .map_err(net_err)?
+        .into_json()
+        .map_err(net_err)?;
+    Ok(v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| {
+                    Some(HubModel {
+                        id: m["id"].as_str()?.to_string(),
+                        downloads: m["downloads"].as_u64().unwrap_or(0),
+                        likes: m["likes"].as_u64().unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoFile {
+    pub path: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+/// Model files of a repository with sizes and the SHA-256 Hugging Face stores for large files.
+pub fn repo_files(base: &str, repo: &str) -> Result<Vec<RepoFile>> {
+    let url = format!("{base}/api/models/{repo}/tree/main?recursive=1");
+    let v: Value = agent().get(&url).call().map_err(net_err)?.into_json().map_err(net_err)?;
+    let mut out = Vec::new();
+    for f in v.as_array().ok_or_else(|| Error::new(Code::Download, "unexpected reply from the model hub"))? {
+        if f["type"] != "file" {
+            continue;
+        }
+        let Some(path) = f["path"].as_str() else { continue };
+        if !(path.ends_with(".gguf") || path.ends_with(".safetensors") || path.ends_with(".json")) {
+            continue;
+        }
+        let sha = f["lfs"]["oid"].as_str().map(String::from);
+        out.push(RepoFile { path: path.to_string(), size: f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0), sha256: sha });
+    }
+    Ok(out)
+}
+
+/// Strips anything that could write outside the destination folder.
+fn safe_name(p: &str) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in p.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\\') || part.contains(':') {
+            return Err(Error::new(Code::Invalid, "refusing an unsafe file name from the hub").with_detail(p.to_string()));
+        }
+        out.push(part);
+    }
+    Ok(out)
+}
+
+pub fn sha256_file(p: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(p)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Downloads `url` to `dest` with resume support, then checks `size` and `sha256` when known.
+/// Data goes to `dest.part` and is renamed only after verification. `progress(done, total)` is called as bytes arrive.
+pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut progress: impl FnMut(u64, u64)) -> Result<()> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if size > 0 {
+        let need = size.saturating_sub(have);
+        if let Some(free) = infer_core::hardware::free_disk(dest.parent().unwrap_or(Path::new("."))) {
+            if free < need + (64 << 20) {
+                return Err(Error::new(
+                    Code::DiskFull,
+                    format!("not enough free disk space: need {} MiB, have {} MiB", need >> 20, free >> 20),
+                ));
+            }
+        }
+    }
+    let mut start = have;
+    let mut req = agent().get(url);
+    if have > 0 {
+        req = req.set("Range", &format!("bytes={have}-"));
+    }
+    let resp = match req.call() {
+        Ok(r) => r,
+        // the partial file is already complete, so the server refuses a range past the end
+        Err(ureq::Error::Status(416, _)) => {
+            start = have;
+            return finish(&part, dest, size, sha256, start, &mut progress);
+        }
+        Err(e) => return Err(net_err(e)),
+    };
+    let mut file;
+    if resp.status() == 206 {
+        file = std::fs::OpenOptions::new().append(true).open(&part)?;
+    } else {
+        // the server ignored the range, so start over
+        start = 0;
+        file = std::fs::File::create(&part)?;
+    }
+    let total = if size > 0 { size } else { start + resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) };
+    let mut r = resp.into_reader();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = start;
+    loop {
+        let n = r.read(&mut buf).map_err(net_err)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        done += n as u64;
+        progress(done, total);
+    }
+    file.sync_all()?;
+    drop(file);
+    finish(&part, dest, size, sha256, done, &mut progress)
+}
+
+fn finish(part: &Path, dest: &Path, size: u64, sha256: Option<&str>, done: u64, progress: &mut impl FnMut(u64, u64)) -> Result<()> {
+    let len = std::fs::metadata(part)?.len();
+    if size > 0 && len != size {
+        return Err(Error::new(Code::Download, "download ended early, run the same command again to resume")
+            .with_detail(format!("{len} of {size} bytes")));
+    }
+    if let Some(want) = sha256 {
+        let got = sha256_file(part)?;
+        if !got.eq_ignore_ascii_case(want) {
+            let _ = std::fs::remove_file(part);
+            return Err(Error::new(Code::Checksum, "downloaded file failed its checksum and was deleted")
+                .with_detail(format!("expected {want}, got {got}")));
+        }
+    }
+    std::fs::rename(part, dest)?;
+    progress(done.max(len), len);
+    Ok(())
+}
+
+/// Downloads a file of a Hugging Face repository into `models_dir/<repo>/`.
+pub fn pull(base: &str, repo: &str, file: &RepoFile, models_dir: &Path, progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
+    let rel = safe_name(&file.path)?;
+    let dest = models_dir.join(repo.replace('/', "__")).join(rel);
+    let url = format!("{base}/{repo}/resolve/main/{}", file.path);
+    download(&url, &dest, file.size, file.sha256.as_deref(), progress)?;
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    /// Serves `data` once per connection, honouring `Range: bytes=N-`; `cut` drops the connection early.
+    fn serve(data: Vec<u8>, honour_range: bool, cut: Option<usize>) -> (String, std::thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/f", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            // skip connections that close before sending a request
+            let (mut s, mut rd, start) = loop {
+                let (s, _) = l.accept().unwrap();
+                let mut rd = BufReader::new(s.try_clone().unwrap());
+                let mut start = 0usize;
+                let mut line = String::new();
+                let mut got = false;
+                while rd.read_line(&mut line).unwrap_or(0) > 2 {
+                    got = true;
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        start = v.trim().trim_end_matches('-').parse().unwrap();
+                    }
+                    line.clear();
+                }
+                if got {
+                    break (s, rd, start);
+                }
+            };
+            let _ = s.set_nodelay(true);
+            // one write: head and body together
+            let mut out = Vec::new();
+            if start > 0 && honour_range {
+                let body = &data[start..];
+                out.extend_from_slice(
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        start,
+                        data.len() - 1,
+                        data.len()
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(body);
+            } else {
+                out.extend_from_slice(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).as_bytes());
+                out.extend_from_slice(&data[..cut.unwrap_or(data.len())]);
+            }
+            let _ = s.write_all(&out);
+            let _ = s.flush();
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = rd.read(&mut [0u8; 1]);
+        });
+        (url, h)
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("draggy-dl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn sha(d: &[u8]) -> String {
+        Sha256::digest(d).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn payload() -> Vec<u8> {
+        (0..40_000u32).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn downloads_and_verifies() {
+        let d = payload();
+        let dir = tmp("ok");
+        let (url, h) = serve(d.clone(), true, None);
+        let mut last = 0;
+        download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |done, _| last = done).unwrap();
+        h.join().unwrap();
+        assert_eq!(std::fs::read(dir.join("m.gguf")).unwrap(), d);
+        assert_eq!(last, d.len() as u64);
+        assert!(!dir.join("m.gguf.part").exists());
+    }
+
+    #[test]
+    fn resumes_after_interruption() {
+        let d = payload();
+        let dir = tmp("resume");
+        let (url, h) = serve(d.clone(), true, Some(15_000));
+        // the server hangs up after 100000 bytes
+        let first = download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |_, _| {});
+        h.join().unwrap();
+        assert!(first.is_err());
+        let have = std::fs::metadata(dir.join("m.gguf.part")).unwrap().len();
+        assert!(have > 0 && have < d.len() as u64);
+        let (url, h) = serve(d.clone(), true, None);
+        download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |_, _| {}).unwrap();
+        h.join().unwrap();
+        assert_eq!(std::fs::read(dir.join("m.gguf")).unwrap(), d);
+    }
+
+    #[test]
+    fn restarts_when_server_ignores_range() {
+        let d = payload();
+        let dir = tmp("norange");
+        std::fs::write(dir.join("m.gguf.part"), &d[..1000]).unwrap();
+        let (url, h) = serve(d.clone(), false, None);
+        download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |_, _| {}).unwrap();
+        h.join().unwrap();
+        assert_eq!(std::fs::read(dir.join("m.gguf")).unwrap(), d);
+    }
+
+    #[test]
+    fn bad_checksum_deletes_file() {
+        let d = payload();
+        let dir = tmp("bad");
+        let (url, h) = serve(d.clone(), true, None);
+        let e = download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&"0".repeat(64)), |_, _| {}).unwrap_err();
+        h.join().unwrap();
+        assert_eq!(e.code, Code::Checksum);
+        assert!(!dir.join("m.gguf").exists() && !dir.join("m.gguf.part").exists());
+    }
+
+    #[test]
+    fn refuses_when_disk_too_small() {
+        let dir = tmp("full");
+        let e = download("http://127.0.0.1:1/f", &dir.join("m.gguf"), u64::MAX / 2, None, |_, _| {}).unwrap_err();
+        assert_eq!(e.code, Code::DiskFull);
+    }
+
+    #[test]
+    fn rejects_path_traversal() {
+        assert!(safe_name("../x.gguf").is_err());
+        assert!(safe_name("a/../../x").is_err());
+        assert!(safe_name("C:/x").is_err());
+        assert_eq!(safe_name("sub/x.gguf").unwrap(), PathBuf::from("sub").join("x.gguf"));
+    }
+
+    #[test]
+    fn library_lists_and_remove_is_confined() {
+        let dir = tmp("lib");
+        std::fs::write(dir.join("a.safetensors"), b"x").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let l = library(&dir);
+        assert_eq!(l.len(), 1);
+        let outside = tmp("outside").join("o.gguf");
+        std::fs::write(&outside, b"x").unwrap();
+        assert!(remove(&dir, &outside).is_err());
+        assert!(outside.exists());
+        remove(&dir, &dir.join("a.safetensors")).unwrap();
+        assert!(library(&dir).is_empty());
+    }
+
+    #[test]
+    fn a_model_in_several_files_counts_once() {
+        let dir = tmp("split");
+        let name = |i: usize| dir.join(format!("m-0000{i}-of-00003.gguf"));
+        for i in 1..=3 {
+            std::fs::write(name(i), b"x").unwrap();
+        }
+        // The rest of a model without its first file is still shown, so that it can be deleted.
+        std::fs::write(dir.join("n-00002-of-00002.gguf"), b"x").unwrap();
+        let listed = || library(&dir).into_iter().map(|m| m.path).collect::<Vec<_>>();
+        assert_eq!(listed(), [name(1), dir.join("n-00002-of-00002.gguf")]);
+        assert_eq!(remove(&dir, &name(1)).unwrap().len(), 3);
+        assert_eq!(listed(), [dir.join("n-00002-of-00002.gguf")]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn library_reads_gguf_quant() {
+        let Some(m) = std::env::var_os("DRAGGY_TEST_MODEL") else { return };
+        let dir = tmp("gg");
+        std::fs::copy(&m, dir.join("m.gguf")).unwrap();
+        let l = library(&dir);
+        assert_eq!(l.len(), 1);
+        assert!(!l[0].quant.is_empty() && !l[0].arch.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

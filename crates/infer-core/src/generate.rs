@@ -1,0 +1,224 @@
+//! Token generation loop shared by the CLI and the chat UI.
+
+use crate::error::Result;
+use crate::model::Session;
+use crate::sampler::Sampler;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    EndOfText,
+    MaxTokens,
+    Cancelled,
+    ContextFull,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenStats {
+    pub prompt_tokens: usize,
+    pub reused_tokens: usize,
+    pub new_tokens: usize,
+    pub prefill: Duration,
+    pub decode: Duration,
+    pub stop: Stop,
+}
+
+impl GenStats {
+    pub fn prefill_tps(&self) -> f64 {
+        (self.prompt_tokens - self.reused_tokens) as f64 / self.prefill.as_secs_f64().max(1e-9)
+    }
+    pub fn decode_tps(&self) -> f64 {
+        self.new_tokens.saturating_sub(1) as f64 / self.decode.as_secs_f64().max(1e-9)
+    }
+}
+
+/// Follows a generation and can choose its tokens.
+pub trait Steer {
+    /// `done` tokens of the prompt are in the cache: once before the first part is read, then after each part.
+    fn progress(&mut self, _done: usize) {}
+    /// Chooses the next token from the logits.
+    fn pick(&mut self, sampler: &mut Sampler, logits: &mut [f32]) -> u32 {
+        sampler.sample(logits)
+    }
+    /// Takes a chosen token that does not end the text. Returns false to stop.
+    fn token(&mut self, id: u32) -> bool;
+}
+
+struct Each<F>(F);
+
+impl<F: FnMut(u32) -> bool> Steer for Each<F> {
+    fn token(&mut self, id: u32) -> bool {
+        (self.0)(id)
+    }
+}
+
+/// Guesses up to `k` next tokens by finding the latest earlier occurrence of the trailing
+/// 3-gram (then 2-gram) of `ctx` and returning what followed it.
+pub fn lookup_draft(ctx: &[u32], k: usize) -> Vec<u32> {
+    for n in [3usize, 2] {
+        if k == 0 || ctx.len() <= n {
+            continue;
+        }
+        let tail = &ctx[ctx.len() - n..];
+        if let Some(i) = (0..ctx.len() - n).rev().find(|&i| &ctx[i..i + n] == tail) {
+            let from = i + n;
+            let d: Vec<u32> = ctx[from..].iter().take(k).copied().collect();
+            if !d.is_empty() {
+                return d;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Like [`generate_with`] with the draft length taken from `DRAGGY_DRAFT` (0 when unset).
+pub fn generate(
+    sess: &mut Session,
+    prompt: &[u32],
+    sampler: &mut Sampler,
+    max_new: usize,
+    on_token: impl FnMut(u32) -> bool,
+) -> Result<GenStats> {
+    let draft = std::env::var("DRAGGY_DRAFT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    generate_with(sess, prompt, sampler, max_new, draft, on_token)
+}
+
+/// Tokens at the end of a prompt that the next prompt of the same chat may have in another form. A template opens the
+/// answer there, for example with an empty block of reasoning, and leaves that out once the answer is known.
+const OPENING: usize = 16;
+
+/// Prefills `prompt` (reusing any cached prefix) and samples until an end token,
+/// `max_new` tokens, cancellation or a full context. `on_token` returns false to stop.
+/// With `draft > 0`, prompt-lookup speculation checks up to that many guessed tokens in one
+/// batched pass. Every token still comes from the sampler on the model's own logits, so the
+/// result matches plain decoding up to float rounding of batched math. Models that can't take back a wrong guess run
+/// without it.
+pub fn generate_with(
+    sess: &mut Session,
+    prompt: &[u32],
+    sampler: &mut Sampler,
+    max_new: usize,
+    draft_len: usize,
+    on_token: impl FnMut(u32) -> bool,
+) -> Result<GenStats> {
+    sess.cancel.store(false, Ordering::Relaxed);
+    generate_steered(sess, prompt, sampler, max_new, draft_len, &mut Each(on_token))
+}
+
+/// Like [`generate_with`] with a [`Steer`] in place of the callback. It leaves the cancel flag as it is, so a flag set
+/// before the call stops it at once.
+pub fn generate_steered(
+    sess: &mut Session,
+    prompt: &[u32],
+    sampler: &mut Sampler,
+    max_new: usize,
+    draft_len: usize,
+    steer: &mut dyn Steer,
+) -> Result<GenStats> {
+    let reused = sess.reuse_prefix(prompt);
+    let t0 = Instant::now();
+    steer.progress(reused);
+    // prefill in slices so cancellation stays responsive
+    let mut logits = Vec::new();
+    let mut i = reused;
+    let mark = if sess.cuts_anywhere() { prompt.len() } else { prompt.len().saturating_sub(OPENING) };
+    while i < prompt.len() {
+        let stop = if i < mark { mark } else { prompt.len() };
+        let end = (i + sess.prefill_slice()).min(stop);
+        match sess.forward_into(&prompt[i..end], false, &mut logits) {
+            Ok(()) => {}
+            Err(e) if e.code == crate::Code::Cancelled => {
+                let t = t0.elapsed();
+                return Ok(GenStats {
+                    prompt_tokens: prompt.len(),
+                    reused_tokens: reused,
+                    new_tokens: 0,
+                    prefill: t,
+                    decode: Duration::ZERO,
+                    stop: Stop::Cancelled,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+        i = end;
+        steer.progress(i);
+        if i == mark {
+            sess.checkpoint();
+        }
+    }
+    let draft_len = if sess.cuts_anywhere() { draft_len } else { 0 };
+    let prefill = t0.elapsed();
+    sampler.prime(prompt);
+    let t1 = Instant::now();
+    let mut n = 0;
+    let vocab = logits.len();
+    let mut ctx = prompt.to_vec();
+    let (mut rows, mut draft, mut acc, mut base) = (Vec::new(), Vec::<u32>::new(), 0usize, 0usize);
+    let stop = loop {
+        if sess.cancel.load(Ordering::Relaxed) {
+            break Stop::Cancelled;
+        }
+        let id = steer.pick(sampler, &mut logits);
+        sampler.accept(id);
+        n += 1;
+        ctx.push(id);
+        if sess.model.tok.is_eog(id) {
+            break Stop::EndOfText;
+        }
+        if !steer.token(id) {
+            break Stop::Cancelled;
+        }
+        if n >= max_new {
+            break Stop::MaxTokens;
+        }
+        if sess.len() + 1 > sess.n_ctx {
+            break Stop::ContextFull;
+        }
+        if sess.cancel.load(Ordering::Relaxed) {
+            break Stop::Cancelled;
+        }
+        if acc < draft.len() {
+            if draft[acc] == id {
+                acc += 1;
+                logits.copy_from_slice(&rows[acc * vocab..(acc + 1) * vocab]);
+                continue;
+            }
+            let _ = sess.truncate(base + 1 + acc);
+        }
+        draft.clear();
+        let room = sess.n_ctx.saturating_sub(sess.len() + 1);
+        let guess = lookup_draft(&ctx, draft_len.min(room));
+        let read = if guess.is_empty() {
+            sess.forward_into(&[id], false, &mut logits)
+        } else {
+            base = sess.len();
+            let mut batch = vec![id];
+            batch.extend_from_slice(&guess);
+            sess.forward_into(&batch, true, &mut rows).map(|()| {
+                logits.copy_from_slice(&rows[..vocab]);
+                draft = guess;
+                acc = 0;
+            })
+        };
+        match read {
+            Err(e) if e.code == crate::Code::Cancelled => break Stop::Cancelled,
+            other => other?,
+        }
+    };
+    Ok(GenStats { prompt_tokens: prompt.len(), reused_tokens: reused, new_tokens: n, prefill, decode: t1.elapsed(), stop })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_draft;
+
+    #[test]
+    fn draft_follows_latest_match() {
+        let ctx = [1, 2, 3, 9, 9, 1, 2, 3, 4, 5, 1, 2, 3];
+        assert_eq!(lookup_draft(&ctx, 2), vec![4, 5]);
+        assert_eq!(lookup_draft(&ctx, 0), Vec::<u32>::new());
+        assert!(lookup_draft(&[1, 2, 3], 4).is_empty());
+        assert_eq!(lookup_draft(&[7, 8, 5, 7, 8], 3), vec![5, 7, 8]);
+    }
+}

@@ -1,0 +1,40 @@
+[workspace]
+members = ["crates/infer-core", "crates/infer-cli", "crates/infer-vulkan", "crates/infer-cuda"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.90"
+
+[workspace.lints.clippy]
+# Style rules about functions newer than most of this code.
+chunks_exact_to_as_chunks = "allow"
+manual_is_multiple_of = "allow"
+
+[workspace.dependencies]
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+half = "2"
+fancy-regex = "0.14"
+minijinja = { version = "2", features = ["builtins", "fuel", "json", "loop_controls", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
+dirs = "6"
+log = "0.4"
+clap = { version = "4", features = ["derive", "env"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2
+[profile.test]
+opt-level = 2

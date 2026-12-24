@@ -1,0 +1,194 @@
+//! Data directory, config file and log file. Everything the program stores
+//! lives under one directory that can be exported or wiped.
+
+use crate::error::{Code, Error, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const APP_DIR: &str = "draggy-engine";
+
+/// `DRAGGY_ENGINE_HOME` overrides the platform default.
+pub fn data_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("DRAGGY_ENGINE_HOME") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_DIR)
+}
+
+pub fn ensure_dir(p: &Path) -> Result<()> {
+    std::fs::create_dir_all(p).map_err(Error::from)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub models_dir: Option<PathBuf>,
+    pub default_backend: String,
+    pub context: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub seed: Option<u64>,
+    pub show_reasoning: bool,
+    pub thinking: bool,
+    pub high_contrast: bool,
+    pub system_prompt: String,
+    pub keys: KeyMap,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct KeyMap {
+    pub toggle_reasoning: String,
+    pub toggle_thinking: String,
+    pub new_chat: String,
+    pub chat_picker: String,
+    pub palette: String,
+    pub quit: String,
+}
+
+impl Default for KeyMap {
+    fn default() -> Self {
+        KeyMap {
+            toggle_reasoning: "ctrl-r".into(),
+            toggle_thinking: "ctrl-t".into(),
+            new_chat: "ctrl-n".into(),
+            chat_picker: "ctrl-o".into(),
+            palette: "ctrl-p".into(),
+            quit: "ctrl-q".into(),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            models_dir: None,
+            default_backend: "auto".into(),
+            context: 4096,
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 40,
+            min_p: 0.05,
+            repeat_penalty: 1.0,
+            seed: None,
+            show_reasoning: false,
+            thinking: true,
+            high_contrast: false,
+            system_prompt: String::new(),
+            keys: KeyMap::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        data_dir().join("config.json")
+    }
+
+    pub fn load() -> Result<Config> {
+        let p = Self::path();
+        match std::fs::read(&p) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| Error::new(Code::Config, "config file is not valid").with_detail(format!("{}: {e}", p.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        ensure_dir(&data_dir())?;
+        let tmp = data_dir().join("config.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, Self::path())?;
+        Ok(())
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        self.models_dir.clone().unwrap_or_else(|| data_dir().join("models"))
+    }
+}
+
+/// Minimal file logger. Detail lines go here, never to the terminal UI.
+struct FileLogger {
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+impl log::Log for FileLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Debug
+    }
+    fn log(&self, r: &log::Record) {
+        use std::io::Write;
+        if self.enabled(r.metadata()) {
+            if let Ok(mut f) = self.file.lock() {
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let _ = writeln!(f, "{secs} {:5} {}", r.level(), r.args());
+            }
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// Installs the file logger once. Failure to open the log is not fatal.
+pub fn init_logging() {
+    let dir = data_dir().join("logs");
+    if ensure_dir(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("engine.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 5 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, dir.join("engine.log.1"));
+        }
+    }
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let logger = Box::leak(Box::new(FileLogger { file: std::sync::Mutex::new(f) }));
+        if log::set_logger(logger).is_ok() {
+            log::set_max_level(log::LevelFilter::Debug);
+        }
+    }
+}
+
+/// Copies the data directory (without model files) into `dest`.
+pub fn export_data(dest: &Path) -> Result<u64> {
+    let src = data_dir();
+    let models = Config::load().unwrap_or_default().models_dir();
+    ensure_dir(dest)?;
+    let mut n = 0;
+    fn walk(src: &Path, dst: &Path, skip: &Path, n: &mut u64) -> Result<()> {
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            let p = e.path();
+            if p == skip {
+                continue;
+            }
+            let t = dst.join(e.file_name());
+            if e.file_type()?.is_dir() {
+                std::fs::create_dir_all(&t)?;
+                walk(&p, &t, skip, n)?;
+            } else {
+                std::fs::copy(&p, &t)?;
+                *n += 1;
+            }
+        }
+        Ok(())
+    }
+    if src.exists() {
+        walk(&src, dest, &models, &mut n)?;
+    }
+    Ok(n)
+}
+
+/// Deletes everything the program stored, including downloaded models.
+pub fn wipe_data() -> Result<()> {
+    let d = data_dir();
+    if d.exists() {
+        std::fs::remove_dir_all(&d)?;
+    }
+    Ok(())
+}

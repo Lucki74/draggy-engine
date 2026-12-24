@@ -1,0 +1,1162 @@
+//! Runs a whole token on the GPU. Every layer becomes a list of steps over GPU buffers, the list
+//! is recorded once per batch size and cache length, and each token is one submit. The key/value
+//! cache stays on the card. The kernels are llama.cpp's Vulkan shaders (see `shaders/`).
+
+mod check;
+mod emulate;
+mod late;
+mod measure;
+mod spirv;
+mod vk;
+
+use check::Wrong;
+use infer_core::graph::{part, Decoder, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight};
+use infer_core::quant::GgmlType;
+use late::Late;
+use std::cell::RefCell;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+pub use vk::Without;
+use vk::{Buffer, Gpu, Input, Kernel, Pipeline, Place, Recording, Slice, Step, Traits, Uploader, Use};
+
+/// Tokens per submit, the micro-batch size llama.cpp uses by default.
+const BATCH: usize = 512;
+/// The same when every token needs its logits, which take `n_vocab` floats each.
+const BATCH_ALL: usize = 32;
+/// Attention looks at the cache in steps of this many rows, so a recording serves that many tokens.
+const KV_STEP: usize = 256;
+/// Shared memory of attention for one token with float matrices: queries, two halves of the scores, staged keys
+/// or values, results, and small change.
+fn attention_bytes(head_dim: u32, staged: bool) -> u32 {
+    16 * (head_dim / 4 + 2) * 8 + 64 * 6 * 8 + 64 * 6 * 16 + 64 * (if staged { head_dim } else { 16 } / 4 + 2) * 8 + 16 * 16 * 16 + 256
+}
+
+/// Most weight bytes in one buffer.
+const WEIGHT_BUFFER: u64 = 1 << 30;
+/// Bytes of a weight that a thread copies at a time. Without direct access to the card's memory each is one submit.
+const PIECE: usize = 16 << 20;
+/// Threads that copy weights. More of them compete for the memory.
+const COPIERS: usize = 4;
+/// Recordings of single tokens kept per session. One serves `KV_STEP` positions.
+const RECORDINGS: usize = 32;
+
+/// Opens the whole-token backend. `sel` is empty or "auto", or a Vulkan device index.
+/// `DRAGGY_VULKAN_WITHOUT` lists card features to leave out, to compare the kernels on one card.
+pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
+    let off = std::env::var("DRAGGY_VULKAN_WITHOUT").unwrap_or_default();
+    let mut without = Without::default();
+    for f in off.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+        match f {
+            "subgroup-64" => without.subgroup_64 = true,
+            "float-matrix" => without.float_matrix = true,
+            "wide-attention" => without.wide_attention = true,
+            "int-matrix" => without.int_matrix = true,
+            "nv-matrix" => without.nv_matrix = true,
+            "decode-vector" => without.decode_vector = true,
+            "half-sums" => without.half_sums = true,
+            "nv-hardware" => without.nv_hardware = true,
+            "background" => without.background = true,
+            "driver-cache" => without.driver_cache = true,
+            "direct-reads" => without.direct_reads = true,
+            "mapping" => without.mapping = true,
+            "int-vectors" => without.int_vectors = true,
+            "float-vectors" => without.float_vectors = true,
+            "wide-vectors" => without.wide_vectors = true,
+            "large-groups" => without.large_groups = true,
+            "host-inputs" => without.host_inputs = true,
+            "host-logits" => without.host_logits = true,
+            _ => return Err(format!("DRAGGY_VULKAN_WITHOUT has no feature '{f}'")),
+        }
+    }
+    open_without(sel, without)
+}
+
+/// `open` as if the card lacked some features.
+pub fn open_without(sel: &str, without: Without) -> Result<Arc<dyn GraphDevice>, String> {
+    let sel = match sel.trim() {
+        "" | "auto" => None,
+        s => Some(s.parse().map_err(|_| format!("no GPU '{s}'"))?),
+    };
+    let start = Instant::now();
+    let gpu = Gpu::open(sel, without)?;
+    log::debug!("load: {} ms to open the card", start.elapsed().as_millis());
+    Ok(Arc::new(Device(gpu)))
+}
+
+struct Device(Arc<Gpu>);
+
+impl GraphDevice for Device {
+    fn load(&self, dec: &Decoder) -> Result<Arc<dyn GraphModel>, LoadError> {
+        match Net::load(&self.0, dec) {
+            Ok(loaded) => Ok(Arc::new(loaded)),
+            Err(e) if self.0.lost() => Err(LoadError::Lost(e)),
+            Err(e) => Err(LoadError::Unsupported(e)),
+        }
+    }
+}
+
+macro_rules! spv {
+    ($name:literal) => {
+        ($name, include_bytes!(concat!("../../shaders/spv/", $name, ".spv")).as_slice())
+    };
+}
+
+/// A matrix kernel whose workgroups each compute `rows` rows for `tokens` tokens.
+struct Tile {
+    rows: usize,
+    tokens: usize,
+    /// Floats a workgroup needs when the kernel is emulated.
+    scratch: usize,
+    mul: Arc<Pipeline>,
+    mul_add: Arc<Pipeline>,
+    mul_kv: Arc<Pipeline>,
+}
+
+/// The kernels for many tokens.
+struct Tiles {
+    /// What they were made for.
+    traits: Traits,
+    /// From the fewest tokens to the most. A batch uses the first that holds it, or the last.
+    by_type: HashMap<GgmlType, Vec<Tile>>,
+}
+
+impl Tiles {
+    /// Compiles the tiles for weights of these types.
+    fn new(gpu: &Arc<Gpu>, t: &Traits, types: &[GgmlType], threads: usize, stop: &AtomicBool) -> Result<Tiles, String> {
+        let list = List::new(gpu, t);
+        let tiles = Tiles::listed(&list, types)?;
+        // The largest tiles first, as they take longest to compile.
+        list.kernels.borrow_mut().sort_by_key(|(k, _)| std::cmp::Reverse(k.consts[1] * k.consts[2]));
+        list.compile(threads, stop)?;
+        Ok(tiles)
+    }
+
+    fn listed(list: &List, types: &[GgmlType]) -> Result<Tiles, String> {
+        let make: &Make = &|spv, bindings, push, subgroup, consts| list.add(spv, bindings, push, subgroup, consts);
+        let by_type = types.iter().map(|ty| Ok((*ty, Kernels::tiles(list.t, *ty, make)?))).collect::<Result<_, String>>()?;
+        Ok(Tiles { traits: list.t.clone(), by_type })
+    }
+
+    /// The tile for products of `m` tokens with `rows` rows. The first tiles take up to as many tokens as they have.
+    /// With `nv_matrix` there are five, and llama.cpp's rule picks from the last three so that the tiles keep all
+    /// cores busy.
+    fn pick(&self, ty: GgmlType, rows: usize, m: usize) -> &Tile {
+        let tiles = &self.by_type[&ty];
+        let last = &tiles[tiles.len() - 1];
+        if !self.traits.nv_matrix || m <= tiles[1].tokens {
+            return tiles.iter().find(|t| t.tokens >= m).unwrap_or(last);
+        }
+        let (small, medium, cores) = (&tiles[2], &tiles[3], self.traits.cores as usize);
+        let count = |t: &Tile| rows.div_ceil(t.rows) * m.div_ceil(t.tokens);
+        let (few, many) = (count(last), count(medium));
+        if m > medium.tokens && (many > cores || few <= cores / 3 && many > cores / 2) {
+            last
+        } else if rows > small.rows && m > small.tokens {
+            medium
+        } else {
+            small
+        }
+    }
+}
+
+/// Kernels that are not compiled yet.
+struct List<'a> {
+    gpu: &'a Arc<Gpu>,
+    t: &'a Traits,
+    kernels: RefCell<Vec<(Kernel, Arc<Pipeline>)>>,
+}
+
+impl<'a> List<'a> {
+    fn new(gpu: &'a Arc<Gpu>, t: &'a Traits) -> List<'a> {
+        List { gpu, t, kernels: RefCell::default() }
+    }
+
+    fn add(
+        &self,
+        (name, spv): (&'static str, &[u8]),
+        mut bindings: usize,
+        push: usize,
+        subgroup: u32,
+        consts: &[u32],
+    ) -> Result<Arc<Pipeline>, String> {
+        let t = self.t;
+        let mut code = spirv::words(spv);
+        if name.starts_with("mat_nv") {
+            if !t.decode_vector {
+                code = spirv::without_decode_vector(&code);
+            }
+            if t.emulate {
+                code = emulate::emulate(&code, bindings as u32, t.wrong_order);
+                bindings += 1;
+            }
+        }
+        if let Some(mark) = t.mark {
+            code = spirv::marked(&code, mark);
+        }
+        let kernel = Kernel { name, code, bindings, push, consts: consts.to_vec(), subgroup };
+        let pipe = self.gpu.pipeline(&kernel)?;
+        self.kernels.borrow_mut().push((kernel, pipe.clone()));
+        Ok(pipe)
+    }
+
+    fn compile(self, threads: usize, stop: &AtomicBool) -> Result<(), String> {
+        self.gpu.compile(&self.kernels.into_inner(), threads, stop)
+    }
+}
+
+/// A kernel for one token.
+struct Vector {
+    mul: Arc<Pipeline>,
+    mul_kv: Arc<Pipeline>,
+    /// Rows one workgroup computes.
+    rows: usize,
+    /// It reads 8-bit activations instead of floats.
+    quantized: bool,
+}
+
+/// Which `Vector` a matrix uses: its type, float activations, and a workgroup of four subgroups.
+type VectorKind = (GgmlType, bool, bool);
+
+fn vector_kind(t: &Traits, ty: GgmlType, rows: usize, cols: usize) -> VectorKind {
+    // The limits are llama.cpp's for NVIDIA cards. On a Radeon 780M, where it uses one subgroup, four made
+    // generation 4% faster.
+    let few = if ty == GgmlType::Q6K { rows < 4096 } else { rows <= 8192 };
+    (ty, ty == GgmlType::Q6K || (t.float_vectors && cols <= 4096), t.wide_vectors && few && cols >= 1024)
+}
+
+/// Makes a pipeline from a kernel, its bindings, push constants in words, subgroup size and constants.
+type Make<'a> = dyn Fn((&'static str, &'static [u8]), usize, usize, u32, &[u32]) -> Result<Arc<Pipeline>, String> + 'a;
+
+struct Kernels {
+    norm: Arc<Pipeline>,
+    quantize: Arc<Pipeline>,
+    /// Rounds floats to 16 bits.
+    halve: Arc<Pipeline>,
+    rope: Arc<Pipeline>,
+    rope_kv: Arc<Pipeline>,
+    attention_one: Arc<Pipeline>,
+    attention: Arc<Pipeline>,
+    /// Tokens per workgroup of `attention`.
+    attention_rows: usize,
+    attention_reduce: Arc<Pipeline>,
+    swiglu: Arc<Pipeline>,
+    tiles: Tiles,
+    vectors: HashMap<VectorKind, Vector>,
+}
+
+impl Kernels {
+    /// Kernels for matrices of these types, rows and columns, and heads of `head_dim` of which `share` use the
+    /// same keys.
+    fn new(gpu: &Arc<Gpu>, t: &Traits, head_dim: u32, share: u32, mats: &[(GgmlType, usize, usize)]) -> Result<Kernels, String> {
+        let list = List::new(gpu, t);
+        let make: &Make = &|spv, bindings, push, subgroup, consts| list.add(spv, bindings, push, subgroup, consts);
+        // Row block, column block, head sizes, subgroup layout and flags of ggml's flash attention.
+        // Flag 2 is the mask, 64 the row-owning variant and 1024 interleaved splits.
+        let (sub, staged) = (t.subgroup, !t.direct_reads as u32);
+        let heads = |size, rows, cols, split, flags| {
+            [size, rows, cols, head_dim, head_dim, 0, 8, split, sub, staged, flags, 0, 1, 1, 2, 2, 0, 1, 16]
+        };
+        let (attention_one, attention, attention_rows) = if t.float_matrix {
+            let one = make(spv!("attention_one"), 10, 32, sub, &heads(sub * 4, 16, 64, 4, 2 | 1024))?;
+            let (spv, rows, consts) = if t.wide_attention {
+                (spv!("attention"), 64, heads(sub * 4, 64, 32, 4, 2 | 64 | 1024))
+            } else {
+                (spv!("attention_one"), 16, heads(sub * 4, 16, 64, 4, 2))
+            };
+            (one, make(spv, 10, 32, sub, &consts)?, rows)
+        } else {
+            let one = make(spv!("attention_plain"), 10, 32, sub, &heads(128, share.next_multiple_of(4), 32, 1, 2))?;
+            (one, make(spv!("attention_plain"), 10, 32, sub, &heads(128, 8, 32, 1, 2))?, 8)
+        };
+        let mut vectors = HashMap::new();
+        for &(ty, rows, cols) in mats {
+            let kind = vector_kind(t, ty, rows, cols);
+            if let Entry::Vacant(e) = vectors.entry(kind) {
+                let (mul, mul_kv, rows) = match kind {
+                    (GgmlType::Q4K, false, false) => (spv!("mat_vec_q4_k"), spv!("mat_vec_q4_k_kv"), 1),
+                    (GgmlType::Q4K, false, true) => (spv!("mat_vec_q4_k_wide"), spv!("mat_vec_q4_k_wide_kv"), 1),
+                    (GgmlType::Q4K, true, false) => (spv!("mat_vec_q4_k_float"), spv!("mat_vec_q4_k_float_kv"), 2),
+                    (GgmlType::Q4K, true, true) => (spv!("mat_vec_q4_k_float_wide"), spv!("mat_vec_q4_k_float_wide_kv"), 2),
+                    (GgmlType::Q6K, _, false) => (spv!("mat_vec_q6_k"), spv!("mat_vec_q6_k_kv"), 2),
+                    (GgmlType::Q6K, _, true) => (spv!("mat_vec_q6_k_wide"), spv!("mat_vec_q6_k_wide_kv"), 2),
+                    (o, ..) => return Err(format!("the whole-token graph has no kernels for {} weights", o.name())),
+                };
+                let c = [if kind.2 { sub * 4 } else { sub }, rows as u32, 1];
+                let (mul, mul_kv) = (make(mul, 5, 13, sub, &c)?, make(mul_kv, 5, 13, sub, &c)?);
+                let rows = if t.half_wide && kind.2 { rows * 2 } else { rows };
+                e.insert(Vector { mul, mul_kv, rows, quantized: !kind.1 });
+            }
+        }
+        let made = Kernels {
+            norm: make(spv!("rms_norm"), 3, 29, sub, &[0, 1, 0, 512, 1])?,
+            quantize: make(spv!("quantize"), 2, 2, sub, &[sub])?,
+            halve: make(spv!("halve"), 2, 30, 0, &[])?,
+            rope: make(spv!("rope"), 5, 32, 0, &[])?,
+            rope_kv: make(spv!("rope_kv"), 5, 32, 0, &[])?,
+            attention_one,
+            attention,
+            attention_rows,
+            attention_reduce: make(spv!("attention_reduce"), 3, 6, 0, &[64, 8])?,
+            swiglu: make(spv!("swiglu"), 3, 27, 0, &[])?,
+            tiles: Tiles::listed(&list, &types(mats))?,
+            vectors,
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        list.compile(threads, &AtomicBool::new(false))?;
+        Ok(made)
+    }
+
+    /// The tiles of `mat_nv` kernels, with llama.cpp's sizes.
+    fn nv_tiles(t: &Traits, ty: GgmlType, make: &Make) -> Result<Vec<Tile>, String> {
+        let [mul, mul_add, mul_kv] = match (ty == GgmlType::Q6K, t.half_sums) {
+            (false, true) => [spv!("mat_nv_q4_k_half"), spv!("mat_nv_q4_k_half_add"), spv!("mat_nv_q4_k_half_kv")],
+            (true, true) => [spv!("mat_nv_q6_k_half"), spv!("mat_nv_q6_k_half_add"), spv!("mat_nv_q6_k_half_kv")],
+            (false, false) => [spv!("mat_nv_q4_k"), spv!("mat_nv_q4_k_add"), spv!("mat_nv_q4_k_kv")],
+            (true, false) => [spv!("mat_nv_q6_k"), spv!("mat_nv_q6_k_add"), spv!("mat_nv_q6_k_kv")],
+        };
+        // Invocations, rows, tokens, depth, and whether a last column of few tokens uses smaller matrices. After those,
+        // the activations are aligned to 16 bytes, and the subgroup size.
+        [[128, 32, 16, 64, 0], [128, 32, 32, 128, 0], [256, 32, 64, 128, 0], [256, 128, 128, 64, 1], [256, 128, 256, 64, 1]]
+            .iter()
+            .map(|c| {
+                let consts = [c.as_slice(), &[1, 32]].concat();
+                Ok(Tile {
+                    rows: c[1] as usize,
+                    tokens: c[2] as usize,
+                    scratch: emulate::scratch_len(c[1] as usize, c[2] as usize, c[3] as usize),
+                    mul: make(mul, 3, 30, 0, &consts)?,
+                    mul_add: make(mul_add, 4, 30, 0, &consts)?,
+                    mul_kv: make(mul_kv, 4, 30, 0, &consts)?,
+                })
+            })
+            .collect()
+    }
+
+    fn tiles(t: &Traits, ty: GgmlType, make: &Make) -> Result<Vec<Tile>, String> {
+        if t.nv_matrix {
+            return Kernels::nv_tiles(t, ty, make);
+        }
+        let q6 = ty == GgmlType::Q6K;
+        let spv = match (q6, t.int_matrix) {
+            (false, true) => [spv!("mat_mul_q4_k"), spv!("mat_mul_q4_k_add"), spv!("mat_mul_q4_k_kv")],
+            (true, true) => [spv!("mat_mul_q6_k"), spv!("mat_mul_q6_k_add"), spv!("mat_mul_q6_k_kv")],
+            (false, false) => [spv!("mat_dot_q4_k"), spv!("mat_dot_q4_k_add"), spv!("mat_dot_q4_k_kv")],
+            (true, false) => [spv!("mat_dot_q6_k"), spv!("mat_dot_q6_k_add"), spv!("mat_dot_q6_k_kv")],
+        };
+        // Workgroup size, rows, tokens, depth, rows and tokens per subgroup of 32, passes, then the split of those
+        // into registers or matrices.
+        let consts: Vec<Vec<u32>> = if t.int_matrix {
+            let order = if t.wrong_order { 5 } else { 0 };
+            [(16, 16, 16), (64, 32, 16), (64, 64, 32), (if q6 { 64 } else { 128 }, 128, 32)]
+                .iter()
+                .map(|&(rows, tokens, part)| {
+                    let size = rows / part * (tokens / part) * 32;
+                    vec![size, rows, tokens, 32, part, part, 2, 16, 16, 16, 32, order, t.offset_sums as u32]
+                })
+                .collect()
+        } else {
+            vec![
+                vec![32, 32, 32, 32, 32, 32, 1, 2, 1, 1, 32, 0, 0],
+                vec![128, 64, 64, 32, 32, 32, 1, 2, 2, 1, 32, 0, 0],
+                vec![128, 128, 128, 32, 64, 64, 1, 4, 4, 1, 32, 0, 0],
+            ]
+        };
+        // Bytes of shared memory per row and per token: values, scales, and what removes offsets.
+        let (per_row, per_token) = match (t.int_matrix, q6) {
+            (true, _) => (176, 176),
+            (false, false) => (80, 144),
+            (false, true) => (144, 144),
+        };
+        let fits = |c: &&Vec<u32>| c[0] <= t.invocations && c[1] * per_row + c[2] * per_token + 64 <= t.shared_bytes;
+        let tile = |c: &Vec<u32>| {
+            let [mul, mul_add, mul_kv] = spv;
+            Ok(Tile {
+                rows: c[1] as usize,
+                tokens: c[2] as usize,
+                scratch: 0,
+                mul: make(mul, 3, 18, 32, c)?,
+                mul_add: make(mul_add, 4, 18, 32, c)?,
+                mul_kv: make(mul_kv, 4, 18, 32, c)?,
+            })
+        };
+        consts.iter().filter(fits).map(tile).collect()
+    }
+}
+
+/// The weight types among the matrices, each once.
+fn types(mats: &[(GgmlType, usize, usize)]) -> Vec<GgmlType> {
+    let mut types: Vec<_> = mats.iter().map(|m| m.0).collect();
+    types.sort_by_key(|t| t.name());
+    types.dedup();
+    types
+}
+
+/// A weight matrix on the card.
+struct Mat {
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    kind: VectorKind,
+    at: Slice,
+}
+
+struct Layer {
+    attn_norm: Slice,
+    wq: Mat,
+    wk: Mat,
+    wv: Mat,
+    wo: Mat,
+    ffn_norm: Slice,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+}
+
+/// Weights, kernels and shape of a loaded model.
+struct Net {
+    gpu: Arc<Gpu>,
+    /// Those of the GPU, less what computed wrongly in the check and what `late` is for.
+    traits: Traits,
+    kernels: Kernels,
+    /// Better kernels for many tokens, which may come later.
+    late: Option<late::Slot>,
+    layers: Vec<Layer>,
+    out_norm: Slice,
+    out: Mat,
+    /// Inverse of the rotary frequencies, the form the rope kernel divides by.
+    rope_factors: Slice,
+    rope_mscale: f32,
+    n_embd: usize,
+    n_ff: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    n_vocab: usize,
+    eps: f32,
+    attn_scale: f32,
+    /// Memory of the matrices in kernels with `Traits::emulate`, as large as any of them needed so far.
+    scratch: Mutex<Option<Slice>>,
+}
+
+/// Packs tensors into large buffers.
+struct Packer<'a> {
+    gpu: &'a Arc<Gpu>,
+    /// Bytes still to place, which sizes the next buffer.
+    left: u64,
+    buf: Option<(Arc<Buffer>, u64)>,
+    /// What still has to be copied.
+    weights: Vec<(Slice, Weight<'a>)>,
+}
+
+impl<'a> Packer<'a> {
+    fn padded(&self, len: usize) -> u64 {
+        (len as u64).next_multiple_of(self.gpu.offset_align().max(16))
+    }
+
+    /// Room for `len` bytes.
+    fn place(&mut self, len: usize) -> Result<Slice, String> {
+        let len = self.padded(len);
+        if len > self.gpu.max_range() {
+            return Err(format!("a tensor of {} MiB is more than {} can bind", len >> 20, self.gpu.name()));
+        }
+        let (buf, at) = match self.buf.take() {
+            Some((b, at)) if at + len <= b.size => (b, at),
+            _ => (self.gpu.buffer(self.left.min(WEIGHT_BUFFER).max(len), Place::Upload)?, 0),
+        };
+        let out = buf.at(at, len);
+        self.left = self.left.saturating_sub(len);
+        self.buf = Some((buf, at + len));
+        Ok(out)
+    }
+
+    fn floats(&mut self, v: &[f32]) -> Result<Slice, String> {
+        let at = self.place(v.len() * 4)?;
+        self.gpu.upload(&at, 0, &v.iter().flat_map(|e| e.to_le_bytes()).collect::<Vec<u8>>())?;
+        Ok(at)
+    }
+
+    fn mat(&mut self, w: &Weight<'a>) -> Result<Mat, String> {
+        let at = self.place(w.data.len())?;
+        self.weights.push((at.clone(), *w));
+        Ok(Mat { ty: w.ty, rows: w.rows, cols: w.cols, kind: vector_kind(&self.gpu.traits, w.ty, w.rows, w.cols), at })
+    }
+}
+
+/// Copies weights from the model file to the card.
+fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)]) -> Result<(), String> {
+    let start = Instant::now();
+    let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..w.data.len()).step_by(PIECE).map(move |at| (to, w, at))).collect();
+    let next = AtomicUsize::new(0);
+    let copy = || -> Result<(), String> {
+        let mut up = Uploader::new(gpu);
+        while let Some((to, w, at)) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let len = PIECE.min(w.data.len() - at);
+            let copied = up.copy(to, *at as u64, len, |off, out| w.read(at + off, out).map_err(|e| format!("cannot read the model: {e}")));
+            // The others need not go on after an error.
+            copied.inspect_err(|_| next.store(pieces.len(), Ordering::Relaxed))?;
+        }
+        Ok(())
+    };
+    let done = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..COPIERS.min(pieces.len())).map(|_| s.spawn(copy)).collect();
+        threads.into_iter().try_for_each(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+    });
+    log::debug!("load: {} ms to copy the weights to the card", start.elapsed().as_millis());
+    done
+}
+
+impl Net {
+    fn load(gpu: &Arc<Gpu>, d: &Decoder) -> Result<Loaded, String> {
+        let mut t = gpu.traits.clone();
+        t.float_matrix &= attention_bytes(d.head_dim as u32, !t.direct_reads) <= t.shared_bytes;
+        // Without float matrices attention works in pieces of 32.
+        let shape_ok = d.head_dim % if t.float_matrix { 16 } else { 32 } == 0
+            && (32..=128).contains(&d.head_dim)
+            && d.n_head % d.n_head_kv == 0
+            && (2..=16).contains(&(d.n_head / d.n_head_kv));
+        if !shape_ok {
+            return Err(format!(
+                "the whole-token graph does not support {} heads of size {} over {} key heads",
+                d.n_head, d.head_dim, d.n_head_kv
+            ));
+        }
+        let mats = |l: &infer_core::graph::DecoderLayer| [l.wq, l.wk, l.wv, l.wo, l.gate, l.up, l.down].map(|w| (w.ty, w.rows, w.cols));
+        let mut mats: Vec<_> = d.layers.iter().flat_map(mats).chain([(d.out.ty, d.out.rows, d.out.cols)]).collect();
+        mats.sort_by_key(|(ty, rows, cols)| (ty.name(), *rows, *cols));
+        mats.dedup();
+        // The smallest kernels compute 16 rows per workgroup, and Vulkan promises 65535 workgroups.
+        if let Some((_, rows, _)) = mats.iter().find(|m| m.1 > 65535 * 16) {
+            return Err(format!("the whole-token graph does not support a matrix of {rows} rows"));
+        }
+        let share = (d.n_head / d.n_head_kv) as u32;
+        let start = Instant::now();
+        let special = std::mem::take(&mut t.nv_matrix).then(|| Traits { nv_matrix: true, ..t.clone() });
+        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, &mats)?;
+        log::debug!("kernels: {} ms to compile with {}", start.elapsed().as_millis(), t.matrices());
+        let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
+
+        let mut p = Packer { gpu, left: 0, buf: None, weights: Vec::new() };
+        let weights = |l: &infer_core::graph::DecoderLayer| {
+            [l.wq, l.wk, l.wv, l.wo, l.gate, l.up, l.down].iter().map(|w| w.data.len()).collect::<Vec<_>>()
+        };
+        let floats = [d.n_embd * 4; 2];
+        let sizes = d.layers.iter().flat_map(|l| weights(l).into_iter().chain(floats));
+        p.left = sizes.chain([d.out.data.len(), d.n_embd * 4, d.inv_freq.len() * 4]).map(|n| p.padded(n)).sum();
+        let mut layers = Vec::with_capacity(d.layers.len());
+        for l in &d.layers {
+            layers.push(Layer {
+                attn_norm: p.floats(l.attn_norm)?,
+                wq: p.mat(&l.wq)?,
+                wk: p.mat(&l.wk)?,
+                wv: p.mat(&l.wv)?,
+                wo: p.mat(&l.wo)?,
+                ffn_norm: p.floats(l.ffn_norm)?,
+                gate: p.mat(&l.gate)?,
+                up: p.mat(&l.up)?,
+                down: p.mat(&l.down)?,
+            });
+        }
+        let mut net = Arc::new(Net {
+            traits: t,
+            out_norm: p.floats(d.out_norm)?,
+            out: p.mat(&d.out)?,
+            rope_factors: p.floats(&d.inv_freq.iter().map(|f| 1.0 / f).collect::<Vec<_>>())?,
+            gpu: gpu.clone(),
+            kernels,
+            late: late.as_ref().map(Late::slot),
+            layers,
+            rope_mscale: d.rope_mscale,
+            n_embd: d.n_embd,
+            n_ff: d.n_ff,
+            n_head: d.n_head,
+            n_head_kv: d.n_head_kv,
+            head_dim: d.head_dim,
+            n_vocab: d.n_vocab,
+            eps: d.eps,
+            attn_scale: d.attn_scale,
+            scratch: Mutex::new(None),
+        });
+        // The check brings its own numbers, so it need not wait for the weights.
+        std::thread::scope(|s| {
+            let copy = s.spawn(|| copy_weights(gpu, &p.weights));
+            net.check(late.as_ref(), share, &mats)?;
+            copy.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })?;
+        Ok(Loaded { net, late: late.map(Arc::new) })
+    }
+
+    /// Checks the kernels and replaces those that compute something wrongly.
+    fn check(self: &mut Arc<Self>, late: Option<&Late>, share: u32, mats: &[(GgmlType, usize, usize)]) -> Result<(), String> {
+        let (gpu, start) = (self.gpu.clone(), Instant::now());
+        let net = self;
+        while let Some(wrong) = check::usual(net, late.is_none())? {
+            net.leave_out(wrong, share, mats)?;
+        }
+        if let Some(l) = late {
+            l.settle(net, !gpu.traits.background);
+            if gpu.lost() {
+                return Err(format!("{} stopped working", gpu.name()));
+            }
+            if net.late_tiles().is_none() {
+                while let Some(wrong) = check::batches(net, &net.kernels.tiles)? {
+                    net.leave_out(wrong, share, mats)?;
+                }
+                l.give(net);
+            }
+        }
+        log::debug!("kernels: {} ms to check with {}", start.elapsed().as_millis(), net.tiles().traits.matrices());
+        Ok(())
+    }
+
+    /// Replaces the kernels that computed something wrongly.
+    fn leave_out(self: &mut Arc<Self>, wrong: Wrong, share: u32, mats: &[(GgmlType, usize, usize)]) -> Result<(), String> {
+        let n = Arc::get_mut(self).expect("the check keeps nothing");
+        let (t, what) = (&mut n.traits, wrong.what());
+        if !wrong.leave_out(t) {
+            return Err(format!("{} computes {what} wrongly", t.name));
+        }
+        log::warn!("{} computes {what} wrongly; using other kernels", t.name);
+        if !t.float_matrix && n.head_dim % 32 != 0 {
+            return Err(format!("{} has no working attention kernel for heads of size {}", t.name, n.head_dim));
+        }
+        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, mats)?;
+        for l in &mut n.layers {
+            for m in [&mut l.wq, &mut l.wk, &mut l.wv, &mut l.wo, &mut l.gate, &mut l.up, &mut l.down] {
+                m.kind = vector_kind(t, m.ty, m.rows, m.cols);
+            }
+        }
+        n.out.kind = vector_kind(t, n.out.ty, n.out.rows, n.out.cols);
+        Ok(())
+    }
+
+    fn late_tiles(&self) -> Option<&Tiles> {
+        self.late.as_ref().and_then(|l| l.get())
+    }
+
+    /// The best kernels for many tokens so far.
+    fn tiles(&self) -> &Tiles {
+        self.late_tiles().unwrap_or(&self.kernels.tiles)
+    }
+
+    /// Memory for an emulated kernel that needs `floats` in all.
+    fn scratch_for(&self, floats: usize) -> Slice {
+        let mut held = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.as_ref().is_some_and(|s| s.buffer().size >= floats as u64 * 4) {
+            *held = Some(self.gpu.buffer(floats as u64 * 4, Place::Device).expect("memory for emulated matrices").all());
+        }
+        held.clone().expect("made above")
+    }
+
+    fn mats(&self) -> impl Iterator<Item = &Mat> {
+        self.layers.iter().flat_map(|l| [&l.wq, &l.wk, &l.wv, &l.wo, &l.gate, &l.up, &l.down]).chain([&self.out])
+    }
+
+    /// Splits of the cache one query token is spread over, and the rows in each. Two workgroups
+    /// per compute unit is what llama.cpp aims for.
+    fn split(&self, n_kv: usize) -> (usize, usize) {
+        let splits = (self.gpu.traits.cores as usize * 2 / self.n_head_kv).max(1);
+        let rows = (n_kv / splits).max(1).next_multiple_of(64);
+        (n_kv.div_ceil(rows), rows)
+    }
+}
+
+struct Loaded {
+    net: Arc<Net>,
+    late: Option<Arc<Late>>,
+}
+
+impl GraphModel for Loaded {
+    fn name(&self) -> String {
+        let t = &self.net.traits;
+        let mut how = vec![format!("{} cores", t.cores), format!("subgroups of {}", t.subgroup)];
+        how.push(match &self.late {
+            Some(l) if self.net.late_tiles().is_none() && l.pending() => {
+                format!("{} until {} are compiled", t.matrices(), l.what)
+            }
+            _ => self.net.tiles().traits.matrices(),
+        });
+        how.push(if t.float_matrix { "float matrices" } else { "plain attention" }.into());
+        how.push(if t.direct_reads { "direct cache reads" } else { "staged cache reads" }.into());
+        how.push(if t.mapped { "mapped weights" } else { "copied weights" }.into());
+        let rare = [
+            (t.float_matrix && !t.wide_attention, "narrow attention"),
+            (t.float_vectors, "float vectors"),
+            (!t.wide_vectors, "narrow vectors"),
+            (t.card_inputs, "inputs in card memory"),
+            (t.card_logits, "logits in card memory"),
+        ];
+        how.extend(rare.iter().filter(|(on, _)| *on).map(|(_, what)| what.to_string()));
+        format!("{}, {}", t.name, how.join(", "))
+    }
+
+    fn session(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String> {
+        Ok(Box::new(State::new(self, n_ctx)?))
+    }
+
+    fn measure_kernels(&self) -> Result<Vec<StepTime>, String> {
+        measure::kernels(&self.net)
+    }
+}
+
+/// Buffers of one session. Those with a row per token hold `BATCH` rows.
+struct State {
+    net: Arc<Net>,
+    /// Keeps the kernels coming.
+    _late: Option<Arc<Late>>,
+    n_kv: usize,
+    /// Position of the last token, then the position of every token from `POSITIONS` on.
+    pos: Arc<Buffer>,
+    input: Input,
+    x: Arc<Buffer>,
+    /// Normalized activations, and the same in 8 bits and as 16-bit floats.
+    xn: Arc<Buffer>,
+    xq: Arc<Buffer>,
+    xh: Arc<Buffer>,
+    q: Arc<Buffer>,
+    k: Arc<Buffer>,
+    attn: Arc<Buffer>,
+    splits: Arc<Buffer>,
+    gate: Arc<Buffer>,
+    up: Arc<Buffer>,
+    logits: Arc<Buffer>,
+    /// Where the kernel writes the logits when it does not write to `logits` itself.
+    card_logits: Option<Arc<Buffer>>,
+    /// Keys, then values, of each layer.
+    cache: Vec<(Arc<Buffer>, Arc<Buffer>)>,
+    /// Of single tokens, by the cache rows they see.
+    recordings: HashMap<usize, Recording>,
+    /// The last batch: its tokens, the cache rows they see, whether all of them get logits and whether the kernels were
+    /// the late ones. Few prompts have the length of an earlier one, so the next batch is recorded into the same memory.
+    batch: (Option<(usize, usize, bool, bool)>, Recording),
+    stats: GraphStats,
+    times: Times,
+}
+
+/// Byte offset of the per-token positions, past any binding alignment Vulkan allows.
+const POSITIONS: u64 = 256;
+
+impl State {
+    fn new(Loaded { net, late }: &Loaded, n_ctx: usize) -> Result<State, String> {
+        let g = &net.gpu;
+        let n_kv = n_ctx.next_multiple_of(KV_STEP);
+        let rows = |n: usize| g.buffer((BATCH * n * 4) as u64, Place::Device);
+        let (qd, kvd) = (net.n_head * net.head_dim, net.n_head_kv * net.head_dim);
+        let widest = net.n_embd.max(qd).max(net.n_ff);
+        let kv_bytes = (n_kv * kvd * 2) as u64;
+        if kv_bytes > g.max_range() {
+            return Err(format!("a context of {n_ctx} tokens is more than {} can bind", g.name()));
+        }
+        let splits = (1..=n_kv / KV_STEP).map(|i| net.split(i * KV_STEP).0).max().unwrap_or(1);
+        let cache = net
+            .layers
+            .iter()
+            .map(|_| Ok((g.buffer(kv_bytes, Place::Device)?, g.buffer(kv_bytes, Place::Device)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        // The mask of attention adds a large negative number to the scores of empty rows, which leaves a NaN there
+        // a NaN, so rows must not hold what another program left in the memory.
+        g.clear(&cache.iter().flat_map(|(k, v)| [k, v]).collect::<Vec<_>>())?;
+        Ok(State {
+            n_kv,
+            pos: g.buffer(POSITIONS + BATCH as u64 * 4, Place::Input)?,
+            input: Input::new(g, BATCH * net.n_embd)?,
+            x: rows(net.n_embd)?,
+            xn: rows(net.n_embd)?,
+            // 144 bytes for every 128 values.
+            xq: g.buffer(((BATCH * widest).div_ceil(128) * 144) as u64, Place::Device)?,
+            xh: g.buffer(if late.is_some() { (BATCH * widest * 2) as u64 } else { 0 }, Place::Device)?,
+            q: rows(qd)?,
+            k: rows(kvd)?,
+            attn: rows(qd)?,
+            splits: g.buffer(((qd + net.n_head * 2) * splits * 4) as u64, Place::Device)?,
+            gate: rows(net.n_ff)?,
+            up: rows(net.n_ff)?,
+            logits: g.buffer((BATCH_ALL * net.n_vocab * 4) as u64, Place::Host)?,
+            card_logits: match net.traits.card_logits {
+                true => Some(g.buffer((BATCH_ALL * net.n_vocab * 4) as u64, Place::Device)?),
+                false => None,
+            },
+            cache,
+            recordings: HashMap::new(),
+            batch: (None, Recording::new(g)?),
+            stats: GraphStats::default(),
+            times: Times::default(),
+            net: net.clone(),
+            _late: late.clone(),
+        })
+    }
+
+    /// The steps for `n` tokens that see `n_kv` cache rows. With `all` every token gets logits,
+    /// otherwise the last layer drops the others as soon as their keys and values are stored.
+    fn steps(&self, tiles: &Tiles, n: usize, n_kv: usize, all: bool) -> Vec<Step> {
+        let net = &*self.net;
+        let mut b = Builder { net, tiles, steps: Vec::new(), tile: None };
+        let acts = |f: Slice, n: usize| Acts { f, q: self.xq.all(), h: self.xh.all(), n };
+        let row = (net.n_embd * 4) as u64;
+        let mut x = self.input.all().part(0, n as u64 * row);
+        let last_pos = self.pos.at(0, 4);
+        let every_pos = self.pos.at(POSITIONS, n as u64 * 4);
+        let heads = Heads { q: self.q.all(), out: self.attn.all(), splits: self.splits.all() };
+        let n_layer = net.layers.len();
+        let mut m = n;
+        for (i, (l, (kc, vc))) in net.layers.iter().zip(&self.cache).enumerate() {
+            // `m` tokens leave this layer: all `n`, or the last one.
+            let one = n == 1 || (i + 1 == n_layer && !all);
+            m = if one { 1 } else { n };
+            let pos = if one { &last_pos } else { &every_pos };
+
+            let xn = self.xn.at(0, n as u64 * row);
+            b.norm(&x, &l.attn_norm, &xn, n);
+            let xq = acts(xn, n);
+            b.convert(&xq, &[(&l.wq, m), (&l.wk, n), (&l.wv, n)]);
+            b.mat(&l.wq, &xq, m, Out::Plain(&self.q.all()));
+            b.mat(&l.wk, &xq, n, Out::Plain(&self.k.all()));
+            let stored = if n == 1 { &last_pos } else { &every_pos };
+            b.mat(&l.wv, &xq, n, Out::Cache(&vc.all(), stored));
+            b.rope(&self.q.all(), &self.q.all(), pos, net.n_head, m, false);
+            b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, true);
+            b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv);
+
+            let from = self.row_of(&x, n - m, m);
+            let to = self.x.at(0, m as u64 * row);
+            let a = acts(self.attn.all(), m);
+            b.convert(&a, &[(&l.wo, m)]);
+            b.mat(&l.wo, &a, m, Out::Add(&to, &from));
+
+            let xn = self.xn.at(0, m as u64 * row);
+            b.norm(&to, &l.ffn_norm, &xn, m);
+            let xq = acts(xn, m);
+            b.convert(&xq, &[(&l.gate, m), (&l.up, m)]);
+            b.mat(&l.gate, &xq, m, Out::Plain(&self.gate.all()));
+            b.mat(&l.up, &xq, m, Out::Plain(&self.up.all()));
+            b.swiglu(&self.gate.all(), &self.up.all(), m * net.n_ff);
+            let g = acts(self.gate.all(), m);
+            b.convert(&g, &[(&l.down, m)]);
+            b.mat(&l.down, &g, m, Out::Add(&to, &to));
+            x = to;
+        }
+        let xn = self.xn.at(0, m as u64 * row);
+        b.norm(&x, &net.out_norm, &xn, m);
+        let xq = acts(xn, m);
+        b.convert(&xq, &[(&net.out, m)]);
+        b.mat(&net.out, &xq, m, Out::Plain(&self.card_logits.as_ref().unwrap_or(&self.logits).all()));
+        b.steps
+    }
+
+    /// Rows `first` to `first + m` of the residual stream `x`.
+    fn row_of(&self, x: &Slice, first: usize, m: usize) -> Slice {
+        let row = (self.net.n_embd * 4) as u64;
+        x.part(first as u64 * row, m as u64 * row)
+    }
+}
+
+impl GraphSession for State {
+    fn max_batch(&self, all: bool) -> usize {
+        if all {
+            BATCH_ALL
+        } else {
+            BATCH
+        }
+    }
+
+    fn input(&mut self, n: usize) -> &mut [f32] {
+        self.input.floats(n * self.net.n_embd)
+    }
+
+    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>) -> Result<(), String> {
+        assert!((1..=self.max_batch(all)).contains(&n) && pos + n <= self.n_kv, "batch does not fit the session");
+        self.times.lap(None);
+        self.pos.write(0, &((pos + n - 1) as u32).to_le_bytes());
+        self.pos.write(POSITIONS, &(pos..pos + n).flat_map(|p| (p as u32).to_le_bytes()).collect::<Vec<u8>>());
+        self.times.lap(Some(part::INPUTS));
+        let all = all && n > 1;
+        let n_logits = if all { n } else { 1 } * self.net.n_vocab;
+        let rows = (pos + n).next_multiple_of(KV_STEP);
+        let copy = || self.card_logits.as_ref().map(|c| (c.at(0, n_logits as u64 * 4), self.logits.at(0, n_logits as u64 * 4)));
+        let timing = self.times.timing;
+        let mut recorded = None;
+        let net = self.net.clone();
+        let tiles = net.tiles();
+        let batch = (n, rows, all, tiles.traits.nv_matrix);
+        if n > 1 && self.batch.0 != Some(batch) {
+            let start = Instant::now();
+            self.batch.0 = None;
+            let (steps, copy) = (self.steps(tiles, n, rows, all), copy());
+            self.batch.1.record(steps, copy, timing, true)?;
+            self.batch.0 = Some(batch);
+            recorded = Some(self.batch.1.began - start);
+        } else if n == 1 && !self.recordings.contains_key(&rows) {
+            let start = Instant::now();
+            if self.recordings.len() >= RECORDINGS {
+                self.recordings.clear();
+            }
+            let r = self.net.gpu.record(self.steps(tiles, n, rows, all), copy(), timing)?;
+            self.recordings.insert(rows, r);
+            recorded = Some(start.elapsed());
+        }
+        if let (Some(t), Timing::Whole) = (recorded, timing) {
+            self.times.add(part::RECORD, t.as_secs_f64() * 1e3);
+        }
+        let r = if n > 1 { &mut self.batch.1 } else { self.recordings.get_mut(&rows).expect("inserted above") };
+        r.run()?;
+        self.stats.submits += r.submits() as u64;
+        self.stats.dispatches += r.dispatches() as u64;
+        for (label, ns) in r.times()? {
+            self.times.add(label, ns / 1e6);
+        }
+        self.times.lap(None);
+        self.logits.read_f32(n_logits, logits);
+        self.times.lap(Some(part::LOGITS));
+        Ok(())
+    }
+
+    fn stats(&self) -> GraphStats {
+        self.stats
+    }
+
+    fn set_timing(&mut self, timing: Timing) {
+        self.times = Times::new(timing);
+        self.recordings.clear();
+        self.batch.0 = None;
+    }
+
+    fn take_times(&mut self) -> Vec<StepTime> {
+        self.times.take()
+    }
+}
+
+/// `n` rows of activations as floats, with room for the same rows in 8 bits and as 16-bit floats.
+struct Acts {
+    f: Slice,
+    q: Slice,
+    h: Slice,
+    n: usize,
+}
+
+/// The queries of attention, its result, and room for the parts of one token.
+#[derive(Clone)]
+struct Heads {
+    q: Slice,
+    out: Slice,
+    splits: Slice,
+}
+
+/// Where a matrix product goes.
+enum Out<'a> {
+    Plain(&'a Slice),
+    /// To the first slice, with the second one added.
+    Add(&'a Slice, &'a Slice),
+    /// To the cache rows given by a position buffer, as f16.
+    Cache(&'a Slice, &'a Slice),
+}
+
+/// Writes steps with the push constants ggml's kernels expect. The comments name their fields.
+struct Builder<'a> {
+    net: &'a Net,
+    /// For products with many tokens.
+    tiles: &'a Tiles,
+    steps: Vec<Step>,
+    /// The tile to use instead of the best one, for the check of all kernels.
+    tile: Option<usize>,
+}
+
+/// Workgroup counts for `n` groups in a row, spread over x and z when x cannot hold them.
+fn spread(n: usize) -> [u32; 3] {
+    let z = n.div_ceil(65535);
+    [n.div_ceil(z) as u32, 1, z as u32]
+}
+
+/// Workgroup counts for `n` values, 512 per workgroup and 512 workgroups in a layer.
+fn by_512(n: usize) -> [u32; 3] {
+    [1, n.div_ceil(512).min(512) as u32, n.div_ceil(262144) as u32]
+}
+
+impl Builder<'_> {
+    fn push(&mut self, label: impl Into<String>, pipe: &Arc<Pipeline>, bind: Vec<(Slice, Use)>, push: Vec<u32>, groups: [u32; 3]) {
+        self.steps.push(Step { pipe: pipe.clone(), bind, push, groups, work: 0, label: label.into() });
+    }
+
+    fn norm(&mut self, x: &Slice, w: &Slice, out: &Slice, n: usize) {
+        let (d, t) = (self.net.n_embd as u32, n as u32);
+        let full = [d, t, 1, 1, 1, d, d * t, d * t];
+        let mut p = vec![d * t];
+        p.extend(full); // src0: ne00 to ne03, nb00 to nb03
+        p.extend([d, 1, 1, 1, 1, d, d, d]); // src1, one row for all tokens
+        p.extend(full); // dst
+        p.extend([0, self.net.eps.to_bits(), 0, 0]); // misalign_offsets, param1 to param3
+        let bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write)];
+        let pipe = &self.net.kernels.norm;
+        self.push("norm", pipe, bind, p, [t, 1, 1]);
+    }
+
+    /// Converts `a` to what the products of `mats` with that many tokens read.
+    fn convert(&mut self, a: &Acts, mats: &[(&Mat, usize)]) {
+        let k = &self.net.kernels;
+        let halves = self.tiles.traits.nv_matrix;
+        let ne = a.n * mats[0].0.cols;
+        if mats.iter().any(|(w, m)| if *m > 1 { !halves } else { k.vectors[&w.kind].quantized }) {
+            let groups = ne.div_ceil(self.net.traits.subgroup as usize * 4);
+            let bind = vec![(a.f.clone(), Use::Read), (a.q.clone(), Use::Write)];
+            self.push("quantize", &k.quantize, bind, vec![ne as u32, groups as u32], [groups.min(65535) as u32, 1, 1]);
+        }
+        if halves && mats.iter().any(|(_, m)| *m > 1) {
+            let mut p = vec![0; 30]; // the shapes, offsets and parameters after `ne` are unused
+            p[0] = ne as u32;
+            let bind = vec![(a.f.clone(), Use::Read), (a.h.clone(), Use::Write)];
+            self.push("halve", &k.halve, bind, p, by_512(ne));
+        }
+    }
+
+    /// Multiplies the last `m` rows of `a` by `w`.
+    fn mat(&mut self, w: &Mat, a: &Acts, m: usize, out: Out) {
+        let (rows, cols) = (w.rows as u32, w.cols as u32);
+        let to = match out {
+            Out::Plain(_) => "",
+            Out::Add(..) => " plus residual",
+            Out::Cache(..) => " to the cache",
+        };
+        let label = format!("{} {rows}x{cols} x{m}{to}", w.ty.name());
+        if m > 1 {
+            debug_assert_eq!(m, a.n);
+            let t = m as u32;
+            let traits = &self.tiles.traits;
+            let acts = if traits.nv_matrix { &a.h } else { &a.q };
+            let mut bind = vec![(w.at.clone(), Use::Read), (acts.clone(), Use::Read)];
+            let k = self.tile.map_or_else(|| self.tiles.pick(w.ty, w.rows, m), |i| &self.tiles.by_type[&w.ty][i]);
+            let pipe = match out {
+                Out::Plain(d) => {
+                    bind.push((d.clone(), Use::Write));
+                    &k.mul
+                }
+                Out::Add(d, r) => {
+                    bind.extend([(d.clone(), Use::Write), (r.clone(), Use::Read)]);
+                    &k.mul_add
+                }
+                Out::Cache(d, pos) => {
+                    bind.extend([(d.clone(), Use::Write), (pos.clone(), Use::Read)]);
+                    &k.mul_kv
+                }
+            };
+            // M N K, stride_a stride_b stride_d, batch strides, base_work_group_z num_batches k_split,
+            // ne02 ne12 broadcast2 broadcast3, scale_per_expert scale_ne0
+            let mut p = vec![rows, t, cols, cols, cols, rows, rows * cols, cols * t, rows * t, 0, 1, cols, 1, 1, 1, 1, 0, 0];
+            let groups = [w.rows.div_ceil(k.rows), m.div_ceil(k.tokens)];
+            if traits.nv_matrix {
+                // padded_N: the last tile reads activations past the last token, which the buffer has room for, and
+                // drops what it computes from them. The rest is for batches and Stream-K.
+                p.push(t.next_multiple_of(k.tokens as u32));
+                p.resize(30, 0);
+            }
+            if k.scratch > 0 && traits.emulate {
+                bind.push((self.net.scratch_for(groups[0] * groups[1] * k.scratch), Use::Write));
+            }
+            self.push(label, pipe, bind, p, [groups[0] as u32, groups[1] as u32, 1]);
+            self.steps.last_mut().expect("just pushed").work = (w.rows * w.cols * m) as u64;
+            return;
+        }
+        let net = self.net;
+        let k = &net.kernels.vectors[&w.kind];
+        let acts = if k.quantized { &a.q } else { &a.f };
+        let (pipe, d, extra, flags) = match out {
+            Out::Plain(d) => (&k.mul, d, d, 0),
+            Out::Add(d, r) => (&k.mul, d, r, 1), // MAT_VEC_FUSION_FLAGS_BIAS0
+            Out::Cache(d, pos) => (&k.mul_kv, d, pos, 0),
+        };
+        let bind = vec![
+            (w.at.clone(), Use::Read),
+            (acts.clone(), Use::Read),
+            (d.clone(), Use::Write),
+            (extra.clone(), Use::Read),
+            (extra.clone(), Use::Read),
+        ];
+        // The row to read is picked as batch `t` of `t + 1`, which all share the one matrix.
+        let t = a.n as u32 - 1;
+        // ncols stride_a stride_b stride_d, batch strides, fusion_flags, base_work_group_y ne02 ne12
+        // broadcast2 broadcast3
+        let p = vec![cols, cols, cols, rows, rows * cols, cols, 0, flags, t, 1, t + 1, t + 1, 1];
+        self.push(label, pipe, bind, p, spread(w.rows.div_ceil(k.rows)));
+        self.steps.last_mut().expect("just pushed").work = (w.rows * w.cols) as u64;
+    }
+
+    /// Rotates `n` rows of `heads` heads. With `cache` the rows go to the cache rows given by `pos`.
+    fn rope(&mut self, x: &Slice, out: &Slice, pos: &Slice, heads: usize, n: usize, cache: bool) {
+        let (hd, h, t) = (self.net.head_dim as u32, heads as u32, n as u32);
+        let one = 1f32.to_bits();
+        let mut p = vec![0, h * t, hd, 0]; // rope_mode nrows n_dims n_offs
+        p.extend([one, one, 0, self.net.rope_mscale.to_bits()]); // freq_scale freq_base ext_factor attn_factor
+        p.extend([0, 0, one, 1]); // corr_dims, theta_scale (unused at 1), has_ff
+        p.extend([0; 6]); // sections, is_imrope is_back
+        p.push(if cache { h * hd } else { 0 }); // set_rows_stride
+        p.extend([hd, h, t]); // ne00 ne01 ne02
+        p.extend([hd, hd * h, hd * h * t, hd, hd * h, hd * h * t]); // nb01 to nb03, nb11 to nb13
+        p.extend([0; 4]); // offsets
+        let bind = vec![
+            (x.clone(), Use::Read),
+            (pos.clone(), Use::Read),
+            (self.net.rope_factors.clone(), Use::Read),
+            (out.clone(), Use::Write),
+            (pos.clone(), Use::Read),
+        ];
+        let k = &self.net.kernels;
+        let rows = heads * n;
+        let groups = [rows.min(32768) as u32, 1, rows.div_ceil(32768) as u32];
+        self.push("rope", if cache { &k.rope_kv } else { &k.rope }, bind, p, groups);
+    }
+
+    /// Attention of the queries of `n` tokens over `n_kv` cache rows.
+    fn attention(&mut self, heads: &Heads, (kc, vc): (&Slice, &Slice), pos: &Slice, n: usize, n_kv: usize) {
+        let net = self.net;
+        let (hd, h, kvh, t, kv) = (net.head_dim as u32, net.n_head as u32, net.n_head_kv as u32, n as u32, n_kv as u32);
+        let Heads { q, out: attn, splits } = heads.clone();
+        let (one, share) = (1f32.to_bits(), h / kvh);
+        // One token computes the heads that share keys together, split over the cache rows. More
+        // tokens go head by head in tiles of `attention_rows`.
+        let (rows, per_wg, k_num, split_kv) = match n {
+            1 => {
+                let (k, rows) = net.split(n_kv);
+                (share, share, k as u32, rows as u32)
+            }
+            _ => (t, 1, 1, kv),
+        };
+        let mut p = vec![rows, kv, h, t, 1]; // N KV ne1 ne2 ne3
+        p.extend([h, kv, kvh, 1, kvh, 1, t, 1, 1]); // neq2 n_kv_cache nek2 nek3 nev2 nev3 nem1 nem2 nem3
+        p.extend([h * hd, hd * 4, h * hd * t * 4]); // nb01 nb02 nb03
+        p.extend([kvh * hd, hd * 2, kvh * hd * 2]); // nb11 nb12 nb13
+        p.extend([kvh * hd, hd * 2, kvh * hd * 2]); // nb21 nb22 nb23
+        p.extend([net.attn_scale.to_bits(), 0, 0, h, one, one]); // scale max_bias logit_softcap, ALiBi
+        p.extend([per_wg, split_kv, k_num]); // gqa_ratio split_kv k_num
+        let out = if k_num > 1 { &splits } else { &attn };
+        let mut bind = vec![(q.clone(), Use::Read), (kc.clone(), Use::Read), (vc.clone(), Use::Read), (pos.clone(), Use::Read)];
+        bind.extend([(q.clone(), Use::Read), (out.clone(), Use::Write)]);
+        bind.extend((6..10).map(|_| (q.clone(), Use::Read)));
+        let k = &net.kernels;
+        // Each query meets every key and every value.
+        let work = 2 * n as u64 * n_kv as u64 * (net.n_head * net.head_dim) as u64;
+        if n > 1 {
+            self.push("attention", &k.attention, bind, p, [t.div_ceil(k.attention_rows as u32), h, 1]);
+            self.steps.last_mut().expect("just pushed").work = work;
+            return;
+        }
+        self.push("attention", &k.attention_one, bind, p, [k_num, kvh, 1]);
+        self.steps.last_mut().expect("just pushed").work = work;
+        if k_num > 1 {
+            let bind = vec![(splits, Use::Read), (q, Use::Read), (attn, Use::Write)];
+            self.push("attention sum", &k.attention_reduce, bind, vec![hd, h, 1, 1, k_num, 0], [h, hd.div_ceil(64), 1]);
+        }
+    }
+
+    /// `gate = silu(gate) * up` over `n` values.
+    fn swiglu(&mut self, gate: &Slice, up: &Slice, n: usize) {
+        let t = n as u32;
+        let mut p = vec![t, t, t, 2, 0, 0]; // N ne00 ne20, mode 2 is separate inputs, alpha limit
+        p.extend([1, t, t, t].repeat(3)); // strides of both inputs and the output
+        p.extend([1, 1, 0]); // ne21 ne22 misalign_offsets
+        p.extend([0, 31].repeat(3)); // division by shifting out every bit: one row holds everything
+        let bind = vec![(gate.clone(), Use::Read), (up.clone(), Use::Read), (gate.clone(), Use::Write)];
+        let groups = by_512(n);
+        let pipe = &self.net.kernels.swiglu;
+        self.push("swiglu", pipe, bind, p, groups);
+    }
+}

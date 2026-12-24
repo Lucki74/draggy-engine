@@ -1,0 +1,640 @@
+//! Starts the real `serve` command on a free port with a tiny model and talks to it over plain sockets.
+
+mod tiny;
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tiny::{model_file, COIN, LONG, WIDE};
+
+/// A folder of its own for the model and the program's data, removed at the end.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Dir {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("draggy-engine-serve-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Server {
+    child: Child,
+    host: String,
+    port: u16,
+    /// What the server wrote to stderr.
+    log: Arc<Mutex<String>>,
+    _dir: Dir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn command(model: &std::path::Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+    c.arg("serve").arg("-m").arg(model).args(["-ngl", "0", "-t", "2"]).args(args).stdin(Stdio::null()).stdout(Stdio::null());
+    c.stderr(Stdio::piped()).env("DRAGGY_ENGINE_HOME", model.with_file_name("home"));
+    c
+}
+
+impl Server {
+    /// The arguments are the ones Draggy passes to llama-server.
+    fn start(ctx: usize) -> Server {
+        Server::start_with(ctx, "127.0.0.1", |c| c)
+    }
+
+    fn start_with(ctx: usize, host: &str, change: impl FnOnce(Command) -> Command) -> Server {
+        let dir = Dir::new();
+        let model = dir.0.join("tiny.gguf");
+        std::fs::write(&model, model_file()).unwrap();
+        let ctx = ctx.to_string();
+        let args = ["--port", "0", "--host", host, "-c", &ctx, "-ctk", "q8_0", "-ctv", "q8_0", "--parallel", "1", "-b", "512"];
+        let more = ["-ub", "512", "-tb", "2", "--cache-reuse", "256", "--jinja", "--min-p", "0"];
+        let mut child = change(command(&model, &[&args[..], &more[..]].concat())).spawn().unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let log = Arc::new(Mutex::new(String::new()));
+        let mut port = None;
+        for line in lines.by_ref() {
+            let line = line.unwrap();
+            log.lock().unwrap().push_str(&(line.clone() + "\n"));
+            if let Some((_, p)) = line.split_once(&format!("http://{host}:")) {
+                port = p.trim().parse().ok();
+                break;
+            }
+        }
+        let into = log.clone();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                into.lock().unwrap().push_str(&(line + "\n"));
+            }
+        });
+        let port = port.unwrap_or_else(|| panic!("the server did not start: {}", log.lock().unwrap()));
+        let s = Server { child, host: host.into(), port, log, _dir: dir };
+        s.until("ready", || s.get("/health").0 == 200);
+        s
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(30), "not {what} in time: {}", self.log());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn log(&self) -> String {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn send(&self, bytes: &[u8]) -> TcpStream {
+        let mut s = TcpStream::connect((self.host.as_str(), self.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        // A refused request may not be read to its end.
+        let _ = s.write_all(bytes);
+        s
+    }
+
+    fn open(&self, method: &str, path: &str, body: &str) -> TcpStream {
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Length: {}\r\n\r\n", self.host, self.port, body.len());
+        self.send((head + body).as_bytes())
+    }
+
+    fn get(&self, path: &str) -> (u16, Value) {
+        reply(self.open("GET", path, ""))
+    }
+
+    fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        reply(self.open("POST", path, &body.to_string()))
+    }
+
+    fn open_chat(&self, word: &str, more: Value) -> TcpStream {
+        self.open("POST", "/v1/chat/completions", &chat_body(word, more).to_string())
+    }
+
+    fn chat(&self, word: &str, more: Value) -> (u16, Value) {
+        reply(self.open_chat(word, more))
+    }
+
+    fn stream(&self, word: &str, mut more: Value) -> Vec<Value> {
+        more["stream"] = json!(true);
+        events(self.open_chat(word, more))
+    }
+}
+
+fn chat_body(word: &str, more: Value) -> Value {
+    let mut body = json!({ "messages": [{ "role": "user", "content": word }], "temperature": 0 });
+    body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    body
+}
+
+/// Status, head and body of a reply whose connection the server closes.
+fn read_all(mut s: TcpStream) -> (u16, String, Vec<u8>) {
+    let mut all = Vec::new();
+    let _ = s.read_to_end(&mut all);
+    let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("no reply: {:?}", String::from_utf8_lossy(&all)));
+    let head = String::from_utf8(all[..at].to_vec()).unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head, all[at + 4..].to_vec())
+}
+
+fn reply(s: TcpStream) -> (u16, Value) {
+    let (status, head, body) = read_all(s);
+    assert!(head.contains("Content-Type: application/json"), "{head}");
+    assert!(head.contains(&format!("Content-Length: {}", body.len())), "{head}");
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+/// Takes the chunks apart, as strictly as an HTTP client.
+fn dechunk(mut body: &[u8]) -> String {
+    let mut out = Vec::new();
+    loop {
+        let at = body.windows(2).position(|w| w == b"\r\n").expect("a chunk size");
+        let size = usize::from_str_radix(std::str::from_utf8(&body[..at]).unwrap(), 16).unwrap();
+        let (chunk, rest) = body[at + 2..].split_at(size);
+        out.extend(chunk);
+        body = rest.strip_prefix(b"\r\n").expect("a line break after the chunk");
+        if size == 0 {
+            assert!(body.is_empty());
+            return String::from_utf8(out).unwrap();
+        }
+    }
+}
+
+/// The events of a stream that ended with `[DONE]`.
+fn events(s: TcpStream) -> Vec<Value> {
+    let (status, head, body) = read_all(s);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(head.contains("Content-Type: text/event-stream"), "{head}");
+    let body = dechunk(&body);
+    let mut events: Vec<&str> = body.split_terminator("\n\n").map(|e| e.strip_prefix("data: ").unwrap()).collect();
+    assert_eq!(events.pop(), Some("[DONE]"));
+    events.into_iter().map(|e| serde_json::from_str(e).unwrap()).collect()
+}
+
+/// The pieces of one field of the deltas.
+fn pieces<'a>(events: &'a [Value], field: &str) -> Vec<&'a str> {
+    events.iter().filter_map(|e| e["choices"][0]["delta"][field].as_str()).collect()
+}
+
+fn content(v: &Value) -> &str {
+    v["choices"][0]["message"]["content"].as_str().unwrap_or_else(|| panic!("{v}"))
+}
+
+/// Reads until the reply has begun, and leaves the rest.
+fn wait_for_text(s: &mut TcpStream) {
+    let mut seen = Vec::new();
+    let mut part = [0; 512];
+    while !String::from_utf8_lossy(&seen).contains("\"content\":\"la") {
+        let n = s.read(&mut part).unwrap();
+        assert!(n > 0, "the stream ended: {}", String::from_utf8_lossy(&seen));
+        seen.extend(&part[..n]);
+    }
+}
+
+fn refused(r: (u16, Value), status: u16, code: &str) -> String {
+    assert_eq!((r.0, r.1["error"]["engine_code"].as_str()), (status, Some(code)), "{}", r.1);
+    assert_eq!(r.1["error"]["code"], status);
+    r.1["error"]["message"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn describes_the_model_and_counts_tokens() {
+    let s = Server::start(2048);
+    assert_eq!(s.get("/health"), (200, json!({ "status": "ok" })));
+    let (_, props) = s.get("/props");
+    assert_eq!(props["default_generation_settings"]["n_ctx"], 2048);
+    assert_eq!(props["default_generation_settings"]["params"]["min_p"], 0.0);
+    let (_, models) = s.get("/v1/models");
+    assert!(models["data"][0]["id"].as_str().unwrap().ends_with("tiny.gguf"));
+    let count = |body| s.post("/tokenize", body).1["tokens"].as_array().unwrap().len();
+    assert_eq!(count(json!({ "model": "x", "content": "abc" })), 3);
+    assert_eq!(count(json!({ "content": "" })), 0);
+    assert_eq!(count(json!({ "content": "abc", "add_special": true })), 4);
+    let (_, prompt) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "say hello" }] }));
+    assert_eq!(prompt, json!({ "prompt": "user: say hello\n<|hello|>" }));
+    // Draggy follows the load over HTTP/1.0, where the end of the connection ends the feed.
+    let request = format!("GET /models/sse HTTP/1.0\r\nHost: 127.0.0.1:{}\r\n\r\n", s.port);
+    let (_, head, feed) = read_all(s.send(request.as_bytes()));
+    assert!(!head.contains("chunked"), "{head}");
+    let feed = String::from_utf8(feed).unwrap();
+    let event: Value = serde_json::from_str(feed.trim().strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(event["data"]["status"], "loaded");
+}
+
+#[test]
+fn streams_a_reply() {
+    let s = Server::start(2048);
+    let ev = s.stream("say hello", json!({ "stream_options": { "include_usage": true }, "return_progress": true }));
+    let progress: Vec<_> = ev.iter().filter_map(|e| e.get("prompt_progress")).collect();
+    let total = progress[0]["total"].as_u64().unwrap();
+    assert_eq!(progress[0]["processed"], 0);
+    assert_eq!(progress.last().unwrap()["processed"], total);
+    let ev = &ev[progress.len()..];
+    assert_eq!(ev[0]["choices"][0]["delta"], json!({ "role": "assistant", "content": null }));
+    assert_eq!(pieces(ev, "content"), ["Hel", "lo", " wor", "ld"]);
+    let [.., finish, usage] = ev else { panic!("too few events") };
+    assert_eq!(finish["choices"][0], json!({ "index": 0, "delta": {}, "finish_reason": "stop" }));
+    assert_eq!(usage["choices"], json!([]));
+    assert_eq!(usage["usage"]["prompt_tokens"], total);
+    // The end of text counts, as in llama-server.
+    assert_eq!(usage["usage"]["completion_tokens"], 5);
+    assert_eq!(usage["usage"]["total_tokens"], total + 5);
+    assert_eq!(usage["timings"]["prompt_n"], total);
+    assert_eq!(usage["timings"]["predicted_n"], 5);
+    assert!(usage["timings"]["predicted_per_second"].as_f64().unwrap() > 0.0);
+    assert!(ev.iter().all(|e| e["id"] == ev[0]["id"] && e["object"] == "chat.completion.chunk"));
+
+    // Without the request for usage the timings are in the last event.
+    let ev = s.stream("hello", json!({}));
+    assert_eq!(ev.last().unwrap()["choices"][0]["finish_reason"], "stop");
+    assert_eq!(ev.last().unwrap()["timings"]["predicted_n"], 5);
+    // A character of three tokens arrives in one piece.
+    assert_eq!(pieces(&s.stream("euro", json!({})), "content"), ["€", "5"]);
+
+    let (_, whole) = s.chat("hello", json!({}));
+    assert_eq!(whole["choices"][0]["message"], json!({ "role": "assistant", "content": "Hello world" }));
+    assert_eq!(whole["choices"][0]["finish_reason"], "stop");
+    assert_eq!(whole["usage"]["completion_tokens"], 5);
+    let (_, raw) = s.post("/v1/completions", json!({ "prompt": "<|hello|>", "temperature": 0 }));
+    assert_eq!((raw["object"].as_str(), raw["choices"][0]["text"].as_str()), (Some("text_completion"), Some("Hello world")));
+}
+
+#[test]
+fn limits_and_stop_strings_end_a_reply() {
+    let s = Server::start(256);
+    let end = |more| {
+        let (_, v) = s.chat("hello", more);
+        (content(&v).to_string(), v["choices"][0]["finish_reason"].as_str().unwrap().to_string())
+    };
+    let is = |text: &str, reason: &str| (text.to_string(), reason.to_string());
+    assert_eq!(end(json!({ "max_tokens": 2 })), is("Hello", "length"));
+    assert_eq!(end(json!({ "max_completion_tokens": 1, "max_tokens": 3 })), is("Hel", "length"));
+    assert_eq!(end(json!({ "stop": "o w" })), is("Hell", "stop"));
+    assert_eq!(end(json!({ "stop": ["never", "rld"] })), is("Hello wo", "stop"));
+    // A stop string that only begins is part of the reply.
+    assert_eq!(end(json!({ "stop": ["ld!"] })), is("Hello world", "stop"));
+    assert_eq!(pieces(&s.stream("hello", json!({ "stop": ["o w"] })), "content").concat(), "Hell");
+
+    let (_, v) = s.chat("loop", json!({}));
+    assert_eq!(v["choices"][0]["finish_reason"], "length");
+    assert_eq!(v["usage"]["total_tokens"], 256, "the reply fills the context");
+}
+
+#[test]
+fn separates_reasoning_from_the_answer() {
+    let s = Server::start(2048);
+    let ev = s.stream("think", json!({}));
+    assert_eq!(pieces(&ev, "reasoning_content").concat(), "Hm ok");
+    assert_eq!(pieces(&ev, "content").concat(), "Yes sir");
+    let (_, v) = s.chat("think", json!({ "thinking_budget_tokens": 1 }));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Yes sir", "reasoning_content": "Hm" }));
+    // With thinking off the template closes the block, and everything after it is the answer.
+    let (_, v) = s.chat("think", json!({ "chat_template_kwargs": { "enable_thinking": false } }));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "\n\nYes sir" }));
+}
+
+#[test]
+fn continues_a_reply_that_the_client_began() {
+    let s = Server::start(2048);
+    let ask = |last: Value| json!({ "messages": [{ "role": "user", "content": "x" }, last], "temperature": 0, "max_tokens": 1 });
+    let prompt = |last: Value| s.post("/apply-template", ask(last)).1["prompt"].as_str().unwrap().to_string();
+    let start = "user: x\n";
+    assert_eq!(prompt(json!({ "role": "assistant", "content": "Answer:\n" })), format!("{start}<|x|><think></think>Answer:\n"));
+    let both = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
+    assert_eq!(prompt(both), format!("{start}<|x|><think>\nhm\n</think>\n\nSo"));
+    let (_, v) = s.post("/v1/chat/completions", ask(json!({ "role": "assistant", "content": "Go <|hello|>" })));
+    assert_eq!(content(&v), "Go <|hello|>Hel");
+}
+
+#[test]
+fn keeps_what_two_turns_share() {
+    let s = Server::start(2048);
+    let ask = |messages: Value, more: Value| {
+        let mut body = json!({ "messages": messages, "temperature": 0 });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (_, v) = s.post("/v1/chat/completions", body);
+        let n = |k: &str| v["usage"][k].as_u64().unwrap();
+        (
+            n("prompt_tokens"),
+            v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap(),
+            v["timings"]["prompt_n"].as_u64().unwrap(),
+        )
+    };
+    let first = json!({ "role": "user", "content": "say hello" });
+    let (total, cached, read) = ask(json!([first]), json!({}));
+    assert_eq!((cached, read), (0, total));
+    let turns = json!([first, { "role": "assistant", "content": "Hello world" }, { "role": "user", "content": "hello" }]);
+    let (more, cached, read) = ask(turns.clone(), json!({}));
+    // All of the first prompt but the token that asked for its reply.
+    assert_eq!((cached, read), (total - 1, more - cached));
+    let (again, cached, _) = ask(turns.clone(), json!({}));
+    assert_eq!((again, cached), (more, more - 1));
+    assert_eq!(ask(turns, json!({ "cache_prompt": false })).1, 0);
+}
+
+#[test]
+fn samples_as_asked() {
+    let s = Server::start(2048);
+    let toss = |more: Value| content(&s.chat("coin", more).1).to_string();
+    let tosses: Vec<String> = (0..30).map(|seed| toss(json!({ "temperature": 1, "seed": seed }))).collect();
+    let again: Vec<String> = (0..30).map(|seed| toss(json!({ "temperature": 1, "seed": seed }))).collect();
+    assert_eq!(tosses, again, "a seed decides the reply");
+    assert!(COIN.1.iter().all(|side| tosses.iter().any(|t| t == side)), "{tosses:?}");
+    assert!((0..10).all(|seed| toss(json!({ "temperature": 1, "top_k": 1, "seed": seed })) == toss(json!({}))));
+    // The penalty on a token of the prompt decides between two equals.
+    let (_, v) = s.chat("heads coin", json!({ "presence_penalty": 1.5 }));
+    assert!(COIN.1.contains(&content(&v)));
+}
+
+#[test]
+fn a_client_that_leaves_stops_its_reply() {
+    let s = Server::start(LONG);
+    let mut gone = s.open_chat("loop", json!({ "stream": true }));
+    wait_for_text(&mut gone);
+    drop(gone);
+    let start = Instant::now();
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    s.until("cancelled", || s.log().contains("cancelled after"));
+    // One that waits for a whole reply too.
+    let gone = s.open_chat("loop", json!({}));
+    std::thread::sleep(Duration::from_millis(200));
+    drop(gone);
+    // The cache outlives a cancelled reply.
+    let (_, v) = s.chat("hello", json!({}));
+    assert_eq!(content(&v), "Hello world");
+    assert!(v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(s.log().matches("cancelled after").count(), 2);
+    assert!(!s.log().contains("failed"), "{}", s.log());
+}
+
+#[test]
+fn requests_wait_their_turn_and_too_many_are_refused() {
+    let s = Server::start(LONG);
+    let mut first = s.open_chat("loop", json!({ "stream": true }));
+    wait_for_text(&mut first);
+    // One runs, 32 may wait, and the other 8 are told so at once.
+    let asks: Vec<_> = (0..40).map(|_| s.open_chat("hello", json!({ "stream": true }))).collect();
+    asks.iter().for_each(|a| a.set_nonblocking(true).unwrap());
+    let answered = |a: &TcpStream| a.peek(&mut [0]).is_ok();
+    s.until("refused", || asks.iter().filter(|a| answered(a)).count() == 8);
+    let (refusals, waiting): (Vec<_>, Vec<_>) = asks.into_iter().partition(answered);
+    // The server still answers other questions.
+    assert_eq!(s.get("/health").0, 200);
+    drop(first);
+    let blocking = |a: TcpStream| a.set_nonblocking(false).map(|_| a).unwrap();
+    for a in refusals {
+        refused(reply(blocking(a)), 503, "E7004");
+    }
+    for a in waiting {
+        assert_eq!(pieces(&events(blocking(a)), "content").concat(), "Hello world");
+    }
+}
+
+#[test]
+fn a_slow_reader_holds_nobody_up() {
+    let s = Server::start(LONG);
+    // 20 MB, which is more than the socket buffers of both sides hold.
+    let slow = s.open_chat("flood", json!({ "stream": true, "max_tokens": 5000 }));
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    let ev = events(slow);
+    assert_eq!(pieces(&ev, "content").concat().len(), 5000 * WIDE);
+    assert_eq!(ev.last().unwrap()["choices"][0]["finish_reason"], "length");
+}
+
+#[test]
+fn refuses_what_it_cannot_do() {
+    let s = Server::start(64);
+    let tool = json!([{ "type": "function", "function": { "name": "f" } }]);
+    for more in [
+        json!({ "tools": tool }),
+        json!({ "grammar": "root ::= \"a\"" }),
+        json!({ "response_format": { "type": "json_object" } }),
+        json!({ "logit_bias": { "5": 1 } }),
+        json!({ "n": 2 }),
+        json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "file:///etc/passwd" } }] }] }),
+    ] {
+        refused(s.chat("hello", more), 400, "E7003");
+    }
+    for more in [
+        json!({ "messages": null }),
+        json!({ "messages": [] }),
+        json!({ "messages": [{ "content": "x" }] }),
+        json!({ "messages": [{ "role": "user" }] }),
+        json!({ "max_tokens": "ten" }),
+        json!({ "temperature": "hot" }),
+        json!({ "stop": 5 }),
+        json!({ "repeat_penalty": 0 }),
+    ] {
+        refused(s.chat("hello", more), 400, "E7002");
+    }
+    // Fields that ask for nothing, and fields nobody knows, change nothing.
+    let more = json!({ "tools": [], "n": 1, "response_format": { "type": "text" }, "options": { "num_ctx": 1 }, "think": false });
+    assert_eq!(content(&s.chat("hello", more).1), "Hello world");
+
+    let (status, v) = s.chat(&"x ".repeat(100), json!({ "stream": true }));
+    assert_eq!((status, &v["error"]["type"], &v["error"]["n_ctx"]), (400, &json!("exceed_context_size_error"), &json!(64)));
+    let n = v["error"]["n_prompt_tokens"].as_u64().unwrap();
+    let message = refused((status, v), 400, "E2202");
+    assert_eq!(message, format!("request ({n} tokens) exceeds the available context size (64 tokens), try increasing it"));
+
+    refused(reply(s.open("POST", "/v1/chat/completions", "{\"a\":")), 400, "E7002");
+    refused(reply(s.open("POST", "/v1/chat/completions", "[]")), 400, "E7002");
+    refused(s.get("/etc/passwd"), 404, "E1002");
+    refused(s.get("/v1/chat/completions"), 404, "E1002");
+}
+
+#[test]
+fn keeps_tool_calls_of_earlier_turns_as_they_were() {
+    let s = Server::start(2048);
+    let call = |arguments: Value| json!([{ "id": "1", "type": "function", "function": { "name": "f", "arguments": arguments } }]);
+    let render = |arguments: Value| {
+        let turns = json!([{ "role": "assistant", "content": null, "tool_calls": call(arguments) }, { "role": "tool", "content": "ok" }]);
+        s.post("/apply-template", json!({ "messages": turns }))
+    };
+    let (_, v) = render(json!("{\"z\":1,\"a\":2}"));
+    assert!(v["prompt"].as_str().unwrap().contains(r#""arguments": {"z": 1, "a": 2}"#), "{v}");
+    assert_eq!(render(json!({ "z": 1, "a": 2 })).1, v);
+    assert!(refused(render(json!("{")), 400, "E7002").starts_with("failed to parse tool call"));
+}
+
+#[test]
+fn only_local_programs_may_ask_and_only_so_much() {
+    let s = Server::start(2048);
+    let ask = |lines: &str| reply(s.send(format!("GET /health HTTP/1.1\r\n{lines}\r\n\r\n").as_bytes()));
+    let host = format!("Host: 127.0.0.1:{}", s.port);
+    assert_eq!(ask(&host).0, 200);
+    assert_eq!(ask(&format!("Host: localhost:{}", s.port)).0, 200);
+    refused(ask(&format!("Host: evil.example:{}", s.port)), 403, "E7006");
+    refused(ask(&format!("{host}\r\nOrigin: https://evil.example")), 403, "E7006");
+    refused(ask(&format!("{host}\r\nX: {}", "x".repeat(20_000))), 431, "E7002");
+    let many: String = (0..100).map(|i| format!("\r\nX{i}: x")).collect();
+    refused(ask(&(host.clone() + &many)), 431, "E7002");
+    refused(ask(&format!("{host}\r\nContent-Length: 99999999")), 413, "E7002");
+    refused(reply(s.send(b"hello there\r\n\r\n")), 400, "E7002");
+    // Clients that say nothing take up connections, but not all of them.
+    let idle: Vec<_> = (0..64).map(|_| s.send(b"")).collect();
+    s.until("full", || s.get("/health").0 == 503);
+    refused(s.get("/health"), 503, "E7004");
+    drop(idle);
+    s.until("free again", || s.get("/health").0 == 200);
+}
+
+/// macOS has no other loopback address than 127.0.0.1.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn answers_on_the_loopback_address_it_was_given() {
+    let s = Server::start_with(256, "127.0.0.2", |c| c);
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+}
+
+/// A number out of a file that Linux keeps for each program.
+#[cfg(target_os = "linux")]
+fn status(s: &Server, key: &str) -> usize {
+    let text = std::fs::read_to_string(format!("/proc/{}/status", s.child.id())).unwrap();
+    let line = text.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+    line.trim_start_matches(':').split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn large_requests_do_not_add_up_in_memory() {
+    let s = Server::start(256);
+    let before = status(&s, "VmRSS");
+    // Each of these takes more than 300 MB once it is read.
+    let body = format!("{{\"messages\":[{}[]]}}", "[],".repeat(5_500_000));
+    let all: Vec<_> = (0..4).map(|_| s.open("POST", "/apply-template", &body)).collect();
+    all.into_iter().for_each(|r| drop(refused(reply(r), 400, "E7002")));
+    let took = (status(&s, "VmHWM") - before) >> 10;
+    assert!(took < 900, "{took} MB");
+}
+
+/// The arguments of an earlier call take the most memory, because each step reads them into something new.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_large_tool_call_is_not_kept_twice() {
+    let s = Server::start(256);
+    let before = status(&s, "VmRSS");
+    let arguments = format!("[{}1]", "{\"\":1},".repeat(1_000_000));
+    let call = json!({ "type": "function", "function": { "name": "f", "arguments": arguments } });
+    let body = json!({ "messages": [{ "role": "assistant", "content": "", "tool_calls": [call] }, { "role": "user", "content": "x" }] });
+    let (code, _) = s.post("/apply-template", body);
+    let took = (status(&s, "VmHWM") - before) >> 10;
+    assert!(code == 200 && took < 1000, "{code} {took} MB");
+}
+
+#[test]
+fn a_client_that_reads_nothing_holds_nobody_up() {
+    let s = Server::start(256);
+    // It fills all the room there is for requests, and its reply is too large for the buffers on the way.
+    let (start, end) = ("{\"messages\":[{\"role\":\"user\",\"content\":\"", "\"}]}");
+    let body = format!("{start}{}{end}", "a".repeat((16 << 20) - start.len() - end.len()));
+    let slow = s.open("POST", "/apply-template", &body);
+    // The reply has begun.
+    assert!(slow.peek(&mut [0]).unwrap() > 0);
+    let asked = Instant::now();
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    assert!(asked.elapsed() < Duration::from_secs(20), "{:?}", asked.elapsed());
+    drop(slow);
+}
+
+/// A reply that nobody can cancel must not start, so everything that can fail comes before it is in the queue.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connection_without_a_second_handle_starts_no_reply() {
+    const HANDLES: usize = 40;
+    let s = Server::start_with(LONG, "127.0.0.1", |c| {
+        let mut sh = Command::new("sh");
+        sh.arg("-c").arg(format!("ulimit -n {HANDLES}; exec \"$0\" \"$@\"")).arg(c.get_program()).args(c.get_args());
+        sh.envs(c.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        sh.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        sh
+    });
+    // The limit is one on their numbers. A handle with a higher number, which whatever started the tests can leave open,
+    // takes nothing from it.
+    let number = |e: &std::io::Result<std::fs::DirEntry>| e.as_ref().unwrap().file_name().to_str().unwrap().parse::<usize>().unwrap();
+    let open = || std::fs::read_dir(format!("/proc/{}/fd", s.child.id())).unwrap().filter(|e| number(e) < HANDLES).count();
+    // The connections before this one have ended.
+    std::thread::sleep(Duration::from_millis(300));
+    let mut idle = Vec::new();
+    while open() < HANDLES - 1 {
+        let now = open();
+        idle.push(s.send(b""));
+        s.until("connected", || open() > now);
+    }
+    let mut lost = s.open_chat("loop", json!({}));
+    let end = lost.read(&mut [0; 16]).or_else(|e| if e.kind() == std::io::ErrorKind::ConnectionReset { Ok(0) } else { Err(e) });
+    assert_eq!(end.expect("the server closes the connection"), 0, "there was a second handle");
+    drop(idle);
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    s.until("logged", || s.log().contains("generated 5 tokens"));
+    assert!(!s.log().contains("cancelled") && s.log().matches("prompt ").count() == 1, "{}", s.log());
+}
+
+#[test]
+fn the_log_holds_no_text_of_requests() {
+    let s = Server::start(256);
+    let secret = "marzipan";
+    s.chat(&format!("{secret} hello"), json!({}));
+    s.chat(&secret.repeat(100), json!({}));
+    s.chat("hello", json!({ secret: 1, "max_tokens": secret }));
+    s.post("/tokenize", json!({ "content": secret }));
+    reply(s.open("POST", "/v1/completions", &format!("{{{secret}")));
+    s.get(&format!("/{secret}"));
+    s.until("logged", || s.log().contains("generated 5 tokens"));
+    assert!(!s.log().contains(secret), "{}", s.log());
+}
+
+#[test]
+fn says_why_it_cannot_start() {
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    let fails = |args: &[&str]| {
+        let out = command(&model, args).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(fails(&["--port", "0"]).contains("error"));
+    std::fs::write(&model, b"GGUF but not really").unwrap();
+    assert!(fails(&["--port", "0"]).contains("error: E"));
+    std::fs::write(&model, model_file()).unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    assert!(fails(&["--port", &port]).contains("couldn't bind HTTP server socket"));
+    assert!(fails(&["--port", "0", "--host", "0.0.0.0"]).contains("E7006"));
+    assert!(fails(&["--port", "0", "-ctk", "q4_0", "-ctv", "q4_0"]).contains("E7003"));
+    assert!(fails(&["--port", "0", "--mmproj", "x"]).contains("--mmproj"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_ends_replies_and_the_program() {
+    let mut s = Server::start(LONG);
+    let mut running = s.open_chat("loop", json!({ "stream": true }));
+    wait_for_text(&mut running);
+    let waiting = s.open_chat("hello", json!({}));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(Command::new("kill").arg(s.child.id().to_string()).status().unwrap().success());
+    refused(reply(waiting), 503, "E4001");
+    let mut rest = String::new();
+    let _ = running.read_to_string(&mut rest);
+    assert!(rest.contains("the server is stopping") && !rest.contains("[DONE]"), "{}", &rest[rest.len().saturating_sub(300)..]);
+    assert_eq!(s.child.wait().unwrap().code(), Some(0));
+}

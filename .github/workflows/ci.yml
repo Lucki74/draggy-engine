@@ -1,0 +1,72 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # TODO: re-enable macOS: add macos-latest, macos-13 back
+        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # Every branch can read main's caches. Its own would push those out of the 10 GB that GitHub allows.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Fetch test model
+        shell: bash
+        run: |
+          mkdir -p .local/models
+          curl -L --fail -o .local/models/smollm2-Q8_0.gguf \
+            https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf
+      - name: Test
+        shell: bash
+        env:
+          DRAGGY_TEST_MODEL: ${{ github.workspace }}/.local/models/smollm2-Q8_0.gguf
+        run: cargo test --workspace --release
+      - name: Build for the GPU test
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked -p infer-cli
+          mkdir gpu-test
+          cp target/release/draggy-engine.exe scripts/gpu-test.ps1 PLAN.md LICENSE NOTICE gpu-test/
+          # NOTICE names this file by its path.
+          cp --parents crates/infer-vulkan/shaders/ggml/LICENSE gpu-test/
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: gpu-test-windows
+          path: gpu-test
+          retention-days: 14
+
+  fuzz:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      # Keeps cargo-fuzz and the crates the targets need, until the next nightly. The engine itself is always built again.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo install cargo-fuzz --locked
+      - run: |
+          for t in gguf safetensors template; do
+            cargo +nightly fuzz run $t -- -max_total_time=60 -rss_limit_mb=2048
+          done
+        working-directory: .

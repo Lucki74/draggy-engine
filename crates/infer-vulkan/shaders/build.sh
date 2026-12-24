@@ -1,0 +1,71 @@
+#!/bin/sh
+# Compiles the GLSL kernels to spv/ and records the hash of their sources.
+# Needs glslc from shaderc. CI has no glslc, so the results are checked in and a test
+# compares the hash with the sources.
+# The mat_nv kernels need glslang 16.4 or newer for GL_NV_cooperative_matrix_decode_vector. GLSLANG names it. Its
+# releases are at https://github.com/KhronosGroup/glslang/releases.
+set -eu
+export LC_ALL=C
+cd "$(dirname "$0")"
+mkdir -p spv
+c() {
+    out=$1 src=$2
+    shift 2
+    glslc -fshader-stage=compute --target-env=vulkan1.2 -O -Iggml "$@" "ggml/$src" -o "spv/$out.spv"
+}
+nv() {
+    out=$1
+    shift
+    # llama.cpp compiles these for Vulkan 1.3 too.
+    "${GLSLANG:-glslang}" -V --quiet -g0 --spirv-val --target-env vulkan1.3 -Iggml \
+        "-P#extension GL_GOOGLE_include_directive : enable" "$@" ggml/mul_mm_cm2.comp -o "spv/$out.spv"
+}
+f32="-DA_TYPE=float -DB_TYPE=float -DD_TYPE=float -DFLOAT_TYPE=float -DFLOAT_TYPEV2=vec2"
+b32="-DB_TYPE=float -DB_TYPEV2=vec2 -DB_TYPEV4=vec4"
+mm="-DFLOAT16=1 -DCOOPMAT=1 -DACC_TYPE=float -DACC_TYPEV2=vec2 -DACC_TYPE_VEC4=vec4 -DFLOAT_TYPE=float16_t -DFLOAT_TYPEV2=f16vec2 -DFLOAT_TYPEV4=f16vec4 -DFLOAT_TYPEV8=f16mat2x4 -DD_TYPE_VEC4=vec4"
+md="-DFLOAT16=1 -DACC_TYPE=float -DFLOAT_TYPE=float16_t -DFLOAT_TYPEV2=f16vec2 -DFLOAT_TYPEV4=f16vec4"
+fa="-DFLOAT16=1 -DACC_TYPE=float -DACC_TYPEV2=vec2 -DACC_TYPEV4=vec4 -DFLOAT_TYPE=float16_t -DFLOAT_TYPEV2=f16vec2 -DFLOAT_TYPEV4=f16vec4 -DFLOAT_TYPE_MAX=float16_t(65504.0) -DQ_TYPE=float -DD_TYPE=float -DD_TYPEV4=vec4 -DDRAGGY_CAUSAL=1"
+cm2="-DFLOAT16=1 -DGGML_VULKAN_COOPMAT2_DECODE_VECTOR=1 -DFLOAT_TYPE=float16_t -DFLOAT_TYPEV2=f16vec2 -DFLOAT_TYPEV4=f16vec4 -DFLOAT_TYPEV8=f16mat2x4 -DLOAD_VEC_A=1 -DLOAD_VEC_B=1 -DB_TYPE=float16_t -DB_TYPE_SCALAR=float16_t -DB_TYPEV4=f16vec4"
+kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
+
+# shellcheck disable=SC2086
+{
+    c rms_norm rms_norm.comp $f32 -DUSE_SUBGROUP_ADD=1
+    c quantize quantize_q8_1.comp -DQBLOCK_X4=1 -DUSE_SUBGROUPS=1
+    # One subgroup per workgroup, or several that add up through shared memory.
+    for w in "" _wide; do
+        sum=$([ -z "$w" ] && echo _NO_SHMEM || true)
+        mv="-DFLOAT_TYPE=float -DFLOAT_TYPEV2=vec2 -DACC_TYPE=float -DUSE_SUBGROUP_ADD$sum=1"
+        for d in "" _kv; do
+            to=$([ -z "$d" ] && echo "-DD_TYPE=float" || echo "$kv")
+            c mat_vec_q4_k$w$d mul_mat_vecq.comp $mv -DDATA_A_Q4_K=1 $to
+            c mat_vec_q4_k_float$w$d mul_mat_vec_q4_k.comp $mv -DDATA_A_Q4_K=1 $b32 $to
+            c mat_vec_q6_k$w$d mul_mat_vec_q6_k.comp $mv -DDATA_A_Q6_K=1 $b32 $to
+        done
+    done
+    for t in q4_k q6_k; do
+        T=$(echo $t | tr a-z A-Z)
+        for s in "" _half; do
+            a="$cm2 -DDATA_A_$T=1 -DACC_TYPE=float -DACC_TYPEV2=vec2 -DACC_TYPE_VEC4=vec4"
+            [ -z "$s" ] || a="$cm2 -DDATA_A_$T=1 -DACC_TYPE=float16_t -DACC_TYPEV2=f16vec2 -DACC_TYPE_VEC4=f16vec4 -DACC_F16=1 -DACC_TYPE_MAX=float16_t(65504.0)"
+            nv mat_nv_$t$s $a -DD_TYPE=float
+            nv mat_nv_$t${s}_add $a -DD_TYPE=float -DDRAGGY_RESIDUAL=1
+            nv mat_nv_$t${s}_kv $a $kv
+        done
+        c mat_mul_$t mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float
+        c mat_mul_${t}_add mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float -DDRAGGY_RESIDUAL=1
+        c mat_mul_${t}_kv mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float16_t -DDRAGGY_KV_STORE=1
+        c mat_dot_$t mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float
+        c mat_dot_${t}_add mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float -DDRAGGY_RESIDUAL=1
+        c mat_dot_${t}_kv mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float16_t -DDRAGGY_KV_STORE=1
+    done
+    c halve contig_copy.comp -DA_TYPE=float -DD_TYPE=float16_t
+    c rope rope_norm.comp -DA_TYPE=float -DROPE_D_TYPE=float
+    c rope_kv rope_norm.comp -DA_TYPE=float -DROPE_D_TYPE=float16_t
+    c attention_one flash_attn_cm1.comp $fa -DCOOPMAT=1 -DDATA_A_IQ4_NL=1
+    c attention flash_attn_cm1_flip.comp $fa -DCOOPMAT=1
+    c attention_plain flash_attn.comp $fa -DDATA_A_IQ4_NL=1
+    c attention_reduce flash_attn_split_k_reduce.comp
+    c swiglu swiglu.comp -DA_TYPE=float -DD_TYPE=float
+}
+cat build.sh ggml/*.comp ggml/*.glsl | sha256sum | cut -d' ' -f1 > spv/SOURCES.sha256

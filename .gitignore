@@ -1,0 +1,5 @@
+/target
+/.local
+/dist
+*.log
+/.claude/

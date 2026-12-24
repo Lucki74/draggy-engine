@@ -1,0 +1,201 @@
+//! Cuts the model's text at stop strings and splits its reasoning from the answer.
+
+use infer_core::reasoning::Part;
+
+pub const THINK: &str = "<think>";
+pub const END_THINK: &str = "</think>";
+
+/// Length of the longest end of `text` that could still grow into `word`.
+fn partial(text: &str, word: &str) -> usize {
+    let start = text.len().saturating_sub(word.len().saturating_sub(1));
+    (start..text.len()).filter(|&i| text.is_char_boundary(i)).find(|&i| word.starts_with(&text[i..])).map_or(0, |i| text.len() - i)
+}
+
+/// Ends the text at the first stop string, which can arrive in pieces.
+pub struct Stops {
+    words: Vec<String>,
+    held: String,
+}
+
+impl Stops {
+    pub fn new(words: Vec<String>) -> Stops {
+        Stops { words, held: String::new() }
+    }
+
+    /// Takes a piece. Returns the text that is safe to show and whether a stop string ended it.
+    pub fn push(&mut self, piece: &str) -> (String, bool) {
+        self.held.push_str(piece);
+        if let Some(at) = self.words.iter().filter_map(|w| self.held.find(w.as_str())).min() {
+            self.held.truncate(at);
+            return (std::mem::take(&mut self.held), true);
+        }
+        let keep = self.words.iter().map(|w| partial(&self.held, w)).max().unwrap_or(0);
+        let tail = self.held.split_off(self.held.len() - keep);
+        (std::mem::replace(&mut self.held, tail), false)
+    }
+
+    /// The text held back, once no more follows.
+    pub fn finish(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    /// Nothing but white space so far, so a `<think>` can still come.
+    Start,
+    /// Right after `<think>`, whose line break is not part of the reasoning.
+    Opened,
+    Reasoning,
+    /// Right after `</think>`, whose blank line is not part of the answer.
+    Closed,
+    Answer,
+}
+
+/// Splits a reply into reasoning and answer. As in llama-server a `<think>` counts only at the start of the reply, so an
+/// answer can write about the tag.
+pub struct Split {
+    at: At,
+    held: String,
+}
+
+impl Split {
+    /// For a prompt that ends inside a reasoning block.
+    pub fn inside() -> Split {
+        Split { at: At::Reasoning, held: String::new() }
+    }
+
+    /// For a model that opens the block itself.
+    pub fn maybe() -> Split {
+        Split { at: At::Start, held: String::new() }
+    }
+
+    /// Everything is the answer.
+    pub fn off() -> Split {
+        Split { at: At::Answer, held: String::new() }
+    }
+
+    pub fn is_reasoning(&self) -> bool {
+        matches!(self.at, At::Opened | At::Reasoning)
+    }
+
+    pub fn push(&mut self, piece: &str) -> Vec<(Part, String)> {
+        self.held.push_str(piece);
+        self.drain(false)
+    }
+
+    /// The text held back, once no more follows.
+    pub fn finish(&mut self) -> Vec<(Part, String)> {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, last: bool) -> Vec<(Part, String)> {
+        let mut out = Vec::new();
+        let mut emit = |part, text: String| {
+            if !text.is_empty() {
+                out.push((part, text));
+            }
+        };
+        loop {
+            match self.at {
+                At::Start => {
+                    let text = self.held.trim_start();
+                    if let Some(rest) = text.strip_prefix(THINK) {
+                        self.held = rest.to_string();
+                        self.at = At::Opened;
+                    } else if THINK.starts_with(text) && !last {
+                        break;
+                    } else {
+                        self.at = At::Answer;
+                    }
+                }
+                At::Opened | At::Closed => {
+                    self.held = self.held.trim_start_matches(['\n', '\r']).to_string();
+                    if self.held.is_empty() {
+                        break;
+                    }
+                    self.at = if self.at == At::Opened { At::Reasoning } else { At::Answer };
+                }
+                At::Reasoning => {
+                    if let Some(i) = self.held.find(END_THINK) {
+                        let rest = self.held.split_off(i + END_THINK.len());
+                        self.held.truncate(i);
+                        emit(Part::Reasoning, std::mem::replace(&mut self.held, rest));
+                        self.at = At::Closed;
+                        continue;
+                    }
+                    let keep = if last { 0 } else { partial(&self.held, END_THINK) };
+                    let tail = self.held.split_off(self.held.len() - keep);
+                    emit(Part::Reasoning, std::mem::replace(&mut self.held, tail));
+                    break;
+                }
+                At::Answer => {
+                    emit(Part::Answer, std::mem::take(&mut self.held));
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every way to cut `text` in two has to give the same split.
+    fn split(new: fn() -> Split, text: &str) -> (String, String) {
+        let run = |pieces: &[&str]| {
+            let mut s = new();
+            let mut out = (String::new(), String::new());
+            for (part, t) in pieces.iter().flat_map(|p| s.push(p)).collect::<Vec<_>>().into_iter().chain(s.finish()) {
+                if part == Part::Reasoning { &mut out.0 } else { &mut out.1 }.push_str(&t);
+            }
+            out
+        };
+        let whole = run(&[text]);
+        for cut in (0..text.len()).filter(|&i| text.is_char_boundary(i)) {
+            assert_eq!(run(&[&text[..cut], &text[cut..]]), whole, "cut at {cut}");
+        }
+        whole
+    }
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.into(), b.into())
+    }
+
+    #[test]
+    fn splits_as_llama_server_does() {
+        assert_eq!(split(Split::maybe, "<think>\nabc\n</think>\n\nhi"), pair("abc\n", "hi"));
+        assert_eq!(split(Split::maybe, "<think> abc </think> hi "), pair(" abc ", " hi "));
+        assert_eq!(split(Split::maybe, "\n<think>abc</think>hi"), pair("abc", "hi"));
+        assert_eq!(split(Split::maybe, "x <think>abc</think> hi"), pair("", "x <think>abc</think> hi"));
+        assert_eq!(split(Split::maybe, "<think>abc"), pair("abc", ""));
+        assert_eq!(split(Split::inside, "\nabc</think>é</think>"), pair("\nabc", "é</think>"));
+        assert_eq!(split(Split::inside, "a < b </thi"), pair("a < b </thi", ""));
+        assert_eq!(split(Split::off, "<think>abc</think>\n\nhi"), pair("", "<think>abc</think>\n\nhi"));
+    }
+
+    #[test]
+    fn a_reply_that_only_looks_like_a_tag_is_kept() {
+        assert_eq!(split(Split::maybe, "\n <thin"), pair("", "\n <thin"));
+        assert_eq!(split(Split::maybe, "\nhello"), pair("", "\nhello"));
+    }
+
+    #[test]
+    fn stops_across_pieces() {
+        let mut s = Stops::new(vec!["lo t".into(), "zz".into()]);
+        assert_eq!(s.push("hel"), ("he".into(), false));
+        assert_eq!(s.push("lo"), ("l".into(), false));
+        assert_eq!(s.push(" there"), (String::new(), true));
+        let mut s = Stops::new(vec!["ab".into()]);
+        assert_eq!(s.push("éa"), ("é".into(), false));
+        assert_eq!(s.finish(), "a");
+    }
+
+    #[test]
+    fn the_earliest_stop_wins() {
+        let mut s = Stops::new(vec!["d".into(), "b".into()]);
+        assert_eq!(s.push("abcd"), ("a".into(), true));
+    }
+}

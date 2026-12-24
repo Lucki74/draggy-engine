@@ -1,0 +1,231 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/mark-dark.svg">
+  <img src=".github/media/mark-light.svg" width="96" alt="The Draggy dragon">
+</picture>
+
+# draggy-engine
+
+A local LLM engine written in Rust from scratch. It loads GGUF and safetensors models, runs them on your own hardware, and comes with a chat for the terminal. It is in beta, so expect bugs and changes.
+
+[Quick start](#quick-start) · [What it runs](#what-it-runs) · [Commands](#commands) · [Correctness](#how-correctness-is-checked) · [Contributing](CONTRIBUTING.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/chat-dark.png">
+  <img src=".github/media/chat-light.png" width="720" alt="The terminal chat with Llama 3.2 1B Instruct answering a request for a haiku">
+</picture>
+
+<sub>The terminal chat, running Llama 3.2 1B Instruct on a CPU</sub>
+
+</div>
+
+## Status
+
+> [!NOTE]
+> This project is in beta. There are no release builds yet, so you build it from source, and flags or behavior may change.
+
+| | Today |
+| --- | --- |
+| **CPU** | Works, and is the default |
+| **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
+| **Windows and Linux on x86-64** | Built and tested in CI |
+| **Linux on ARM** | Builds in CI, but the test for the 8-bit KV cache fails there |
+| **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
+
+The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server). [PLAN.md](PLAN.md) has the full scope.
+
+The goal is to run text models inside the [Draggy](https://github.com/Lucki74/draggy) desktop app. Draggy doesn't use it yet.
+
+## Quick start
+
+You need a stable Rust toolchain, 1.90 or newer, and a C compiler, which builds the bundled SQLite.
+
+```bash
+cargo build --release
+```
+
+The program is `target/release/draggy-engine`. Put it on your `PATH`, then download a model from Hugging Face and start chatting. This one is about 0.8 GB:
+
+```bash
+draggy-engine models pull bartowski/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf
+draggy-engine chat
+```
+
+`chat` opens the first chat model in your library. To use a file you already have, pass its path: `draggy-engine chat model.gguf`.
+
+On Windows, `./start.ps1` in PowerShell 7 builds the engine and opens the chat in one step.
+
+## What it runs
+
+### Models
+
+| Family | Architecture names | Formats |
+| --- | --- | --- |
+| Llama, and models built like it such as SmolLM2 | `llama` | GGUF, safetensors |
+| Mistral | `mistral`, `mistral3` | GGUF, safetensors (`mistral` only) |
+| Qwen 2 and Qwen 3 | `qwen2`, `qwen3`, `qwen3moe` | GGUF, safetensors (not `qwen3moe`) |
+| Qwen 3.5, text only | `qwen35`, `qwen35moe` | GGUF |
+| Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
+| Phi-3 | `phi3` | GGUF |
+| Granite | `granite`, `granitemoe` | GGUF |
+
+A large model may come in several files, such as `name-00001-of-00002.gguf`. Download all of them into one folder and open the first. `models rm` on the first deletes them all.
+
+`draggy-engine info model.gguf` prints a file's architecture as `general.architecture`. Any other architecture stops with error `E2101`.
+
+Only Llama 3.2, SmolLM2 and one model of the Qwen 3.5 type have recorded [comparisons with llama.cpp](#how-correctness-is-checked) so far. The code loads the other families, but this repo has no results for them yet.
+
+The Qwen 3.5 type has been run with the text part of MiniCPM-OCR 1.0, which is built the same way. No file released as Qwen 3.5 has been run yet, and the version with experts (`qwen35moe`) has only run small made-up models. Both types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
+
+### Weights
+
+| | Types |
+| --- | --- |
+| **Float** | F32, F16, BF16 |
+| **8-bit to 4-bit** | Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, MXFP4 |
+| **3-bit and smaller** | Q3_K, IQ3_S, IQ3_XXS, Q2_K, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, TQ2_0, TQ1_0 |
+
+These are the tensor types inside a file. Mixes such as Q4_K_M are made of them. Safetensors models have to be F32, F16 or BF16.
+
+### Backends
+
+Choose one with `--backend`, or set `DRAGGY_BACKEND`.
+
+| Backend | Weights it takes | Notes |
+| --- | --- | --- |
+| `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2, whichever the processor has |
+| `cuda` | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 | Loads the NVIDIA driver at run time, so you don't need the CUDA toolkit |
+| `vulkan` | The same, plus BF16 and Q5_0 | Uses Vulkan through [wgpu](https://github.com/gfx-rs/wgpu) |
+| `vulkan-graph` | Q6_K and Q4_K, Llama models only | Runs the whole model on the GPU. Anything it can't run goes to `vulkan`, and the engine prints why |
+| `auto` | | Tries CUDA, then Vulkan, then the CPU |
+
+Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`.
+
+On an NVIDIA card, `vulkan-graph` reads prompts slower at first. The driver compiles the fastest kernels the first time a model of that kind runs, and the engine switches to them when they are ready. On an RTX 4070 laptop that took about ten seconds. If you quit before that, the engine waits for the kernels it is compiling at that moment, which took about five seconds there.
+
+Every GPU backend except `vulkan-graph` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. Run `bench` with each backend to see what your machine does.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `chat [model]` | Full-screen chat. `--resume` continues the last one, `--plain` reads lines from stdin |
+| `run <model> -p "text"` | Continues a prompt. `--chat` wraps it in the model's chat template |
+| `models` | `search`, `files`, `pull`, `list` and `rm` for models from Hugging Face |
+| `info <model>` | Metadata, tensor types, and the longest context that fits in free memory |
+| `tokenize <model> "text"` | Token ids for a text |
+| `logits <model> -p "text"` | The most likely next tokens and their scores |
+| `bench <model>` | Prompt and generation speed on your machine. `--repeat` measures several times in a row |
+| `parity <model>` | Compares the engine with llama.cpp |
+| `serve -m <model>` | Answers HTTP requests from programs on this computer |
+| `probe` | CPU, memory and operating system |
+| `data` | `path`, `export` and `wipe` for everything the engine stores |
+
+`draggy-engine help <command>` lists the options. Errors print as `E####: message` and exit with status 1.
+
+<details>
+<summary><b>Keys and commands in the chat</b></summary>
+<br>
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+N` | New chat |
+| `Ctrl+O` | Open a saved chat |
+| `Ctrl+P` | Command palette |
+| `Ctrl+R` | Show or hide the model's reasoning |
+| `Ctrl+T` | Turn thinking on or off, for models whose template has the switch |
+| `Alt+Enter` | New line |
+| `Esc` | Stop the reply |
+| `Ctrl+Q` | Quit |
+
+You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/model`, `/export`, `/reasoning`, `/thinking`, `/help` and `/quit`.
+
+</details>
+
+<details>
+<summary><b>Settings and files</b></summary>
+<br>
+
+Models, chats, settings and logs all live in one folder. `draggy-engine data path` prints it, and `config.json` in it holds the chat's settings, such as the context length, the temperature and the keys. The engine goes online only when you run `models search`, `models files` or `models pull`. Downloads can be resumed, and are checked against the SHA-256 that Hugging Face lists.
+
+| Variable | Effect |
+| --- | --- |
+| `DRAGGY_BACKEND` | Same as `--backend` |
+| `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2` or `plain`. Without it the engine uses the fastest the processor has |
+| `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
+| `DRAGGY_VRAM_MB` | Most GPU memory to use for weights, in MiB |
+| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16 |
+| `DRAGGY_DRAFT=4` | Guesses up to 4 tokens ahead from the text so far, which can help with repetitive text. Has no effect on Qwen 3.5, which can't take back a wrong guess |
+| `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
+
+</details>
+
+## HTTP server
+
+`serve` answers the requests that Draggy sends to llama.cpp's `llama-server`, in the same format. Start it with a model, then ask it something:
+
+```bash
+draggy-engine serve -m model.gguf --port 8080 -c 4096
+curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Say hi"}]}'
+```
+
+| Address | What it returns |
+| --- | --- |
+| `GET /health` | 200 when the model is loaded, 503 before that |
+| `GET /props`, `GET /v1/models` | The model, its context length and the default settings |
+| `GET /models/sse` | An event when the model has loaded |
+| `POST /v1/chat/completions` | A chat reply, whole or as a stream |
+| `POST /v1/completions` | The continuation of a text |
+| `POST /tokenize`, `POST /apply-template` | The tokens of a text, and the prompt made from a list of messages |
+
+It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
+
+The server only listens on this computer. It refuses requests from web pages and never writes their text to the log. Tool calls, grammars, JSON schemas, images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
+
+## How correctness is checked
+
+llama.cpp is the reference. The `parity` command starts its `llama-server` with the same model, compares the tokens, then follows a greedy reply one token at a time. At each step it measures the KL divergence between the two next-token distributions, where 0 means they are identical.
+
+```bash
+draggy-engine parity model.gguf --llama-dir path/to/llama.cpp/bin
+```
+
+| Model | Mean KL |
+| --- | --- |
+| SmolLM2-135M F16 | 0.0001 |
+| Llama-3.2-1B Q8_0 | 0.0004 |
+| Llama-3.2-1B Q4_K_M | 0.0013 |
+| MiniCPM-OCR 1.0 Q8_0 (`qwen35`, text only) | 0.0022 |
+| SmolLM2-135M, other quantizations | 0.002 to 0.016 |
+
+A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. These runs are done by hand and aren't part of CI.
+
+CI compares four small models of the Qwen 3.5 types, two of them with experts, with answers recorded from llama.cpp. Their weights are made up, so they show that the math matches and not that the text is good.
+
+A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of a made-up `qwen35moe` model is 0.000001 at most. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't.
+
+The ternary types TQ1_0 and TQ2_0 are only checked on single tensors, because in a small, fully ternary model the rounding differences grow until the comparison means nothing. MXFP4 has unit tests only.
+
+## Tests
+
+```bash
+cargo test --release --workspace -q
+```
+
+Tests that need a model read its path from `DRAGGY_TEST_MODEL` and skip without it. A small GGUF such as SmolLM2-135M Q8_0 is enough. CI also fuzzes the GGUF, safetensors and chat template parsers.
+
+| Crate | Contents |
+| --- | --- |
+| [`infer-core`](crates/infer-core) | File formats, tokenizer, chat templates, model, sampler and the CPU backend |
+| [`infer-cuda`](crates/infer-cuda) | CUDA backend |
+| [`infer-vulkan`](crates/infer-vulkan) | Vulkan backend |
+| [`infer-cli`](crates/infer-cli) | The `draggy-engine` program and its chat |
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says what a change needs before it's merged. Security problems go through [SECURITY.md](SECURITY.md), and [DONATE.md](DONATE.md) lists other ways to help.
+
+## License
+
+Apache 2.0, see [LICENSE](LICENSE). The quantization layouts and lookup tables follow [ggml](https://github.com/ggml-org/ggml), which is MIT licensed. See [NOTICE](NOTICE).

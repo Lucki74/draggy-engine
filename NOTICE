@@ -1,0 +1,57 @@
+draggy-engine
+Copyright 2026 Lucki74
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+This project uses material from other projects.
+
+ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
+  https://github.com/ggml-org/llama.cpp
+  The block layouts, rounding rules and lookup tables of the quantization
+  formats (crates/infer-core/src/quant.rs and iq_tables.rs, the latter
+  generated from ggml-common.h) follow ggml so results match llama.cpp.
+  The tokenizer patterns (crates/infer-core/src/tokenizer.rs) follow
+  llama-vocab.cpp, and the sampling order and model graphs (sampler.rs and
+  model.rs there) follow llama.cpp. The Vulkan and CUDA kernels use the same
+  block layouts. The license text is at the end of this file.
+  The linear attention of Qwen 3.5 (crates/infer-core/src/delta_net.rs)
+  follows src/models/qwen35.cpp and ggml/src/ggml-cpu/ops.cpp at commit
+  4ad6576f7e67ee72ca812e6619a0333302aafc8f. The scores in
+  crates/infer-core/tests/data/qwen35.json were computed with llama.cpp.
+  llama.cpp also serves as the comparison oracle in the parity tests; its
+  binaries are not distributed with this project.
+  The Vulkan shaders in crates/infer-vulkan/shaders/ggml, and the compiled
+  copies in shaders/spv, come from ggml/src/ggml-vulkan/vulkan-shaders at
+  commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f. Changes are marked
+  "draggy-engine". How crates/infer-vulkan/src/graph sizes its tiles and
+  splits attention follows ggml-vulkan.cpp from the same commit. The license
+  is in crates/infer-vulkan/shaders/ggml/LICENSE.
+
+Rust crates (see Cargo.lock for exact versions), each under its own license,
+mostly MIT or Apache 2.0: ash, wgpu, memmap2, serde, serde_json, half,
+fancy-regex, minijinja, minijinja-contrib, sysinfo, dirs, log, sha2, clap, ureq,
+httparse and ctrlc.
+
+License of ggml and llama.cpp:
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
