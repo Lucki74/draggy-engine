@@ -231,6 +231,39 @@ fn pieces_of_any_size_give_the_same_answers() {
     }
 }
 
+/// The lines that a session writes about its experts while it reads `toks` in pieces of the given sizes, in order.
+fn experts_used(m: &Arc<Model>, toks: &[u32], sizes: &[usize]) -> Vec<Vec<usize>> {
+    let path = std::env::temp_dir().join(format!("draggy-experts-{}-{}.txt", std::process::id(), sizes[0]));
+    let mut s = Session::new(m.clone(), 128);
+    s.log_experts(std::fs::File::create(&path).unwrap());
+    read(&mut s, toks, sizes);
+    drop(s);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut lines: Vec<Vec<usize>> = text.lines().map(|l| l.split(' ').map(|n| n.parse().unwrap()).collect()).collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn a_session_writes_down_the_experts_it_uses() {
+    let s = sparse();
+    let m = load(&model(&s));
+    let toks = ids(&recorded("sparse")["prompt"]);
+    let lines = experts_used(&m, &toks, &[1]);
+    let (layers, used, all) = (m.hp.n_layer, m.hp.n_expert_used, m.hp.n_expert);
+    assert_eq!(lines.len(), toks.len() * layers);
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(line[..2], [i / layers, i % layers], "each token has a line for each layer");
+        let mut experts = line[2..].to_vec();
+        experts.sort();
+        experts.dedup();
+        assert!(experts.len() == used && experts.iter().all(|e| *e < all), "{line:?}");
+    }
+    assert!((layers..lines.len()).any(|i| lines[i][2..] != lines[i % layers][2..]), "tokens use different experts");
+    assert_eq!(experts_used(&m, &toks, &[7, 2, 30]), lines);
+}
+
 #[test]
 fn a_quantized_cache_changes_little() {
     for (name, s) in MEMORIES {
