@@ -565,6 +565,8 @@ pub mod tests {
             json!({ "path": "<b>&]]", "line": 12, "all": true, "mode": "fast" }),
             json!({ "path": "it's \"é\"\n  x = [1, {2}], (3)", "all": false, "list": [1, 2], "any": "yes" }),
             json!({ "path": "", "line": -3, "any": 5 }),
+            json!({ "path": "C:\\dir\\", "any": "\\\"" }),
+            json!({ "path": "a\\\"b \\\\ \\n \n '\\'\" \\", "any": "\\" }),
         ];
         for (i, a) in arguments.iter().enumerate() {
             for b in arguments.iter().map(Some).chain([None]) {
@@ -655,6 +657,20 @@ pub mod tests {
         // It begins like any other answer.
         assert_eq!(of(&template("", "to={{ f.name }} {{ f.arguments | tojson }}", "", "")), None);
         assert_eq!(of(&template("", "<|assistant|>{{ f.name }} {{ f.arguments | tojson }}", "", "")), None);
+        // Texts this long are no marks.
+        let long = "x".repeat(MAX_TEXT + 1);
+        let tag = |key: &str, open: &str, text: &str, end: &str| {
+            let value = format!("{open}{{%- if '<' in v|string %}}<![CDATA[{{{{ v }}}}{text}{{%- else %}}{{{{ v }}}}{{%- endif %}}{end}");
+            of(&template("", &format!("<c={{{{ f.name }}}}>{}</c>", named(key, &value, "")), "", ""))
+        };
+        assert!(tag("<k=", ">", "]]>", "</k>").is_some());
+        assert_eq!(tag(&format!("<{long}="), ">", "]]>", "</k>"), None);
+        assert_eq!(tag("<k=", &format!(" {long}>"), "]]>", "</k>"), None);
+        assert_eq!(tag("<k=", ">", "]]>", &format!("</{long}>")), None);
+        assert_eq!(tag("<k=", ">", &format!("{long}]]>"), "</k>"), None);
+        // The last text has no quote after it.
+        let quote = "{%- if v is string %}='{{ v }}{%- if not loop.last %}'{%- endif %}{%- else %}={{ v }}{%- endif %}";
+        assert_eq!(of(&template("", &format!("<c={{{{ f.name }}}}>{}</c>", named("", quote, ", ")), "", "")), None);
         // Nothing would end the name or a value.
         assert_eq!(of(&template("", "<call>{{ f.name }}{{ f.arguments | tojson }}", "", "")), None);
         assert_eq!(of(&template("", &format!("<call>{{{{ f.name }}}}: {}", named("", "={{ v }}", "")), "", "")), None);

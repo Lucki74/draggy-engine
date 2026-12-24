@@ -246,3 +246,42 @@ pub fn json(raw: &str, types: Types) -> String {
         _ => Value::from(raw).to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infer_core::grammar::{Grammar, Matcher};
+
+    #[test]
+    fn a_value_of_python_becomes_json() {
+        for (raw, text) in [
+            (r#"'a\\"b'"#, r#"a\"b"#.to_string()),
+            (r"'C:\\dir\\'", r"C:\dir\".to_string()),
+            (r#"'\\\"'"#, r#"\""#.to_string()),
+            (r"'\\n \n \t \x41 \u00e9 \ud83d\ude00 \U0001f600 \0 \d'", "\\n \n \t A \u{e9} \u{1f600} \u{1f600} \0 \\d".to_string()),
+            (r#""it\'s \"so\"""#, "it's \"so\"".to_string()),
+            (r#""a\/b""#, "a/b".to_string()),
+        ] {
+            assert_eq!(serde_json::from_str::<Value>(&python(raw)).unwrap(), Value::from(text), "{raw}");
+        }
+        assert_eq!(python("[True, 'a', None, {'b': False}]"), r#"[true, "a", null, {"b": false}]"#);
+        // Neither Python nor JSON.
+        assert_eq!(python("a b"), r#""a b""#);
+    }
+
+    #[test]
+    fn a_text_ends_at_the_first_tag() {
+        for tag in ["aab", "</p>", "abab c", "x"] {
+            let grammar = Grammar::parse(&format!("root ::= t\n{}", until("t", tag))).unwrap();
+            let takes = |text: &str| {
+                let mut m = Matcher::new(grammar.clone()).unwrap();
+                m.advance(text.as_bytes()).unwrap() && m.may_end()
+            };
+            for before in ["", "a", "aa", "aaa", "ab", "aba", "abab", "<", "<</", "</p", "é"] {
+                let text = format!("{before}{tag}");
+                assert_eq!(takes(&text), text.find(tag) == Some(before.len()), "{text}");
+                assert!(!takes(before) && !takes(&format!("{text}{tag}")));
+            }
+        }
+    }
+}
