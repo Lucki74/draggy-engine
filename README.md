@@ -218,7 +218,7 @@ The text columns cover 510 tokens of an earlier version of PLAN.md. Reading them
 
 A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI.
 
-CI compares small models with answers recorded from llama.cpp. Four of them have the Qwen 3.5 types, two of those with experts. The weights are made up, so they show that the math matches and not that the text is good.
+CI compares seven small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts. The other three are a Gemma 2, a Gemma 3 and a Granite model. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of a made-up `qwen35moe` model is 0.000001 at most. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't.
 

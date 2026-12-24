@@ -2,14 +2,14 @@
 <#
 Builds draggy-engine in release mode and starts it.
 
-Usage: ./start.ps1 [--backend cpu|cuda|vulkan|auto] [--no-build] [engine args...]
+Usage: ./start.ps1 [--backend cpu|cuda|vulkan|vulkan-graph|auto] [--no-build] [engine args...]
 
 Everything else goes to the engine unchanged. With no engine args it runs `chat`.
 
   ./start.ps1                                   chat with the first model in the library
   ./start.ps1 --backend auto                    pick the best GPU backend
   ./start.ps1 chat .local/models/smollm2-Q8_0.gguf --plain
-  ./start.ps1 run .local/models/smollm2-Q8_0.gguf "Hello" -n 32
+  ./start.ps1 run .local/models/smollm2-Q8_0.gguf -p "Hello" -n 32
   ./start.ps1 probe
 #>
 $ErrorActionPreference = 'Stop'
@@ -28,8 +28,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         default { $engineArgs.Add([string]$args[$i]) }
     }
 }
-if ($backend -and $backend -notin 'cpu', 'cuda', 'vulkan', 'auto' -and $backend -notmatch '^(cuda|vulkan):\d+$') {
-    throw "Invalid backend '$backend'. Use cpu, cuda, vulkan, cuda:N, vulkan:N or auto."
+if ($backend -and $backend -notin 'cpu', 'cuda', 'vulkan', 'vulkan-graph', 'auto' -and $backend -notmatch '^(cuda|vulkan|vulkan-graph):\d+$') {
+    throw "Invalid backend '$backend'. Use cpu, cuda, vulkan, vulkan-graph or auto, or add a card as in cuda:N, vulkan:N and vulkan-graph:N."
 }
 
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
