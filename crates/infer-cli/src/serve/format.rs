@@ -432,7 +432,7 @@ fn tagged(rest: &str, fewer: &str) -> Option<(String, Tags, String)> {
     let mut open = text_open;
     let python = quote.is_some();
     if python {
-        // The last text can lack its quote, and then there is nothing in common.
+        // The quote can stand only between the values, and then nothing ends the last text.
         (open, text_end) = (&text_open[..text_open.len() - 1], text_end.checked_sub(1)?);
         if (open, &text_next[1..=text_end]) != (other_open, &other_next[..other_end]) {
             return None;
@@ -680,9 +680,9 @@ pub mod tests {
         assert_eq!(tag("<k=", &format!(" {long}>"), "]]>", "</k>"), None);
         assert_eq!(tag("<k=", ">", "]]>", &format!("</{long}>")), None);
         assert_eq!(tag("<k=", ">", &format!("{long}]]>"), "</k>"), None);
-        // The last text has no quote after it.
-        let quote = "{%- if v is string %}='{{ v }}{%- if not loop.last %}'{%- endif %}{%- else %}={{ v }}{%- endif %}";
-        assert_eq!(of(&template("", &format!("<c={{{{ f.name }}}}>{}</c>", named("", quote, ", ")), "", "")), None);
+        // The quote belongs to what stands between the values, so the last text has none after it.
+        let quote = "{%- if v is string %}='{{ v }}{%- else %}={{ v }}{%- endif %}";
+        assert_eq!(of(&template("", &format!("<c={{{{ f.name }}}}>{}</c>", named("", quote, "', ")), "", "")), None);
         // Nothing would end the name or a value.
         assert_eq!(of(&template("", "<call>{{ f.name }}{{ f.arguments | tojson }}", "", "")), None);
         assert_eq!(of(&template("", &format!("<call>{{{{ f.name }}}}: {}", named("", "={{ v }}", "")), "", "")), None);
