@@ -73,6 +73,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Qwen 3.5, text only | `qwen35`, `qwen35moe` | GGUF |
 | Qwen4, text only | `qwen4exp` | GGUF |
 | Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
+| Gemma 4 without experts, text only | `gemma4` | GGUF |
 | MiniCPM5 with experts | `minicpm5_moe` | GGUF |
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
@@ -81,11 +82,13 @@ A large model may come in several files, such as `name-00001-of-00002.gguf`. Dow
 
 `draggy-engine info model.gguf` prints a file's architecture as `general.architecture`. Any other architecture stops with error `E2101`.
 
-Llama 3.2, SmolLM2, Gemma 3, Qwen 3, Qwen 3.5 and Qwen4 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
+Llama 3.2, SmolLM2, Gemma 3, Gemma 4, Qwen 3, Qwen 3.5 and Qwen4 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
 
 The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Qwen4 (`qwen4exp`) has been run with Qwen4-35B-A3B. All three types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
 
 MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of MiniCPM5 15B-A2.5B match too. Nobody has run the 9 GB model itself yet. The engine doesn't read its tool calls.
+
+The small Gemma 4 models, such as E2B, hold a table with a vector for each token and layer. The engine reads one row of it per token from the file and never loads it as a whole. `gemma4` is tested on the CPU only, and `vulkan-graph` doesn't support it.
 
 Qwen4 files hold a table of n-grams that is about half as large as the rest of the model (11.5 GB next to 23.7 GB for Qwen4-35B-A3B in UD-Q4_K_M). It is never loaded as a whole. The engine reads 16 short rows per token from the file, so an SSD helps.
 
@@ -217,7 +220,10 @@ With `--text file.txt` it compares the two over pieces of a text instead, using 
 | Llama-3.2-1B Q4_K_M | 0.0013 |
 | MiniCPM-OCR 1.0 Q8_0 (`qwen35`, text only) | 0.0002 |
 | SmolLM2-135M, other quantizations | 0.002 to 0.016 |
+| Gemma 4 E2B, mostly Q4_0 | 0.0018 |
 | Qwen4-35B-A3B UD-Q4_K_M | 0.025 |
+
+Gemma 4 E2B ran on the CPU of an AMD Ryzen 9 PRO 8945HS. It chose the same token as llama.cpp in all 16 steps, and also in all 12 steps after a prompt of 1,347 tokens, which is longer than its window of 512. The mean KL there was 0.0024. Over 255 tokens of a text, 97.6% of the top choices were the same and the mean KL was 0.0015.
 
 The Qwen4 run, on the CPU of a Windows PC, is only a first look, and it is above the limit of 0.02 below. All 8 words were the same as in llama.cpp. Over 255 tokens of a text the mean KL was 0.013 to 0.015, and 95.7% of the top choices were the same. The first two words after a prompt of 2,975 tokens were the same too, with a KL of 0.020 and 0.168. Then the time was up. The PC had less free memory than the model needs, so its speed says nothing. After this run a rounding difference to llama.cpp in Q8_0 was fixed, and the file has not been run again since.
 
@@ -238,7 +244,7 @@ Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS,
 
 A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
 
-CI compares twelve small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type. The other three are a Gemma 2, a Gemma 3 and a Granite model. The weights are made up, so they show that the math matches and not that the text is good.
+CI compares fourteen small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type and two are Gemma 4 models. The other three are a Gemma 2, a Gemma 3 and a Granite model. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
 
