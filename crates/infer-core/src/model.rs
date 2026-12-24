@@ -1,4 +1,4 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, minicpm5_moe, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
@@ -7,13 +7,15 @@ pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache};
 use crate::cpu::matmul::{products, Product};
 use crate::cpu::{math, Cpu, Pool};
-use crate::delta_net::{self, sigmoid, DeltaNet, Memory};
+use crate::delta_net::{self, DeltaNet, Memory};
 use crate::error::{Code, Error, Result};
+use crate::gate::{self, Gate};
 use crate::gguf::Gguf;
 use crate::graph::{
     part, Decoder, DecoderFfn, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
+use crate::minicpm5;
 use crate::mmap::Bytes;
 use crate::ngram::{self, Ngrams};
 use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
@@ -205,8 +207,7 @@ enum Mixer {
 }
 
 struct FullAttention {
-    /// With `gated`, each head has a second set of rows that compute a gate on its output.
-    gated: bool,
+    gate: Option<Gate>,
     wq: Mat,
     wk: Mat,
     wv: Mat,
@@ -540,6 +541,11 @@ struct Extra {
     moe_scale: f32,
     moe_groups: usize,
     moe_groups_used: usize,
+    /// Layers at the start that have no experts though the others do, and the length of their feed-forward networks.
+    dense_first: usize,
+    dense_ff: usize,
+    /// A matrix in each layer computes a gate on the output of the attention.
+    own_gate: bool,
     linear: Option<delta_net::Plan>,
     hyper: Option<hyper::Shape>,
     ngrams: Option<ngram::Plan>,
@@ -568,6 +574,9 @@ impl Default for Extra {
             moe_scale: 1.0,
             moe_groups: 1,
             moe_groups_used: 1,
+            dense_first: 0,
+            dense_ff: 0,
+            own_gate: false,
             linear: None,
             hyper: None,
             ngrams: None,
@@ -686,7 +695,9 @@ impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "phi3" => RopeStyle::Neox,
+            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "phi3" | "minicpm5_moe" => {
+                RopeStyle::Neox
+            }
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         let k = |s: &str| format!("{arch}.{s}");
@@ -786,6 +797,12 @@ impl Meta {
                 x.attn_scale = f("attention.scale");
                 x.residual_scale = f("residual_scale").unwrap_or(1.0);
                 x.logit_scale = f("logit_scale").unwrap_or(1.0);
+            }
+            "minicpm5_moe" => {
+                let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
+                x.own_gate = true;
+                x.moe_sigmoid = plan.sigmoid;
+                (x.dense_first, x.dense_ff) = (plan.dense_first, plan.dense_ff);
             }
             _ => {}
         }
@@ -1071,8 +1088,11 @@ impl Model {
                     Mixer::Linear(DeltaNet::load(&src, i, plan, ngrams, n_embd, off)?)
                 }
                 _ => {
-                    let gated = x.linear.is_some();
-                    let q_rows = if gated { 2 * qd } else { qd };
+                    let gate = match x.own_gate {
+                        true => Some(Gate::Own(off(src.mat(&b("attn_gate.weight"), n_embd, qd)?))),
+                        false => x.linear.is_some().then_some(Gate::InQuery),
+                    };
+                    let q_rows = if matches!(gate, Some(Gate::InQuery)) { 2 * qd } else { qd };
                     let (wq, wk, wv) = if src.has(&b("attn_qkv.weight")) {
                         let f = off(src.mat(&b("attn_qkv.weight"), n_embd, q_rows + 2 * kvd)?);
                         (f.sub(0, q_rows), f.sub(q_rows, kvd), f.sub(q_rows + kvd, kvd))
@@ -1083,12 +1103,12 @@ impl Model {
                             off(src.mat(&b("attn_v.weight"), n_embd, kvd)?),
                         )
                     };
-                    let head_norm = |name: &str| match gated {
+                    let head_norm = |name: &str| match x.linear.is_some() {
                         true => src.f32_tensor(&b(name), head_dim).map(Some),
                         false => src.opt_f32(&b(name), head_dim),
                     };
                     Mixer::Attention(FullAttention {
-                        gated,
+                        gate,
                         wq,
                         wk,
                         wv,
@@ -1109,7 +1129,9 @@ impl Model {
                     })
                 }
             };
-            let ffn = if x.n_expert > 0 {
+            let dense = i < x.dense_first;
+            let n_ff = if dense { x.dense_ff } else { n_ff };
+            let ffn = if x.n_expert > 0 && !dense {
                 let ne = x.n_expert;
                 let stacked = |name: &str, cols, rows| src.mat3(&b(name), cols, rows, ne).map(|m| Experts::stacked(off(m), rows));
                 // Newer files may join the two matrices of each expert that multiply the same input.
@@ -1273,7 +1295,7 @@ impl Model {
                 (true, _, _) => Err(unsupported("attention biases")),
                 (_, true, _) => Err(unsupported("extra norms")),
                 (_, _, true) => Err(unsupported("attention sinks")),
-                _ if a.gated => Err(unsupported("a gate on the attention output")),
+                _ if a.gate.is_some() => Err(unsupported("a gate on the attention output")),
                 _ if a.index.is_some() => Err(unsupported("sparse attention")),
                 _ => Ok(()),
             }
@@ -1375,7 +1397,7 @@ pub(crate) struct Worker {
 const TOKENS: usize = 8;
 
 impl Worker {
-    fn new() -> Worker {
+    pub fn new() -> Worker {
         Worker { cpu: Cpu::get(), pool: crate::cpu::pool(), encoded: Vec::new(), chosen: None }
     }
 
@@ -1747,17 +1769,25 @@ impl Session {
             };
             let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
             q.resize(n * a.wq.rows, 0.0);
-            w.mul(vec![
+            let mut gates = Vec::new();
+            let mut jobs = vec![
                 Job { mat: &a.wq, x: &xn, out: &mut q },
                 Job { mat: &a.wk, x: &xn, out: &mut kk },
                 Job { mat: &a.wv, x: &xn, out: &mut vv },
-            ]);
+            ];
+            if let Some(Gate::Own(mat)) = &a.gate {
+                gates.resize(n * mat.rows, 0.0);
+                jobs.push(Job { mat, x: &xn, out: &mut gates });
+            }
+            w.mul(jobs);
             for (o, bias) in [(&mut q, &a.bq), (&mut kk, &a.bk), (&mut vv, &a.bv)] {
                 if let Some(b) = bias {
                     w.tokens(o, b.len(), |cpu, _, row| math::add_scaled(cpu, row, b, 1.0));
                 }
             }
-            let gates = a.gated.then(|| take_gates(&mut q, hd));
+            if let Some(Gate::InQuery) = a.gate {
+                gates = gate::take_gates(&mut q, hd);
+            }
             let local = hp.layer_is_local(li);
             let turns = if local { &local_turns } else { &turns };
             for (o, dim, norm) in [(&mut q, qd, &a.q_norm), (&mut kk, kvd, &a.k_norm)] {
@@ -1790,8 +1820,8 @@ impl Session {
                 sees: sees.as_ref().map(|f| f as _),
             };
             how.run(w.cpu, w.pool, &q, pos0, &mut attn);
-            if let Some(gates) = gates {
-                attn.iter_mut().zip(gates).for_each(|(v, g)| *v *= sigmoid(g));
+            if a.gate.is_some() {
+                gate::apply(&w, &mut attn, qd, &gates);
             }
             w.mul(vec![Job { mat: &a.wo, x: &attn, out: &mut proj }]);
             finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
@@ -1813,17 +1843,6 @@ impl Session {
         }
         Ok(())
     }
-}
-
-/// Leaves only the queries in `q`, which holds a query and a gate for each head of `hd` values, and returns the gates.
-fn take_gates(q: &mut Vec<f32>, hd: usize) -> Vec<f32> {
-    let (mut queries, mut gates) = (Vec::with_capacity(q.len() / 2), Vec::with_capacity(q.len() / 2));
-    for head in q.chunks_exact(2 * hd) {
-        queries.extend_from_slice(&head[..hd]);
-        gates.extend_from_slice(&head[hd..]);
-    }
-    *q = queries;
-    gates
 }
 
 /// Adds the output of the attention in `proj` to `x`, then that of the feed-forward network. `xn` and `proj` end
