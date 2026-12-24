@@ -208,7 +208,7 @@ With `--text file.txt` it compares the two over pieces of a text instead, using 
 | MiniCPM-OCR 1.0 Q8_0 (`qwen35`, text only) | 0.0022 |
 | SmolLM2-135M, other quantizations | 0.002 to 0.016 |
 
-Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX with AVX2 and AVX-VNNI. The engine was a build of 24 December 2026 from before its CPU kernels were rewritten, and llama.cpp was b13648. The comparison hasn't been repeated with the current kernels.
+Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX with AVX2 and AVX-VNNI. The engine was a build of 24 December 2026 from before its CPU kernels were rewritten, and llama.cpp was b13648.
 
 | Model | Same token in 16 steps | Mean KL | Same top choice in a text | Mean KL in the text |
 | --- | --- | --- | --- | --- |
@@ -220,6 +220,8 @@ Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX w
 | Gemma 3 270M Q8_0 | 16 | 0.0016 | 96.1% | 0.0028 |
 
 The text columns cover 510 tokens of an earlier version of PLAN.md. Reading them in one batch and one by one gave the same results.
+
+Two of the six were repeated with the current kernels on an AMD Ryzen 9 PRO 8945HS, with the same text and the same llama.cpp. Qwen3-0.6B Q8_0 chose the same token in all 16 steps with a mean KL of 0.0011, and has the same top choice in 98.4% of the text with 0.0016. For Gemma 3 270M Q8_0 it is 16 steps with 0.0016, and 96.7% with 0.0027. The other four haven't been repeated.
 
 A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI.
 
