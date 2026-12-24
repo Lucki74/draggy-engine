@@ -2,12 +2,11 @@
 
 mod common;
 
+use common::compare::{divergence, largest_gap, load, prompt, read, LIMIT, SAME};
 use common::decoder::{gemma2, gemma3, granite, HEADS, HEAD_DIM};
 use common::{Gguf, Meta, Tensor};
-use infer_core::model::{KvType, Model, Session};
+use infer_core::model::{KvType, Session};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 
 type Named = (&'static str, fn() -> Gguf);
 const ALL: [Named; 3] = [("gemma3", gemma3), ("gemma2", gemma2), ("granite", granite)];
@@ -22,42 +21,10 @@ fn write_models() {
     }
 }
 
-/// Loads a model through a file, as `Model` takes nothing else.
-fn load(g: &Gguf) -> Arc<Model> {
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let name = format!("draggy-options-{}-{}.gguf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-    let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, g.bytes()).unwrap();
-    let m = Model::load(&path);
-    // Windows can't remove a file that is mapped, so there it stays until the system cleans up.
-    let _ = std::fs::remove_file(&path);
-    Arc::new(m.expect("the model loads"))
-}
-
 fn recorded(name: &str) -> serde_json::Value {
     let all: serde_json::Value = serde_json::from_str(include_str!("data/options.json")).unwrap();
     all[name].clone()
 }
-
-fn prompt(want: &serde_json::Value) -> Vec<u32> {
-    want["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect()
-}
-
-/// Mean KL divergence from llama.cpp over the recorded lengths of the prompt.
-fn divergence(m: &Arc<Model>, want: &serde_json::Value) -> f64 {
-    let prompt = prompt(want);
-    let rows = want["scores"].as_array().unwrap();
-    let one = |row: &serde_json::Value| {
-        let theirs: Vec<f64> = row[1].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-        let ours = Session::new(m.clone(), 128).forward(&prompt[..row[0].as_u64().unwrap() as usize], false).unwrap();
-        let sum: f64 = ours.iter().map(|v| (*v as f64).exp()).sum();
-        theirs.iter().zip(&ours).map(|(p, q)| p.exp() * (p - (*q as f64 - sum.ln()))).sum::<f64>()
-    };
-    rows.iter().map(one).sum::<f64>() / rows.len() as f64
-}
-
-/// Most divergence from llama.cpp.
-const LIMIT: f64 = 1e-5;
 
 #[test]
 fn answers_match_llama_cpp() {
@@ -105,19 +72,6 @@ fn every_option_counts() {
     ] {
         far(name, end, &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).for_each(|t| t.data.fill(v)));
     }
-}
-
-fn largest_gap(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
-}
-
-/// The kernels may add in another order for one token than for many.
-const SAME: f32 = 1e-3;
-
-/// Reads `toks` in pieces of `size` and returns the scores after each token.
-fn read(s: &mut Session, toks: &[u32], size: usize) -> Vec<f32> {
-    toks.chunks(size).flat_map(|t| s.forward(t, true).unwrap()).collect()
 }
 
 #[test]
