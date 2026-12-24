@@ -249,6 +249,13 @@ mod tests {
             x[256..512].fill(0.0);
             x[700] = -9.0;
             x[701] = 9.0;
+            // NaN before and after the largest value, 32 places on so that both are in the same place of a register, and
+            // a block that has nothing else.
+            for i in [0, 9, 132, 255] {
+                x[i] = f32::NAN;
+            }
+            x[100] = 50.0;
+            x[768..].fill(f32::NAN);
             let (mut a, mut b) = (vec![1u8; 4 * 292], vec![2u8; 4 * 292]);
             quantize(cpu, ActFmt::Q8K, &x, &mut a);
             quantize(plain, ActFmt::Q8K, &x, &mut b);

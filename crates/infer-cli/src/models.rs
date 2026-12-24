@@ -309,8 +309,10 @@ mod tests {
                 out.extend_from_slice(&data[..cut.unwrap_or(data.len())]);
             }
             let _ = s.write_all(&out);
-            let _ = s.flush();
-            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            // hang up, then wait until the client has read everything and does the same
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            // set on the handle that reads: Windows doesn't share it between clones
+            let _ = rd.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let _ = rd.read(&mut [0u8; 1]);
         });
         (url, h)
@@ -349,10 +351,11 @@ mod tests {
         let d = payload();
         let dir = tmp("resume");
         let (url, h) = serve(d.clone(), true, Some(15_000));
-        // the server hangs up after 100000 bytes
+        // the server hangs up after 15,000 bytes
         let first = download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |_, _| {});
         h.join().unwrap();
-        assert!(first.is_err());
+        let e = first.unwrap_err();
+        assert!(e.detail.contains("closed before all bytes were read"), "the hangup went unnoticed: {}", e.detail);
         let have = std::fs::metadata(dir.join("m.gguf.part")).unwrap().len();
         assert!(have > 0 && have < d.len() as u64);
         let (url, h) = serve(d.clone(), true, None);

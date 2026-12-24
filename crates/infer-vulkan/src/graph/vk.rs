@@ -4,6 +4,7 @@
 
 use ash::vk;
 use infer_core::graph::{part, Timing};
+use infer_core::threads::on_threads;
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -770,22 +771,15 @@ impl Gpu {
         let next = AtomicUsize::new(0);
         let done = Mutex::new(Vec::with_capacity(list.len()));
         let threads = threads.clamp(1, list.len().max(1));
-        std::thread::scope(|s| {
-            let work = || {
-                while let Some((k, p)) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let start = Instant::now();
-                    let made = if stop.load(Ordering::Relaxed) { Err("stopped".into()) } else { self.finish(k, p) };
-                    if made.is_err() {
-                        next.store(list.len(), Ordering::Relaxed);
-                    }
-                    done.lock().unwrap_or_else(|p| p.into_inner()).push((made, k, start.elapsed()));
+        on_threads(threads, "kernels", || {
+            while let Some((k, p)) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let start = Instant::now();
+                let made = if stop.load(Ordering::Relaxed) { Err("stopped".into()) } else { self.finish(k, p) };
+                if made.is_err() {
+                    next.store(list.len(), Ordering::Relaxed);
                 }
-            };
-            for _ in 1..threads {
-                // The other threads do the work of one that does not start.
-                let _ = std::thread::Builder::new().name("kernels".into()).spawn_scoped(s, work);
+                done.lock().unwrap_or_else(|p| p.into_inner()).push((made, k, start.elapsed()));
             }
-            work();
         });
         let done = done.into_inner().unwrap_or_else(|p| p.into_inner());
         for (_, k, took) in done.iter().filter(|(_, _, took)| took.as_millis() >= 100) {
@@ -868,7 +862,9 @@ pub struct Buffer {
 // SAFETY: the handles are plain ids and the mapping stays valid for the life of the buffer. Reads and writes
 // through it only copy bytes, and callers wait for the GPU before touching a buffer it uses.
 unsafe impl Send for Buffer {}
-// SAFETY: as above.
+// SAFETY: as above. Several threads may write to one buffer at the same time, as when a model loads, but never to the
+// same bytes: a writer only gets a part of the buffer that nobody else writes or reads until all of them are done.
+// `Packer::place` gives every weight its own slice, and `copy_weights` gives every piece of one to a single thread.
 unsafe impl Sync for Buffer {}
 
 /// Copies to the card in pieces, each made in a small block that stays in the CPU's cache.
