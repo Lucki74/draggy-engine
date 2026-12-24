@@ -16,7 +16,7 @@ manual_is_multiple_of = "allow"
 [workspace.dependencies]
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
 half = "2"
 fancy-regex = "0.14"
 minijinja = { version = "2", features = ["builtins", "fuel", "json", "loop_controls", "preserve_order"] }

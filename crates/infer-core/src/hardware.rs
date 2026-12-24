@@ -55,6 +55,25 @@ pub fn probe() -> HardwareInfo {
     }
 }
 
+/// Bytes of memory this program takes up now, or 0 if nobody can say.
+#[cfg(target_os = "linux")]
+pub fn own_memory() -> u64 {
+    // sysinfo looks at every program on the computer for this.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kib = status.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    kib.unwrap_or(0) << 10
+}
+
+/// Bytes of memory this program takes up now, or 0 if nobody can say.
+#[cfg(not(target_os = "linux"))]
+pub fn own_memory() -> u64 {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
+    let Ok(me) = sysinfo::get_current_pid() else { return 0 };
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[me]), true, ProcessRefreshKind::nothing().with_memory());
+    sys.process(me).map_or(0, |p| p.memory())
+}
+
 /// Thread count for decode. Decode is memory bound, so physical cores win.
 pub fn default_threads(hw: &HardwareInfo) -> usize {
     hw.physical_cores.max(1)
@@ -64,4 +83,18 @@ pub fn default_threads(hw: &HardwareInfo) -> usize {
 pub fn free_disk(path: &std::path::Path) -> Option<u64> {
     let dir = if path.exists() { path } else { path.parent()? };
     fs4::available_space(dir).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_memory_grows_with_what_is_in_use() {
+        let before = own_memory();
+        let used = std::hint::black_box(vec![1u8; 300 << 20]);
+        let after = own_memory();
+        assert!(before > 0 && after > before + (100 << 20), "{before} {after}");
+        drop(used);
+    }
 }

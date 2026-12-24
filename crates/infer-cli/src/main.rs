@@ -4,6 +4,7 @@ mod chat;
 mod models;
 mod parity;
 mod plain;
+mod renderer;
 mod serve;
 mod store;
 mod tui;
@@ -15,7 +16,6 @@ use infer_core::graph::{part, GraphDevice, LoadError, StepTime, Timing};
 use infer_core::hardware;
 use infer_core::model::{Model, Session};
 use infer_core::sampler::{Sampler, SamplerParams};
-use infer_core::template::Message;
 use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
@@ -320,6 +320,10 @@ fn gpu_times(s: &mut Session, ids: &[u32], gen: usize) -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    let mut words = std::env::args().skip(1);
+    if words.next().is_some_and(|w| w == renderer::COMMAND) {
+        return Ok(renderer::serve(words.next().and_then(|w| w.parse().ok()))?);
+    }
     let started = Instant::now();
     config::init_logging();
     let cli = Cli::parse_from(serve::long_names(std::env::args_os()));
@@ -394,8 +398,10 @@ fn run() -> Result<()> {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let text = if chat {
-                let t = m.template.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
-                t.render(&[Message::new("user", prompt)], true, None)?
+                let renderer = m.template.clone().map(renderer::Renderer::new);
+                let messages = serde_json::json!([{ "role": "user", "content": prompt }]);
+                let vars = serde_json::json!({ "messages": messages, "add_generation_prompt": true, "enable_thinking": true });
+                renderer.ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?.render(vars)?
             } else {
                 prompt
             };

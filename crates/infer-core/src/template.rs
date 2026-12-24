@@ -6,6 +6,7 @@ use fancy_regex::{Captures, Regex};
 use minijinja::value::{Rest, Value as JVal};
 use minijinja::{context, filters, Environment, ErrorKind, State};
 use serde::{Deserialize, Serialize};
+use serde_json::ser::{Formatter, PrettyFormatter, Serializer};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,10 @@ const MAX_STEPS: u64 = 500_000_000;
 const MAX_TIME: Duration = Duration::from_secs(20);
 /// Bytes of a prompt. The largest request has 16 MiB.
 const MAX_TEXT: usize = 64 << 20;
+const TOO_MUCH: &str = "the chat template writes too much text";
 const TOO_LONG: &str = "the chat template takes too long, or the chat has too many messages for it";
 
+#[derive(Clone)]
 pub struct ChatTemplate {
     src: String,
     max_steps: u64,
@@ -44,29 +47,53 @@ fn tojson(v: JVal, kwargs: minijinja::value::Kwargs) -> std::result::Result<JVal
     let ascii: Option<bool> = kwargs.get("ensure_ascii")?;
     let separators: Option<Vec<String>> = kwargs.get("separators")?;
     kwargs.assert_all_used()?;
+    let invalid = |e: String| minijinja::Error::new(ErrorKind::InvalidOperation, e);
     let (item, key) = match separators.as_deref() {
+        // Those of Python's json.dumps.
         None => (", ", ": "),
         Some([item, key]) if indent.is_none() => (item.as_str(), key.as_str()),
-        Some(_) => return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson cannot use these separators")),
+        Some(_) => return Err(invalid("tojson cannot use these separators".into())),
     };
-    let mut json: serde_json::Value =
-        serde_json::to_value(&v).map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
-    if sort.unwrap_or(false) {
-        json = sorted(json);
+    // The text counts as it is written, since a short list can ask for a long one.
+    if indent.is_some_and(|n| n > MAX_TEXT) {
+        return Err(invalid(TOO_MUCH.into()));
     }
-    // Python's json.dumps separators: ", " and ": " and no ASCII escaping when ensure_ascii=False
-    let s = match indent {
-        Some(n) => {
-            let pad = vec![b' '; n];
-            let fmt = serde_json::ser::PrettyFormatter::with_indent(&pad);
-            let mut out = Vec::new();
-            let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
-            serde::Serialize::serialize(&json, &mut ser).map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
-            String::from_utf8_lossy(&out).into_owned()
-        }
-        None => py_compact(&json, item, key),
+    let mut json = json_text(&v, indent, item, key)?;
+    if sort.unwrap_or(false) {
+        let value = serde_json::to_value(&v).map_err(|e| invalid(e.to_string()))?;
+        json = json_text(&sorted(value), indent, item, key)?;
+    }
+    Ok(JVal::from_safe_string(if ascii.unwrap_or(false) { escaped(&json) } else { json }))
+}
+
+fn json_text(v: &impl Serialize, indent: Option<usize>, item: &str, key: &str) -> std::result::Result<String, minijinja::Error> {
+    let mut page = Page::until(Instant::now() + MAX_TIME);
+    let done = match indent {
+        Some(n) => v.serialize(&mut Serializer::with_formatter(&mut page, PrettyFormatter::with_indent(&vec![b' '; n]))),
+        None => v.serialize(&mut Serializer::with_formatter(&mut page, Separated { item, key })),
     };
-    Ok(JVal::from_safe_string(if ascii.unwrap_or(false) { escaped(&s) } else { s }))
+    done.map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
+    Ok(String::from_utf8(page.text).expect("serde writes text"))
+}
+
+/// JSON on one line, with these texts between the items and after a key.
+struct Separated<'a> {
+    item: &'a str,
+    key: &'a str,
+}
+
+impl Formatter for Separated<'_> {
+    fn begin_array_value<W: ?Sized + io::Write>(&mut self, to: &mut W, first: bool) -> io::Result<()> {
+        to.write_all(if first { b"" } else { self.item.as_bytes() })
+    }
+
+    fn begin_object_key<W: ?Sized + io::Write>(&mut self, to: &mut W, first: bool) -> io::Result<()> {
+        self.begin_array_value(to, first)
+    }
+
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, to: &mut W) -> io::Result<()> {
+        to.write_all(self.key.as_bytes())
+    }
 }
 
 /// Only the texts in JSON can hold such characters.
@@ -90,20 +117,6 @@ fn sorted(v: serde_json::Value) -> serde_json::Value {
         }
         serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(sorted).collect()),
         o => o,
-    }
-}
-
-fn py_compact(v: &serde_json::Value, item: &str, key: &str) -> String {
-    match v {
-        serde_json::Value::Array(a) => format!("[{}]", a.iter().map(|v| py_compact(v, item, key)).collect::<Vec<_>>().join(item)),
-        serde_json::Value::Object(m) => format!(
-            "{{{}}}",
-            m.iter()
-                .map(|(k, v)| format!("{}{key}{}", serde_json::to_string(k).unwrap(), py_compact(v, item, key)))
-                .collect::<Vec<_>>()
-                .join(item)
-        ),
-        o => serde_json::to_string(o).unwrap(),
     }
 }
 
@@ -201,7 +214,7 @@ impl ChatTemplate {
         let env = self.env(end)?;
         let tpl = env.get_template("chat").map_err(|e| Error::new(Code::Template, e.to_string()))?;
         let ctx = context! { bos_token => self.bos_token, eos_token => self.eos_token, ..vars };
-        let mut page = Page { text: Vec::new(), end, stopped: None };
+        let mut page = Page::until(end);
         let done = tpl.render_captured_to(ctx, &mut page).map(drop);
         if let Some(why) = page.stopped {
             return Err(Error::new(Code::Template, why));
@@ -230,10 +243,16 @@ struct Page {
     stopped: Option<&'static str>,
 }
 
+impl Page {
+    fn until(end: Instant) -> Page {
+        Page { text: Vec::new(), end, stopped: None }
+    }
+}
+
 impl io::Write for Page {
     fn write(&mut self, part: &[u8]) -> io::Result<usize> {
         if self.text.len() + part.len() > MAX_TEXT {
-            self.stopped = Some("the chat template writes too much text");
+            self.stopped = Some(TOO_MUCH);
         } else if Instant::now() > self.end {
             self.stopped = Some(TOO_LONG);
         }
@@ -369,7 +388,28 @@ mod tests {
         assert_eq!(t("ensure_ascii=false").unwrap(), r#"{"é": [1, "🙂"]}"#);
         assert_eq!(t("ensure_ascii=true").unwrap(), r#"{"\u00e9": [1, "\ud83d\ude42"]}"#);
         assert_eq!(t("separators=(',', ':')").unwrap(), r#"{"é":[1,"🙂"]}"#);
+        assert_eq!(t("indent=2").unwrap(), "{\n  \"é\": [\n    1,\n    \"🙂\"\n  ]\n}");
         assert_eq!(t("colour=1").unwrap_err(), Code::Template);
+    }
+
+    #[test]
+    fn everything_that_tojson_writes_counts() {
+        let list = "{% set l = range(1000) | list %}{% set s = 'x' * 100000 %}";
+        let nested = "{% set n = namespace(l=[1]) %}{% for i in range(40) %}{% set n.l = [n.l, n.l] %}{% endfor %}{% set l = n.l %}";
+        for (before, options) in [
+            (list, "separators=(s, '')"),
+            (list, "separators=('', s), sort_keys=true"),
+            (list, "indent=100000"),
+            (list, "indent=9999999999999"),
+            (nested, ""),
+            (nested, "sort_keys=true"),
+        ] {
+            let l = if options.contains("('', s)") { "[dict(a=1)] * 1000" } else { "l" };
+            // Nothing of the text is written, so only the filter can count it.
+            let src = format!("{before}{{% set text = ({l}) | tojson({options}) %}}");
+            let e = ChatTemplate::new(&src, "", "").unwrap().render(&[], false, None).unwrap_err();
+            assert!(e.code == Code::Template && e.detail.contains("too much text"), "{options}: {e} {}", e.detail);
+        }
     }
 
     #[test]
