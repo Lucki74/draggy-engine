@@ -492,8 +492,9 @@ mod tests {
     #[test]
     fn trying_out_tools_counts_for_the_request() {
         let meter = Meter::default();
-        let large = format!("root ::= {}", "[a-z]{0,2000} ".repeat(50));
-        while Grammar::parse_within(&large, &meter).is_ok() {}
+        let large = format!("root ::= {}", "[a-z]{0,2000} ".repeat(10));
+        let times = (0..).take_while(|_| Grammar::parse_within(&large, &meter).is_ok()).count();
+        assert!(times > 1, "{times}");
         let tool = Tool { name: "t", parameters: None };
         assert!(tags().grammar(&[tool], Choice::Must, false, &Split::off(), &meter).is_err());
     }
