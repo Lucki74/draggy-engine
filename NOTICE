@@ -18,9 +18,15 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   follows src/models/qwen35.cpp and ggml/src/ggml-cpu/ops.cpp at commit
   4ad6576f7e67ee72ca812e6619a0333302aafc8f. The scores in
   crates/infer-core/tests/data/qwen35.json were computed with llama.cpp.
+  The layers of Gemma 4 (crates/infer-core/src/gemma4.rs) follow
+  src/models/gemma4.cpp at the same commit, and the scores in
+  crates/infer-core/tests/data/gemma4.json were computed with llama.cpp.
   The parts that only Qwen4 has (hyper.rs, ngram.rs and block_index.rs in
   crates/infer-core/src) follow src/models/qwen4exp.cpp and
-  ggml/src/ggml-cpu/ops.cpp at the same commit.
+  ggml/src/ggml-cpu/ops.cpp at the same commit. The gate on the attention
+  output (gate.rs) and MiniCPM5 (minicpm5.rs) follow
+  src/models/minicpm5-moe.cpp at the same commit, and the scores in
+  crates/infer-core/tests/data/gated.json were computed with llama.cpp.
   llama.cpp also serves as the comparison oracle in the parity tests; its
   binaries are not distributed with this project.
   The Vulkan shaders in crates/infer-vulkan/shaders/ggml, and the compiled

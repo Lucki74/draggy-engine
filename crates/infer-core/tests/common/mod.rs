@@ -4,7 +4,10 @@
 // Every file with tests compiles this module for itself and uses only a part of it.
 #![allow(dead_code)]
 
+pub mod compare;
 pub mod decoder;
+pub mod gated;
+pub mod gemma4;
 
 use infer_core::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
 
