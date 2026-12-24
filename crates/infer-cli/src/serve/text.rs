@@ -6,7 +6,7 @@ pub const THINK: &str = "<think>";
 pub const END_THINK: &str = "</think>";
 
 /// Length of the longest end of `text` that could still grow into `word`.
-fn partial(text: &str, word: &str) -> usize {
+pub fn partial(text: &str, word: &str) -> usize {
     let start = text.len().saturating_sub(word.len().saturating_sub(1));
     (start..text.len()).filter(|&i| text.is_char_boundary(i)).find(|&i| word.starts_with(&text[i..])).map_or(0, |i| text.len() - i)
 }
@@ -77,6 +77,11 @@ impl Split {
 
     pub fn is_reasoning(&self) -> bool {
         matches!(self.at, At::Opened | At::Reasoning)
+    }
+
+    /// Whether a reasoning block can still open.
+    pub fn may_open(&self) -> bool {
+        self.at == At::Start
     }
 
     pub fn push(&mut self, piece: &str) -> Vec<(Part, String)> {
