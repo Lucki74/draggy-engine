@@ -830,8 +830,8 @@ impl Meta {
                 x.sliding_window = g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize;
                 if arch == "gemma2" {
                     x.windowed = all_but_each(2, n_layer);
-                    x.attn_softcap = f("attn_logit_softcapping").unwrap_or(0.0);
-                    x.final_softcap = f("final_logit_softcapping").unwrap_or(0.0);
+                    x.attn_softcap = f("attn_logit_softcapping").unwrap_or(50.0);
+                    x.final_softcap = f("final_logit_softcapping").unwrap_or(30.0);
                     if n_layer == 46 {
                         x.attn_scale = Some(1.0 / ((n_embd / n_head) as f32).sqrt());
                     }
