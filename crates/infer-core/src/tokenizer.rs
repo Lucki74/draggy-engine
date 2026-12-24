@@ -236,28 +236,74 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
     ends
 }
 
-/// Finds the special tokens in `text`: where each one starts and ends, and which it is. The first of `specials` go first, as
-/// in llama.cpp. The text is searched once for each of them, no matter in how many pieces the others have cut it.
+/// Finds the special tokens in `text`: where each one starts and ends, and which it is. `specials` begins with the longest,
+/// and the first of them go first, as in llama.cpp. The text is read a few times for each length that they have, no matter
+/// how many there are or in how many pieces the others have cut it.
 fn find_specials(specials: &[(String, u32)], text: &str) -> Vec<(usize, usize, u32)> {
     let mut taken = vec![false; text.len()];
     let mut found = Vec::new();
-    // Most do not occur, and this tells it faster than `find`.
-    for (word, id) in specials.iter().filter(|(word, _)| text.contains(word.as_str())) {
-        let mut from = 0;
-        while let Some(start) = text[from..].find(word.as_str()).map(|i| from + i) {
-            let end = start + word.len();
+    for words in specials.chunk_by(|a, b| a.0.len() == b.0.len()) {
+        let len = words[0].0.len();
+        let mut places = occurrences(words, text);
+        places.sort_unstable();
+        for (word, start) in places {
+            let end = start + len;
             // Those before it are at least as long, so one that is in the way covers its first or its last byte.
-            if taken[start] || taken[end - 1] {
-                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
-                continue;
+            if !taken[start] && !taken[end - 1] && text.as_bytes()[start..end] == *words[word].0.as_bytes() {
+                taken[start..end].fill(true);
+                found.push((start, end, words[word].1));
             }
-            taken[start..end].fill(true);
-            found.push((start, end, *id));
-            from = end;
         }
     }
     found.sort_unstable();
     found
+}
+
+/// Which of `words`, all of the same length, may start where in `text`: every place where one does, and hardly another.
+fn occurrences(words: &[(String, u32)], text: &str) -> Vec<(usize, usize)> {
+    /// Searching for this many one by one is faster, as most do not occur.
+    const FEW: usize = 8;
+    let len = words[0].0.len();
+    if words.len() <= FEW {
+        let each = words.iter().enumerate().filter(|(_, (word, _))| text.contains(word.as_str()));
+        return each.flat_map(|(i, (word, _))| starts(word, text).map(move |start| (i, start))).collect();
+    }
+    if len > text.len() {
+        return Vec::new();
+    }
+    // The hash of the bytes in a window, which moves along the text. Any odd factor would do.
+    const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
+    let add = |hash: u64, byte: u8| hash.wrapping_mul(FACTOR).wrapping_add(byte as u64 + 1);
+    let hash = |bytes: &[u8]| bytes.iter().fold(0, |hash, b| add(hash, *b));
+    let first = (1..len).fold(1u64, |power, _| power.wrapping_mul(FACTOR));
+    let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::with_capacity(words.len());
+    for (i, (word, _)) in words.iter().enumerate() {
+        let same = by_hash.entry(hash(word.as_bytes())).or_default();
+        // Of two equal words only the first is ever found.
+        if same.iter().all(|other| words[*other].0 != *word) {
+            same.push(i);
+        }
+    }
+    let text = text.as_bytes();
+    let mut window = hash(&text[..len]);
+    let mut places = Vec::new();
+    for start in 0..=text.len() - len {
+        if start > 0 {
+            window = add(window.wrapping_sub((text[start - 1] as u64 + 1).wrapping_mul(first)), text[start + len - 1]);
+        }
+        places.extend(by_hash.get(&window).into_iter().flatten().map(|word| (*word, start)));
+    }
+    places
+}
+
+/// Every place where `word` starts in `text`, also where two of them overlap.
+fn starts<'a>(word: &'a str, text: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let start = from + text[from..].find(word)?;
+        from = start + word.chars().next().map_or(1, char::len_utf8);
+        Some(start)
+    })
 }
 
 impl Tokenizer {
@@ -863,23 +909,24 @@ mod tests {
         assert_eq!(ends(&["</s>", "<rfl:parameter name=\""], "", None).0.len(), 0);
     }
 
+    fn one_after_the_other(specials: &[(String, u32)], text: &str) -> Vec<(usize, usize, u32)> {
+        let mut parts = vec![(0, text.len(), None)];
+        for (word, id) in specials {
+            let mut next = Vec::new();
+            for (mut start, end, special) in parts {
+                while let Some(at) = text[start..end].find(word.as_str()).filter(|_| special.is_none()) {
+                    next.extend([(start, start + at, None), (start + at, start + at + word.len(), Some(*id))]);
+                    start += at + word.len();
+                }
+                next.push((start, end, special));
+            }
+            parts = next;
+        }
+        parts.into_iter().filter_map(|(start, end, special)| Some((start, end, special?))).collect()
+    }
+
     #[test]
     fn special_tokens_are_found_like_splitting_at_one_after_the_other() {
-        fn slow(specials: &[(String, u32)], text: &str) -> Vec<(usize, usize, u32)> {
-            let mut parts = vec![(0, text.len(), None)];
-            for (word, id) in specials {
-                let mut next = Vec::new();
-                for (mut start, end, special) in parts {
-                    while let Some(at) = text[start..end].find(word.as_str()).filter(|_| special.is_none()) {
-                        next.extend([(start, start + at, None), (start + at, start + at + word.len(), Some(*id))]);
-                        start += at + word.len();
-                    }
-                    next.push((start, end, special));
-                }
-                parts = next;
-            }
-            parts.into_iter().filter_map(|(start, end, special)| Some((start, end, special?))).collect()
-        }
         let words = ["aéb", "ébé", "aa", "éa", "ab", "b"];
         let specials: Vec<(String, u32)> = words.iter().zip(0..).map(|(w, id)| (w.to_string(), id)).collect();
         let mut seed = 3u64;
@@ -891,7 +938,27 @@ mod tests {
             let text: String = (0..next() % 20).map(|_| ['a', 'b', 'é', 'c'][next() % 4]).collect();
             // Some without the last ones, which are found nearly everywhere.
             let specials = &specials[..3 + next() % 4];
-            assert_eq!(find_specials(specials, &text), slow(specials, &text), "{text}");
+            assert_eq!(find_specials(specials, &text), one_after_the_other(specials, &text), "{text}");
+        }
+    }
+
+    #[test]
+    fn many_special_tokens_of_one_length_are_found_too() {
+        // All words of two and three letters, so nearly every place starts several.
+        let letters = ["a", "b", "é"];
+        let two: Vec<String> = letters.iter().flat_map(|a| letters.map(|b| format!("{a}{b}"))).collect();
+        let three = two.iter().flat_map(|a| letters.map(|b| format!("{a}{b}")));
+        let mut words: Vec<String> = three.chain(two.clone()).filter(|w| w != "aba" && w != "bb").chain(["aa".into()]).collect();
+        words.sort_by_key(|w| Reverse(w.len()));
+        let specials: Vec<(String, u32)> = words.into_iter().zip(0..).collect();
+        let mut seed = 5u64;
+        for _ in 0..5000 {
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) as usize
+            };
+            let text: String = (0..next() % 20).map(|_| ["a", "b", "é", "c"][next() % 4]).collect();
+            assert_eq!(find_specials(&specials, &text), one_after_the_other(&specials, &text), "{text}");
         }
     }
 
@@ -900,7 +967,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut tk = tokenizer((0..200_000).map(|i| format!("<{i}>")).collect());
-            tk.specials = (0..5000).rev().map(|i| (format!("<{i}>"), i)).collect();
+            tk.specials = (0..200_000).rev().map(|i| (format!("<{i}>"), i)).collect();
             tk.specials.sort_by_key(|(word, _)| Reverse(word.len()));
             assert_eq!(tk.encode(&"<7>".repeat(1_000_000), false, true), vec![7; 1_000_000]);
             tk.model = Model::Spm;

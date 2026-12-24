@@ -1333,6 +1333,15 @@ impl Model {
         })
     }
 
+    /// The cache type that a session gets when it asks for `kv`. Q8_0 needs heads whose size is a multiple of 32.
+    pub fn kv_type(&self, kv: KvType) -> KvType {
+        if self.hp.head_dim % 32 == 0 {
+            kv
+        } else {
+            KvType::F16
+        }
+    }
+
     /// Cache bytes needed per token position across all layers (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
         let cached = self.linear_layers().filter(|l| l.is_none()).count();
@@ -1518,11 +1527,10 @@ impl Session {
         self.expert_log = Some(to);
     }
 
-    /// Like `new` with a chosen cache type. Q8_0 needs the head size to be a multiple of 32
-    /// and otherwise falls back to f16.
+    /// Like `new` with a chosen cache type, if the model can have it.
     pub fn with_kv(model: Arc<Model>, n_ctx: usize, kv: KvType) -> Session {
         let hp = &model.hp;
-        let kv = if hp.head_dim % 32 == 0 { kv } else { KvType::F16 };
+        let kv = model.kv_type(kv);
         let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
         let rows = |linear: bool| if linear || graph.is_some() { 0 } else { n_ctx };
         Session {
