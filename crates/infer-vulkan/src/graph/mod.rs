@@ -11,8 +11,8 @@ mod vk;
 
 use check::Wrong;
 use infer_core::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times,
-    Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime,
+    Times, Timing, Weight,
 };
 use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
@@ -454,12 +454,13 @@ struct Mat {
 
 struct Layer {
     attn_norm: Slice,
-    wq: Mat,
-    wk: Mat,
-    wv: Mat,
-    wo: Mat,
+    mixer: Mixer,
     ffn_norm: Slice,
     ffn: Ffn,
+}
+
+enum Mixer {
+    Attention { wq: Mat, wk: Mat, wv: Mat, wo: Mat },
 }
 
 enum Ffn {
@@ -474,25 +475,33 @@ enum Ffn {
 
 impl Layer {
     fn mats(&self) -> impl Iterator<Item = &Mat> {
+        let mixer = match &self.mixer {
+            Mixer::Attention { wq, wk, wv, wo } => vec![wq, wk, wv, wo],
+        };
         let ffn = match &self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
             Ffn::Experts => vec![],
         };
-        [&self.wq, &self.wk, &self.wv, &self.wo].into_iter().chain(ffn)
+        mixer.into_iter().chain(ffn)
     }
 
     fn mats_mut(&mut self) -> impl Iterator<Item = &mut Mat> {
+        let mixer = match &mut self.mixer {
+            Mixer::Attention { wq, wk, wv, wo } => vec![wq, wk, wv, wo],
+        };
         let ffn = match &mut self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
             Ffn::Experts => vec![],
         };
-        [&mut self.wq, &mut self.wk, &mut self.wv, &mut self.wo].into_iter().chain(ffn)
+        mixer.into_iter().chain(ffn)
     }
 }
 
 /// The matrices of a layer that go to the card.
 fn weights<'a>(l: &DecoderLayer<'a>) -> Vec<Weight<'a>> {
-    let mut all = vec![l.wq, l.wk, l.wv, l.wo];
+    let mut all = match &l.mixer {
+        DecoderMixer::Attention { wq, wk, wv, wo } => vec![*wq, *wk, *wv, *wo],
+    };
     if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
         all.extend([*gate, *up, *down]);
     }
@@ -670,10 +679,11 @@ impl Net {
         for l in &d.layers {
             layers.push(Layer {
                 attn_norm: p.floats(l.attn_norm)?,
-                wq: p.mat(&l.wq)?,
-                wk: p.mat(&l.wk)?,
-                wv: p.mat(&l.wv)?,
-                wo: p.mat(&l.wo)?,
+                mixer: match &l.mixer {
+                    DecoderMixer::Attention { wq, wk, wv, wo } => {
+                        Mixer::Attention { wq: p.mat(wq)?, wk: p.mat(wk)?, wv: p.mat(wv)?, wo: p.mat(wo)? }
+                    }
+                },
                 ffn_norm: p.floats(l.ffn_norm)?,
                 ffn: match &l.ffn {
                     DecoderFfn::Dense { gate, up, down } => Ffn::Dense { gate: p.mat(gate)?, up: p.mat(up)?, down: p.mat(down)? },
@@ -970,20 +980,24 @@ impl State {
             let xn = self.xn.at(0, n as u64 * row);
             b.norm(&x, &l.attn_norm, &xn, n);
             let xq = acts(xn, n);
-            b.convert(&xq, &[(&l.wq, m), (&l.wk, n), (&l.wv, n)]);
-            b.mat(&l.wq, &xq, m, Out::Plain(&self.q.all()));
-            b.mat(&l.wk, &xq, n, Out::Plain(&self.k.all()));
-            let stored = if n == 1 { &last_pos } else { &every_pos };
-            b.mat(&l.wv, &xq, n, Out::Cache(&vc.all(), stored));
-            b.rope(&self.q.all(), &self.q.all(), pos, net.n_head, m, false);
-            b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, true);
-            b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv);
-
-            let from = self.row_of(&x, n - m, m);
             let to = self.x.at(0, m as u64 * row);
-            let a = acts(self.attn.all(), m);
-            b.convert(&a, &[(&l.wo, m)]);
-            b.mat(&l.wo, &a, m, Out::Add(&to, &from));
+            match &l.mixer {
+                Mixer::Attention { wq, wk, wv, wo } => {
+                    b.convert(&xq, &[(wq, m), (wk, n), (wv, n)]);
+                    b.mat(wq, &xq, m, Out::Plain(&self.q.all()));
+                    b.mat(wk, &xq, n, Out::Plain(&self.k.all()));
+                    let stored = if n == 1 { &last_pos } else { &every_pos };
+                    b.mat(wv, &xq, n, Out::Cache(&vc.all(), stored));
+                    b.rope(&self.q.all(), &self.q.all(), pos, net.n_head, m, false);
+                    b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, true);
+                    b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv);
+
+                    let from = self.row_of(&x, n - m, m);
+                    let a = acts(self.attn.all(), m);
+                    b.convert(&a, &[(wo, m)]);
+                    b.mat(wo, &a, m, Out::Add(&to, &from));
+                }
+            }
 
             let xn = self.xn.at(0, m as u64 * row);
             b.norm(&to, &l.ffn_norm, &xn, m);
