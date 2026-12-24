@@ -1,0 +1,140 @@
+//! Weights that the engine would leave out. A model with such weights gives other answers than it should, so it is refused.
+
+mod common;
+
+use common::decoder::{gemma2, gemma3, granite};
+use common::gemma4::{gemma4, gemma4_plain};
+use common::*;
+use infer_core::model::{Model, Session};
+use infer_core::{Code, Error};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+struct File(PathBuf);
+
+impl Drop for File {
+    fn drop(&mut self) {
+        // Windows can't remove a file that is mapped, so there it stays until the system cleans up.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn load(g: &Gguf) -> Result<Model, Error> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("draggy-unused-{}-{}.gguf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+    let file = File(std::env::temp_dir().join(name));
+    std::fs::write(&file.0, g.bytes()).unwrap();
+    Model::load(&file.0)
+}
+
+fn with(mut g: Gguf, name: &str) -> Gguf {
+    g.tensors.push(Tensor { name: name.into(), dims: vec![64], data: vec![0.5; 64] });
+    g
+}
+
+fn all() -> Vec<Gguf> {
+    vec![gemma4(), gemma4_plain(), gemma3(), gemma2(), granite(), model(&split()), model(&joined()), model(&experts()), model(&sparse())]
+}
+
+#[test]
+fn every_weight_is_used_or_refused() {
+    for g in all() {
+        load(&g).unwrap();
+        let layers = g.tensors.iter().filter(|t| t.name.ends_with(".attn_output.weight") || t.name.ends_with(".ssm_out.weight")).count();
+        let behind = format!("blk.{layers}.attn_norm.weight");
+        for name in ["output.bias", "blk.0.attn_output.bias", "blk.0.ffn_down.bias", "blk.1.new.weight", "new.weight", &behind] {
+            let e = load(&with(g.clone(), name)).err().unwrap();
+            assert!(e.code == Code::UnsupportedArch && e.message.ends_with(&format!(": {name}")), "{e}");
+        }
+    }
+}
+
+#[test]
+fn weights_for_other_tasks_are_left_out() {
+    for g in all() {
+        for name in ["cls.output.weight", "cls.output.bias", "dense_2.weight", "dense_2.bias", "dense_3.weight"] {
+            load(&with(g.clone(), name)).unwrap();
+        }
+    }
+}
+
+/// The scores after a short text.
+fn scores(g: &Gguf) -> Vec<f32> {
+    Session::new(Arc::new(load(g).unwrap()), 64).forward(&(5..45).collect::<Vec<_>>(), false).unwrap()
+}
+
+#[test]
+fn the_options_of_yarn_are_read_or_refused() {
+    let set = |key: &str, v: f32| {
+        let mut g = granite();
+        g.set(&format!("granite.rope.scaling.{key}"), Meta::F32(v));
+        g
+    };
+    let usual = scores(&granite());
+    for (key, same, other) in [("yarn_beta_fast", 32.0, 8.0), ("yarn_beta_slow", 1.0, 4.0)] {
+        assert_eq!(scores(&set(key, same)), usual, "{key}");
+        assert_ne!(scores(&set(key, other)), usual, "{key}");
+    }
+    for same in [1.0, -1.0] {
+        assert_eq!(scores(&set("yarn_ext_factor", same)), usual);
+    }
+    for other in [0.0, 0.5, f32::NAN] {
+        let e = load(&set("yarn_ext_factor", other)).err().unwrap();
+        assert!(e.code == Code::UnsupportedArch && e.message.contains("yarn_ext_factor"), "{e}");
+    }
+}
+
+#[test]
+fn weights_turned_with_a_hadamard_matrix_are_refused() {
+    for mut g in all() {
+        g.set("prism.hadamard.version", Meta::U32(1));
+        let e = load(&g).err().unwrap();
+        assert!(e.code == Code::UnsupportedArch && e.message.contains("prism.hadamard.version"), "{e}");
+    }
+}
+
+/// A folder with a small checkpoint of one layer that also has a weight called `more`.
+fn load_checkpoint(more: &str) -> Result<Model, Error> {
+    const N: usize = 8;
+    let mut weights: Vec<(String, Vec<usize>)> = vec![
+        ("model.embed_tokens.weight".into(), vec![N, N]),
+        ("model.norm.weight".into(), vec![N]),
+        ("model.layers.0.input_layernorm.weight".into(), vec![N]),
+        ("model.layers.0.post_attention_layernorm.weight".into(), vec![N]),
+        (more.into(), vec![N]),
+    ];
+    for part in ["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "mlp.gate", "mlp.up", "mlp.down"] {
+        weights.push((format!("model.layers.0.{part}_proj.weight"), vec![N, N]));
+    }
+    let (mut header, mut end) = (Vec::new(), 0);
+    for (name, shape) in &weights {
+        let start = end;
+        end += shape.iter().product::<usize>() * 4;
+        header.push(format!(r#""{name}": {{"dtype": "F32", "shape": {shape:?}, "data_offsets": [{start}, {end}]}}"#));
+    }
+    let header = format!("{{{}}}", header.join(", "));
+    let model = [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &vec![0; end]].concat();
+    let config = format!(
+        r#"{{"model_type": "llama", "hidden_size": {N}, "num_hidden_layers": 1, "intermediate_size": {N}, "num_attention_heads": 1}}"#
+    );
+    let tokenizer = r#"{"model": {"type": "BPE", "vocab": {"a": 3}, "merges": []}}"#;
+    let dir = std::env::temp_dir().join(format!("draggy-unused-{}-{more}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in [("model.safetensors", &model[..]), ("config.json", config.as_bytes()), ("tokenizer.json", tokenizer.as_bytes())] {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    let loaded = Model::load(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    loaded
+}
+
+#[test]
+fn every_weight_of_a_checkpoint_is_used_or_refused() {
+    // It follows from the config.
+    load_checkpoint("model.layers.0.self_attn.rotary_emb.inv_freq").unwrap();
+    for name in ["model.layers.0.mlp.down_proj.bias", "model.layers.1.input_layernorm.weight", "new"] {
+        let e = load_checkpoint(name).err().unwrap();
+        assert!(e.code == Code::UnsupportedArch && e.message.ends_with(&format!(": {name}")), "{e}");
+    }
+}

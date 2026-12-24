@@ -5,9 +5,9 @@
 use crate::error::{st_err, Result};
 use crate::mmap::Bytes;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const MAX_HEADER: u64 = 100 * 1024 * 1024;
 
@@ -164,6 +164,8 @@ impl SafeTensorsFile {
 pub struct Checkpoint {
     pub shards: Vec<SafeTensorsFile>,
     weight_map: HashMap<String, usize>,
+    /// The names that `tensor` has found.
+    read: Mutex<HashSet<String>>,
 }
 
 impl Checkpoint {
@@ -173,7 +175,7 @@ impl Checkpoint {
         if !is_index {
             let f = SafeTensorsFile::open(path)?;
             let weight_map = f.tensors.iter().map(|t| (t.name.clone(), 0)).collect();
-            return Ok(Checkpoint { shards: vec![f], weight_map });
+            return Ok(Checkpoint { shards: vec![f], weight_map, read: Mutex::default() });
         }
         let dir = path.parent().unwrap_or(Path::new("."));
         let idx: Value = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -204,15 +206,18 @@ impl Checkpoint {
                 return Err(st_err(format!("tensor {name} listed in index but absent from {}", files[*i])));
             }
         }
-        Ok(Checkpoint { shards, weight_map })
+        Ok(Checkpoint { shards, weight_map, read: Mutex::default() })
     }
 
-    pub fn names(&self) -> impl Iterator<Item = &String> {
-        self.weight_map.keys()
+    /// The names that nobody has looked up.
+    pub fn unread(&self) -> impl Iterator<Item = &String> {
+        let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.weight_map.keys().filter(move |name| !read.contains(*name))
     }
 
     pub fn tensor(&self, name: &str) -> Option<(&SafeTensorsFile, &StTensor)> {
         let i = *self.weight_map.get(name)?;
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
         let s = &self.shards[i];
         s.tensor(name).map(|t| (s, t))
     }

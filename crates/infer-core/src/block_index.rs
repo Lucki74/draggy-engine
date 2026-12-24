@@ -118,6 +118,13 @@ impl Index {
         })
     }
 
+    /// Leaves out the weights of layer `i`, which attends to the whole text. Files have them all the same.
+    pub fn skip(src: &Src, i: usize) {
+        for s in ["q_proj", "k_proj", "q_norm", "k_norm"] {
+            src.skip(&format!("blk.{i}.indexer.{s}.weight"));
+        }
+    }
+
     /// Bytes that a session keeps for each token.
     pub fn bytes_per_token(&self) -> u64 {
         ((self.dim + self.dim.div_ceil(self.block)) * size_of::<u16>()) as u64
