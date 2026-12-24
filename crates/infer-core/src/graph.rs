@@ -33,13 +33,27 @@ pub struct DecoderLayer<'a> {
     pub wv: Weight<'a>,
     pub wo: Weight<'a>,
     pub ffn_norm: &'a [f32],
-    pub gate: Weight<'a>,
-    pub up: Weight<'a>,
-    pub down: Weight<'a>,
+    pub ffn: DecoderFfn<'a>,
 }
 
+/// What follows the second norm of a layer.
+pub enum DecoderFfn<'a> {
+    Dense {
+        gate: Weight<'a>,
+        up: Weight<'a>,
+        down: Weight<'a>,
+    },
+    /// A mixture of experts, which the CPU computes from the computer's memory. The device hands the normalized
+    /// activations to the `Experts` of `forward` and adds what they return.
+    Experts,
+}
+
+/// Computes the experts of a layer. It gets the number of the layer and the normalized activations of some tokens, and
+/// fills the last slice with the sum of the experts for each of them. After an error the device stops the batch.
+pub type Experts<'a> = dyn FnMut(usize, &[f32], &mut [f32]) -> Result<(), String> + 'a;
+
 /// A plain Llama decoder: pre-norm, rotary positions on adjacent pairs, grouped-query attention
-/// over the whole context and a SiLU-gated feed-forward network, without biases.
+/// over the whole context and a SiLU-gated feed-forward network or a mixture of them, without biases.
 pub struct Decoder<'a> {
     pub n_embd: usize,
     pub n_ff: usize,
@@ -115,6 +129,8 @@ pub mod part {
     pub const END: &str = "after the GPU ends";
     /// Both, where the driver can't tell them apart.
     pub const AROUND: &str = "before and after the GPU's work";
+    /// The CPU's work on the experts, and moving their inputs and results.
+    pub const EXPERTS: &str = "experts on the CPU";
     pub const LOGITS: &str = "reading logits";
     pub const CHECK: &str = "checking logits";
     /// The only one that the device's clock measures.
@@ -175,8 +191,8 @@ pub trait GraphSession: Send {
     fn input(&mut self, n: usize) -> &mut [f32];
     /// Runs the `n` tokens in `input` at the positions from `pos` and appends the logits of the last
     /// token, or of every token with `all`, to `logits`. Cache rows from `pos` on are overwritten, so
-    /// cutting a conversation short needs no call.
-    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>) -> Result<(), String>;
+    /// cutting a conversation short needs no call. `experts` runs once for each layer that has them, in order.
+    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String>;
     fn stats(&self) -> GraphStats;
     /// Measures from the next `forward` on, and forgets what was measured before.
     fn set_timing(&mut self, timing: Timing);

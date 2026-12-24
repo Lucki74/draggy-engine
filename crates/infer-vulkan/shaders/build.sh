@@ -67,5 +67,6 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
     c attention_plain flash_attn.comp $fa -DDATA_A_IQ4_NL=1
     c attention_reduce flash_attn_split_k_reduce.comp
     c swiglu swiglu.comp -DA_TYPE=float -DD_TYPE=float
+    c add add.comp $f32
 }
 cat build.sh ggml/*.comp ggml/*.glsl | sha256sum | cut -d' ' -f1 > spv/SOURCES.sha256

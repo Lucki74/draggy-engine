@@ -11,7 +11,7 @@ use crate::delta_net::{self, sigmoid, DeltaNet, Memory};
 use crate::error::{Code, Error, Result};
 use crate::gguf::Gguf;
 use crate::graph::{
-    part, Decoder, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::mmap::Bytes;
@@ -1285,8 +1285,10 @@ impl Model {
                 return Err(unsupported("linear attention"));
             };
             layer(l, a)?;
-            let Ffn::Dense { gate, up, down } = &l.ffn else {
-                return Err(unsupported("a mixture of experts"));
+            let ffn = match &l.ffn {
+                Ffn::Dense { gate, up, down } => DecoderFfn::Dense { gate: gate.weight(), up: up.weight(), down: down.weight() },
+                Ffn::Moe(moe) if moe.shared.is_some() => return Err(unsupported("shared experts")),
+                Ffn::Moe(_) => DecoderFfn::Experts,
             };
             layers.push(DecoderLayer {
                 attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
@@ -1295,9 +1297,7 @@ impl Model {
                 wv: a.wv.weight(),
                 wo: a.wo.weight(),
                 ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
-                gate: gate.weight(),
-                up: up.weight(),
-                down: down.weight(),
+                ffn,
             });
         }
         Ok(Decoder {
@@ -1367,7 +1367,7 @@ pub(crate) struct Worker {
     cpu: Cpu,
     pub pool: &'static Pool,
     encoded: Vec<u8>,
-    /// The experts chosen so far, when someone wants to know: `n_expert_used` for each token of a layer.
+    /// The experts chosen in this layer, when someone wants to know: `n_expert_used` for each token.
     chosen: Option<Vec<usize>>,
 }
 
@@ -1513,7 +1513,7 @@ impl Session {
         session
     }
 
-    /// Writes the experts that every token uses to `to` from now on. Only the CPU backend does this.
+    /// Writes the experts that every token uses to `to` from now on.
     pub fn log_experts(&mut self, to: File) {
         self.expert_log = Some(to);
     }
@@ -1644,6 +1644,13 @@ impl Session {
         Ok(())
     }
 
+    fn write_experts(&mut self, lines: &str) {
+        if let Some(Err(e)) = self.expert_log.as_mut().map(|to| to.write_all(lines.as_bytes())) {
+            log::warn!("cannot write down the experts: {e}");
+            self.expert_log = None;
+        }
+    }
+
     fn forward_inner(&mut self, toks: &[u32], all: bool, logits: &mut Vec<f32>) -> Result<()> {
         let m = self.model.clone();
         let hp = &m.hp;
@@ -1666,6 +1673,9 @@ impl Session {
             let failed = |e: &str| Error::new(Code::Backend, "the GPU cannot run this conversation").with_detail(e);
             let g = g.as_mut().map_err(|e| failed(e))?;
             logits.reserve_exact(if all { n } else { 1 } * hp.n_vocab);
+            let mut w = Worker::new();
+            w.chosen = self.expert_log.is_some().then(Vec::new);
+            let mut lines = String::new();
             for (i, some) in toks.chunks(g.max_batch(all)).enumerate() {
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err(Error::new(Code::Cancelled, "cancelled"));
@@ -1676,12 +1686,29 @@ impl Session {
                 self.times.lap(None);
                 m.embed(some, g.input(some.len()));
                 self.times.lap(Some(part::EMBED));
-                g.forward(some.len(), pos0 + i * g.max_batch(all), all, logits).map_err(|e| failed(&e))?;
+                let pos = pos0 + i * g.max_batch(all);
+                let mut experts = |layer: usize, xn: &[f32], out: &mut [f32]| {
+                    let Ffn::Moe(moe) = &m.layers[layer].ffn else { unreachable!("the device was told which layers have experts") };
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Err("cancelled".into());
+                    }
+                    moe_ffn(&mut w, moe, hp, xn, out);
+                    // The last layer may compute only the last token.
+                    note_experts(&mut lines, &mut w, layer, pos + some.len() - xn.len() / d, hp);
+                    Ok(())
+                };
+                let done = g.forward(some.len(), pos, all, logits, &mut experts);
+                if done.is_err() && self.cancel.load(Ordering::Relaxed) {
+                    return Err(Error::new(Code::Cancelled, "cancelled"));
+                }
+                done.map_err(|e| failed(&e))?;
             }
+            self.write_experts(&lines);
             return Ok(());
         }
         let mut w = Worker::new();
         w.chosen = self.expert_log.is_some().then(Vec::new);
+        let mut lines = String::new();
         let mut x = vec![0f32; n * d];
         m.embed(toks, &mut x);
         // Every stream starts with the embedding.
@@ -1714,6 +1741,7 @@ impl Session {
                     let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
                     net.forward(&mut w, &xn, hp.eps, before, after, &mut proj);
                     finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
+                    note_experts(&mut lines, &mut w, li, pos0, hp);
                     continue;
                 }
             };
@@ -1767,22 +1795,9 @@ impl Session {
             }
             w.mul(vec![Job { mat: &a.wo, x: &attn, out: &mut proj }]);
             finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
+            note_experts(&mut lines, &mut w, li, pos0, hp);
         }
-
-        if let (Some(to), Some(chosen)) = (&mut self.expert_log, w.chosen.take()) {
-            let layers = m.layers.iter().enumerate().filter(|(_, l)| matches!(l.ffn, Ffn::Moe(_))).map(|(i, _)| i);
-            let rows = layers.flat_map(|l| (pos0..pos0 + n).map(move |pos| (pos, l)));
-            let mut lines = String::new();
-            for ((pos, l), experts) in rows.zip(chosen.chunks_exact(hp.n_expert_used.max(1))) {
-                lines += &format!("{pos} {l}");
-                experts.iter().for_each(|e| lines += &format!(" {e}"));
-                lines.push('\n');
-            }
-            if let Err(e) = to.write_all(lines.as_bytes()) {
-                log::warn!("cannot write down the experts: {e}");
-                self.expert_log = None;
-            }
-        }
+        self.write_experts(&lines);
 
         let first = if all { 0 } else { n - 1 };
         let nout = n - first;
@@ -1900,6 +1915,17 @@ fn moe_ffn(w: &mut Worker, moe: &Moe, hp: &Hparams, xn: &[f32], out: &mut [f32])
             math::add_scaled(w.cpu, o, y, weight);
         }
     }
+}
+
+/// Moves the experts chosen in a layer from the worker to `lines`, for tokens at the positions from `pos` on.
+fn note_experts(lines: &mut String, w: &mut Worker, layer: usize, pos: usize, hp: &Hparams) {
+    let Some(chosen) = &mut w.chosen else { return };
+    for (i, experts) in chosen.chunks_exact(hp.n_expert_used.max(1)).enumerate() {
+        *lines += &format!("{} {layer}", pos + i);
+        experts.iter().for_each(|e| *lines += &format!(" {e}"));
+        lines.push('\n');
+    }
+    chosen.clear();
 }
 
 /// Adds the weighted results of the experts in `chosen` to `out`, all computed in the same steps.

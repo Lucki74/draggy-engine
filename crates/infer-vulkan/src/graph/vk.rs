@@ -1399,7 +1399,7 @@ impl Recording {
             // The GPU ended this long before the CPU knew.
             return Ok(vec![(part::GPU, gpu), (part::START, all - gpu - since_end), (part::END, since_end)]);
         }
-        let name = |i: usize| self.steps.get(i).map_or("copy of the logits", |s| s.label.as_str());
+        let name = |i: usize| self.steps.get(i).map_or("copy for the CPU", |s| s.label.as_str());
         Ok(stamps.windows(2).enumerate().map(|(i, w)| (name(i), took(w))).collect())
     }
 }

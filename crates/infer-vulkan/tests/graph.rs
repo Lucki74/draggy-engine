@@ -3,6 +3,7 @@
 //! part of its name. Then a missing one is an error. `scripts/lavapipe-test.sh` does that with a driver that needs no GPU.
 #![cfg(not(target_os = "macos"))]
 
+use infer_core::error::Code;
 use infer_core::graph::{GraphDevice, Timing};
 use infer_core::model::{Model, Session};
 use infer_vulkan::graph::{open_without, Without};
@@ -24,9 +25,14 @@ struct Shape {
     vocab: usize,
     /// GGUF id of the type of separate output weights.
     output: Option<u32>,
+    /// Experts in each layer, and how many of them a token uses. Without any, the layers have a dense network.
+    experts: usize,
+    used: usize,
 }
 
-const SHAPE: Shape = Shape { heads: 8, heads_kv: 2, head_dim: 64, vocab: 1000, output: None };
+const SHAPE: Shape = Shape { heads: 8, heads_kv: 2, head_dim: 64, vocab: 1000, output: None, experts: 0, used: 0 };
+/// A token uses all experts, as rounding could turn the choice between two that are almost equal.
+const EXPERTS: Shape = Shape { experts: 4, used: 4, ..SHAPE };
 
 /// CI has no shader compiler, so this catches a changed shader whose compiled form was not rebuilt.
 #[test]
@@ -108,6 +114,11 @@ fn model_file(shape: Shape) -> Vec<u8> {
             tensors.push((format!("blk.{i}.{norm}.weight"), vec![N_EMBD], 0, ones(&mut rng)));
         }
         let (q, kv) = (shape.heads * shape.head_dim, shape.heads_kv * shape.head_dim);
+        let of_experts = |name: &str| shape.experts > 0 && name.starts_with("ffn_");
+        if shape.experts > 0 {
+            let router = (0..N_EMBD * shape.experts).flat_map(|_| ((rng.next() % 2001) as f32 / 1e4 - 0.1).to_le_bytes()).collect();
+            tensors.push((format!("blk.{i}.ffn_gate_inp.weight"), vec![N_EMBD, shape.experts], 0, router));
+        }
         for (name, cols, rows, q6) in [
             ("attn_q", N_EMBD, q, false),
             ("attn_k", N_EMBD, kv, false),
@@ -117,8 +128,13 @@ fn model_file(shape: Shape) -> Vec<u8> {
             ("ffn_up", N_EMBD, N_FF, false),
             ("ffn_down", N_FF, N_EMBD, i == 0),
         ] {
-            let data = if q6 { rng.q6_k(cols * rows) } else { rng.q4_k(cols * rows) };
-            tensors.push((format!("blk.{i}.{name}.weight"), vec![cols, rows], if q6 { 14 } else { 12 }, data));
+            let (name, dims) = match of_experts(name) {
+                true => (format!("{name}_exps"), vec![cols, rows, shape.experts]),
+                false => (name.into(), vec![cols, rows]),
+            };
+            let elements = dims.iter().product();
+            let data = if q6 { rng.q6_k(elements) } else { rng.q4_k(elements) };
+            tensors.push((format!("blk.{i}.{name}.weight"), dims, if q6 { 14 } else { 12 }, data));
         }
     }
 
@@ -132,6 +148,8 @@ fn model_file(shape: Shape) -> Vec<u8> {
         ("attention.value_length", shape.head_dim),
         ("rope.dimension_count", shape.head_dim),
         ("context_length", 2048),
+        ("expert_count", shape.experts),
+        ("expert_used_count", shape.used),
     ];
     let mut v = b"GGUF".to_vec();
     v.extend(3u32.to_le_bytes());
@@ -291,6 +309,93 @@ fn graph_matches_the_cpu_with_and_without_card_features() {
         let (m, name) = file.gpu(without).unwrap();
         assert_close(&name, &logits(m), &cpu);
     }
+}
+
+#[test]
+fn experts_on_the_cpu_match_a_model_that_runs_there_as_a_whole() {
+    if no_gpu() {
+        return;
+    }
+    let file = TestModel::new("experts", EXPERTS);
+    let cpu = logits(file.cpu());
+    let none = Without::default();
+    for without in [
+        none,
+        Without { int_matrix: true, float_matrix: true, ..none },
+        Without { int_vectors: true, host_inputs: true, host_logits: true, ..none },
+        Without { nv_hardware: true, background: true, ..none },
+    ] {
+        let (m, name) = file.gpu(without).unwrap();
+        assert!(name.contains("experts on the CPU"), "{name}");
+        assert_close(&name, &logits(m), &cpu);
+    }
+}
+
+/// The lines about experts of a session that reads some prompts, by position and layer.
+fn experts_used(m: Arc<Model>, name: &str) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let path = std::env::temp_dir().join(format!("draggy-graph-used-{name}-{}.txt", std::process::id()));
+    let mut s = Session::new(m, 256);
+    s.log_experts(std::fs::File::create(&path).unwrap());
+    for n in [5, 1, 40] {
+        s.forward(&tokens(n as u64, n, SHAPE.vocab), false).unwrap();
+    }
+    let lines = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let numbers = |l: &str| l.split(' ').map(|n| n.parse().unwrap()).collect::<Vec<usize>>();
+    lines.lines().map(|l| (numbers(l)[..2].to_vec(), numbers(l)[2..].to_vec())).collect()
+}
+
+#[test]
+fn a_session_writes_down_the_experts_beside_the_graph() {
+    if no_gpu() {
+        return;
+    }
+    let file = TestModel::new("used", Shape { experts: 8, used: 2, ..SHAPE });
+    let (cpu, ours) = (experts_used(file.cpu(), "cpu"), experts_used(file.gpu(Without::default()).unwrap().0, "graph"));
+    // The last layer computes only the last token of each prompt.
+    let last = [4, 5, 45];
+    let want: Vec<_> = cpu.iter().filter(|(at, _)| at[1] + 1 < N_LAYER || last.contains(&at[0])).collect();
+    assert!(want.len() == 46 + 3 && ours.len() == want.len());
+    assert!(ours.iter().zip(&want).all(|(a, b)| a.0 == b.0 && a.1.len() == 2));
+    // Rounding may turn a choice between two experts that are almost equal.
+    let same = ours.iter().zip(&want).filter(|(a, b)| a.1 == b.1).count();
+    assert!(same >= 45, "{same} of 49");
+}
+
+#[test]
+fn a_run_cancelled_between_layers_can_be_repeated() {
+    if no_gpu() {
+        return;
+    }
+    let m = TestModel::new("cancel", EXPERTS).gpu(Without::default()).unwrap().0;
+    let mut s = Session::new(m.clone(), 1024);
+    let prompt = tokens(1, 512, SHAPE.vocab);
+    let work = |s: &Session| s.graph_stats().unwrap().dispatches;
+    let want = s.forward(&prompt, false).unwrap();
+    let whole = work(&s);
+    let start = Instant::now();
+    assert_eq!(s.truncate(0), 0);
+    s.forward(&prompt, false).unwrap();
+    let took = start.elapsed();
+    let mut between = 0;
+    for part in 1..10 {
+        assert_eq!(s.truncate(0), 0);
+        let (before, cancel) = (work(&s), s.cancel.clone());
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(took * part / 10);
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let done = s.forward(&prompt, false);
+        later.join().unwrap();
+        s.cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = done {
+            assert!(e.code == Code::Cancelled && s.is_empty(), "{e}");
+            between += (work(&s) - before < whole) as usize;
+        }
+        assert_eq!(s.truncate(0), 0);
+        assert_close("after a cancelled run", &[s.forward(&prompt, false).unwrap()], std::slice::from_ref(&want));
+    }
+    assert!(between > 0, "no run ended between two layers");
 }
 
 #[test]
