@@ -6,9 +6,12 @@
 
 For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite`.
 
+For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first`.
+
 Uses llama.cpp's CPU code with unquantized caches. Needs only the Python standard library.
 """
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -21,6 +24,9 @@ TEXT = "The cat sat on the mat, then it ran away in the rain. Another one ate 12
 SPLITS = ["cafe\u0301 the e\u0301\u0301n", "a  the\n\n  hen 1234 it's IT'S", "<|im_start|>user\nthe<|im_end|>", "e\u0301!\u0301 \u0301x\r\n\tthe"]
 # One token, a few, and more than the 64 that llama.cpp takes at once in a gated delta net.
 LENGTHS = [1, 2, 5, 40, 80]
+# For models that turn a text into a vector: nothing, a word, accents, other alphabets, special tokens, and 63 tokens and more.
+TEXTS = ["", "cat", "The cat sat on the mat.", "Caf\u00e9 CAFE\u0301 na\u00efve", "\u4f60\u597d \u043c\u0438\u0440 \ud55c\uae00", "a[SEP]b [MASK] [UNK] [sep]"]
+TEXTS += ["if (x != 0) {\n\treturn a+b;\n}", TEXT, "the " * 61, "the " * 62, "the " * 63, TEXT * 4]
 
 
 def post(path, body):
@@ -41,28 +47,46 @@ def scores(ids, vocab, letter):
     return [by_id[i] for i in range(vocab)]
 
 
-def record(folder, model):
-    args = ["-m", model, "--port", str(PORT), "-c", "1024", "-ngl", "0", "--device", "none", "--no-warmup", "-t", "2", "-fit", "off"]
-    server = subprocess.Popen([f"{folder}/llama-server", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+@contextlib.contextmanager
+def server(folder, model, *more):
+    args = ["-m", model, "--port", str(PORT), "-ngl", "0", "--device", "none", "--no-warmup", "-t", "2", "-fit", "off", *more]
+    process = subprocess.Popen([f"{folder}/llama-server", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(300):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=1)
                 break
             except OSError:
-                if server.poll() is not None:
+                if process.poll() is not None:
                     sys.exit(f"llama-server stopped while loading {model}")
                 time.sleep(0.1)
+        yield
+    finally:
+        process.kill()
+        process.wait()
+
+
+def record(folder, model):
+    with server(folder, model, "-c", "1024"):
         vocab = json.load(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/v1/models"))["data"][0]["meta"]["n_vocab"]
         ids = tokens(TEXT)
         [letter] = tokens("a")
         return {"texts": [[t, tokens(t)] for t in SPLITS], "prompt": ids, "scores": [[n, scores(ids[:n], vocab, letter)] for n in LENGTHS]}
-    finally:
-        server.kill()
-        server.wait()
+
+
+def vector(text):
+    [row] = post("/v1/embeddings", {"input": text})["data"]
+    return [round(v, 7) for v in row["embedding"]]
+
+
+def record_vectors(folder, model):
+    # Like Draggy starts it.
+    with server(folder, model, "--embedding", "-c", "8192", "--parallel", "4", "-b", "2048", "-ub", "2048"):
+        return [[t, tokens(t), vector(t)] for t in TEXTS]
 
 
 llama, models, out, *names = sys.argv[1:]
 with open(out, "w", newline="\n") as f:
-    json.dump({name: record(llama, f"{models}/{name}.gguf") for name in names}, f, separators=(",", ":"))
+    one = lambda name: (record_vectors if name.startswith("nomic") else record)(llama, f"{models}/{name}.gguf")
+    json.dump({name: one(name) for name in names}, f, separators=(",", ":"))
     f.write("\n")

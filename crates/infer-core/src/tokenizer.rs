@@ -1,10 +1,11 @@
 //! Tokenizers. `Tokenizer::from_gguf` reads the vocabulary embedded in a GGUF
-//! (byte-level BPE and SentencePiece-style). Pre-tokenizer patterns follow
+//! (byte-level BPE, SentencePiece-style and WordPiece). Pre-tokenizer patterns follow
 //! llama.cpp's `llama-vocab.cpp` (MIT).
 
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
 use crate::threads::both;
+use crate::wordpiece;
 use fancy_regex::Regex;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -23,6 +24,8 @@ pub enum TokKind {
 enum Model {
     Bpe,
     Spm,
+    /// Holds the length of the longest token in bytes.
+    WordPiece(usize),
 }
 
 pub struct Tokenizer {
@@ -352,6 +355,10 @@ impl Tokenizer {
                 tk.add_bos = true;
                 tk.add_space_prefix = true;
             }
+            "bert" => {
+                tk.set_word_piece(g)?;
+                return Ok(tk);
+            }
             other => {
                 return Err(Error::new(Code::MissingTokenizer, format!("tokenizer type '{other}' is not supported")));
             }
@@ -366,6 +373,36 @@ impl Tokenizer {
             tk.add_space_prefix = b;
         }
         Ok(tk)
+    }
+
+    /// Makes this the tokenizer of a BERT model, with the defaults of llama.cpp. Such a model always gets a text between two
+    /// special tokens, whatever the file says about adding them.
+    fn set_word_piece(&mut self, g: &Gguf) -> Result<()> {
+        for key in ["lowercase", "strip_accents"] {
+            if g.get(&format!("tokenizer.ggml.normalizer.{key}")).and_then(Value::as_bool) == Some(false) {
+                return Err(Error::new(Code::MissingTokenizer, "WordPiece vocabularies that keep case or accents are not supported"));
+            }
+        }
+        let id = |name: &str, default: u64| {
+            let id = g.get_u64(&format!("tokenizer.ggml.{name}_token_id")).filter(|id| *id < self.tokens.len() as u64).unwrap_or(default);
+            let missing = || Error::new(Code::MissingTokenizer, "the vocabulary lacks a special token").with_detail(name.to_string());
+            self.tokens.get(id as usize).filter(|text| !text.is_empty()).map(|_| id as u32).ok_or_else(missing)
+        };
+        // The files spell it like this.
+        let (start, end, unknown) = (id("bos", 101)?, id("seperator", 102)?, id("unknown", 100)?);
+        let longest = self.tokens.iter().map(String::len).max().unwrap_or(0);
+        // Every piece of a word is looked up in all lengths up to this one.
+        if longest > 1024 {
+            return Err(Error::new(Code::MissingTokenizer, format!("a token of {longest} bytes is too long")));
+        }
+        self.model = Model::WordPiece(longest);
+        (self.bos, self.eos, self.unknown) = (Some(start), Some(end), Some(unknown));
+        (self.add_bos, self.add_eos) = (true, true);
+        if !self.specials.iter().any(|(_, id)| *id == unknown) {
+            self.specials.push((self.tokens[unknown as usize].clone(), unknown));
+            self.specials.sort_by_key(|(word, _)| Reverse(word.len()));
+        }
+        Ok(())
     }
 
     /// Opens the tokenizer of a GGUF file or a Hugging Face model directory.
@@ -553,6 +590,9 @@ impl Tokenizer {
                     Model::Bpe => self.encode_bpe(part, &mut out),
                     Model::Spm if first_text && self.add_space_prefix => self.encode_spm(&format!(" {part}"), &mut out),
                     Model::Spm => self.encode_spm(part, &mut out),
+                    Model::WordPiece(longest) => {
+                        wordpiece::encode(part, &self.ids, longest, self.unknown.expect("set with the model"), &mut out)
+                    }
                 }
                 first_text = false;
             }
@@ -654,7 +694,7 @@ impl Tokenizer {
         let Some(t) = self.tokens.get(id as usize) else { return Vec::new() };
         match self.kinds[id as usize] {
             TokKind::Control | TokKind::UserDefined if self.model == Model::Bpe && !special => Vec::new(),
-            TokKind::Control | TokKind::Unknown | TokKind::Unused if self.model == Model::Spm => {
+            TokKind::Control | TokKind::Unknown | TokKind::Unused if self.model != Model::Bpe => {
                 if special {
                     t.as_bytes().to_vec()
                 } else {
@@ -665,7 +705,7 @@ impl Tokenizer {
             TokKind::Byte => parse_byte_token(t).map(|b| vec![b]).unwrap_or_default(),
             _ => match self.model {
                 Model::Bpe => t.chars().filter_map(|c| self.byte_dec.get(&c).copied()).collect(),
-                Model::Spm => t.replace('\u{2581}', " ").into_bytes(),
+                Model::Spm | Model::WordPiece(_) => t.replace('\u{2581}', " ").into_bytes(),
             },
         }
     }

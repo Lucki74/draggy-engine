@@ -17,8 +17,9 @@ pub struct Product<'a> {
     pub out: &'a mut [f32],
 }
 
-/// From this many activation rows on it pays to unpack the weights into panels.
-const PACK_FROM: usize = 3;
+/// From this many activation rows on it pays to unpack the weights into panels. That adds up in another order, so the last
+/// bits of a result differ between fewer rows and more.
+pub const PACK_FROM: usize = 3;
 /// Rows a task takes with panels, unless they are so long that the panels would not fit the cache of a core.
 const PANEL_ROWS: usize = 64;
 const PANEL_BYTES: usize = 384 << 10;

@@ -1375,7 +1375,7 @@ pub(crate) struct Worker {
 const TOKENS: usize = 8;
 
 impl Worker {
-    fn new() -> Worker {
+    pub fn new() -> Worker {
         Worker { cpu: Cpu::get(), pool: crate::cpu::pool(), encoded: Vec::new(), chosen: None }
     }
 
@@ -1443,7 +1443,7 @@ impl Worker {
     }
 
     /// `out = down(act(gate(x)) * up(x))` for each set of matrices and its input.
-    fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
+    pub fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
         let hidden = |(m, x, _): &([&Mat; 3], &[f32], &mut [f32])| x.len() / m[0].cols * m[0].rows;
         let total: usize = parts.iter().map(hidden).sum();
         let (mut g, mut u) = (vec![0f32; total], vec![0f32; total]);

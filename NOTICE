@@ -21,6 +21,11 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   The parts that only Qwen4 has (hyper.rs, ngram.rs and block_index.rs in
   crates/infer-core/src) follow src/models/qwen4exp.cpp and
   ggml/src/ggml-cpu/ops.cpp at the same commit.
+  The embedding models (crates/infer-core/src/embed.rs) follow
+  src/models/bert.cpp and nomic-bert.cpp, and wordpiece.rs there follows
+  llama-vocab.cpp, at the same commit. word_chars.rs is generated from
+  src/unicode-data.cpp. The vectors in crates/infer-core/tests/data/embed.json
+  were computed with llama.cpp.
   llama.cpp also serves as the comparison oracle in the parity tests; its
   binaries are not distributed with this project.
   The Vulkan shaders in crates/infer-vulkan/shaders/ggml, and the compiled

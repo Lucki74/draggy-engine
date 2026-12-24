@@ -75,6 +75,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
+| Nomic Embed Text, for `embed` only | `nomic-bert` | GGUF |
 
 A large model may come in several files, such as `name-00001-of-00002.gguf`. Download all of them into one folder and open the first. `models rm` on the first deletes them all.
 
@@ -126,6 +127,7 @@ Every GPU backend except `vulkan-graph` takes over the matrix products and hands
 | `info <model>` | Metadata, tensor types, and the longest context that fits in free memory |
 | `tokenize <model> "text"` | Token ids for a text |
 | `logits <model> -p "text"` | The most likely next tokens and their scores |
+| `embed <model> "text"...` | One vector per text, for search by meaning. It runs on the CPU |
 | `bench <model>` | Prompt and generation speed on your machine. `--repeat` measures several times in a row |
 | `parity <model>` | Compares the engine with llama.cpp |
 | `serve -m <model>` | Answers HTTP requests from programs on this computer |
