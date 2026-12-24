@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
 # Runs the tests of the whole-token graph with lavapipe, a Vulkan driver that computes on the CPU. They show whether the
 # results are right and say nothing about speed. Needs the package mesa-vulkan-drivers. Arguments go to the tests, for
-# example the name of one.
+# example the name of one. PART=2/4 runs the second of four parts, so that several machines can share the tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 driver=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)
 [ -n "$driver" ] || { echo "lavapipe is not installed (package mesa-vulkan-drivers)" >&2; exit 1; }
 # The loader sees no other driver, and the tests fail when the card has another name.
 export VK_DRIVER_FILES="$driver" VK_ICD_FILENAMES="$driver" DRAGGY_TEST_GPU=llvmpipe
-cargo test --release -p infer-vulkan --test graph -- "$@"
+run=(cargo test --release -p infer-vulkan --test graph --)
+if [ -n "${PART:-}" ]; then
+  part=${PART%/*} parts=${PART#*/}
+  # Every test is in exactly one part, because the parts are dealt out from the list the test program prints itself.
+  list=$("${run[@]}" --list | sed -n 's/: test$//p')
+  mapfile -t mine < <(awk -v part="$part" -v parts="$parts" 'NR % parts == part % parts' <<<"$list")
+  # Without a name, the test program would run everything or nothing.
+  [ -n "${mine[0]:-}" ] || { echo "part $PART has no tests" >&2; exit 1; }
+  set -- --exact "${mine[@]}" "$@"
+fi
+"${run[@]}" "$@"
