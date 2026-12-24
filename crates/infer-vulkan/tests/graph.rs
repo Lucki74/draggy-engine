@@ -423,6 +423,151 @@ fn experts_on_the_cpu_match_a_model_that_runs_there_as_a_whole() {
     }
 }
 
+/// Whether a pass of `n` tokens uses the kernels for one token, by the names of its steps.
+fn few_as_vectors(s: &mut Session, n: usize) -> bool {
+    s.set_graph_timing(Timing::Each);
+    s.forward(&tokens(77, n, SHAPE.vocab), true).unwrap();
+    let as_vectors = s.take_graph_times().iter().any(|t| t.name.ends_with(" as vectors"));
+    s.set_graph_timing(Timing::Off);
+    as_vectors
+}
+
+/// Compares every token of passes of these sizes with the CPU: across a step in the cache length, then with each pass
+/// ending at the last row of the context. `few` are the sizes that use the kernels for one token.
+fn small_passes_match_the_cpu(what: &str, shape: Shape, without: Without, sizes: &[usize], few: &[usize]) {
+    if no_gpu() {
+        return;
+    }
+    let start = 256 - sizes.iter().sum::<usize>() / 2;
+    let run = |m: Arc<Model>| -> Vec<Vec<f32>> {
+        let mut s = Session::new(m, 512);
+        let mut out = vec![s.forward(&tokens(20, start, shape.vocab), false).unwrap()];
+        let mut pass = |s: &mut Session, n: usize| {
+            let all = s.forward(&tokens(n as u64 + s.len() as u64, n, shape.vocab), true).unwrap();
+            out.extend(all.chunks(shape.vocab).map(|c| c.to_vec()));
+        };
+        sizes.iter().for_each(|n| pass(&mut s, *n));
+        s.forward(&tokens(21, 512 - s.len(), shape.vocab), false).unwrap();
+        for n in sizes {
+            assert_eq!(s.truncate(512 - n), 512 - n);
+            pass(&mut s, *n);
+        }
+        out
+    };
+    let file = TestModel::new(what, shape);
+    let (m, name) = file.gpu(Without { background: true, ..without }).unwrap();
+    let mut s = Session::new(m.clone(), 256);
+    let used: Vec<_> = sizes.iter().copied().filter(|n| few_as_vectors(&mut s, *n)).collect();
+    assert_eq!(used, few, "{name}");
+    assert_close(&format!("{name}, small passes"), &run(m), &run(file.cpu()));
+}
+
+/// Every size up to the first that is too large for these kernels.
+const SIZES: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+#[test]
+fn small_passes() {
+    small_passes_match_the_cpu("small", SHAPE, Without::default(), &SIZES, &SIZES[1..8]);
+}
+
+#[test]
+fn small_passes_beside_experts() {
+    small_passes_match_the_cpu("small-experts", EXPERTS, Without::default(), &SIZES, &SIZES[1..8]);
+}
+
+#[test]
+fn small_passes_with_float_vectors() {
+    let without = Without { int_vectors: true, ..Without::default() };
+    small_passes_match_the_cpu("small-float", SHAPE, without, &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_with_narrow_vectors() {
+    let without = Without { wide_vectors: true, ..Without::default() };
+    small_passes_match_the_cpu("small-narrow", SHAPE, without, &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_with_an_output_layer_of_its_own() {
+    let shape = Shape { vocab: 1001, output: Some(14), ..SHAPE };
+    small_passes_match_the_cpu("small-output", shape, Without::default(), &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_beside_kernels_for_nvidia_cards() {
+    let without = Without { nv_hardware: true, ..Without::default() };
+    small_passes_match_the_cpu("small-nv", SHAPE, without, &[4, 5], &[4]);
+}
+
+#[test]
+fn small_passes_without_the_kernels_for_them() {
+    let without = Without { few_tokens: true, ..Without::default() };
+    small_passes_match_the_cpu("small-off", SHAPE, without, &[2, 8], &[]);
+}
+
+#[test]
+fn kernels_for_few_tokens_that_compute_wrongly_are_left_out() {
+    let without = Without { last_of_few: true, ..Without::default() };
+    small_passes_match_the_cpu("small-wrong", SHAPE, without, &[3], &[]);
+}
+
+/// Loading does not wait for these kernels, and neither does the first pass that wants them.
+#[test]
+fn kernels_for_few_tokens_take_over_later() {
+    if no_gpu() {
+        return;
+    }
+    let file = TestModel::new("few-late", SHAPE);
+    let without = Without::default();
+    let (prompt, start) = (tokens(4, 5, SHAPE.vocab), Instant::now());
+    let cpu = [Session::new(file.cpu(), 64).forward(&prompt, false).unwrap()];
+    let mut s = Session::new(file.gpu(without).unwrap().0, 64);
+    let mut rounds = 0;
+    while !few_as_vectors(&mut s, 5) {
+        let _ = s.truncate(0);
+        assert_close("before the kernels take over", &[s.forward(&prompt, false).unwrap()], &cpu);
+        let _ = s.truncate(0);
+        rounds += 1;
+        assert!(start.elapsed() < Duration::from_secs(300), "they never took over");
+    }
+    assert!(rounds > 0, "nothing ran before they were compiled");
+    let _ = s.truncate(0);
+    assert_close("after", &[s.forward(&prompt, false).unwrap()], &cpu);
+    // A model that goes away while they compile ends that and leaves nothing behind.
+    Session::new(file.gpu(without).unwrap().0, 64).forward(&prompt, false).unwrap();
+}
+
+/// Tokens that a pass read and that were then taken back must not change anything that follows.
+#[test]
+fn guesses_taken_back_leave_nothing_behind() {
+    if no_gpu() {
+        return;
+    }
+    let file = TestModel::new("guesses", SHAPE);
+    let (m, _) = file.gpu(Without { background: true, ..Without::default() }).unwrap();
+    let text = tokens(30, 300, SHAPE.vocab);
+    // Reads the text from 230 on in passes with one to four tokens of it, then wrong ones up to five, which are taken
+    // back. Without wrong ones it reads one token at a time.
+    let run = |wrong: Option<u64>| -> Vec<Vec<f32>> {
+        let mut s = Session::new(m.clone(), 512);
+        s.forward(&text[..230], false).unwrap();
+        let mut out = Vec::new();
+        while s.len() < text.len() {
+            let at = s.len();
+            let right = wrong.map_or(1, |_| 1 + at % 4).min(text.len() - at);
+            let guessed = wrong.map_or(vec![], |seed| tokens(seed + at as u64, 5 - right, SHAPE.vocab));
+            let all = s.forward(&[&text[at..at + right], &guessed].concat(), true).unwrap();
+            out.extend(all.chunks(SHAPE.vocab).take(right).map(|c| c.to_vec()));
+            assert_eq!(s.truncate(at + right), at + right);
+        }
+        out
+    };
+    let bits = |v: Vec<Vec<f32>>| v.concat().iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let (one, other, none) = (run(Some(100)), run(Some(1000)), run(None));
+    assert_close("with guesses taken back", &one, &none);
+    assert!(bits(one) == bits(other), "the results depend on tokens that were taken back");
+}
+
 /// The lines about experts of a session that reads some prompts, by position and layer.
 fn experts_used(m: Arc<Model>, name: &str) -> Vec<(Vec<usize>, Vec<usize>)> {
     let path = std::env::temp_dir().join(format!("draggy-graph-used-{name}-{}.txt", std::process::id()));

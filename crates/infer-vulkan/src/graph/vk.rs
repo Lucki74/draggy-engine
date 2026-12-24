@@ -81,7 +81,7 @@ pub struct Traits {
     pub decode_vector: bool,
     /// Those kernels add up in 16 bits instead of 32, as llama.cpp does.
     pub half_sums: bool,
-    /// Those kernels may take over while the model already runs. See `late.rs`.
+    /// Those kernels and the ones for few tokens may take over while the model already runs. See `late.rs` and `few.rs`.
     pub background: bool,
     /// Every thread that copies weights reads the file through its own handle.
     pub own_handles: bool,
@@ -95,6 +95,10 @@ pub struct Traits {
     pub wrong_order: bool,
     /// Has the wide kernels for one token compute only half of the rows, for the same test.
     pub half_wide: bool,
+    /// Two to eight tokens use the kernels for one. See `few.rs`.
+    pub few_tokens: bool,
+    /// Has those kernels leave out the last token, to test that their check finds it.
+    pub few_short: bool,
     /// One token times Q4_K weights reads float activations for up to 4096 columns, and 8-bit ones beyond.
     pub float_vectors: bool,
     /// One token times a matrix of few rows spreads each row over a workgroup of four subgroups.
@@ -144,13 +148,15 @@ pub struct Without {
     pub float_vectors: bool,
     /// Shared memory past the 32 KB that AMD's Windows driver has, and workgroups past 256.
     pub large_groups: bool,
+    pub few_tokens: bool,
     /// These three leave out what the graph does by default.
     pub int_vectors: bool,
     pub host_inputs: bool,
     pub host_logits: bool,
     /// Goes without the hardware for the kernels that need VK_NV_cooperative_matrix2 and runs them slowly.
     pub nv_hardware: bool,
-    /// Finishes the kernels that compile in the background before a model counts as loaded.
+    /// Finishes the kernels that compile in the background before a model counts as loaded, or before the first pass that
+    /// wants them.
     pub background: bool,
     /// Reads the model file through one handle for all threads.
     pub own_handles: bool,
@@ -160,6 +166,8 @@ pub struct Without {
     pub right_order: bool,
     /// See `Traits::half_wide`.
     pub whole_wide: bool,
+    /// See `Traits::few_short`.
+    pub last_of_few: bool,
 }
 
 /// SPIR-V capabilities of the kernels, by the features that allow them.
@@ -607,6 +615,8 @@ impl Gpu {
             offset_sums: amd_own,
             wrong_order: without.right_order,
             half_wide: without.whole_wide,
+            few_tokens: !without.few_tokens,
+            few_short: without.last_of_few,
             // An RTX 4070 generated 1% faster with floats, in all of five rounds. A Radeon 780M is equally fast.
             float_vectors: without.int_vectors || (p.vendor_id == 0x10de && !without.float_vectors),
             wide_vectors: !without.wide_vectors,
