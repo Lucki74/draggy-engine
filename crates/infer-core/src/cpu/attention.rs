@@ -158,7 +158,11 @@ pub struct Attention<'a> {
     pub window: usize,
     /// A score per head that takes part in the softmax without a value.
     pub sinks: Option<&'a [f32]>,
+    /// Whether a token, counted from the first query, sees a cached row of its window. Without this it sees them all.
+    pub sees: Option<Sees<'a>>,
 }
+
+type Sees<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 
 /// Cached rows per block. A block of keys and one of values fit the first-level cache for the usual head sizes.
 const BLOCK: usize = 64;
@@ -168,6 +172,8 @@ const QUERIES: usize = 32;
 /// One head of one token: its query, the cached rows it sees, and its sums so far.
 struct Query<'a> {
     q: &'a [f32],
+    /// Counted from the first query.
+    token: usize,
     from: usize,
     to: usize,
     /// The largest score so far. `sum` and `out` are relative to its exponential.
@@ -202,6 +208,7 @@ impl Attention<'_> {
                     out.fill(0.0);
                     Query {
                         q: &q[at..at + dim],
+                        token,
                         from: to.saturating_sub(self.window),
                         to,
                         top: sink.unwrap_or(f32::NEG_INFINITY),
@@ -237,6 +244,13 @@ fn answer_body<const F: bool>(cpu: Cpu, a: &Attention, head: usize, queries: &mu
                 continue;
             }
             let seen = from - start..to - start;
+            let mut hidden = [false; BLOCK];
+            if let Some(sees) = a.sees {
+                seen.clone().for_each(|r| hidden[r] = !sees(q.token, start + r));
+                if hidden[seen.clone()].iter().all(|h| *h) {
+                    continue;
+                }
+            }
             let mut scores = [0f32; BLOCK];
             add_rows(cpu, &mut scores, keys, q.q);
             for s in &mut scores {
@@ -248,7 +262,7 @@ fn answer_body<const F: bool>(cpu: Cpu, a: &Attention, head: usize, queries: &mu
                 }
             }
             for (r, s) in scores.iter_mut().enumerate() {
-                *s = if seen.contains(&r) { *s } else { f32::NEG_INFINITY };
+                *s = if seen.contains(&r) && !hidden[r] { *s } else { f32::NEG_INFINITY };
             }
             let top = largest(&scores);
             if top > q.top {
@@ -356,6 +370,8 @@ mod tests {
         window: usize,
         softcap: f32,
         sinks: bool,
+        /// Whether each token sees only some rows.
+        hides: bool,
     }
 
     /// Attention as the formula has it, over the rows the cache gives back.
@@ -375,7 +391,8 @@ mod tests {
                 a.cache.read_keys(cpu, h / group, r / BLOCK, &mut v);
                 v.into_iter().skip(r % BLOCK).step_by(BLOCK).collect()
             };
-            let rows: Vec<usize> = (to.saturating_sub(c.window)..to).collect();
+            let seen = |r: &usize| a.sees.is_none_or(|sees| sees(i / c.heads, *r));
+            let rows: Vec<usize> = (to.saturating_sub(c.window)..to).filter(seen).collect();
             let score = |r: &usize| {
                 let s: f64 = key(*r).iter().zip(q).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * a.scale as f64;
                 let cap = c.softcap as f64;
@@ -394,10 +411,11 @@ mod tests {
     fn every_level_agrees_with_the_formula() {
         let all = usize::MAX;
         let cases = [
-            Case { kind: KvType::F16, heads: 8, cached: 2, dim: 64, window: all, softcap: 0.0, sinks: false },
-            Case { kind: KvType::F16, heads: 3, cached: 3, dim: 40, window: 70, softcap: 0.0, sinks: true },
-            Case { kind: KvType::F16, heads: 4, cached: 1, dim: 7, window: 3, softcap: 5.0, sinks: false },
-            Case { kind: KvType::Q8_0, heads: 4, cached: 2, dim: 32, window: all, softcap: 0.0, sinks: true },
+            Case { kind: KvType::F16, heads: 8, cached: 2, dim: 64, window: all, softcap: 0.0, sinks: false, hides: false },
+            Case { kind: KvType::F16, heads: 3, cached: 3, dim: 40, window: 70, softcap: 0.0, sinks: true, hides: false },
+            Case { kind: KvType::F16, heads: 4, cached: 1, dim: 7, window: 3, softcap: 5.0, sinks: false, hides: false },
+            Case { kind: KvType::F16, heads: 8, cached: 2, dim: 64, window: all, softcap: 0.0, sinks: false, hides: true },
+            Case { kind: KvType::Q8_0, heads: 4, cached: 2, dim: 32, window: all, softcap: 0.0, sinks: true, hides: false },
         ];
         let pool = Pool::new(3);
         for (i, c) in cases.iter().enumerate() {
@@ -409,7 +427,9 @@ mod tests {
                     let size = n * c.cached * c.dim;
                     cache.store(cpu, &pool, row, &noise(size, row as u32 + 1, 4.0), &noise(size, row as u32 + 2, 2.0));
                     let sinks = c.sinks.then_some(&sinks[..]);
-                    let a = Attention { cache: &cache, heads: c.heads, scale: 0.7, softcap: c.softcap, window: c.window, sinks };
+                    let sees = |t: usize, r: usize| (t * 7 + r / 5) % 3 == 0 || t + row == r;
+                    let sees = c.hides.then_some(&sees as Sees);
+                    let a = Attention { cache: &cache, heads: c.heads, scale: 0.7, softcap: c.softcap, window: c.window, sinks, sees };
                     let q = noise(n * c.heads * c.dim, row as u32 + 3, 4.0);
                     let mut out = vec![f32::NAN; q.len()];
                     a.run(cpu, &pool, &q, row, &mut out);
@@ -463,7 +483,7 @@ mod tests {
         let mut cache = Cache::new(KvType::F16, 4, 1, 32);
         cache.store(Cpu::get(), &pool, 0, &[f32::NAN; 32], &[1.0; 32]);
         let mut out = [0f32; 32];
-        let a = Attention { cache: &cache, heads: 1, scale: 1.0, softcap: 0.0, window: usize::MAX, sinks: None };
+        let a = Attention { cache: &cache, heads: 1, scale: 1.0, softcap: 0.0, window: usize::MAX, sinks: None, sees: None };
         a.run(Cpu::get(), &pool, &[1.0; 32], 0, &mut out);
         assert!(out.iter().all(|v| v.is_nan()));
     }
