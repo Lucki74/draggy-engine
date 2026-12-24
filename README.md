@@ -30,7 +30,7 @@ A local LLM engine written in Rust from scratch. It loads GGUF and safetensors m
 | **CPU** | Works, and is the default |
 | **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
 | **Windows and Linux on x86-64** | Built and tested in CI |
-| **Linux on ARM** | Builds in CI, but the test for the 8-bit KV cache fails there |
+| **Linux on ARM** | Built and tested in CI. The fast CPU kernels are for x86-64, so it runs plain code |
 | **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
 
 The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server). [PLAN.md](PLAN.md) has the full scope.
@@ -74,9 +74,9 @@ A large model may come in several files, such as `name-00001-of-00002.gguf`. Dow
 
 `draggy-engine info model.gguf` prints a file's architecture as `general.architecture`. Any other architecture stops with error `E2101`.
 
-Only Llama 3.2, SmolLM2 and one model of the Qwen 3.5 type have recorded [comparisons with llama.cpp](#how-correctness-is-checked) so far. The code loads the other families, but this repo has no results for them yet.
+Llama 3.2, SmolLM2, Qwen 3, Qwen 3.5 and Gemma 3 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
 
-The Qwen 3.5 type has been run with the text part of MiniCPM-OCR 1.0, which is built the same way. No file released as Qwen 3.5 has been run yet, and the version with experts (`qwen35moe`) has only run small made-up models. Both types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
+The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Both types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
 
 ### Weights
 
@@ -101,6 +101,8 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`.
 | `auto` | | Tries CUDA, then Vulkan, then the CPU |
 
 Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`.
+
+On an AMD Ryzen 9 PRO 8945HS with 8 threads, the `cpu` backend reads a prompt of 512 tokens at 1,072 tokens per second and generates 63 per second, with Llama 3.2 1B Q4_K_M. llama.cpp's CPU build does 888 and 62 there with `--repack 0`, its fastest setting, and 652 and 60 by default. The answers of the two have a mean KL of 0.0029 over 2,295 tokens. [How correctness is checked](#how-correctness-is-checked) explains that number, and [PLAN.md](PLAN.md) has the ranges.
 
 On an NVIDIA card, `vulkan-graph` reads prompts slower at first. The driver compiles the fastest kernels the first time a model of that kind runs, and the engine switches to them when they are ready. On an RTX 4070 laptop that took about ten seconds. If you quit before that, the engine waits for the kernels it is compiling at that moment, which took about five seconds there.
 
@@ -191,6 +193,8 @@ llama.cpp is the reference. The `parity` command starts its `llama-server` with 
 draggy-engine parity model.gguf --llama-dir path/to/llama.cpp/bin
 ```
 
+With `--text file.txt` it compares the two over pieces of a text instead, using `llama-perplexity` from the same folder.
+
 | Model | Mean KL |
 | --- | --- |
 | SmolLM2-135M F16 | 0.0001 |
@@ -199,9 +203,22 @@ draggy-engine parity model.gguf --llama-dir path/to/llama.cpp/bin
 | MiniCPM-OCR 1.0 Q8_0 (`qwen35`, text only) | 0.0022 |
 | SmolLM2-135M, other quantizations | 0.002 to 0.016 |
 
-A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. These runs are done by hand and aren't part of CI.
+Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX with AVX2 and AVX-VNNI. The engine was a build of 24 December 2026 from before its CPU kernels were rewritten, and llama.cpp was b13648. The comparison hasn't been repeated with the current kernels.
 
-CI compares four small models of the Qwen 3.5 types, two of them with experts, with answers recorded from llama.cpp. Their weights are made up, so they show that the math matches and not that the text is good.
+| Model | Same token in 16 steps | Mean KL | Same top choice in a text | Mean KL in the text |
+| --- | --- | --- | --- | --- |
+| Qwen3.5-2B Q4_K_M | 16 | 0.0036 | 93.9% | 0.0041 |
+| Qwen3-4B Q8_0 | 16 | 0.0036 | 99.2% | 0.0006 |
+| Qwen3-4B-Instruct-2507 Q4_K_M | 16 | 0.0012 | 94.5% | 0.0037 |
+| Qwen3-0.6B Q8_0 | 16 | 0.0013 | 98.4% | 0.0016 |
+| Qwen3 0.6B Instruct Q8_0 | 15, and one near tie | 0.0016 | 97.5% | 0.0017 |
+| Gemma 3 270M Q8_0 | 16 | 0.0016 | 96.1% | 0.0028 |
+
+The text columns cover 510 tokens of an earlier version of PLAN.md. Reading them in one batch and one by one gave the same results.
+
+A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI.
+
+CI compares small models with answers recorded from llama.cpp. Four of them have the Qwen 3.5 types, two of those with experts. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of a made-up `qwen35moe` model is 0.000001 at most. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't.
 
@@ -213,7 +230,7 @@ The ternary types TQ1_0 and TQ2_0 are only checked on single tensors, because in
 cargo test --release --workspace -q
 ```
 
-Tests that need a model read its path from `DRAGGY_TEST_MODEL` and skip without it. A small GGUF such as SmolLM2-135M Q8_0 is enough. CI also fuzzes the GGUF, safetensors and chat template parsers.
+Tests that need a model read its path from `DRAGGY_TEST_MODEL` and skip without it. A small GGUF such as SmolLM2-135M Q8_0 is enough. CI runs the tests with that model on Linux, Windows and Linux on ARM. It also fuzzes the GGUF, safetensors and chat template parsers.
 
 | Crate | Contents |
 | --- | --- |
