@@ -91,7 +91,7 @@ pub fn set_threads(n: usize) {
 
 /// The threads of the CPU backend, one per physical core unless `set_threads` chose otherwise.
 pub fn pool() -> &'static Pool {
-    POOL.get_or_init(|| Pool::new(crate::hardware::default_threads(&crate::hardware::probe())))
+    POOL.get_or_init(|| Pool::new(crate::hardware::default_threads()))
 }
 
 /// A slice that tasks write to in parts that are not contiguous per task.
