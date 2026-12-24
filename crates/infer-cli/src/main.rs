@@ -187,7 +187,7 @@ enum DataCmd {
 }
 
 fn setup_threads(n: Option<usize>) {
-    infer_core::cpu::set_threads(thread_count(n, || hardware::default_threads(&hardware::probe())));
+    infer_core::cpu::set_threads(thread_count(n, hardware::default_threads));
     mark("the threads run");
 }
 
@@ -385,13 +385,12 @@ fn run() -> Result<()> {
                 println!("tensors: {} {:?}", g.tensors.len(), counts);
             }
             let m = load_model(&model)?;
-            let hw = infer_core::hardware::probe();
             let p = infer_core::plan::plan(
                 m.bytes_to_load(),
                 m.kv_bytes_per_token(),
                 m.hp.n_ctx_train,
                 0,
-                hw.ram_available.saturating_sub(m.memory_bytes()),
+                hardware::ram_available().saturating_sub(m.memory_bytes()),
             );
             println!(
                 "memory plan: weights {} MiB, kv {} KiB/token, max context {} tokens, fits: {}",
