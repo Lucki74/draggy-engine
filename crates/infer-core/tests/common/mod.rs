@@ -4,6 +4,8 @@
 // Every file with tests compiles this module for itself and uses only a part of it.
 #![allow(dead_code)]
 
+pub mod decoder;
+
 use infer_core::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
 
 /// Metadata values of the kinds that the models need.

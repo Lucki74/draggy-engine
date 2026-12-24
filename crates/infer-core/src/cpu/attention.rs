@@ -423,6 +423,41 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_holds_the_rows_that_were_stored() {
+        const DIM: usize = 32;
+        const HEADS: usize = 2;
+        // Both types hold these numbers exactly: whole steps of 1/32 up to 127, which every block of 32 reaches.
+        let exact = |n: usize, seed: u32| -> Vec<f32> {
+            let steps = noise(n, seed, 254.0).into_iter().enumerate();
+            steps.map(|(i, v)| if i % 32 == 0 { 127.0 / 32.0 } else { v.round() / 32.0 }).collect()
+        };
+        let (pool, plain) = (Pool::new(3), Cpu::all()[0]);
+        for kind in [KvType::F16, KvType::Q8_0] {
+            for cpu in Cpu::all() {
+                let mut cache = Cache::new(kind, 200, HEADS, DIM);
+                let (mut keys, mut values) = (vec![0f32; 200 * HEADS * DIM], vec![0f32; 200 * HEADS * DIM]);
+                // The last two write over rows that are in use, as after a cut.
+                for (row, n) in [(0, 1), (1, 2), (3, 150), (153, 1), (60, 9), (100, 1)] {
+                    let (part, seed) = (row * HEADS * DIM..(row + n) * HEADS * DIM, 2 * (row + n) as u32);
+                    keys[part.clone()].copy_from_slice(&exact(part.len(), seed));
+                    values[part.clone()].copy_from_slice(&exact(part.len(), seed + 1));
+                    cache.store(cpu, &pool, row, &keys[part.clone()], &values[part]);
+                }
+                for (head, row) in (0..HEADS).flat_map(|h| (0..154).map(move |r| (h, r))) {
+                    let from = (row * HEADS + head) * DIM;
+                    let mut block = vec![0f32; BLOCK * DIM];
+                    cache.read_keys(plain, head, row / BLOCK, &mut block);
+                    let key: Vec<f32> = block.into_iter().skip(row % BLOCK).step_by(BLOCK).collect();
+                    assert_eq!(key, keys[from..from + DIM], "{kind:?} {} key of head {head} row {row}", cpu.name());
+                    let mut value = vec![0f32; DIM];
+                    cache.values.read(plain, (head * cache.rows + row) * DIM, &mut value);
+                    assert_eq!(value, values[from..from + DIM], "{kind:?} {} value of head {head} row {row}", cpu.name());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn values_that_are_not_numbers_stay_visible() {
         let pool = Pool::new(1);
         let mut cache = Cache::new(KvType::F16, 4, 1, 32);

@@ -170,7 +170,8 @@ mod tests {
     fn every_level_agrees_with_plain() {
         let pool = Pool::new(3);
         for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
-            for (rows, cols, n) in [(1, 256, 1), (37, 512, 1), (70, 768, 2), (16, 256, 3), (131, 512, 15), (65, 2048, 22)] {
+            // With 45 rows, a task has full panels and then a part of one.
+            for (rows, cols, n) in [(1, 256, 1), (37, 512, 1), (70, 768, 2), (16, 256, 3), (45, 256, 4), (131, 512, 15), (65, 2048, 22)] {
                 let (w, x) = data(ty, rows, cols, n);
                 let fmt = act_format(ty);
                 let mut act = vec![0u8; n * fmt.row_bytes(cols)];

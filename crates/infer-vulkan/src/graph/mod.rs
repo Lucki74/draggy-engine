@@ -12,10 +12,12 @@ mod vk;
 use check::Wrong;
 use infer_core::graph::{part, Decoder, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight};
 use infer_core::quant::GgmlType;
+use infer_core::threads::{both, on_threads};
 use late::Late;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -485,26 +487,65 @@ impl<'a> Packer<'a> {
     }
 }
 
-/// Copies weights from the model file to the card.
-fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)]) -> Result<(), String> {
-    let start = Instant::now();
-    let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..w.data.len()).step_by(PIECE).map(move |at| (to, w, at))).collect();
+/// Does `work` with every number below `n` on several threads, each with its own state from `start`. Ends early when one
+/// fails or `stop` is set.
+fn share_out<T>(
+    n: usize,
+    stop: &AtomicBool,
+    start: impl Fn() -> T + Sync,
+    work: impl Fn(&mut T, usize) -> Result<(), String> + Sync,
+) -> Result<(), String> {
     let next = AtomicUsize::new(0);
-    let copy = || -> Result<(), String> {
-        let mut up = Uploader::new(gpu);
-        while let Some((to, w, at)) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let len = PIECE.min(w.data.len() - at);
-            let copied = up.copy(to, *at as u64, len, |off, out| w.read(at + off, out).map_err(|e| format!("cannot read the model: {e}")));
-            // The others need not go on after an error.
-            copied.inspect_err(|_| next.store(pieces.len(), Ordering::Relaxed))?;
+    let each = || {
+        let mut state = start();
+        while !stop.load(Ordering::Relaxed) {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            work(&mut state, i).inspect_err(|_| stop.store(true, Ordering::Relaxed))?;
         }
         Ok(())
     };
-    let done = std::thread::scope(|s| {
-        let threads: Vec<_> = (0..COPIERS.min(pieces.len())).map(|_| s.spawn(copy)).collect();
-        threads.into_iter().try_for_each(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-    });
-    log::debug!("load: {} ms to copy the weights to the card", start.elapsed().as_millis());
+    on_threads(COPIERS.min(n), "copy weights", each).into_iter().collect()
+}
+
+/// Runs `check` beside `copy`, which gets a flag that says when to stop: weights are of no use after a failed check.
+fn copy_beside_check(
+    copy: impl FnOnce(&AtomicBool) -> Result<(), String> + Send,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let stop = AtomicBool::new(false);
+    let check = || {
+        let checked = catch_unwind(AssertUnwindSafe(check));
+        if !matches!(checked, Ok(Ok(()))) {
+            stop.store(true, Ordering::Relaxed);
+        }
+        checked.unwrap_or_else(|e| resume_unwind(e))
+    };
+    let (copied, checked) = both("copy weights", || copy(&stop), check);
+    checked.and(copied)
+}
+
+/// Copies weights from the model file to the card, until `stop` is set.
+fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)], stop: &AtomicBool) -> Result<(), String> {
+    let start = Instant::now();
+    let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..w.data.len()).step_by(PIECE).map(move |at| (to, w, at))).collect();
+    let copied = AtomicUsize::new(0);
+    let copy = |up: &mut Uploader, i: usize| {
+        let (to, w, at) = &pieces[i];
+        let len = PIECE.min(w.data.len() - at);
+        up.copy(to, *at as u64, len, |off, out| w.read(at + off, out).map_err(|e| format!("cannot read the model: {e}")))?;
+        copied.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    };
+    let done = share_out(pieces.len(), stop, || Uploader::new(gpu), copy);
+    let (copied, took) = (copied.into_inner(), start.elapsed().as_millis());
+    if copied < pieces.len() {
+        log::debug!("load: stopped after {took} ms with {copied} of {} pieces of the weights copied", pieces.len());
+    } else {
+        log::debug!("load: {took} ms to copy the weights to the card");
+    }
     done
 }
 
@@ -580,11 +621,7 @@ impl Net {
             scratch: Mutex::new(None),
         });
         // The check brings its own numbers, so it need not wait for the weights.
-        std::thread::scope(|s| {
-            let copy = s.spawn(|| copy_weights(gpu, &p.weights));
-            net.check(late.as_ref(), share, &mats)?;
-            copy.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
-        })?;
+        copy_beside_check(|stop| copy_weights(gpu, &p.weights, stop), || net.check(late.as_ref(), share, &mats))?;
         Ok(Loaded { net, late: late.map(Arc::new) })
     }
 
@@ -1158,5 +1195,64 @@ impl Builder<'_> {
         let groups = by_512(n);
         let pipe = &self.net.kernels.swiglu;
         self.push("swiglu", pipe, bind, p, groups);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    #[test]
+    fn a_failed_check_stops_the_copying() {
+        const PIECES: usize = 100_000;
+        let fails = || Err("computes wrongly".to_string());
+        for check in [fails, || panic!("computes wrongly")] {
+            let (copied, begun) = (AtomicUsize::new(0), Barrier::new(2));
+            let copy = |stop: &AtomicBool| {
+                share_out(
+                    PIECES,
+                    stop,
+                    || (),
+                    |(), i| {
+                        if i == 0 {
+                            begun.wait();
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        copied.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+            };
+            let checked = || {
+                begun.wait();
+                check()
+            };
+            let done = catch_unwind(AssertUnwindSafe(|| copy_beside_check(copy, checked)));
+            assert!(!matches!(done, Ok(Ok(()))));
+            // All of them take 25 seconds.
+            assert!(copied.into_inner() < PIECES / 2);
+        }
+    }
+
+    #[test]
+    fn every_piece_is_copied_once_unless_one_fails() {
+        let count: Vec<_> = (0..100).map(|_| AtomicUsize::new(0)).collect();
+        let copy = |stop: &AtomicBool| {
+            share_out(
+                count.len(),
+                stop,
+                || (),
+                |(), i| {
+                    count[i].fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(copy_beside_check(copy, || Ok(())), Ok(()));
+        assert!(count.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        let broken = |stop: &AtomicBool| share_out(100, stop, || (), |(), i| if i == 7 { Err("cannot read".into()) } else { Ok(()) });
+        assert_eq!(copy_beside_check(broken, || Ok(())), Err("cannot read".into()));
     }
 }

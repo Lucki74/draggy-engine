@@ -1,8 +1,16 @@
 name: ci
+# Only Markdown changed: nothing to test. PLAN.md is part of the Windows package and a prompt in its script.
 on:
   push:
     branches: [main]
+    paths: ['**', '!**.md', 'PLAN.md']
   pull_request:
+    paths: ['**', '!**.md', 'PLAN.md']
+
+# A new commit in a pull request cancels the run of the commit before it. Every commit on main gets its own run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: never

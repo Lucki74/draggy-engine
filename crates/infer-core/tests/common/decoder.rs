@@ -1,0 +1,129 @@
+//! Small models of the types with ordinary attention that also have options which few models use. The weights are made up.
+
+use super::{model, split, Gguf, Meta, Rng, Tensor};
+
+/// What a model has besides the usual parts of a layer.
+#[derive(Default)]
+struct Parts {
+    layers: usize,
+    /// Norms on the outputs of the attention and of the feed-forward block.
+    post_norms: bool,
+    /// Norms on queries and keys.
+    head_norms: bool,
+    biases: bool,
+    /// Uses the embeddings as the output matrix.
+    tied: bool,
+}
+
+const EMBD: usize = 64;
+const FF: usize = 96;
+pub const HEADS: usize = 4;
+const KV_HEADS: usize = 2;
+pub const HEAD_DIM: usize = 32;
+
+/// A window over the last 20 tokens in every layer but the sixth, local angles, norms on both sides of a block, GELU.
+pub fn gemma3() -> Gguf {
+    let window = ("attention.sliding_window", Meta::U32(20));
+    let base = ("rope.freq_base", Meta::F32(100000.0));
+    decoder("gemma3", &[window, base], &Parts { layers: 7, post_norms: true, head_norms: true, ..Parts::default() })
+}
+
+/// Soft caps on the scores of the attention and of the tokens, and a window in every second layer.
+pub fn gemma2() -> Gguf {
+    let options = [
+        ("attention.sliding_window", Meta::U32(20)),
+        ("attn_logit_softcapping", Meta::F32(2.0)),
+        ("final_logit_softcapping", Meta::F32(8.0)),
+    ];
+    decoder("gemma2", &options, &Parts { layers: 4, post_norms: true, tied: true, ..Parts::default() })
+}
+
+/// Factors on the embeddings, the attention, the residual branches and the logits, biases, and stretched angles (YaRN).
+pub fn granite() -> Gguf {
+    let options = [
+        ("embedding_scale", Meta::F32(1.7)),
+        ("attention.scale", Meta::F32(0.09)),
+        ("residual_scale", Meta::F32(0.6)),
+        ("logit_scale", Meta::F32(1.4)),
+        ("rope.scaling.type", Meta::Str("yarn".into())),
+        ("rope.scaling.factor", Meta::F32(4.0)),
+        ("rope.scaling.original_context_length", Meta::U32(1024)),
+    ];
+    decoder("granite", &options, &Parts { layers: 3, biases: true, ..Parts::default() })
+}
+
+fn decoder(arch: &str, options: &[(&str, Meta)], parts: &Parts) -> Gguf {
+    // The tokenizer is that of the other small models.
+    let mut g = Gguf { meta: model(&split()).meta, ..Gguf::default() };
+    g.meta.retain(|(k, _)| k.starts_with("tokenizer."));
+    let vocab = g.meta.iter().find_map(|(_, v)| if let Meta::Strs(t) = v { Some(t.len()) } else { None }).unwrap();
+    g.set("general.architecture", Meta::Str(arch.into()));
+    g.set("general.name", Meta::Str("tiny".into()));
+    for (k, v) in [
+        ("embedding_length", EMBD),
+        ("feed_forward_length", FF),
+        ("block_count", parts.layers),
+        ("context_length", 4096),
+        ("attention.head_count", HEADS),
+        ("attention.head_count_kv", KV_HEADS),
+        ("attention.key_length", HEAD_DIM),
+        ("attention.value_length", HEAD_DIM),
+        ("rope.dimension_count", HEAD_DIM),
+    ] {
+        g.set(&format!("{arch}.{k}"), Meta::U32(v as u32));
+    }
+    g.set(&format!("{arch}.attention.layer_norm_rms_epsilon"), Meta::F32(1e-6));
+    for (k, v) in options {
+        g.set(&format!("{arch}.{k}"), v.clone());
+    }
+
+    let mut rng = Rng(0x5eed_4321_dcba_0053);
+    // Outputs of a matrix are about as large as its inputs times `gain`.
+    let mut matrix = |name: String, cols: usize, rows: usize, gain: f32| {
+        let data = (0..cols * rows).map(|_| rng.bell() * gain / (cols as f32).sqrt()).collect();
+        g.tensors.push(Tensor { name, dims: vec![cols, rows], data });
+    };
+    let (q, kv) = (HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM);
+    matrix("token_embd.weight".into(), EMBD, vocab, 4.0);
+    if !parts.tied {
+        matrix("output.weight".into(), EMBD, vocab, 4.0);
+    }
+    for i in 0..parts.layers {
+        for (name, cols, rows, gain) in [
+            ("attn_q", EMBD, q, 1.5),
+            ("attn_k", EMBD, kv, 1.5),
+            ("attn_v", EMBD, kv, 1.0),
+            ("attn_output", q, EMBD, 3.0),
+            ("ffn_gate", EMBD, FF, 1.0),
+            ("ffn_up", EMBD, FF, 1.0),
+            ("ffn_down", FF, EMBD, 2.0),
+        ] {
+            matrix(format!("blk.{i}.{name}.weight"), cols, rows, gain);
+        }
+    }
+    let mut vector = |name: String, n: usize, middle: f32, reach: f32| {
+        let data = (0..n).map(|_| middle + reach * rng.even()).collect();
+        g.tensors.push(Tensor { name, dims: vec![n], data });
+    };
+    vector("output_norm.weight".into(), EMBD, 1.0, 0.3);
+    for i in 0..parts.layers {
+        for (name, n, there) in [
+            ("attn_norm", EMBD, true),
+            ("ffn_norm", EMBD, true),
+            ("post_attention_norm", EMBD, parts.post_norms),
+            ("post_ffw_norm", EMBD, parts.post_norms),
+            ("attn_q_norm", HEAD_DIM, parts.head_norms),
+            ("attn_k_norm", HEAD_DIM, parts.head_norms),
+        ] {
+            if there {
+                vector(format!("blk.{i}.{name}.weight"), n, 1.0, 0.3);
+            }
+        }
+        for (name, n) in [("attn_q", q), ("attn_k", kv), ("attn_v", kv)] {
+            if parts.biases {
+                vector(format!("blk.{i}.{name}.bias"), n, 0.0, 0.5);
+            }
+        }
+    }
+    g
+}

@@ -4,6 +4,7 @@
 
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
+use crate::threads::both;
 use fancy_regex::Regex;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -197,17 +198,14 @@ impl Tokenizer {
         let bpe = model_name == "gpt2";
         let merges = g.get("tokenizer.ggml.merges").and_then(Value::as_arr);
         // The two tables take most of the time that a tokenizer needs.
-        let (ids, ranks) = std::thread::scope(|s| {
-            let ids = s.spawn(|| {
-                let mut ids = HashMap::with_capacity(n);
-                for (i, t) in tokens.iter().enumerate() {
-                    ids.entry(t.clone()).or_insert(i as u32);
-                }
-                ids
-            });
-            let ranks = merges.filter(|_| bpe).and_then(ranks);
-            (ids.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), ranks)
-        });
+        let ids = || {
+            let mut ids = HashMap::with_capacity(n);
+            for (i, t) in tokens.iter().enumerate() {
+                ids.entry(t.clone()).or_insert(i as u32);
+            }
+            ids
+        };
+        let (ids, ranks) = both("vocabulary", ids, || merges.filter(|_| bpe).and_then(ranks));
         let id_of = |k: &str| g.get_u64(k).filter(|v| (*v as usize) < n).map(|v| v as u32);
         let (byte_enc, byte_dec) = byte_tables();
         let specials: Vec<(String, u32)> = {
@@ -544,7 +542,7 @@ impl Tokenizer {
                     continue;
                 }
             }
-            let syms = merge(&mapped, |a, b| self.ranks.get(&format!("{a} {b}")).map(|rank| Reverse(*rank)));
+            let syms = merge(&mapped, |a, b| self.ranks.get(&[a, " ", b].concat()).map(|rank| Reverse(*rank)));
             for s in syms {
                 match self.ids.get(s) {
                     Some(id) => out.push(*id),
