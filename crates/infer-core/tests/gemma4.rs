@@ -196,6 +196,7 @@ fn what_is_not_supported_is_an_error() {
     fails(Code::UnsupportedArch, "later tokens", &set("attention.causal", Meta::Bool(false)));
     fails(Code::UnsupportedArch, "rope scaling", &set("rope.scaling.type", Meta::Str("yarn".into())));
     fails(Code::UnsupportedArch, "different lengths", &set("attention.value_length_swa", Meta::U32(16)));
+    fails(Code::UnsupportedArch, "gemma4.attn_logit_softcapping", &set("attn_logit_softcapping", Meta::F32(50.0)));
     fails(Code::UnsupportedArch, "blk.0.ffn_gate_inp.weight", &add("blk.0.ffn_gate_inp.weight", EMBD));
     fails(Code::UnsupportedArch, "blk.2.attn_q.scale", &add("blk.2.attn_q.scale", 1));
     fails(Code::UnsupportedArch, "blk.8.attn_norm.weight", &add("blk.8.attn_norm.weight", EMBD));

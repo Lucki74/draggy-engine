@@ -9,6 +9,7 @@ use crate::cpu::attention::{Attention, Cache, KvType};
 use crate::cpu::math;
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
+use crate::known;
 use crate::model::{rope_frequencies, Job, Mat, RopeScaling, RopeStyle, Src, Turns, Worker};
 use crate::quant::dequantize_row;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,58 @@ fn corrupt(what: impl Into<String>) -> Error {
 fn unsupported(what: impl Into<String>) -> Error {
     Error::new(Code::UnsupportedArch, what)
 }
+
+/// Every setting that is read here or in `Meta::from_gguf`. Those that ask for more than this version can do are refused
+/// by their values.
+const SETTINGS: [&str; 26] = [
+    "vocab_size",
+    "context_length",
+    "block_count",
+    "embedding_length",
+    "embedding_length_per_layer_input",
+    "feed_forward_length",
+    "attention.head_count",
+    "attention.head_count_kv",
+    "attention.key_length",
+    "attention.key_length_swa",
+    "attention.value_length",
+    "attention.value_length_swa",
+    "attention.layer_norm_rms_epsilon",
+    "attention.sliding_window",
+    "attention.sliding_window_pattern",
+    "attention.shared_kv_layers",
+    "attention.causal",
+    "rope.dimension_count",
+    "rope.dimension_count_swa",
+    "rope.freq_base",
+    "rope.freq_base_swa",
+    "rope.scaling.type",
+    "rope.scaling.factor",
+    "final_logit_softcapping",
+    "expert_count",
+    "nextn_predict_layers",
+];
+
+const MODEL: [&str; 4] = ["token_embd.weight", "output.weight", "output_norm.weight", "rope_freqs.weight"];
+const LAYER: [&str; 14] = [
+    "attn_norm.weight",
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "attn_q_norm.weight",
+    "attn_k_norm.weight",
+    "post_attention_norm.weight",
+    "ffn_norm.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+    "post_ffw_norm.weight",
+    "layer_output_scale.weight",
+];
+/// Weights that only models with per-layer embeddings have.
+const MODEL_EXTRA: [&str; 3] = ["per_layer_token_embd.weight", "per_layer_model_proj.weight", "per_layer_proj_norm.weight"];
+const LAYER_EXTRA: [&str; 3] = ["inp_gate.weight", "proj.weight", "post_norm.weight"];
 
 /// Sizes of one layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,48 +171,17 @@ impl Plan {
             per_layer,
             final_softcap: g.get_f64(&key("final_logit_softcapping")).unwrap_or(30.0) as f32,
         };
-        plan.known_tensors(g)?;
+        known::settings(g, "gemma4", &SETTINGS)?;
+        known::weights(g, |layer, name| {
+            let (all, extra) = if layer.is_some() { (&LAYER[..], &LAYER_EXTRA) } else { (&MODEL[..], &MODEL_EXTRA) };
+            layer.is_none_or(|i| i < n_layer) && (all.contains(&name) || per_layer > 0 && extra.contains(&name))
+        })?;
         Ok(plan)
     }
 
     /// The largest feed-forward block.
     pub fn n_ff(&self) -> usize {
         self.layers.iter().map(|l| l.n_ff).max().unwrap_or(0)
-    }
-
-    /// Refuses weights that have no meaning here, as leaving them out would change the answers.
-    fn known_tensors(&self, g: &Gguf) -> Result<()> {
-        const MODEL: [&str; 4] = ["token_embd.weight", "output.weight", "output_norm.weight", "rope_freqs.weight"];
-        const MODEL_EXTRA: [&str; 3] = ["per_layer_token_embd.weight", "per_layer_model_proj.weight", "per_layer_proj_norm.weight"];
-        const LAYER: [&str; 14] = [
-            "attn_norm.weight",
-            "attn_q.weight",
-            "attn_k.weight",
-            "attn_v.weight",
-            "attn_output.weight",
-            "attn_q_norm.weight",
-            "attn_k_norm.weight",
-            "post_attention_norm.weight",
-            "ffn_norm.weight",
-            "ffn_gate.weight",
-            "ffn_up.weight",
-            "ffn_down.weight",
-            "post_ffw_norm.weight",
-            "layer_output_scale.weight",
-        ];
-        const LAYER_EXTRA: [&str; 3] = ["inp_gate.weight", "proj.weight", "post_norm.weight"];
-        let known = |name: &str| {
-            let (all, extra, name) = match name.strip_prefix("blk.").and_then(|s| s.split_once('.')) {
-                Some((i, _)) if i.parse::<usize>().map_or(true, |i| i >= self.layers.len()) => return false,
-                Some((_, name)) => (&LAYER[..], LAYER_EXTRA, name),
-                None => (&MODEL[..], MODEL_EXTRA, name),
-            };
-            all.contains(&name) || self.per_layer > 0 && extra.contains(&name)
-        };
-        match g.tensors.iter().find(|t| !known(&t.name)) {
-            Some(t) => Err(unsupported(format!("the model has weights that this version can't use: {}", t.name))),
-            None => Ok(()),
-        }
     }
 }
 
