@@ -37,6 +37,8 @@ pub fn cpu_features() -> Vec<&'static str> {
     f
 }
 
+/// Everything about this computer. This takes most of a second on Windows, where sysinfo starts the counters for the load of
+/// the processor to learn its name. `physical_cores` and `ram_available` don't.
 pub fn probe() -> HardwareInfo {
     let mut sys = System::new();
     sys.refresh_memory();
@@ -46,13 +48,26 @@ pub fn probe() -> HardwareInfo {
         os: System::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_string()),
         arch: std::env::consts::ARCH.to_string(),
         cpu_name: sys.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
-        physical_cores: sys.physical_core_count().unwrap_or(logical),
+        physical_cores: physical_cores(),
         logical_cores: logical,
         cpu_features: cpu_features(),
         cpu_kernels: crate::cpu::Cpu::get().name(),
         ram_total: sys.total_memory(),
         ram_available: sys.available_memory(),
     }
+}
+
+/// Cores of the processor. Two threads that share a core count once.
+pub fn physical_cores() -> usize {
+    let logical = || std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    System::new().physical_core_count().unwrap_or_else(logical).max(1)
+}
+
+/// Bytes of memory that programs can still get.
+pub fn ram_available() -> u64 {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    sys.available_memory()
 }
 
 /// Bytes of memory this program takes up now, or 0 if nobody can say.
@@ -75,8 +90,8 @@ pub fn own_memory() -> u64 {
 }
 
 /// Thread count for decode. Decode is memory bound, so physical cores win.
-pub fn default_threads(hw: &HardwareInfo) -> usize {
-    hw.physical_cores.max(1)
+pub fn default_threads() -> usize {
+    physical_cores()
 }
 
 /// Free bytes on the volume that holds `path`, if it can be read. Queries only that volume.
@@ -88,6 +103,14 @@ pub fn free_disk(path: &std::path::Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_short_ways_agree_with_the_whole_probe() {
+        let all = probe();
+        assert_eq!(physical_cores(), all.physical_cores);
+        assert!((1..=all.logical_cores.max(all.physical_cores)).contains(&default_threads()));
+        assert!((1..=all.ram_total).contains(&ram_available()));
+    }
 
     #[test]
     fn own_memory_grows_with_what_is_in_use() {
