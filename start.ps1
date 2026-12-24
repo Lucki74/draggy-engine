@@ -41,7 +41,7 @@ if ($build) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         throw 'cargo not found. Install Rust from https://rustup.rs'
     }
-    cargo build --release -p infer-cli -q
+    cargo build --release -p infer-cli
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 

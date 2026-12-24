@@ -39,22 +39,27 @@ The goal is to run text models inside the [Draggy](https://github.com/Lucki74/dr
 
 ## Quick start
 
-You need a stable Rust toolchain, 1.90 or newer, and a C compiler, which builds the bundled SQLite.
+You need a stable [Rust](https://rustup.rs) toolchain, 1.90 or newer, and a C compiler, which builds the bundled SQLite. On Windows that is the C++ workload of Visual Studio or its Build Tools, and rustup [offers to install it](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
 
 ```bash
-cargo build --release
+cargo build --release -j 4
+./target/release/draggy-engine chat path/to/model.gguf
 ```
 
-The program is `target/release/draggy-engine`. Put it on your `PATH`, then download a model from Hugging Face and start chatting. This one is about 0.8 GB:
+With `-j 4` the first build took 1 minute 44 seconds on Linux with an AMD Ryzen 9 PRO 8945HS, up to 2.4 GB of memory and 1.1 GB of disk. That doesn't count downloading the dependencies, and nobody has measured it on Windows. `-j` sets how many jobs run at once. A lower number takes longer, but needs less memory and leaves cores free.
+
+If you have no model yet, download one from Hugging Face. This one is about 0.8 GB:
 
 ```bash
-draggy-engine models pull bartowski/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf
-draggy-engine chat
+./target/release/draggy-engine models pull bartowski/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf
+./target/release/draggy-engine chat
 ```
 
-`chat` opens the first chat model in your library. To use a file you already have, pass its path: `draggy-engine chat model.gguf`.
+Without a path, `chat` opens the first chat model in your library. The commands work the same in PowerShell, where the file is `draggy-engine.exe`. With `target/release` on your `PATH`, `draggy-engine` is enough, and the rest of this page writes it that way.
 
-On Windows, `./start.ps1` in PowerShell 7 builds the engine and opens the chat in one step.
+On Windows, `./start.ps1` in PowerShell 7 builds the engine and opens the chat in one step. To limit its build, set `$env:CARGO_BUILD_JOBS = 4` first.
+
+Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux and `%LOCALAPPDATA%\draggy-engine` on Windows. Set `DRAGGY_ENGINE_HOME` to use another folder.
 
 ## What it runs
 
@@ -124,7 +129,7 @@ Every GPU backend except `vulkan-graph` takes over the matrix products and hands
 | `probe` | CPU, memory and operating system |
 | `data` | `path`, `export` and `wipe` for everything the engine stores |
 
-`draggy-engine help <command>` lists the options. Errors print as `E####: message` and exit with status 1.
+Commands that run a model take `--threads 4` to use fewer CPU threads. The default is one per physical core. `draggy-engine help <command>` lists all options. Errors print as `E####: message` and exit with status 1.
 
 <details>
 <summary><b>Keys and commands in the chat</b></summary>
@@ -149,7 +154,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 <summary><b>Settings and files</b></summary>
 <br>
 
-Models, chats, settings and logs all live in one folder. `draggy-engine data path` prints it, and `config.json` in it holds the chat's settings, such as the context length, the temperature and the keys. The engine goes online only when you run `models search`, `models files` or `models pull`. Downloads can be resumed, and are checked against the SHA-256 that Hugging Face lists.
+`draggy-engine data path` prints the folder with the models, chats, settings and logs, and `config.json` in it holds the chat's settings, such as the context length, the temperature and the keys. The engine goes online only when you run `models search`, `models files` or `models pull`. Downloads can be resumed, and are checked against the SHA-256 that Hugging Face lists.
 
 | Variable | Effect |
 | --- | --- |
