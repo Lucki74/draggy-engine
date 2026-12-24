@@ -27,13 +27,14 @@ const PANEL_BYTES: usize = 384 << 10;
 struct Cut<'a> {
     ty: GgmlType,
     kernel: Option<Kernel>,
+    /// The kernel unpacks the weights into panels.
+    panels: bool,
     cols: usize,
     row_bytes: usize,
     weights: &'a [u8],
     act_bytes: usize,
     act: &'a [u8],
     rows: usize,
-    n: usize,
     step: usize,
     out: Parts<'a, f32>,
     /// Number of the first task.
@@ -64,7 +65,8 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
     let n = p.act.len() / act_bytes;
     assert!(p.weights.len() == rows * row_bytes && p.act.len() == n * act_bytes && p.out.len() == n * rows);
     let kernel = Kernel::new(cpu, p.ty);
-    let step = if kernel.is_some() && n >= PACK_FROM {
+    let panels = n >= PACK_FROM && kernel.is_some_and(|k| k.packs());
+    let step = if panels {
         let panel = p.cols / 256 * std::mem::size_of::<Panel>();
         (PANEL_BYTES / panel * PANEL).clamp(PANEL, PANEL_ROWS)
     } else {
@@ -75,13 +77,13 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
     Cut {
         ty: p.ty,
         kernel,
+        panels,
         cols: p.cols,
         row_bytes,
         weights: p.weights,
         act_bytes,
         act: p.act,
         rows,
-        n,
         step,
         out: Parts::new(p.out),
         first,
@@ -95,7 +97,7 @@ thread_local! {
 impl Cut<'_> {
     fn run(&self, from: usize, to: usize) {
         match self.kernel {
-            Some(k) if self.n >= PACK_FROM => PANELS.with_borrow_mut(|p| self.run_panels(k, p, from, to)),
+            Some(k) if self.panels => PANELS.with_borrow_mut(|p| self.run_panels(k, p, from, to)),
             _ => {
                 for r in from..to {
                     let w = &self.weights[r * self.row_bytes..(r + 1) * self.row_bytes];
@@ -157,9 +159,11 @@ mod tests {
             GgmlType::Q6K => &[208],
             _ => &[0],
         };
+        // The other numbers in an IQ4_XS weight reach 127 and 32, so this keeps the weights as small as the others.
+        let unit = if ty == GgmlType::Iq4Xs { 0.0002 } else { 0.001 };
         for (i, b) in w.chunks_exact_mut(ty.type_size()).enumerate() {
             for (j, at) in scales.iter().enumerate() {
-                let d = half::f16::from_f32(0.001 * (1 + (i * 3 + j) % 9) as f32);
+                let d = half::f16::from_f32(unit * (1 + (i * 3 + j) % 9) as f32);
                 b[*at..at + 2].copy_from_slice(&d.to_le_bytes());
             }
         }
@@ -169,7 +173,7 @@ mod tests {
     #[test]
     fn every_level_agrees_with_plain() {
         let pool = Pool::new(3);
-        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Xs, GgmlType::Q8_0] {
             // With 45 rows, a task has full panels and then a part of one.
             for (rows, cols, n) in [(1, 256, 1), (37, 512, 1), (70, 768, 2), (16, 256, 3), (45, 256, 4), (131, 512, 15), (65, 2048, 22)] {
                 let (w, x) = data(ty, rows, cols, n);
@@ -197,9 +201,10 @@ mod tests {
     #[test]
     fn extreme_values_do_not_overflow() {
         let pool = Pool::new(1);
-        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+        // In IQ4_XS the bits 0 stand for the largest weight and scale, both negative.
+        for (ty, bits) in [(GgmlType::Q4K, 0xff), (GgmlType::Q5K, 0xff), (GgmlType::Q6K, 0xff), (GgmlType::Iq4Xs, 0)] {
             let (rows, cols) = (16, 512);
-            let mut w = vec![0xffu8; rows * ty.row_bytes(cols)];
+            let mut w = vec![bits; rows * ty.row_bytes(cols)];
             let one = half::f16::from_f32(1e-3).to_le_bytes();
             for b in w.chunks_exact_mut(ty.type_size()) {
                 match ty {
@@ -207,6 +212,7 @@ mod tests {
                         b[192..208].fill(0x7f);
                         b[208..].copy_from_slice(&one);
                     }
+                    GgmlType::Iq4Xs => b[..2].copy_from_slice(&one),
                     _ => {
                         b[..2].copy_from_slice(&one);
                         b[2..4].copy_from_slice(&one);

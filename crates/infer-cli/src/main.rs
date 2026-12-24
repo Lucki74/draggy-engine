@@ -4,6 +4,7 @@ mod chat;
 mod models;
 mod parity;
 mod plain;
+mod renderer;
 mod serve;
 mod store;
 mod tui;
@@ -15,7 +16,6 @@ use infer_core::graph::{part, GraphDevice, LoadError, StepTime, Timing};
 use infer_core::hardware;
 use infer_core::model::{Model, Session};
 use infer_core::sampler::{Sampler, SamplerParams};
-use infer_core::template::Message;
 use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
@@ -28,7 +28,8 @@ use std::time::Instant;
 #[command(name = "draggy-engine", version, about = "Local LLM inference engine")]
 struct Cli {
     /// Compute backend: cpu, cuda, vulkan (metal on macOS), cuda:N or vulkan:N (device index), or auto.
-    /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest
+    /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest. It takes a number
+    /// too, or a part of the GPU's name: vulkan-graph:4070
     #[arg(long, global = true, env = "DRAGGY_BACKEND", default_value = "cpu")]
     backend: String,
     #[command(subcommand)]
@@ -333,6 +334,10 @@ fn gpu_times(s: &mut Session, ids: &[u32], gen: usize) -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    let mut words = std::env::args().skip(1);
+    if words.next().is_some_and(|w| w == renderer::COMMAND) {
+        return Ok(renderer::serve(words.next().and_then(|w| w.parse().ok()))?);
+    }
     since_start();
     config::init_logging();
     mark("the log is open");
@@ -382,7 +387,7 @@ fn run() -> Result<()> {
             let m = load_model(&model)?;
             let hw = infer_core::hardware::probe();
             let p = infer_core::plan::plan(
-                m.file_bytes,
+                m.bytes_to_load(),
                 m.kv_bytes_per_token(),
                 m.hp.n_ctx_train,
                 0,
@@ -395,6 +400,9 @@ fn run() -> Result<()> {
                 p.max_ctx,
                 p.fits
             );
+            if m.bytes_read_as_needed() > 0 {
+                println!("read from the file as needed: {} MiB", m.bytes_read_as_needed() >> 20);
+            }
         }
         Cmd::Tokenize { model, text, special, no_add } => {
             let tk = infer_core::tokenizer::Tokenizer::open(&model)?;
@@ -405,8 +413,10 @@ fn run() -> Result<()> {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let text = if chat {
-                let t = m.template.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
-                t.render(&[Message::new("user", prompt)], true, None)?
+                let renderer = m.template.clone().map(renderer::Renderer::new);
+                let messages = serde_json::json!([{ "role": "user", "content": prompt }]);
+                let vars = serde_json::json!({ "messages": messages, "add_generation_prompt": true, "enable_thinking": true });
+                renderer.ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?.render(vars)?
             } else {
                 prompt
             };

@@ -25,6 +25,7 @@ b32="-DB_TYPE=float -DB_TYPEV2=vec2 -DB_TYPEV4=vec4"
 mm="-DFLOAT16=1 -DCOOPMAT=1 -DACC_TYPE=float -DACC_TYPEV2=vec2 -DACC_TYPE_VEC4=vec4 -DFLOAT_TYPE=float16_t -DFLOAT_TYPEV2=f16vec2 -DFLOAT_TYPEV4=f16vec4 -DFLOAT_TYPEV8=f16mat2x4 -DD_TYPE_VEC4=vec4"
 md="-DFLOAT16=1 -DACC_TYPE=float -DFLOAT_TYPE=float16_t -DFLOAT_TYPEV2=f16vec2 -DFLOAT_TYPEV4=f16vec4"
 fa="-DFLOAT16=1 -DACC_TYPE=float -DACC_TYPEV2=vec2 -DACC_TYPEV4=vec4 -DFLOAT_TYPE=float16_t -DFLOAT_TYPEV2=f16vec2 -DFLOAT_TYPEV4=f16vec4 -DFLOAT_TYPE_MAX=float16_t(65504.0) -DQ_TYPE=float -DD_TYPE=float -DD_TYPEV4=vec4 -DDRAGGY_CAUSAL=1"
+mf="-DFLOAT_TYPE=float -DFLOAT_TYPEV2=vec2 -DFLOAT_TYPEV4=vec4 -DACC_TYPE=float -DACC_TYPEV2=vec2 -DB_TYPE=float -DB_TYPE_SCALAR=float"
 cm2="-DFLOAT16=1 -DGGML_VULKAN_COOPMAT2_DECODE_VECTOR=1 -DFLOAT_TYPE=float16_t -DFLOAT_TYPEV2=f16vec2 -DFLOAT_TYPEV4=f16vec4 -DFLOAT_TYPEV8=f16mat2x4 -DLOAD_VEC_A=1 -DLOAD_VEC_B=1 -DB_TYPE=float16_t -DB_TYPE_SCALAR=float16_t -DB_TYPEV4=f16vec4"
 kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
 
@@ -41,6 +42,10 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
             c mat_vec_q4_k$w$d mul_mat_vecq.comp $mv -DDATA_A_Q4_K=1 $to
             c mat_vec_q4_k_float$w$d mul_mat_vec_q4_k.comp $mv -DDATA_A_Q4_K=1 $b32 $to
             c mat_vec_q6_k$w$d mul_mat_vec_q6_k.comp $mv -DDATA_A_Q6_K=1 $b32 $to
+            c mat_vec_q5_k$w$d mul_mat_vecq.comp $mv -DDATA_A_Q5_K=1 $to
+            c mat_vec_q8_0$w$d mul_mat_vecq.comp $mv -DDATA_A_Q8_0=1 $to
+            c mat_vec_bf16$w$d mul_mat_vec.comp $mv -DDATA_A_BF16=1 $b32 $to
+            c mat_vec_f32$w$d mul_mat_vec.comp $mv -DDATA_A_F32=1 $b32 $to
         done
     done
     for t in q4_k q6_k; do
@@ -52,12 +57,24 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
             nv mat_nv_$t${s}_add $a -DD_TYPE=float -DDRAGGY_RESIDUAL=1
             nv mat_nv_$t${s}_kv $a $kv
         done
+    done
+    for t in q4_k q5_k q6_k q8_0; do
+        T=$(echo $t | tr a-z A-Z)
         c mat_mul_$t mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float
         c mat_mul_${t}_add mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float -DDRAGGY_RESIDUAL=1
         c mat_mul_${t}_kv mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float16_t -DDRAGGY_KV_STORE=1
         c mat_dot_$t mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float
         c mat_dot_${t}_add mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float -DDRAGGY_RESIDUAL=1
         c mat_dot_${t}_kv mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float16_t -DDRAGGY_KV_STORE=1
+    done
+    # Both read float activations.
+    for t in bf16 f32; do
+        T=$(echo $t | tr a-z A-Z)
+        a="$mf -DDATA_A_$T=1"
+        [ $t = f32 ] || a="$a -DTO_FLOAT_TYPE=bf16_to_fp32"
+        c mat_float_$t mul_mm.comp $a -DD_TYPE=float
+        c mat_float_${t}_add mul_mm.comp $a -DD_TYPE=float -DDRAGGY_RESIDUAL=1
+        c mat_float_${t}_kv mul_mm.comp $a $kv
     done
     c halve contig_copy.comp -DA_TYPE=float -DD_TYPE=float16_t
     c rope rope_norm.comp -DA_TYPE=float -DROPE_D_TYPE=float
@@ -67,5 +84,6 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
     c attention_plain flash_attn.comp $fa -DDATA_A_IQ4_NL=1
     c attention_reduce flash_attn_split_k_reduce.comp
     c swiglu swiglu.comp -DA_TYPE=float -DD_TYPE=float
+    c add add.comp $f32
 }
 cat build.sh ggml/*.comp ggml/*.glsl | sha256sum | cut -d' ' -f1 > spv/SOURCES.sha256

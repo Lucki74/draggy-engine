@@ -10,6 +10,11 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// How long llama-server may take to load a model, and to read a prompt. A model that doesn't fit into memory is read
+/// from the disk again and again.
+const START: Duration = Duration::from_secs(10 * 60);
+const ANSWER: Duration = Duration::from_secs(30 * 60);
+
 struct Server {
     child: Child,
     base: String,
@@ -27,21 +32,30 @@ fn http_err(e: impl std::fmt::Display) -> Error {
 }
 
 fn post(base: &str, path: &str, body: Value) -> Result<Value> {
-    ureq::post(&format!("{base}{path}")).timeout(Duration::from_secs(300)).send_json(body).map_err(http_err)?.into_json().map_err(http_err)
+    ureq::post(&format!("{base}{path}")).timeout(ANSWER).send_json(body).map_err(http_err)?.into_json().map_err(http_err)
+}
+
+/// A program of llama.cpp with the model and `args`. It computes on the CPU, whatever this engine runs on. `-ngl 0` alone
+/// is not enough for that, as llama.cpp then still computes long prompts on a GPU. `more` comes last, so it can change that.
+fn llama(llama_dir: &Path, program: &str, model: &Path, args: &[&str], more: &str) -> Command {
+    let mut c = Command::new(llama_dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX)));
+    c.arg("-m").arg(model).args(["-ngl", "0", "--device", "none"]).args(args).args(more.split_whitespace());
+    c
+}
+
+fn more_args() -> String {
+    std::env::var("DRAGGY_PARITY_ARGS").unwrap_or_default()
+}
+
+fn cannot_start(c: &Command, e: std::io::Error) -> Error {
+    Error::new(Code::NotFound, format!("cannot start {}", c.get_program().to_string_lossy())).with_detail(e.to_string())
 }
 
 fn start(llama_dir: &Path, model: &Path, n_ctx: usize) -> Result<Server> {
-    let exe = llama_dir.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
     let port = 18000 + (std::process::id() % 1000) as u16;
-    let child = Command::new(&exe)
-        .args(["-m"])
-        .arg(model)
-        .args(["--port", &port.to_string(), "-c", &n_ctx.to_string(), "-ngl", "0", "--no-webui", "--no-warmup", "--log-disable"])
-        .args(std::env::var("DRAGGY_PARITY_ARGS").unwrap_or_default().split_whitespace())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| Error::new(Code::NotFound, format!("cannot start {}", exe.display())).with_detail(e.to_string()))?;
+    let args = ["--port", &port.to_string(), "-c", &n_ctx.to_string(), "--no-webui", "--no-warmup", "--log-disable"];
+    let mut server = llama(llama_dir, "llama-server", model, &args, &more_args());
+    let child = server.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| cannot_start(&server, e))?;
     let base = format!("http://127.0.0.1:{port}");
     let mut srv = Server { child, base: base.clone() };
     let t = Instant::now();
@@ -52,19 +66,20 @@ fn start(llama_dir: &Path, model: &Path, n_ctx: usize) -> Result<Server> {
         if ureq::get(&format!("{base}/health")).timeout(Duration::from_secs(2)).call().is_ok() {
             return Ok(srv);
         }
-        if t.elapsed() > Duration::from_secs(120) {
+        if t.elapsed() > START {
             return Err(Error::new(Code::Backend, "llama-server did not become ready"));
         }
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 
-/// Full-vocabulary log-probabilities from llama.cpp for the token after `ids`.
-fn reference_logprobs(base: &str, ids: &[u32], n_vocab: usize) -> Result<Vec<f64>> {
+/// Full-vocabulary log-probabilities from llama.cpp for the token after `ids`. The server gives none when it picks a token
+/// that is only a part of a character, so it has to pick `letter`. The probabilities are from before that.
+fn reference_logprobs(base: &str, ids: &[u32], n_vocab: usize, letter: u32) -> Result<Vec<f64>> {
     let r = post(
         base,
         "/completion",
-        json!({"prompt": ids, "n_predict": 1, "n_probs": n_vocab, "temperature": 0.0, "top_k": 1, "cache_prompt": true, "post_sampling_probs": false, "samplers": []}),
+        json!({"prompt": ids, "n_predict": 1, "n_probs": n_vocab, "temperature": 0.0, "top_k": 1, "cache_prompt": true, "post_sampling_probs": false, "samplers": [], "logit_bias": [[letter, 1000]]}),
     )?;
     let top = r["completion_probabilities"][0]["top_logprobs"]
         .as_array()
@@ -90,7 +105,7 @@ fn log_softmax(l: &[f32]) -> Vec<f64> {
 pub fn run(model_path: &Path, llama_dir: &Path, prompt: &str, steps: usize, max_kl: f64) -> Result<()> {
     let m = crate::load_model(model_path)?;
     let ids = m.tok.encode(prompt, true, true);
-    let srv = start(llama_dir, model_path, 2048)?;
+    let srv = start(llama_dir, model_path, (ids.len() + steps + 1).max(2048))?;
 
     // tokenizer parity
     let r = post(&srv.base, "/tokenize", json!({"content": prompt, "add_special": true, "parse_special": true}))?;
@@ -102,13 +117,14 @@ pub fn run(model_path: &Path, llama_dir: &Path, prompt: &str, steps: usize, max_
         println!("  ours   {ids:?}\n  theirs {theirs:?}");
     }
 
+    let letter = m.tok.encode("a", false, false).first().copied().unwrap_or(0);
     let mut s = Session::new(m.clone(), ids.len() + steps + 1);
     let mut seq = ids.clone();
     let mut logits = s.forward(&ids, false)?;
     let (mut kl_sum, mut kl_max, mut same, mut near) = (0f64, 0f64, 0usize, 0usize);
     for step in 0..steps {
         let ours = log_softmax(&logits);
-        let theirs = reference_logprobs(&srv.base, &seq, m.hp.n_vocab)?;
+        let theirs = reference_logprobs(&srv.base, &seq, m.hp.n_vocab, letter)?;
         let mut kl = 0.0;
         for (p, q) in theirs.iter().zip(&ours) {
             if p.is_finite() {
@@ -224,21 +240,13 @@ impl Tally {
 /// evaluated in batches and once one at a time, because backends use different kernels for each.
 pub fn run_text(model_path: &Path, llama_dir: &Path, text: &Path, pieces: usize, max_kl: f64) -> Result<()> {
     let m = crate::load_model(model_path)?;
-    let exe = llama_dir.join(if cfg!(windows) { "llama-perplexity.exe" } else { "llama-perplexity" });
     let base = std::env::temp_dir().join(format!("draggy-parity-{}.bin", std::process::id()));
-    let out = Command::new(&exe)
-        .arg("-m")
-        .arg(model_path)
-        .arg("-f")
-        .arg(text)
-        .arg("--kl-divergence-base")
-        .arg(&base)
-        .args(["-c", &PIECE.to_string(), "--chunks", &pieces.to_string(), "-ngl", "0", "--device", "none"])
-        .args(std::env::var("DRAGGY_PARITY_ARGS").unwrap_or_default().split_whitespace())
-        .output();
+    let args = ["-c", &PIECE.to_string(), "--chunks", &pieces.to_string()];
+    let mut perplexity = llama(llama_dir, "llama-perplexity", model_path, &args, &more_args());
+    let out = perplexity.arg("-f").arg(text).arg("--kl-divergence-base").arg(&base).output();
     let data = std::fs::read(&base);
     let _ = std::fs::remove_file(&base);
-    let out = out.map_err(|e| Error::new(Code::NotFound, format!("cannot start {}", exe.display())).with_detail(e.to_string()))?;
+    let out = out.map_err(|e| cannot_start(&perplexity, e))?;
     let theirs = data.ok().and_then(Reference::parse).filter(|r| r.n_vocab == m.hp.n_vocab);
     let theirs = theirs.ok_or_else(|| {
         // It checks no write, so with a full disk or quota it ends as usual and leaves a file that is too short.
@@ -281,6 +289,13 @@ pub fn run_text(model_path: &Path, llama_dir: &Path, text: &Path, pieces: usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llama_cpp_stays_off_the_gpu_unless_told() {
+        let c = llama(Path::new("bin"), "llama-server", Path::new("a b.gguf"), &["-c", "512"], " --device  Vulkan0 ");
+        let args: Vec<_> = c.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["-m", "a b.gguf", "-ngl", "0", "--device", "none", "-c", "512", "--device", "Vulkan0"]);
+    }
 
     #[test]
     fn reference_rows_decode() {

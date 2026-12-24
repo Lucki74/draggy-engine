@@ -2,23 +2,32 @@
 #![deny(unsafe_code)]
 
 pub mod accel;
+mod block_index;
 pub mod config;
 pub mod cpu;
 mod delta_net;
 pub mod error;
+mod gate;
+mod gemma4;
 pub mod generate;
 pub mod gguf;
+pub mod grammar;
 pub mod graph;
 pub mod hardware;
+mod hyper;
 #[rustfmt::skip]
 mod iq_tables;
+mod known;
+mod minicpm5;
 pub mod mmap;
 pub mod model;
+mod ngram;
 pub mod plan;
 pub mod quant;
 pub mod reasoning;
 pub mod safetensors;
 pub mod sampler;
+pub mod schema;
 pub mod simd;
 pub mod template;
 pub mod threads;

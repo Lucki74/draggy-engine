@@ -1,22 +1,31 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
+use crate::block_index::{self, Index, Keys};
 pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache};
 use crate::cpu::matmul::{products, Product};
 use crate::cpu::{math, Cpu, Pool};
-use crate::delta_net::{self, sigmoid, DeltaNet, Memory};
+use crate::delta_net::{self, DeltaNet, Memory};
 use crate::error::{Code, Error, Result};
+use crate::gate::{self, Gate};
+use crate::gemma4::{self, Gemma4};
 use crate::gguf::Gguf;
 use crate::graph::{
-    part, Decoder, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times,
+    Timing, Weight,
 };
+use crate::hyper::{self, HyperConnection};
+use crate::minicpm5;
 use crate::mmap::Bytes;
+use crate::ngram::{self, Ngrams};
 use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
 use crate::safetensors::{Checkpoint, Dtype};
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -92,7 +101,7 @@ struct GpuRef {
 }
 
 impl Mat {
-    fn row(&self, i: usize) -> &[u8] {
+    pub(crate) fn row(&self, i: usize) -> &[u8] {
         &self.data()[i * self.rb..(i + 1) * self.rb]
     }
 
@@ -125,6 +134,11 @@ impl Mat {
             }
         }
         self
+    }
+
+    /// Size in the file.
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.rows * self.rb) as u64
     }
 
     /// Asks the OS to read this matrix into memory ahead of use.
@@ -200,8 +214,7 @@ enum Mixer {
 }
 
 struct FullAttention {
-    /// With `gated`, each head has a second set of rows that compute a gate on its output.
-    gated: bool,
+    gate: Option<Gate>,
     wq: Mat,
     wk: Mat,
     wv: Mat,
@@ -213,12 +226,63 @@ struct FullAttention {
     k_norm: Option<Vec<f32>>,
     /// Per-head learned logit that joins the softmax denominator but has no value.
     sinks: Option<Vec<f32>>,
+    /// Chooses the tokens that each token attends to, if that isn't all of them.
+    index: Option<Index>,
+}
+
+/// How a block of a layer reads the text and how its output is added to it.
+#[allow(clippy::large_enum_variant)]
+enum Entry {
+    /// Scales of a norm.
+    Norm(Vec<f32>),
+    Hyper(HyperConnection),
+}
+
+impl Entry {
+    /// Writes what the block gets of the tokens in `x` to `out`, and returns what `add` needs.
+    fn read(&self, w: &mut Worker, x: &[f32], hp: &Hparams, out: &mut [f32]) -> Vec<f32> {
+        let d = hp.n_embd;
+        match self {
+            Entry::Norm(norm) => {
+                w.tokens(out, d, |cpu, t, o| {
+                    o.copy_from_slice(&x[t * d..(t + 1) * d]);
+                    math::rmsnorm(cpu, o, norm, hp.eps);
+                });
+                Vec::new()
+            }
+            Entry::Hyper(h) => h.read(w, x, hp.eps, out),
+        }
+    }
+
+    /// Adds the output of the block to `x`. `norm` belongs to that output.
+    fn add(&self, w: &mut Worker, x: &mut [f32], block: &mut [f32], norm: Option<&[f32]>, weights: &[f32], hp: &Hparams) {
+        match self {
+            Entry::Norm(_) => w.add_branch(x, block, norm, hp),
+            Entry::Hyper(h) => h.add(w, x, block, weights),
+        }
+    }
+
+    /// The scales of a plain norm.
+    fn scales(&self) -> Option<&[f32]> {
+        match self {
+            Entry::Norm(w) => Some(w),
+            Entry::Hyper(_) => None,
+        }
+    }
+
+    /// Vectors that the text has per token.
+    fn streams(&self) -> usize {
+        match self {
+            Entry::Norm(_) => 1,
+            Entry::Hyper(h) => h.streams(),
+        }
+    }
 }
 
 struct Layer {
-    attn_norm: Vec<f32>,
+    attn_norm: Entry,
     mixer: Mixer,
-    ffn_norm: Vec<f32>,
+    ffn_norm: Entry,
     attn_post_norm: Option<Vec<f32>>,
     ffn_post_norm: Option<Vec<f32>>,
     ffn: Ffn,
@@ -231,9 +295,11 @@ pub struct Model {
     pub name: String,
     pub file_bytes: u64,
     embd: Mat,
-    out_norm: Vec<f32>,
+    out_norm: Entry,
     out: Mat,
     layers: Vec<Layer>,
+    /// The layers of Gemma 4, which then stand in for `layers`.
+    gemma4: Option<Gemma4>,
     inv_freq: Vec<f32>,
     /// Frequencies for sliding-window layers when they use a different base.
     inv_freq_local: Vec<f32>,
@@ -336,6 +402,13 @@ fn st_type(d: Dtype) -> Option<GgmlType> {
     }
 }
 
+fn supported(name: &str, ty: GgmlType) -> Result<()> {
+    if ty.supported() {
+        return Ok(());
+    }
+    Err(Error::new(Code::UnsupportedQuant, format!("quantization {} is not supported", ty.name())).with_detail(name.to_string()))
+}
+
 impl Src {
     pub(crate) fn has(&self, name: &str) -> bool {
         match self {
@@ -351,6 +424,7 @@ impl Src {
                 if t.n_elements() as usize != n {
                     return Err(Error::new(Code::GgufCorrupt, format!("tensor {name} has {} elements, expected {n}", t.n_elements())));
                 }
+                supported(name, t.ty)?;
                 let mut v = vec![0f32; n];
                 dequantize_row(t.ty, g.tensor_data(t), &mut v);
                 Ok(v)
@@ -372,7 +446,7 @@ impl Src {
     }
 
     /// Second dimension of a 2-D GGUF tensor, when present.
-    fn dim1(&self, name: &str) -> Option<usize> {
+    pub(crate) fn dim1(&self, name: &str) -> Option<usize> {
         match self {
             Src::Gguf(g) => g.tensor(name).filter(|t| t.dims.len() >= 2).map(|t| t.dims[1] as usize),
             Src::St(_) => None,
@@ -398,10 +472,7 @@ impl Src {
                         format!("tensor {name} has shape {:?}, expected [{cols}, {rows}, {n}]", t.dims),
                     ));
                 }
-                if !t.ty.supported() {
-                    return Err(Error::new(Code::UnsupportedQuant, format!("quantization {} is not supported", t.ty.name()))
-                        .with_detail(name.to_string()));
-                }
+                supported(name, t.ty)?;
                 let r = g.tensor_range(t);
                 Ok(Mat { bytes: g.bytes(t).clone(), start: r.start, ty: t.ty, rows: rows * n, cols, rb: t.ty.row_bytes(cols), gpu: None })
             }
@@ -416,10 +487,7 @@ impl Src {
                 if !t.has_shape(&[cols, rows]) {
                     return Err(Error::new(Code::GgufCorrupt, format!("tensor {name} has shape {:?}, expected [{cols}, {rows}]", t.dims)));
                 }
-                if !t.ty.supported() {
-                    return Err(Error::new(Code::UnsupportedQuant, format!("quantization {} is not supported", t.ty.name()))
-                        .with_detail(name.to_string()));
-                }
+                supported(name, t.ty)?;
                 let r = g.tensor_range(t);
                 Ok(Mat { bytes: g.bytes(t).clone(), start: r.start, ty: t.ty, rows, cols, rb: t.ty.row_bytes(cols), gpu: None })
             }
@@ -482,7 +550,16 @@ struct Extra {
     moe_scale: f32,
     moe_groups: usize,
     moe_groups_used: usize,
+    /// Layers at the start that have no experts though the others do, and the length of their feed-forward networks.
+    dense_first: usize,
+    dense_ff: usize,
+    /// A matrix in each layer computes a gate on the output of the attention.
+    own_gate: bool,
     linear: Option<delta_net::Plan>,
+    hyper: Option<hyper::Shape>,
+    ngrams: Option<ngram::Plan>,
+    index: Option<block_index::Plan>,
+    gemma4: Option<gemma4::Plan>,
 }
 
 impl Default for Extra {
@@ -507,7 +584,14 @@ impl Default for Extra {
             moe_scale: 1.0,
             moe_groups: 1,
             moe_groups_used: 1,
+            dense_first: 0,
+            dense_ff: 0,
+            own_gate: false,
             linear: None,
+            hyper: None,
+            ngrams: None,
+            index: None,
+            gemma4: None,
         }
     }
 }
@@ -545,11 +629,9 @@ fn still_pairs(g: &Gguf, key: &str, n_rot: usize, head_dim: usize) -> Result<Opt
 }
 
 /// Refuses a file with weights that its type gives no meaning here, as leaving them out would change the answers.
-fn known_tensors(g: &Gguf, n_layer: usize, experts: bool) -> Result<()> {
-    const MODEL: [&str; 5] = ["token_embd.weight", "output_norm.weight", "output.weight", "cls_out.weight", "cls_out.bias"];
-    const LAYER: [&str; 22] = [
-        "attn_norm.weight",
-        "post_attention_norm.weight",
+fn known_tensors(g: &Gguf, n_layer: usize, x: &Extra) -> Result<()> {
+    const MODEL: [&str; 2] = ["token_embd.weight", "output.weight"];
+    const LAYER: [&str; 20] = [
         "attn_q.weight",
         "attn_q.bias",
         "attn_k.weight",
@@ -583,10 +665,36 @@ fn known_tensors(g: &Gguf, n_layer: usize, experts: bool) -> Result<()> {
         "ffn_up_shexp.weight",
         "ffn_down_shexp.weight",
     ];
-    let ffn: &[&str] = if experts { &EXPERTS } else { &DENSE };
+    const NORMS: [&str; 2] = ["attn_norm.weight", "post_attention_norm.weight"];
+    const OUT_NORM: [&str; 3] = ["output_norm.weight", "cls_out.weight", "cls_out.bias"];
+    const HYPER: [&str; 14] = [
+        "hc_attn_norm.weight",
+        "hc_attn_down.weight",
+        "hc_attn_inject.weight",
+        "hc_attn_down_inject.weight",
+        "hc_attn_up.weight",
+        "hc_ffn_norm.weight",
+        "hc_ffn_down.weight",
+        "hc_ffn_inject.weight",
+        "hc_ffn_down_inject.weight",
+        "hc_ffn_up.weight",
+        "indexer.q_proj.weight",
+        "indexer.k_proj.weight",
+        "indexer.q_norm.weight",
+        "indexer.k_norm.weight",
+    ];
+    const OUT_HYPER: [&str; 3] = ["output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"];
+    const TABLE: [&str; 2] = ["per_layer_token_embd.weight", "per_layer_token_embd.scale"];
+    let ffn: &[&str] = if x.n_expert > 0 { &EXPERTS } else { &DENSE };
+    let (norms, out_norm): (&[&str], _) = if x.hyper.is_some() { (&HYPER, OUT_HYPER) } else { (&NORMS, OUT_NORM) };
     let known = |name: &str| {
         let layer = name.strip_prefix("blk.").and_then(|s| s.split_once('.')).and_then(|(i, s)| Some((i.parse::<usize>().ok()?, s)));
-        layer.map_or(MODEL.contains(&name), |(i, s)| i >= n_layer || LAYER.contains(&s) || ffn.contains(&s))
+        match (layer, &x.ngrams) {
+            (Some((i, _)), _) if i >= n_layer => true,
+            (Some((i, s)), Some(plan)) if s.starts_with("ple_") => i == plan.layer,
+            (Some((_, s)), _) => [&LAYER[..], ffn, norms].iter().any(|l| l.contains(&s)),
+            (None, table) => MODEL.contains(&name) || out_norm.contains(&name) || table.is_some() && TABLE.contains(&name),
+        }
     };
     match g.tensors.iter().find(|t| !known(&t.name)) {
         Some(t) => Err(Error::new(Code::UnsupportedArch, format!("the model has weights that this version can't use: {}", t.name))),
@@ -598,7 +706,8 @@ impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "gemma2" | "gemma3" | "phi3" => RopeStyle::Neox,
+            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
+            | "minicpm5_moe" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         let k = |s: &str| format!("{arch}.{s}");
@@ -648,19 +757,30 @@ impl Meta {
         }
         let (mut n_layer, mut freq_factors) = (blocks, None);
         match arch {
-            "qwen35" | "qwen35moe" => {
+            "qwen35" | "qwen35moe" | "qwen4exp" => {
                 // The last layers may guess tokens further ahead. The model runs without them.
                 let ahead = g.get_u64(&k("nextn_predict_layers")).unwrap_or(0) as usize;
                 n_layer = blocks.saturating_sub(ahead);
                 if n_layer == 0 {
                     return Err(Error::new(Code::UnsupportedArch, "the file only holds layers that help another model guess ahead"));
                 }
-                x.linear = Some(delta_net::Plan::from_gguf(g, arch, blocks, n_layer)?);
+                let linear = delta_net::Plan::from_gguf(g, arch, blocks, n_layer)?;
                 freq_factors = still_pairs(g, &k("rope.dimension_sections"), n_rot, head_dim)?;
-                if (x.n_expert > 0) != (arch == "qwen35moe") {
+                if arch == "qwen4exp" {
+                    x.hyper = Some(hyper::Shape::from_gguf(g, arch, n_embd)?);
+                    x.index = block_index::Plan::from_gguf(g, arch, blocks, n_rot)?;
+                    x.ngrams = ngram::Plan::from_gguf(g, arch)?;
+                    if let Some(p) = x.ngrams.as_ref().filter(|p| linear.layers.get(p.layer) != Some(&true)) {
+                        return Err(Error::new(
+                            Code::GgufCorrupt,
+                            format!("the n-gram table is for layer {}, which has no linear attention", p.layer),
+                        ));
+                    }
+                } else if (x.n_expert > 0) != (arch == "qwen35moe") {
                     return Err(Error::new(Code::GgufCorrupt, format!("{} experts in a model of the type {arch}", x.n_expert)));
                 }
-                known_tensors(g, n_layer, x.n_expert > 0)?;
+                x.linear = Some(linear);
+                known_tensors(g, n_layer, &x)?;
             }
             "gemma2" | "gemma3" => {
                 x.embd_scale = (n_embd as f32).sqrt();
@@ -682,11 +802,27 @@ impl Meta {
                     }
                 }
             }
+            "gemma4" => {
+                if !matches!(scaling, RopeScaling::None | RopeScaling::Linear { .. }) {
+                    return Err(Error::new(Code::UnsupportedArch, "this rope scaling is not supported for Gemma 4"));
+                }
+                let plan = gemma4::Plan::from_gguf(g, n_layer, n_embd, n_head)?;
+                x.embd_scale = (n_embd as f32).sqrt();
+                x.gelu = true;
+                x.final_softcap = plan.final_softcap;
+                x.gemma4 = Some(plan);
+            }
             "granite" | "granitemoe" => {
                 x.embd_scale = f("embedding_scale").unwrap_or(1.0);
                 x.attn_scale = f("attention.scale");
                 x.residual_scale = f("residual_scale").unwrap_or(1.0);
                 x.logit_scale = f("logit_scale").unwrap_or(1.0);
+            }
+            "minicpm5_moe" => {
+                let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
+                x.own_gate = true;
+                x.moe_sigmoid = plan.sigmoid;
+                (x.dense_first, x.dense_ff) = (plan.dense_first, plan.dense_ff);
             }
             _ => {}
         }
@@ -702,8 +838,11 @@ impl Meta {
             n_ff: match g.get_u64(&k("expert_feed_forward_length")) {
                 Some(v) if x.n_expert > 0 => v as usize,
                 // As in llama.cpp, the length is then that of all the experts that a token uses.
-                _ if arch == "qwen35moe" => need("feed_forward_length")? as usize / x.n_expert_used.max(1),
-                _ => need("feed_forward_length")? as usize,
+                _ if x.linear.is_some() && x.n_expert > 0 => need("feed_forward_length")? as usize / x.n_expert_used.max(1),
+                _ => match &x.gemma4 {
+                    Some(plan) => plan.n_ff(),
+                    None => need("feed_forward_length")? as usize,
+                },
             },
             n_ctx_train,
             eps: g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
@@ -956,16 +1095,33 @@ impl Model {
                 gpu: embd.gpu.clone(),
             }
         };
-        let out_norm = src.f32_tensor("output_norm.weight", n_embd)?;
+        let entry = |norm: &str, hyper: &str, returns: bool| match x.hyper {
+            Some(shape) => HyperConnection::load(&src, hyper, shape, n_embd, returns, off).map(Entry::Hyper),
+            None => src.f32_tensor(norm, n_embd).map(Entry::Norm),
+        };
+        let out_norm = entry("output_norm.weight", "output_hc", false)?;
         let (qd, kvd) = (n_head * head_dim, n_head_kv * head_dim);
-        let mut layers = Vec::with_capacity(n_layer);
-        for i in 0..n_layer {
+        let gemma4 = x.gemma4.as_ref().map(|plan| {
+            let freqs = |factors: &[f32]| rope_frequencies(rope_base, n_rot, Some(factors), scaling).0;
+            Gemma4::load(&src, plan, [n_embd, n_head, n_vocab], freqs, off)
+        });
+        let gemma4 = gemma4.transpose()?;
+        let n_plain = if gemma4.is_some() { 0 } else { n_layer };
+        let mut layers = Vec::with_capacity(n_plain);
+        for i in 0..n_plain {
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
-                Some(plan) if plan.layers[i] => Mixer::Linear(DeltaNet::load(&src, i, plan.shape, n_embd, off)?),
+                Some(plan) if plan.layers[i] => {
+                    let ngrams = x.ngrams.as_ref().filter(|p| p.layer == i);
+                    let ngrams = ngrams.map(|p| Ngrams::load(&src, p, out_norm.streams(), n_embd, off)).transpose()?;
+                    Mixer::Linear(DeltaNet::load(&src, i, plan, ngrams, n_embd, off)?)
+                }
                 _ => {
-                    let gated = x.linear.is_some();
-                    let q_rows = if gated { 2 * qd } else { qd };
+                    let gate = match x.own_gate {
+                        true => Some(Gate::Own(off(src.mat(&b("attn_gate.weight"), n_embd, qd)?))),
+                        false => x.linear.is_some().then_some(Gate::InQuery),
+                    };
+                    let q_rows = if matches!(gate, Some(Gate::InQuery)) { 2 * qd } else { qd };
                     let (wq, wk, wv) = if src.has(&b("attn_qkv.weight")) {
                         let f = off(src.mat(&b("attn_qkv.weight"), n_embd, q_rows + 2 * kvd)?);
                         (f.sub(0, q_rows), f.sub(q_rows, kvd), f.sub(q_rows + kvd, kvd))
@@ -976,12 +1132,12 @@ impl Model {
                             off(src.mat(&b("attn_v.weight"), n_embd, kvd)?),
                         )
                     };
-                    let head_norm = |name: &str| match gated {
+                    let head_norm = |name: &str| match x.linear.is_some() {
                         true => src.f32_tensor(&b(name), head_dim).map(Some),
                         false => src.opt_f32(&b(name), head_dim),
                     };
                     Mixer::Attention(FullAttention {
-                        gated,
+                        gate,
                         wq,
                         wk,
                         wv,
@@ -992,10 +1148,19 @@ impl Model {
                         q_norm: head_norm("attn_q_norm.weight")?,
                         k_norm: head_norm("attn_k_norm.weight")?,
                         sinks: src.opt_f32(&b("attn_sinks.weight"), n_head)?,
+                        index: match &x.index {
+                            Some(plan) if plan.layers[i] => {
+                                let turns = rope_frequencies(rope_base, n_rot, None, scaling).0;
+                                Some(Index::load(&src, i, plan, n_embd, turns, off)?)
+                            }
+                            _ => None,
+                        },
                     })
                 }
             };
-            let ffn = if x.n_expert > 0 {
+            let dense = i < x.dense_first;
+            let n_ff = if dense { x.dense_ff } else { n_ff };
+            let ffn = if x.n_expert > 0 && !dense {
                 let ne = x.n_expert;
                 let stacked = |name: &str, cols, rows| src.mat3(&b(name), cols, rows, ne).map(|m| Experts::stacked(off(m), rows));
                 // Newer files may join the two matrices of each expert that multiply the same input.
@@ -1050,13 +1215,13 @@ impl Model {
             // Qwen 3.5 has the name from its checkpoints, where "post attention" says where the layer stands. It norms
             // the input of the feed-forward network and not the output of the attention.
             let (ffn_norm, attn_post_norm) = match x.linear {
-                Some(_) => (src.f32_tensor(&b("post_attention_norm.weight"), n_embd)?, None),
-                None => (src.f32_tensor(&b("ffn_norm.weight"), n_embd)?, src.opt_f32(&b("post_attention_norm.weight"), n_embd)?),
+                Some(_) => ("post_attention_norm.weight", None),
+                None => ("ffn_norm.weight", src.opt_f32(&b("post_attention_norm.weight"), n_embd)?),
             };
             layers.push(Layer {
-                attn_norm: src.f32_tensor(&b("attn_norm.weight"), n_embd)?,
+                attn_norm: entry(&b("attn_norm.weight"), &b("hc_attn"), true)?,
                 mixer,
-                ffn_norm,
+                ffn_norm: entry(&b(ffn_norm), &b("hc_ffn"), true)?,
                 attn_post_norm,
                 ffn_post_norm: src.opt_f32(&b("post_ffw_norm.weight"), n_embd)?,
                 ffn,
@@ -1097,6 +1262,7 @@ impl Model {
             out_norm,
             out,
             layers,
+            gemma4,
             inv_freq,
             inv_freq_local,
             rope_mscale,
@@ -1139,6 +1305,7 @@ impl Model {
     fn decoder(&self) -> std::result::Result<Decoder<'_>, String> {
         let hp = &self.hp;
         let extras = [
+            (self.gemma4.is_some(), "layers that share keys and values"),
             (self.linear_layers().any(|l| l.is_some()), "linear attention"),
             (hp.rope_style != RopeStyle::Norm, "rotary positions on split halves"),
             (hp.n_rot != hp.head_dim, "partial rotary positions"),
@@ -1159,29 +1326,28 @@ impl Model {
                 (true, _, _) => Err(unsupported("attention biases")),
                 (_, true, _) => Err(unsupported("extra norms")),
                 (_, _, true) => Err(unsupported("attention sinks")),
-                _ if a.gated => Err(unsupported("a gate on the attention output")),
+                _ if a.gate.is_some() => Err(unsupported("a gate on the attention output")),
+                _ if a.index.is_some() => Err(unsupported("sparse attention")),
                 _ => Ok(()),
             }
         };
+        let hyper = || unsupported("hyper-connections");
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             let Mixer::Attention(a) = &l.mixer else {
                 return Err(unsupported("linear attention"));
             };
             layer(l, a)?;
-            let Ffn::Dense { gate, up, down } = &l.ffn else {
-                return Err(unsupported("a mixture of experts"));
+            let ffn = match &l.ffn {
+                Ffn::Dense { gate, up, down } => DecoderFfn::Dense { gate: gate.weight(), up: up.weight(), down: down.weight() },
+                Ffn::Moe(moe) if moe.shared.is_some() => return Err(unsupported("shared experts")),
+                Ffn::Moe(_) => DecoderFfn::Experts,
             };
             layers.push(DecoderLayer {
-                attn_norm: &l.attn_norm,
-                wq: a.wq.weight(),
-                wk: a.wk.weight(),
-                wv: a.wv.weight(),
-                wo: a.wo.weight(),
-                ffn_norm: &l.ffn_norm,
-                gate: gate.weight(),
-                up: up.weight(),
-                down: down.weight(),
+                attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
+                mixer: DecoderMixer::Attention { wq: a.wq.weight(), wk: a.wk.weight(), wv: a.wv.weight(), wo: a.wo.weight() },
+                ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
+                ffn,
             });
         }
         Ok(Decoder {
@@ -1196,7 +1362,7 @@ impl Model {
             inv_freq: &self.inv_freq,
             rope_mscale: self.rope_mscale,
             layers,
-            out_norm: &self.out_norm,
+            out_norm: self.out_norm.scales().ok_or_else(hyper)?,
             out: self.out.weight(),
         })
     }
@@ -1209,10 +1375,33 @@ impl Model {
         })
     }
 
-    /// KV cache bytes needed per token position across all layers (f16).
+    /// The index of each layer, `None` where there is none.
+    fn indexes(&self) -> impl Iterator<Item = Option<&Index>> {
+        self.layers.iter().map(|l| match &l.mixer {
+            Mixer::Attention(a) => a.index.as_ref(),
+            Mixer::Linear(_) => None,
+        })
+    }
+
+    /// Cache bytes needed per token position across all layers (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
+        if let Some(g) = &self.gemma4 {
+            return g.kv_bytes_per_token();
+        }
         let cached = self.linear_layers().filter(|l| l.is_none()).count();
-        (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64
+        (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
+    }
+
+    /// Bytes of the file that have to be in memory while the model runs.
+    pub fn bytes_to_load(&self) -> u64 {
+        self.file_bytes - self.bytes_read_as_needed()
+    }
+
+    /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the
+    /// n-gram table and the per-layer embeddings.
+    pub fn bytes_read_as_needed(&self) -> u64 {
+        let ngrams = self.linear_layers().flatten().filter_map(|l| l.ngrams.as_ref()).map(|n| n.table_bytes());
+        ngrams.sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
     /// Bytes that a session needs whatever the length of its text.
@@ -1233,14 +1422,20 @@ pub(crate) struct Worker {
     cpu: Cpu,
     pub pool: &'static Pool,
     encoded: Vec<u8>,
+    /// The experts chosen in this layer, when someone wants to know: `n_expert_used` for each token.
+    chosen: Option<Vec<usize>>,
 }
 
 /// Tokens that a task of an element-wise step takes.
 const TOKENS: usize = 8;
 
 impl Worker {
-    fn new() -> Worker {
-        Worker { cpu: Cpu::get(), pool: crate::cpu::pool(), encoded: Vec::new() }
+    pub fn new() -> Worker {
+        Worker { cpu: Cpu::get(), pool: crate::cpu::pool(), encoded: Vec::new(), chosen: None }
+    }
+
+    pub fn cpu(&self) -> Cpu {
+        self.cpu
     }
 
     /// Computes matrix products together: on the accelerator when a matrix lives there, else on the CPU.
@@ -1303,7 +1498,7 @@ impl Worker {
     }
 
     /// `out = down(act(gate(x)) * up(x))` for each set of matrices and its input.
-    fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
+    pub fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
         let hidden = |(m, x, _): &([&Mat; 3], &[f32], &mut [f32])| x.len() / m[0].cols * m[0].rows;
         let total: usize = parts.iter().map(hidden).sum();
         let (mut g, mut u) = (vec![0f32; total], vec![0f32; total]);
@@ -1345,6 +1540,8 @@ pub struct Session {
     pub n_ctx: usize,
     /// The cache of each layer, unless `graph` holds it.
     cache: Vec<Cache>,
+    /// The keys of the text for each layer with an index.
+    keys: Vec<Keys>,
     /// Set when the model runs on a graph backend, which then holds the cache. It is an
     /// error when the device has no room for the cache, which every `forward` returns.
     graph: Option<std::result::Result<Box<dyn GraphSession>, String>>,
@@ -1352,6 +1549,8 @@ pub struct Session {
     memory: Option<Memory>,
     /// What the CPU does around the graph.
     times: Times,
+    /// Gets a line for each token and layer with experts: the position, the layer and the chosen experts.
+    expert_log: Option<File>,
     pub tokens: Vec<u32>,
     pub cancel: Arc<AtomicBool>,
 }
@@ -1359,7 +1558,19 @@ pub struct Session {
 impl Session {
     pub fn new(model: Arc<Model>, n_ctx: usize) -> Session {
         let kv = std::env::var("DRAGGY_KV").ok().and_then(|s| KvType::parse(&s)).unwrap_or_default();
-        Session::with_kv(model, n_ctx, kv)
+        let mut session = Session::with_kv(model, n_ctx, kv);
+        if let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") {
+            match File::options().create(true).append(true).open(&path) {
+                Ok(f) => session.log_experts(f),
+                Err(e) => log::warn!("cannot write to DRAGGY_EXPERT_LOG: {e}"),
+            }
+        }
+        session
+    }
+
+    /// Writes the experts that every token uses to `to` from now on.
+    pub fn log_experts(&mut self, to: File) {
+        self.expert_log = Some(to);
     }
 
     /// Like `new` with a chosen cache type. Q8_0 needs the head size to be a multiple of 32
@@ -1371,10 +1582,15 @@ impl Session {
         let rows = |linear: bool| if linear || graph.is_some() { 0 } else { n_ctx };
         Session {
             n_ctx,
-            cache: model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+            cache: match &model.gemma4 {
+                Some(g) => g.caches(kv, rows(false)),
+                None => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+            },
+            keys: model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
             graph,
             memory: Memory::new(model.linear_layers()),
             times: Times::default(),
+            expert_log: None,
             tokens: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             model,
@@ -1486,6 +1702,13 @@ impl Session {
         Ok(())
     }
 
+    fn write_experts(&mut self, lines: &str) {
+        if let Some(Err(e)) = self.expert_log.as_mut().map(|to| to.write_all(lines.as_bytes())) {
+            log::warn!("cannot write down the experts: {e}");
+            self.expert_log = None;
+        }
+    }
+
     fn forward_inner(&mut self, toks: &[u32], all: bool, logits: &mut Vec<f32>) -> Result<()> {
         let m = self.model.clone();
         let hp = &m.hp;
@@ -1508,6 +1731,9 @@ impl Session {
             let failed = |e: &str| Error::new(Code::Backend, "the GPU cannot run this conversation").with_detail(e);
             let g = g.as_mut().map_err(|e| failed(e))?;
             logits.reserve_exact(if all { n } else { 1 } * hp.n_vocab);
+            let mut w = Worker::new();
+            w.chosen = self.expert_log.is_some().then(Vec::new);
+            let mut lines = String::new();
             for (i, some) in toks.chunks(g.max_batch(all)).enumerate() {
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err(Error::new(Code::Cancelled, "cancelled"));
@@ -1518,13 +1744,36 @@ impl Session {
                 self.times.lap(None);
                 m.embed(some, g.input(some.len()));
                 self.times.lap(Some(part::EMBED));
-                g.forward(some.len(), pos0 + i * g.max_batch(all), all, logits).map_err(|e| failed(&e))?;
+                let pos = pos0 + i * g.max_batch(all);
+                let mut experts = |layer: usize, xn: &[f32], out: &mut [f32]| {
+                    let Ffn::Moe(moe) = &m.layers[layer].ffn else { unreachable!("the device was told which layers have experts") };
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Err("cancelled".into());
+                    }
+                    moe_ffn(&mut w, moe, hp, xn, out);
+                    // The last layer may compute only the last token.
+                    note_experts(&mut lines, &mut w, layer, pos + some.len() - xn.len() / d, hp);
+                    Ok(())
+                };
+                let done = g.forward(some.len(), pos, all, logits, &mut experts);
+                if done.is_err() && self.cancel.load(Ordering::Relaxed) {
+                    return Err(Error::new(Code::Cancelled, "cancelled"));
+                }
+                done.map_err(|e| failed(&e))?;
             }
+            self.write_experts(&lines);
             return Ok(());
         }
         let mut w = Worker::new();
+        w.chosen = self.expert_log.is_some().then(Vec::new);
+        let mut lines = String::new();
         let mut x = vec![0f32; n * d];
         m.embed(toks, &mut x);
+        // Every stream starts with the embedding.
+        let streams = m.out_norm.streams();
+        if streams > 1 {
+            x = x.chunks_exact(d).flat_map(|row| row.repeat(streams)).collect();
+        }
         let mut xn = vec![0f32; n * d];
         let (mut q, mut kk, mut vv) = (vec![0f32; n * qd], vec![0f32; n * kvd], vec![0f32; n * kvd]);
         let mut attn = vec![0f32; n * qd];
@@ -1533,38 +1782,52 @@ impl Session {
             Some((orig, long)) if self.n_ctx > *orig => long,
             _ => &m.inv_freq,
         };
-        let turns = Turns::new(pos0, n, global_freqs, m.rope_mscale, hp);
-        let local_turns = Turns::new(pos0, n, &m.inv_freq_local, 1.0, hp);
+        let turns = Turns::new(pos0, n, global_freqs, m.rope_mscale, hp.rope_style);
+        let local_turns = Turns::new(pos0, n, &m.inv_freq_local, 1.0, hp.rope_style);
 
+        if let Some(g) = &m.gemma4 {
+            let batch = gemma4::Batch { toks, pos: pos0, all, eps: hp.eps };
+            x = g.forward(&mut w, &batch, x, &mut self.cache, &self.cancel)?;
+        }
         for (li, l) in m.layers.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(Code::Cancelled, "cancelled"));
             }
-            w.tokens(&mut xn, d, |cpu, t, o| {
-                o.copy_from_slice(&x[t * d..(t + 1) * d]);
-                math::rmsnorm(cpu, o, &l.attn_norm, hp.eps);
-            });
             let a = match &l.mixer {
                 Mixer::Attention(a) => a,
                 Mixer::Linear(net) => {
                     let (before, after) = self.memory.as_mut().expect("a model with linear attention has a memory").layer(li);
+                    if let Some(table) = &net.ngrams {
+                        table.add(&mut w, &self.tokens, toks, &mut x, hp.eps, &before.ngrams, &mut after.ngrams);
+                    }
+                    let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
                     net.forward(&mut w, &xn, hp.eps, before, after, &mut proj);
-                    finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj);
+                    finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
+                    note_experts(&mut lines, &mut w, li, pos0, hp);
                     continue;
                 }
             };
+            let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
             q.resize(n * a.wq.rows, 0.0);
-            w.mul(vec![
+            let mut gates = Vec::new();
+            let mut jobs = vec![
                 Job { mat: &a.wq, x: &xn, out: &mut q },
                 Job { mat: &a.wk, x: &xn, out: &mut kk },
                 Job { mat: &a.wv, x: &xn, out: &mut vv },
-            ]);
+            ];
+            if let Some(Gate::Own(mat)) = &a.gate {
+                gates.resize(n * mat.rows, 0.0);
+                jobs.push(Job { mat, x: &xn, out: &mut gates });
+            }
+            w.mul(jobs);
             for (o, bias) in [(&mut q, &a.bq), (&mut kk, &a.bk), (&mut vv, &a.bv)] {
                 if let Some(b) = bias {
                     w.tokens(o, b.len(), |cpu, _, row| math::add_scaled(cpu, row, b, 1.0));
                 }
             }
-            let gates = a.gated.then(|| take_gates(&mut q, hd));
+            if let Some(Gate::InQuery) = a.gate {
+                gates = gate::take_gates(&mut q, hd);
+            }
             let local = hp.layer_is_local(li);
             let turns = if local { &local_turns } else { &turns };
             for (o, dim, norm) in [(&mut q, qd, &a.q_norm), (&mut kk, kvd, &a.k_norm)] {
@@ -1577,6 +1840,14 @@ impl Session {
                     }
                 });
             }
+            let choice = a.index.as_ref().map(|index| {
+                let turn = |cpu: Cpu, v: &mut [f32], pos: usize, others: Option<&[f32]>| match others {
+                    None => turns.turn(cpu, pos - pos0, v),
+                    Some(freqs) => Turns::new(pos, 1, freqs, m.rope_mscale, hp.rope_style).turn(cpu, 0, v),
+                };
+                index.choose(&mut w, &xn, pos0, hp.eps, &mut self.keys[li], turn)
+            });
+            let sees = choice.as_ref().map(|c| |t: usize, position: usize| c.has(t, position));
             let cache = &mut self.cache[li];
             cache.store(w.cpu, w.pool, pos0, &kk, &vv);
             let how = Attention {
@@ -1586,21 +1857,23 @@ impl Session {
                 softcap: hp.attn_softcap,
                 window: if local { hp.sliding_window } else { usize::MAX },
                 sinks: a.sinks.as_deref(),
+                sees: sees.as_ref().map(|f| f as _),
             };
             how.run(w.cpu, w.pool, &q, pos0, &mut attn);
-            if let Some(gates) = gates {
-                attn.iter_mut().zip(gates).for_each(|(v, g)| *v *= sigmoid(g));
+            if a.gate.is_some() {
+                gate::apply(&w, &mut attn, qd, &gates);
             }
             w.mul(vec![Job { mat: &a.wo, x: &attn, out: &mut proj }]);
-            finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj);
+            finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
+            note_experts(&mut lines, &mut w, li, pos0, hp);
         }
+        self.write_experts(&lines);
 
-        let first = if all { 0 } else { n - 1 };
-        let nout = n - first;
-        let x = &mut x[first * d..];
-        w.tokens(x, d, |cpu, _, o| math::rmsnorm(cpu, o, &m.out_norm, hp.eps));
+        let nout = if all { n } else { 1 };
+        let last = &mut xn[..nout * d];
+        m.out_norm.read(&mut w, &x[x.len() - nout * streams * d..], hp, last);
         logits.resize(nout * hp.n_vocab, 0.0);
-        w.mul(vec![Job { mat: &m.out, x, out: &mut logits[..] }]);
+        w.mul(vec![Job { mat: &m.out, x: last, out: &mut logits[..] }]);
         if hp.logit_scale != 1.0 {
             logits.iter_mut().for_each(|v| *v /= hp.logit_scale);
         }
@@ -1611,31 +1884,16 @@ impl Session {
     }
 }
 
-/// Leaves only the queries in `q`, which holds a query and a gate for each head of `hd` values, and returns the gates.
-fn take_gates(q: &mut Vec<f32>, hd: usize) -> Vec<f32> {
-    let (mut queries, mut gates) = (Vec::with_capacity(q.len() / 2), Vec::with_capacity(q.len() / 2));
-    for head in q.chunks_exact(2 * hd) {
-        queries.extend_from_slice(&head[..hd]);
-        gates.extend_from_slice(&head[hd..]);
-    }
-    *q = queries;
-    gates
-}
-
 /// Adds the output of the attention in `proj` to `x`, then that of the feed-forward network. `xn` and `proj` end
-/// up with values of no use.
-fn finish_layer(w: &mut Worker, l: &Layer, hp: &Hparams, x: &mut [f32], xn: &mut [f32], proj: &mut [f32]) {
-    let d = hp.n_embd;
-    w.add_branch(x, proj, l.attn_post_norm.as_deref(), hp);
-    w.tokens(xn, d, |cpu, t, o| {
-        o.copy_from_slice(&x[t * d..(t + 1) * d]);
-        math::rmsnorm(cpu, o, &l.ffn_norm, hp.eps);
-    });
+/// up with values of no use. `weights` came with what the attention read.
+fn finish_layer(w: &mut Worker, l: &Layer, hp: &Hparams, x: &mut [f32], xn: &mut [f32], proj: &mut [f32], weights: &[f32]) {
+    l.attn_norm.add(w, x, proj, l.attn_post_norm.as_deref(), weights, hp);
+    let weights = l.ffn_norm.read(w, x, hp, xn);
     match &l.ffn {
         Ffn::Dense { gate, up, down } => w.feed_forward(hp.gelu, vec![([gate, up, down], &*xn, &mut *proj)]),
         Ffn::Moe(moe) => moe_ffn(w, moe, hp, xn, proj),
     }
-    w.add_branch(x, proj, l.ffn_post_norm.as_deref(), hp);
+    l.ffn_norm.add(w, x, proj, l.ffn_post_norm.as_deref(), &weights, hp);
 }
 
 /// Picks the `k` experts for one token and their weights from the router logits.
@@ -1694,6 +1952,7 @@ fn moe_ffn(w: &mut Worker, moe: &Moe, hp: &Hparams, xn: &[f32], out: &mut [f32])
     let mut routed: Vec<Routed> = (0..ne).map(|e| (e, Vec::new())).collect();
     for (t, logits) in rl.chunks_exact(ne).enumerate() {
         for (e, weight) in route_token(&moe.route, logits, hp.n_expert_used) {
+            w.chosen.iter_mut().for_each(|c| c.push(e));
             routed[e].1.push((t, weight));
         }
     }
@@ -1714,6 +1973,17 @@ fn moe_ffn(w: &mut Worker, moe: &Moe, hp: &Hparams, xn: &[f32], out: &mut [f32])
             math::add_scaled(w.cpu, o, y, weight);
         }
     }
+}
+
+/// Moves the experts chosen in a layer from the worker to `lines`, for tokens at the positions from `pos` on.
+fn note_experts(lines: &mut String, w: &mut Worker, layer: usize, pos: usize, hp: &Hparams) {
+    let Some(chosen) = &mut w.chosen else { return };
+    for (i, experts) in chosen.chunks_exact(hp.n_expert_used.max(1)).enumerate() {
+        *lines += &format!("{} {layer}", pos + i);
+        experts.iter().for_each(|e| *lines += &format!(" {e}"));
+        lines.push('\n');
+    }
+    chosen.clear();
 }
 
 /// Adds the weighted results of the experts in `chosen` to `out`, all computed in the same steps.
@@ -1738,7 +2008,7 @@ fn add_experts(w: &mut Worker, moe: &Moe, hp: &Hparams, chosen: &[Routed], xn: &
 }
 
 /// The rotary position angles of a run of tokens, as cosines and sines.
-struct Turns {
+pub(crate) struct Turns {
     cos: Vec<f32>,
     sin: Vec<f32>,
     pairs: usize,
@@ -1746,15 +2016,14 @@ struct Turns {
 }
 
 impl Turns {
-    fn new(pos0: usize, n: usize, inv_freq: &[f32], mscale: f32, hp: &Hparams) -> Turns {
-        let pairs = inv_freq.len().min(hp.n_rot / 2);
-        let angles = (pos0..pos0 + n).flat_map(|pos| inv_freq[..pairs].iter().map(move |f| (pos as f32 * f).sin_cos()));
+    pub fn new(pos0: usize, n: usize, inv_freq: &[f32], mscale: f32, style: RopeStyle) -> Turns {
+        let angles = (pos0..pos0 + n).flat_map(|pos| inv_freq.iter().map(move |f| (pos as f32 * f).sin_cos()));
         let (sin, cos) = angles.map(|(s, c)| (s * mscale, c * mscale)).unzip();
-        Turns { cos, sin, pairs, style: hp.rope_style }
+        Turns { cos, sin, pairs: inv_freq.len(), style }
     }
 
     /// Turns a query or key head of token `t` of the run.
-    fn turn(&self, cpu: Cpu, t: usize, head: &mut [f32]) {
+    pub fn turn(&self, cpu: Cpu, t: usize, head: &mut [f32]) {
         let of = t * self.pairs..(t + 1) * self.pairs;
         math::rotate(cpu, head, &self.cos[of.clone()], &self.sin[of], self.style == RopeStyle::Neox);
     }

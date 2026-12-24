@@ -26,7 +26,7 @@ In scope:
 Draggy uses these parts of llama.cpp for text chat today, so the engine needs them before Draggy can switch a model over:
 
 - A local HTTP server with the API Draggy already calls. This is `draggy-engine serve`. Draggy does not start it yet.
-- Tool calls whose output is limited to a fixed format.
+- Tool calls whose output is limited to a fixed format. `serve` does this for the formats of Qwen 2.5 to Qwen 4 and Llama 3.1. Other formats are missing.
 - A second small model running next to the chat model, for summaries and small sub-agents.
 
 Text models only for now. Vision, audio, embeddings, and image and video generation are outside this plan. Draggy uses llama.cpp for document search (embeddings) and for pictures in chat with local models, and section 13 lists what happens to those two as an open question.
@@ -63,7 +63,7 @@ These apply from the first release, not as a hardening pass at the end.
 
 **Security and privacy**
 - No telemetry, no accounts, no network access except user-requested model downloads.
-- Model files are untrusted input. The GGUF and safetensors readers are bounds-checked, fuzzed in CI, and never execute code from a model (no pickle). Chat templates run in a sandboxed template engine with no file or network access.
+- Model files are untrusted input. The GGUF and safetensors readers are bounds-checked, fuzzed in CI, and never execute code from a model (no pickle). Chat templates run in a sandboxed template engine with no file or network access. They run in a program of their own, which ends when a template takes too long or too much memory.
 - Local data stays in one documented directory and can be exported or wiped with one command.
 
 **Quality bars**
@@ -132,7 +132,7 @@ Strategy, per the kernel research:
 
 ### 5.6 Sampling
 
-Pipeline order follows llama.cpp: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, temperature. Mirostat is a standalone mode. Top-k runs on the device and only k logits cross to the CPU. Grammar and JSON-schema constrained decoding (llguidance) arrives with tools, not in the first release.
+Pipeline order follows llama.cpp: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, temperature. Mirostat is a standalone mode. Top-k runs on the device and only k logits cross to the CPU. Grammars and JSON schemas are followed by `grammar.rs` and `schema.rs` in `infer-core`. They check the sampled token, and rule out the tokens that do not fit only when it fails. llguidance was the first idea. Its Rust crate does not read GBNF, which is what Draggy sends.
 
 ### 5.7 Tokenizers and chat templates
 
@@ -253,7 +253,7 @@ No part of the engine may assume that all weights sit in one buffer or on one de
 1. **Whole tokens on the GPU through Vulkan**, for AMD cards and the NVIDIA 40 series. The first version runs one model type.
 2. **A test on Lucki's RTX 4070 with 8 GB**, against llama.cpp on Vulkan and on CUDA. The result decides whether CUDA kernels are worth writing before anything else.
 3. **The CPU.** Done for K-quants on x86-64. AVX2, AVX-VNNI and AVX-512 are detected at run time. On a Ryzen 9 PRO 8945HS with 8 threads, Llama 3.2 1B Q4_K_M reads a prompt of 512 tokens at 1,072 [1,061-1,073] tokens per second and generates at 63.0 [62.1-64.0]. llama.cpp's CPU build is fastest with `--repack 0` and does 888 [878-953] and 62.4 [49.3-63.3]. Its default does 652 [644-667] and 59.6 [55.9-62.3]. With AVX2 alone the engine does 679 [669-691] and 63.8 [61.0-64.1], and llama.cpp with `--repack 0` 550 [542-555] and 60.4 [58.9-62.1]. The mean KL against llama.cpp is 0.0029 over 2,295 tokens. llama.cpp's own AVX2 and Zen 4 builds differ by 0.0028. Memory speed limits generation in both.
-4. **A large mixture-of-experts model that does not fit on the card**, with the card and RAM together (section 9.4). The target is Qwen4-35B-A3B in Q4 on 8 GB of video memory and 32 GB of RAM. Its type, `qwen4exp`, is the hardest on the list below to build, so parts it shares with smaller types are built and tested on those first.
+4. **A large mixture-of-experts model that does not fit on the card**, with the card and RAM together (section 9.4). The target is Qwen4-35B-A3B in Q4 on 8 GB of video memory and 32 GB of RAM. Its type, `qwen4exp`, is the hardest on the list below. It runs on the CPU. The first run of the real file (UD-Q4_K_M, on a PC with too little free memory) gave the same 8 words as llama.cpp, with a mean KL of 0.025, and 0.013 to 0.015 over 255 tokens. The usual limit is 0.02, so it needs a second, longer run. The speed is not measured yet.
 5. **The SSD** as the third place for weights.
 6. **Every model on Draggy's suggested list** (below).
 7. **The rest of what llama.cpp does for text generation and embeddings.**
@@ -261,20 +261,20 @@ No part of the engine may assume that all weights sit in one buffer or on one de
 
 Macs and older cards come after the speed work. Image generation (sd-server in Draggy) comes much later.
 
-**Draggy's suggested models.** The list is in Draggy's `app/src/modelRecommendations.ts`, as proposed in [pull request 630](https://github.com/Lucki74/draggy/pull/630), and may still change. The types come from the files on Hugging Face on 2026-12-24. The missing parts come from reading llama.cpp's code for each type at commit 4ad6576. The engine runs one of these eight types today, `qwen35`, on the CPU and for text only. A tiny made-up model and the text part of MiniCPM-OCR 1.0, which has the same type, match llama.cpp. No Qwen 3.5 file has been run yet. The tokenizers and chat templates of the other seven have not been checked.
+**Draggy's suggested models.** The list is in Draggy's `app/src/modelRecommendations.ts`, as proposed in [pull request 630](https://github.com/Lucki74/draggy/pull/630), and may still change. The types come from the files on Hugging Face on 2026-12-24. The missing parts come from reading llama.cpp's code for each type at commit 4ad6576. The engine runs four of these eight types today, `qwen35`, `qwen4exp`, `minicpm5_moe` and `gemma4`, on the CPU and for text only. Tiny made-up models of the first two and the text part of MiniCPM-OCR 1.0, which has the type `qwen35`, match llama.cpp. Qwen3.5-2B Q4_K_M does too. On an Intel Core i9-14900HX it chose the same token as llama.cpp b13648 in all 16 greedy steps with a mean KL of 0.0036, and over 510 tokens of text the mean KL was 0.0041. That was a build from before the CPU kernels were rewritten. The 4B file on this list has not been run yet. Qwen4-35B-A3B has had a first short run (item 4 above). The tokenizer and chat template of MiniCPM5 match llama.cpp. For `gemma4`, two made-up models, the tokenizer and Gemma 4 E2B match llama.cpp. Its chat template has not been compared, and Nemotron 3.5 Bolt E4B itself has not been run. The tokenizers and chat templates of the other four have not been checked.
 
 | Model | Type | What the engine lacks |
 | --- | --- | --- |
-| Qwen4 35B-A3B (first, it is the pick for Lucki's PC) | `qwen4exp` | Sparse attention with an index, hyper-connections, per-layer embeddings with an n-gram table |
+| Qwen4 35B-A3B (first, it is the pick for Lucki's PC) | `qwen4exp` | A GPU version, a split between the card and RAM, pictures, and the extra layer that guesses the next tokens |
 | Qwen 3.5 4B | `qwen35` | A GPU version, pictures, and the extra layer that guesses the next tokens |
-| NemoChonk Nano 95B-A7B | `nemochonk` | Sparse attention with an index |
+| NemoChonk Nano 95B-A7B | `nemochonk` | Sparse attention with an index. Qwen4 has a similar one |
 | LFM3 1.7B | `lfm3` | Short convolution and its memory, full and sliding-window attention mixed, a gate on the attention output |
-| Nemotron 3.5 Bolt E4B | `gemma4` | Per-layer embeddings, layers that share a cache, proportional rotary positions |
-| MiniCPM5 15B-A2.5B | `minicpm5_moe` | A gate on the attention output. The expert part exists |
+| Nemotron 3.5 Bolt E4B | `gemma4` | A GPU version, pictures and sound |
+| MiniCPM5 15B-A2.5B | `minicpm5_moe` | A GPU version, reading its tool calls, and a run of the real file, which is 9.1 GB. It runs on the CPU |
 | Muse Glimmer 1.5 30B | `muse-glimmer` | A gate on the attention output, and a second epsilon for the norms after attention and feed-forward |
 | DeepSeek V4.1 Flash | `deepseek41` | Sparse attention with a cache shared between layers, hyper-connections, n-gram tables. It is larger than RAM and video memory on most PCs, so it also needs the SSD |
 
-Qwen 3.5, NemoChonk and Qwen4 share the linear attention, so that is built once, on Qwen 3.5. It exists for the CPU (`crates/infer-core/src/delta_net.rs`), and so do the expert layers of Qwen 3.5 (`qwen35moe`), which Qwen4 has as well. LFM3, MiniCPM5 and Muse Glimmer share the gate.
+Qwen 3.5, NemoChonk and Qwen4 share the linear attention, so that is built once, on Qwen 3.5. It exists for the CPU (`crates/infer-core/src/delta_net.rs`), and so do the expert layers of Qwen 3.5 (`qwen35moe`), which Qwen4 has as well. The parts that only Qwen4 has are in `hyper.rs`, `ngram.rs` and `block_index.rs` next to it. LFM3, MiniCPM5 and Muse Glimmer share the gate (`gate.rs`). It has one value per head in LFM3 and one per element in the other two.
 
 **What can be won.** When a model fits on the card, memory speed limits generation, and llama.cpp already gets close to that limit. Equal generation speed is the realistic result there. The gains to look for are the start, prompt reading, memory use, and mixture-of-experts models that do not fit on the card. The last one has not been measured. This plan promises no figure that has not been measured.
 
@@ -301,7 +301,7 @@ Speed targets are set per backend after the first measurements, against llama.cp
 
 ## 11. Correctness and testing
 
-- **Reference comparison.** Run each model in llama.cpp and in the new engine, dump final logits for fixed prompts, and compare. `llama-perplexity` can save base logits and report KL divergence, top-p agreement and RMS change (`--kl-divergence-base`). KL divergence per quantization type is the headline metric. Thresholds come from the first measurements, not guesses made now.
+- **Reference comparison.** Run each model in llama.cpp and in the new engine, dump final logits for fixed prompts, and compare. `llama-perplexity` can save base logits and report KL divergence, top-p agreement and RMS change (`--kl-divergence-base`). KL divergence per quantization type is the headline metric. Thresholds come from the first measurements, not guesses made now. The README lists the models compared so far.
 - **Layer diffing.** Per-layer activation dumps for finding where a model diverges.
 - **Golden tests.** Fixed prompt, greedy decoding, expected first N tokens, for every supported family.
 - **Kernel tests.** Every kernel against the CPU reference on random inputs, per quant type and shape, in the spirit of llama.cpp's `test-backend-ops`.

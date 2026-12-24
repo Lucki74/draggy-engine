@@ -51,15 +51,43 @@ jobs:
         run: |
           cargo build --release --locked -p infer-cli
           mkdir gpu-test
-          cp target/release/draggy-engine.exe scripts/gpu-test.ps1 PLAN.md LICENSE NOTICE gpu-test/
+          cp target/release/draggy-engine.exe scripts/gpu-test.ps1 scripts/cpu-test.ps1 PLAN.md LICENSE NOTICE gpu-test/
           # NOTICE names this file by its path.
           cp --parents crates/infer-vulkan/shaders/ggml/LICENSE gpu-test/
+      - name: Try start.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./start.ps1 --backend vulkan-graph probe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:DRAGGY_BACKEND) { throw 'start.ps1 left DRAGGY_BACKEND set' }
+          ./start.ps1 --no-build run .local/models/smollm2-Q8_0.gguf -p "Hello" -n 8
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/release/draggy-engine data path
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
           name: gpu-test-windows
           path: gpu-test
           retention-days: 14
+
+  # The whole-token graph on a Vulkan driver that computes on the CPU.
+  lavapipe:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - run: bash scripts/lavapipe-test.sh
+        env:
+          PART: ${{ matrix.part }}/4
 
   fuzz:
     runs-on: ubuntu-latest

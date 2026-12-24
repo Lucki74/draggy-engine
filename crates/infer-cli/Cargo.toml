@@ -17,6 +17,7 @@ infer-core = { path = "../infer-core" }
 infer-vulkan = { path = "../infer-vulkan" }
 infer-cuda = { path = "../infer-cuda" }
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 minijinja.workspace = true

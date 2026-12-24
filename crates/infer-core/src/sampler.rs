@@ -190,7 +190,11 @@ impl Sampler {
         if self.p.temperature <= 0.0 {
             return argmax(logits);
         }
-        let mut c: Vec<Cand> = logits.iter().enumerate().map(|(i, l)| (i as u32, *l)).collect();
+        // A grammar rules tokens out with minus infinity.
+        let mut c: Vec<Cand> = logits.iter().enumerate().map(|(i, l)| (i as u32, *l)).filter(|c| c.1 > f32::NEG_INFINITY).collect();
+        if c.is_empty() {
+            return argmax(logits);
+        }
         if self.p.mirostat == 2 {
             return self.mirostat2(c);
         }
@@ -199,7 +203,11 @@ impl Sampler {
             let max = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
             let mean = c.iter().map(|x| x.1).sum::<f32>() / n;
             let sd = (c.iter().map(|x| (x.1 - mean).powi(2)).sum::<f32>() / n).sqrt();
-            c.retain(|x| x.1 >= max - self.p.top_n_sigma * sd);
+            let floor = max - self.p.top_n_sigma * sd;
+            // Scores too large to have a deviation say nothing about it.
+            if floor.is_finite() {
+                c.retain(|x| x.1 >= floor);
+            }
         }
         let k = self.p.top_k as usize;
         if k > 0 && k < c.len() {
@@ -320,6 +328,16 @@ mod tests {
     fn greedy_picks_max() {
         let mut s = Sampler::new(SamplerParams::greedy());
         assert_eq!(s.sample(&mut [0.1, 3.0, 0.5]), 1);
+    }
+
+    #[test]
+    fn scores_without_a_choice_do_not_panic() {
+        for logits in [[f32::NEG_INFINITY; 3], [f32::NAN; 3], [f32::MAX, -f32::MAX, 0.0], [f32::INFINITY, 1.0, 0.0]] {
+            for (mirostat, top_n_sigma) in [(0, 0.0), (0, 1.0), (2, 0.0)] {
+                let mut s = Sampler::new(SamplerParams { mirostat, top_n_sigma, temperature: 1.0, ..plain(1) });
+                assert!(s.sample(&mut logits.clone()) < 3);
+            }
+        }
     }
 
     #[test]

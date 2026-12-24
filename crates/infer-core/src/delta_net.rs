@@ -1,7 +1,8 @@
-//! Linear attention of Qwen 3.5: a gated delta net behind a short convolution. Its memory has a fixed size,
+//! Linear attention of Qwen 3.5 and Qwen4: a gated delta net behind a short convolution. Its memory has a fixed size,
 //! however long the text is, and can't be cut back to an earlier position.
 //!
-//! Follows llama.cpp at commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f (src/models/qwen35.cpp and
+//! Follows llama.cpp at commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f (src/models/qwen35.cpp,
+//! src/models/qwen4exp.cpp and
 //! `ggml_compute_forward_gated_delta_net` in ggml/src/ggml-cpu/ops.cpp).
 //! MIT License, Copyright (c) 2023-2026 The ggml authors. The license text is in NOTICE.
 
@@ -9,12 +10,13 @@ use crate::cpu::math;
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
 use crate::model::{Job, Mat, Src, Worker};
+use crate::ngram::Ngrams;
 
 /// Most values in the memory of one layer. Real models stay near a million, and a broken file could ask for
 /// more than any computer has.
-const MAX_STATE: usize = 1 << 26;
+pub(crate) const MAX_STATE: usize = 1 << 26;
 
-fn corrupt(what: impl Into<String>) -> Error {
+pub(crate) fn corrupt(what: impl Into<String>) -> Error {
     Error::new(Code::GgufCorrupt, what)
 }
 
@@ -72,6 +74,8 @@ impl Shape {
 pub(crate) struct Plan {
     pub shape: Shape,
     pub layers: Vec<bool>,
+    /// What turns the output gate into a factor.
+    opens: fn(f32) -> f32,
 }
 
 impl Plan {
@@ -89,7 +93,7 @@ impl Plan {
             },
         };
         layers.truncate(n_layer);
-        Ok(Plan { shape: Shape::from_gguf(g, arch)?, layers })
+        Ok(Plan { shape: Shape::from_gguf(g, arch)?, layers, opens: if arch == "qwen4exp" { sigmoid } else { silu } })
     }
 }
 
@@ -109,11 +113,15 @@ pub(crate) struct DeltaNet {
     conv: Vec<f32>,
     norm: Vec<f32>,
     out: Mat,
+    opens: fn(f32) -> f32,
+    /// A table that adds to the text at the start of this layer. It needs a memory too, so it lives here.
+    pub ngrams: Option<Ngrams>,
 }
 
 impl DeltaNet {
     /// Loads layer `i`. `place` puts a matrix where its products are computed.
-    pub fn load(src: &Src, i: usize, shape: Shape, n_embd: usize, place: impl Fn(Mat) -> Mat) -> Result<DeltaNet> {
+    pub fn load(src: &Src, i: usize, plan: &Plan, ngrams: Option<Ngrams>, n_embd: usize, place: impl Fn(Mat) -> Mat) -> Result<DeltaNet> {
+        let shape = plan.shape;
         let mat = |name: &str, cols, rows| src.mat(&format!("blk.{i}.{name}"), cols, rows).map(&place);
         let values = |name: &str, n| src.f32_tensor(&format!("blk.{i}.{name}"), n);
         // Newer files may join two matrices that multiply the same input.
@@ -138,6 +146,8 @@ impl DeltaNet {
             conv: values("ssm_conv1d.weight", shape.kernel * shape.channels())?,
             norm: values("ssm_norm.weight", shape.head_dim)?,
             out: mat("ssm_out.weight", shape.value_dim(), n_embd)?,
+            opens: plan.opens,
+            ngrams,
         })
     }
 
@@ -197,7 +207,7 @@ impl DeltaNet {
             for (h, row) in row.chunks_exact_mut(d).enumerate() {
                 normed.copy_from_slice(&read[(h * n + t) * d..(h * n + t + 1) * d]);
                 math::rmsnorm(cpu, &mut normed, &self.norm, eps);
-                row.iter_mut().zip(&normed).for_each(|(g, v)| *g = silu(*g) * v);
+                row.iter_mut().zip(&normed).for_each(|(g, v)| *g = (self.opens)(*g) * v);
             }
         });
         w.mul(vec![Job { mat: &self.out, x: &gated, out }]);
@@ -211,17 +221,24 @@ pub(crate) struct State {
     conv: Vec<f32>,
     /// A square matrix per value head.
     heads: Vec<f32>,
+    pub ngrams: Vec<f32>,
 }
 
 impl State {
     fn new(net: Option<&DeltaNet>) -> State {
-        let Some(s) = net.map(|n| n.shape) else { return State::default() };
-        State { conv: vec![0.0; (s.kernel - 1) * s.channels()], heads: vec![0.0; s.head_dim * s.head_dim * s.value_heads] }
+        let [conv, heads, ngrams] = net.map_or([0; 3], State::sizes).map(|n| vec![0.0; n]);
+        State { conv, heads, ngrams }
+    }
+
+    fn sizes(net: &DeltaNet) -> [usize; 3] {
+        let s = net.shape;
+        [(s.kernel - 1) * s.channels(), s.head_dim * s.head_dim * s.value_heads, net.ngrams.as_ref().map_or(0, |n| n.memory())]
     }
 
     fn clear(&mut self) {
         self.conv.fill(0.0);
         self.heads.fill(0.0);
+        self.ngrams.fill(0.0);
     }
 }
 
@@ -249,8 +266,7 @@ impl Memory {
 
     /// Bytes that a session needs besides its key/value cache.
     pub fn bytes<'a>(layers: impl Iterator<Item = Option<&'a DeltaNet>>) -> u64 {
-        let one = |s: Shape| (s.kernel - 1) * s.channels() + s.head_dim * s.head_dim * s.value_heads;
-        let values: usize = layers.flatten().map(|l| one(l.shape)).sum();
+        let values: usize = layers.flatten().flat_map(State::sizes).sum();
         (values * size_of::<f32>() * (2 + CHECKPOINTS)) as u64
     }
 
@@ -288,7 +304,7 @@ impl Memory {
 }
 
 /// Sums eight at a time, which lets the compiler use vector instructions.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut sums = [0f32; 8];
     let (x, y) = (a.chunks_exact(8), b.chunks_exact(8));
     let rest: f32 = x.remainder().iter().zip(y.remainder()).map(|(a, b)| a * b).sum();
@@ -300,7 +316,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum::<f32>() + rest
 }
 
-fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 

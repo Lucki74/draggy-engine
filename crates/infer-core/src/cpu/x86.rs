@@ -1,4 +1,4 @@
-//! Integer kernels for K-quants on x86-64. A weight row is unpacked block by block into one form,
+//! Integer kernels for K-quants and IQ4_XS on x86-64. A weight row is unpacked block by block into one form,
 //! bytes with a scale and an offset per 16 weights, so each type needs only its unpacking here.
 //! The 256-bit kernels exist twice because AVX-VNNI adds an instruction and changes nothing else.
 
@@ -6,6 +6,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::kquant::{Block, Panel, PANEL};
+use crate::iq_tables::KVALUES_IQ4NL;
 use std::arch::x86_64::*;
 
 /// Encodes 256 activations as `quantize_act` does. False when the block is all zeros.
@@ -141,6 +142,82 @@ pub unsafe fn unpack_q6k(w: *const u8, b: &mut Block) {
     _mm256_store_si256(b.offsets.0.as_mut_ptr() as *mut __m256i, _mm256_slli_epi16::<5>(s));
     b.d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((w.add(208) as *const u16).read_unaligned() as i32)));
     b.d_offset = b.d;
+}
+
+/// The scale of 32 weights in an IQ4_XS block: four bits after the float scale and the two above them before those.
+#[inline(always)]
+unsafe fn scale_iq4xs(w: *const u8, i: usize) -> i16 {
+    let low = *w.add(4 + i / 2) >> (i % 2 * 4) & 15;
+    let high = (w.add(2) as *const u16).read_unaligned() >> (i * 2) & 3;
+    (low as u16 | high << 4) as i16 - 32
+}
+
+/// The weights of 32 bytes in order: the low and high halves of the first 16 bytes, then those of the others.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn values_iq4xs(w: *const u8, table: __m256i) -> [__m256i; 2] {
+    let low = _mm256_set1_epi8(15);
+    let v = _mm256_loadu_si256(w as *const __m256i);
+    let a = _mm256_shuffle_epi8(table, _mm256_and_si256(v, low));
+    let b = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16::<4>(v), low));
+    [_mm256_permute2x128_si256::<0x20>(a, b), _mm256_permute2x128_si256::<0x31>(a, b)]
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn table_iq4() -> __m256i {
+    _mm256_broadcastsi128_si256(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i))
+}
+
+/// Adds 128 to every weight, so that they fit unsigned bytes, and takes it off again with the offsets.
+///
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds an IQ4_XS block of 136 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_iq4xs(w: *const u8, b: &mut Block) {
+    let table = _mm256_xor_si256(table_iq4(), _mm256_set1_epi8(-128));
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    for i in 0..4 {
+        let v = values_iq4xs(w.add(8 + i * 32), table);
+        _mm256_store_si256(q.add(i * 2), v[0]);
+        _mm256_store_si256(q.add(i * 2 + 1), v[1]);
+    }
+    for i in 0..8 {
+        let s = scale_iq4xs(w, i);
+        b.scales.0[i * 2..i * 2 + 2].fill(s);
+        b.offsets.0[i * 2..i * 2 + 2].fill(s * 128);
+    }
+    b.d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((w as *const u16).read_unaligned() as i32)));
+    b.d_offset = b.d;
+}
+
+/// A row of IQ4_XS weights times one activation row. Two products of the unpacked weights don't fit 16 bits, so this
+/// moves the sign of each weight to its activation instead.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` and `a` hold `blocks` weight and Q8_K blocks.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_iq4xs(w: *const u8, a: *const u8, blocks: usize) -> f32 {
+    let table = table_iq4();
+    let mut total = _mm256_setzero_ps();
+    for i in 0..blocks {
+        let (w, a) = (w.add(i * 136), a.add(i * 292));
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1024) as *const i8);
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1088) as *const i8);
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1152) as *const i8);
+        let mut acc = _mm256_setzero_si256();
+        for j in 0..4 {
+            for (k, q) in values_iq4xs(w.add(8 + j * 32), table).into_iter().enumerate() {
+                let v = _mm256_loadu_si256(a.add(4 + j * 64 + k * 32) as *const __m256i);
+                let pairs = _mm256_maddubs_epi16(_mm256_sign_epi8(q, q), _mm256_sign_epi8(v, q));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, _mm256_set1_epi16(scale_iq4xs(w, j * 2 + k))));
+            }
+        }
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((w as *const u16).read_unaligned() as i32)));
+        total = _mm256_fmadd_ps(_mm256_set1_ps(d * (a as *const f32).read_unaligned()), _mm256_cvtepi32_ps(acc), total);
+    }
+    sum(total)
 }
 
 /// Adds up a register of floats.

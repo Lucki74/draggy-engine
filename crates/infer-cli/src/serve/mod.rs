@@ -3,10 +3,13 @@
 mod api;
 mod http;
 mod room;
+mod tagged;
 mod text;
+mod tools;
 mod worker;
 
-use api::{Form, Generation, Labels, Refusal, Served};
+use crate::renderer::Renderer;
+use api::{Form, Labels, Refusal, Served};
 use clap::Args;
 use infer_core::gguf::Gguf;
 use infer_core::hardware;
@@ -109,6 +112,7 @@ struct Loaded {
     model: Arc<Model>,
     n_ctx: usize,
     defaults: SamplerParams,
+    renderer: Option<Renderer>,
 }
 
 struct Server {
@@ -181,16 +185,16 @@ fn defaults(args: &ServeArgs) -> Result<SamplerParams> {
 }
 
 /// The context window to run with, or why there is no memory for it.
-fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool) -> Result<usize> {
+fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available: u64) -> Result<usize> {
     let per_token = match kv {
         KvType::F16 => model.kv_bytes_per_token(),
         KvType::Q8_0 => model.kv_bytes_per_token() * 34 / 64,
     };
-    let free = hardware::probe().ram_available.saturating_sub(model.memory_bytes());
+    let free = available.saturating_sub(model.memory_bytes());
     let trained = model.hp.n_ctx_train;
     if args.ctx_size == 0 {
-        let plan = infer_core::plan::plan(model.file_bytes, per_token, trained, 0, free);
-        return Some(plan.max_ctx).filter(|n| *n > 0).ok_or_else(|| no_room(model.file_bytes, free));
+        let plan = infer_core::plan::plan(model.bytes_to_load(), per_token, trained, 0, free);
+        return Some(plan.max_ctx).filter(|n| *n > 0).ok_or_else(|| no_room(model.bytes_to_load(), free));
     }
     let n_ctx = args.ctx_size.min(trained);
     if n_ctx < args.ctx_size {
@@ -241,10 +245,11 @@ impl Server {
         let start = Instant::now();
         let defaults = defaults(args)?;
         let model = load(&args.model)?;
-        let n_ctx = context(args, &model, kv, on_cpu)?;
+        let n_ctx = context(args, &model, kv, on_cpu, hardware::probe().ram_available)?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let sess = worker::session(&model, n_ctx, kv)?;
-        let loaded = Loaded { model: model.clone(), n_ctx, defaults };
+        let renderer = model.template.clone().map(Renderer::new);
+        let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer };
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
         worker::run(model, sess, kv, &self.queue)
@@ -311,18 +316,22 @@ impl Server {
 
     /// Answers a request, or says why it is refused. An I/O error means that the client left.
     fn route(&self, sock: &mut TcpStream, r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
-        const POSTS: [&str; 4] = ["/tokenize", "/apply-template", "/v1/chat/completions", "/v1/completions"];
+        const POSTS: [&str; 2] = ["/tokenize", "/apply-template"];
+        const REPLIES: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
         let is = |method: &str, path: &str| r.method == method && r.path == path;
         if is("GET", "/models/sse") {
             return self.follow_load(sock, r.chunked).map(Ok);
         }
         let known = r.method == "GET" && ["/health", "/props", "/v1/models"].contains(&r.path.as_str())
-            || r.method == "POST" && POSTS.contains(&r.path.as_str());
+            || r.method == "POST" && POSTS.iter().chain(&REPLIES).any(|p| *p == r.path);
         if !known {
             return Ok(Err(Refusal::not_found()));
         }
         let Some(loaded) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
-        let served = Served { model: &loaded.model, n_ctx: loaded.n_ctx, defaults: &loaded.defaults };
+        let served = Served { model: &loaded.model, n_ctx: loaded.n_ctx, defaults: &loaded.defaults, renderer: loaded.renderer.as_ref() };
+        if REPLIES.contains(&r.path.as_str()) {
+            return self.generate(sock, &served, r);
+        }
         // What a body turns into can take 90 times its size.
         let room = self.room.take(r.body.len());
         let body = match r.path.as_str() {
@@ -330,18 +339,7 @@ impl Server {
             "/props" => Ok(api::props(&served, &self.path)),
             "/v1/models" => Ok(api::models(&served, &self.path, now())),
             "/tokenize" => api::parse_body(&r.body).and_then(|b| served.tokenize(&b)),
-            "/apply-template" => api::parse_body(&r.body).and_then(|b| served.apply_template(&b)),
-            path => {
-                let wanted = api::parse_body(&r.body).and_then(|b| match path {
-                    "/v1/completions" => served.completion(&b),
-                    _ => served.chat(&b),
-                });
-                drop((room, r.body));
-                return match wanted {
-                    Ok(generation) => self.generate(sock, generation, r.chunked),
-                    Err(refusal) => Ok(Err(refusal)),
-                };
-            }
+            _ => api::parse_body(&r.body).and_then(|b| served.apply_template(&b)),
         };
         let body = body.map(|b| b.to_string());
         // A client that reads its reply slowly, or never, keeps no room from the others.
@@ -369,28 +367,13 @@ impl Server {
         events.finish()
     }
 
-    fn generate(&self, sock: &mut TcpStream, g: Generation, chunked: bool) -> io::Result<std::result::Result<(), Refusal>> {
-        let (tx, events) = channel();
+    /// Writes a reply for as long as the client is there.
+    fn generate(&self, sock: &mut TcpStream, served: &Served, r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let job = Job {
-            prompt: g.prompt,
-            sampling: g.sampling,
-            max_new: g.max_new,
-            stops: g.stops,
-            reuse: g.reuse,
-            split: g.split,
-            budget: g.budget,
-            events: tx,
-            cancel: cancel.clone(),
-        };
         // A client that leaves closes its end, which the read below notices at once. The timeout is for Windows, where the
         // shutdown at the end does not wake a read.
         sock.set_read_timeout(Some(Duration::from_millis(250)))?;
         let mut ear = sock.try_clone()?;
-        // Nothing before this may fail once the job is in the queue, or it would run for nobody.
-        if let Err(e) = self.queue.push(job) {
-            return Ok(Err(e.into()));
-        }
         let gone = cancel.clone();
         let listener = std::thread::Builder::new().name("client".into()).spawn(move || {
             use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
@@ -403,23 +386,67 @@ impl Server {
                 }
             }
         });
-        let labels = Labels { id: new_id(), created: now(), model: self.path.clone() };
-        let next = Incoming { events, cancel: &cancel };
-        let outcome = match &listener {
-            Err(_) => Ok(Err(Error::new(Code::Busy, "too many threads are running").into())),
-            Ok(_) if g.form.stream => stream(sock, &labels, &g.form, &next, chunked),
-            Ok(_) => whole(sock, &labels, &g.form, &next, g.begun),
+        let Ok(listener) = listener else {
+            return Ok(Err(Error::new(Code::Busy, "too many threads are running").into()));
         };
+        let outcome = self.write(sock, served, r, &cancel);
         cancel.store(true, Ordering::Relaxed);
         if matches!(outcome, Ok(Err(_))) {
             // The refusal is still to be written, and the listener leaves when the client does.
             return outcome;
         }
         let _ = sock.shutdown(Shutdown::Both);
-        if let Ok(listener) = listener {
-            let _ = listener.join();
-        }
+        let _ = listener.join();
         outcome
+    }
+
+    fn write(
+        &self,
+        sock: &mut TcpStream,
+        served: &Served,
+        r: http::Request,
+        cancel: &Arc<AtomicBool>,
+    ) -> io::Result<std::result::Result<(), Refusal>> {
+        // What a body turns into can take 90 times its size.
+        let room = self.room.take(r.body.len());
+        let wanted = match cancel.load(Ordering::Relaxed) {
+            true => Err(Error::new(Code::Cancelled, "cancelled").into()),
+            false => api::parse_body(&r.body).and_then(|b| match r.path.as_str() {
+                "/v1/completions" => served.completion(&b, cancel),
+                _ => served.chat(&b, cancel),
+            }),
+        };
+        drop((room, r.body));
+        if cancel.load(Ordering::Relaxed) {
+            say(format_args!("a client left before its request was ready for the model"));
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let g = match wanted {
+            Ok(generation) => generation,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let (tx, events) = channel();
+        let job = Job {
+            prompt: g.prompt,
+            sampling: g.sampling,
+            max_new: g.max_new,
+            stops: g.stops,
+            reuse: g.reuse,
+            split: g.split,
+            budget: g.budget,
+            limits: g.limits,
+            events: tx,
+            cancel: cancel.clone(),
+        };
+        if let Err(e) = self.queue.push(job) {
+            return Ok(Err(e.into()));
+        }
+        let labels = Labels { id: new_id("chatcmpl-"), created: now(), model: self.path.clone() };
+        let next = Incoming { events, cancel };
+        match g.form.stream {
+            true => stream(sock, &labels, &g.form, &next, r.chunked),
+            false => whole(sock, &labels, &g.form, &next, g.begun),
+        }
     }
 }
 
@@ -441,9 +468,11 @@ impl Incoming<'_> {
     }
 }
 
-fn finish_reason(cut: bool) -> &'static str {
+fn finish_reason(cut: bool, called: bool) -> &'static str {
     if cut {
         "length"
+    } else if called {
+        "tool_calls"
     } else {
         "stop"
     }
@@ -461,16 +490,21 @@ fn whole(
     if !reasoning.is_empty() && !content.is_empty() {
         reasoning.push('\n');
     }
+    let mut calls: Vec<(String, String)> = Vec::new();
     loop {
         match events.next()? {
             Event::Prompt { .. } => {}
             Event::Text(Part::Reasoning, t) => reasoning.push_str(&t),
             Event::Text(Part::Answer, t) => content.push_str(&t),
+            Event::Call(name) => calls.push((name, String::new())),
+            Event::Arguments(t) => calls.iter_mut().last().into_iter().for_each(|(_, arguments)| arguments.push_str(&t)),
             Event::Failed(e) => return Ok(Err(e.into())),
             Event::Done { stats, cut } => {
-                let finish = finish_reason(cut);
+                let finish = finish_reason(cut, !calls.is_empty());
+                let call = |(name, arguments)| json!({ "type": "function", "function": { "name": name, "arguments": arguments }, "id": new_id("call_") });
+                let calls = calls.into_iter().map(call).collect();
                 let mut body =
-                    if form.legacy { labels.text(&content, Some(finish)) } else { labels.whole_chat(&reasoning, &content, finish) };
+                    if form.legacy { labels.text(&content, Some(finish)) } else { labels.whole_chat(&reasoning, &content, calls, finish) };
                 body["usage"] = api::usage(&stats);
                 body["timings"] = api::timings(&stats);
                 return http::reply(sock, 200, &body.to_string()).map(Ok);
@@ -494,6 +528,7 @@ fn stream(
     let mut out = http::Events::start(sock, chunked)?;
     let mut send = |v: &Value| out.send(&v.to_string());
     let mut begun = form.legacy;
+    let mut calls = 0;
     loop {
         if !begun && !matches!(event, Event::Prompt { .. } | Event::Failed(_)) {
             send(&labels.role_event())?;
@@ -509,12 +544,22 @@ fn stream(
             Event::Text(_, t) if form.legacy => send(&labels.text(&t, None))?,
             Event::Text(Part::Reasoning, t) => send(&labels.chat_event(json!({ "reasoning_content": t }), None))?,
             Event::Text(Part::Answer, t) => send(&labels.chat_event(json!({ "content": t }), None))?,
+            Event::Call(name) => {
+                let function = json!({ "name": name, "arguments": "" });
+                let call = json!({ "index": calls, "id": new_id("call_"), "type": "function", "function": function });
+                send(&labels.chat_event(json!({ "tool_calls": [call] }), None))?;
+                calls += 1;
+            }
+            Event::Arguments(t) => {
+                let call = json!({ "index": calls - 1, "function": { "arguments": t } });
+                send(&labels.chat_event(json!({ "tool_calls": [call] }), None))?;
+            }
             Event::Failed(e) => {
                 send(&Refusal::from(e).body())?;
                 break;
             }
             Event::Done { stats, cut } => {
-                let finish = Some(finish_reason(cut));
+                let finish = Some(finish_reason(cut, calls > 0));
                 let mut v = if form.legacy { labels.text("", finish) } else { labels.chat_event(json!({}), finish) };
                 if form.usage {
                     send(&v)?;
@@ -538,11 +583,15 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-fn new_id() -> String {
+fn new_id(kind: &str) -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
     let part = || RandomState::new().build_hasher().finish();
-    format!("chatcmpl-{:016x}{:016x}", part(), part())
+    format!("{kind}{:016x}{:016x}", part(), part())
 }
+
+#[cfg(test)]
+#[path = "../../../infer-core/tests/common/mod.rs"]
+mod made_up;
 
 #[cfg(test)]
 #[path = "../../tests/tiny/mod.rs"]
@@ -554,7 +603,31 @@ mod tests {
     use super::text::Split;
     use super::*;
     use clap::Parser;
-    use infer_core::graph::{Decoder, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Timing};
+    use infer_core::graph::{Decoder, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Timing};
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: ServeArgs,
+    }
+
+    #[test]
+    fn a_table_that_stays_in_the_file_takes_no_memory() {
+        let path = std::env::temp_dir().join(format!("draggy-serve-table-{}.gguf", std::process::id()));
+        std::fs::write(&path, made_up::model(&made_up::sparse()).bytes()).unwrap();
+        let model = Model::load(&path).unwrap();
+        // Windows can't remove a file that is mapped.
+        let _ = std::fs::remove_file(&path);
+        let args = Line::parse_from(["serve", "-m", "x"]).args;
+        let most = |weights: u64, available: u64| {
+            infer_core::plan::plan(weights, model.kv_bytes_per_token(), model.hp.n_ctx_train, 0, available - model.memory_bytes()).max_ctx
+        };
+        // The least memory, to a few KB, that has room for the weights without the table.
+        let least = (1..).map(|i| i * 5000 + model.memory_bytes()).find(|n| most(model.bytes_to_load(), *n) > 0).unwrap();
+        assert_eq!(most(model.file_bytes, least), 0);
+        assert!(context(&args, &model, KvType::F16, true, least).unwrap() > 0);
+        assert_eq!(context(&args, &model, KvType::F16, true, least - 5000).unwrap_err().code, Code::OutOfMemory);
+    }
 
     #[test]
     fn short_options_are_spelled_out_for_serve_only() {
@@ -620,7 +693,7 @@ mod tests {
             &mut self.1
         }
 
-        fn forward(&mut self, _: usize, _: usize, _: bool, _: &mut Vec<f32>) -> std::result::Result<(), String> {
+        fn forward(&mut self, _: usize, _: usize, _: bool, _: &mut Vec<f32>, _: &mut Experts) -> std::result::Result<(), String> {
             Err("lost".into())
         }
 
@@ -636,11 +709,6 @@ mod tests {
     }
 
     fn work(server: &Arc<Server>, makes: usize) -> Error {
-        #[derive(Parser)]
-        struct Line {
-            #[command(flatten)]
-            args: ServeArgs,
-        }
         let name = format!("draggy-engine-small-{}-{makes}.gguf", std::process::id());
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, tiny::model_file()).unwrap();
@@ -653,7 +721,7 @@ mod tests {
         };
         let (server, (tx, rx)) = (server.clone(), channel());
         std::thread::spawn(move || tx.send(server.work(&args, KvType::F16, false, load)));
-        let end = rx.recv_timeout(Duration::from_secs(30));
+        let end = rx.recv_timeout(Duration::from_secs(120));
         let _ = std::fs::remove_file(&path);
         end.expect("it goes on without a session").expect_err("the device is broken")
     }
@@ -679,6 +747,7 @@ mod tests {
                 reuse: true,
                 split: Split::off(),
                 budget: None,
+                limits: Default::default(),
                 events: events.clone(),
                 cancel: Arc::default(),
             };

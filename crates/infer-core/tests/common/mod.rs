@@ -1,10 +1,13 @@
-//! Writes small `qwen35` and `qwen35moe` models with made-up weights. They are the same on every machine, so that answers recorded
+//! Writes small `qwen35`, `qwen35moe` and `qwen4exp` models with made-up weights. They are the same on every machine, so that answers recorded
 //! from llama.cpp (see `scripts/record-llama.py`) hold for them.
 
 // Every file with tests compiles this module for itself and uses only a part of it.
 #![allow(dead_code)]
 
+pub mod compare;
 pub mod decoder;
+pub mod gated;
+pub mod gemma4;
 
 use infer_core::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
 
@@ -17,6 +20,7 @@ pub enum Meta {
     Str(String),
     Bool(bool),
     I32s(Vec<i32>),
+    U64s(Vec<u64>),
     Bools(Vec<bool>),
     Strs(Vec<String>),
 }
@@ -100,6 +104,10 @@ impl Gguf {
                     array(&mut out, 5, v.len());
                     v.iter().for_each(|v| out.extend(v.to_le_bytes()));
                 }
+                Meta::U64s(v) => {
+                    array(&mut out, 10, v.len());
+                    v.iter().for_each(|v| out.extend(v.to_le_bytes()));
+                }
                 Meta::Bools(v) => {
                     array(&mut out, 7, v.len());
                     v.iter().for_each(|v| out.push(*v as u8));
@@ -176,6 +184,35 @@ pub struct Sizes {
     pub tied: bool,
     pub q8: bool,
     pub experts: Option<Experts>,
+    /// What only Qwen4 has.
+    pub qwen4: Option<Qwen4>,
+}
+
+#[derive(Clone)]
+pub struct Qwen4 {
+    pub streams: usize,
+    pub rank: usize,
+    pub index_heads: usize,
+    pub index_dim: usize,
+    /// Tokens per block, or 0 for layers that attend to all tokens. One value counts for all layers.
+    pub ratios: Vec<i32>,
+    /// Tokens in the chosen blocks.
+    pub top_k: usize,
+    pub table: Option<Table>,
+}
+
+/// The n-gram table.
+#[derive(Clone)]
+pub struct Table {
+    pub layer: usize,
+    pub row_dim: usize,
+    pub size: usize,
+    pub kernel: usize,
+    /// Rows for each head.
+    pub rows: Vec<u64>,
+    /// Token that ends a text. A comma here, so that the prompts have some.
+    pub eos: u32,
+    pub scale: Option<f32>,
 }
 
 /// Experts in place of one feed-forward block per layer.
@@ -195,7 +232,9 @@ pub struct Experts {
 
 impl Sizes {
     pub fn arch(&self) -> &'static str {
-        if self.experts.is_some() {
+        if self.qwen4.is_some() {
+            "qwen4exp"
+        } else if self.experts.is_some() {
             "qwen35moe"
         } else {
             "qwen35"
@@ -224,6 +263,7 @@ pub fn split() -> Sizes {
         tied: false,
         q8: false,
         experts: None,
+        qwen4: None,
     }
 }
 
@@ -256,6 +296,21 @@ pub fn joined_experts() -> Sizes {
     Sizes { experts: Some(experts), ..joined() }
 }
 
+/// All parts of Qwen4 with separate matrices. One of its layers with full attention has no index.
+pub fn sparse() -> Sizes {
+    let table = Table { layer: 2, row_dim: 16, size: 3, kernel: 4, rows: vec![61, 67, 71, 73], eos: ',' as u32, scale: None };
+    let qwen4 =
+        Qwen4 { streams: 4, rank: 24, index_heads: 3, index_dim: 24, ratios: vec![0, 4, 0, 0, 0, 4], top_k: 16, table: Some(table) };
+    Sizes { qwen4: Some(qwen4), ..experts() }
+}
+
+/// The same parts with joined 8-bit matrices, other sizes and no experts.
+pub fn joined_sparse() -> Sizes {
+    let table = Table { layer: 0, row_dim: 32, size: 2, kernel: 3, rows: vec![97, 89], eos: ',' as u32, scale: Some(0.5) };
+    let qwen4 = Qwen4 { streams: 3, rank: 32, index_heads: 2, index_dim: 32, ratios: vec![2], top_k: 10, table: Some(table) };
+    Sizes { qwen4: Some(qwen4), ..joined() }
+}
+
 /// Wide enough for the quantization types with blocks of 256.
 pub fn wide() -> Sizes {
     Sizes {
@@ -279,6 +334,15 @@ pub fn wide_experts() -> Sizes {
     Sizes { experts: Some(experts), ..wide() }
 }
 
+/// As wide, with all parts of Qwen4.
+pub fn wide_sparse() -> Sizes {
+    let rows = vec![1009; 8];
+    let table = Table { layer: 1, row_dim: 32, size: 3, kernel: 4, rows, eos: ',' as u32, scale: None };
+    let ratios = (1..=8).map(|i| if i % 4 == 0 { 4 } else { 0 }).collect();
+    let qwen4 = Qwen4 { streams: 4, rank: 256, index_heads: 4, index_dim: 32, ratios, top_k: 128, table: Some(table) };
+    Sizes { qwen4: Some(qwen4), joined: true, ..wide_experts() }
+}
+
 const SPECIAL: [&str; 5] = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"];
 /// The last two join a letter and an accent that follows it, which only happens when the text isn't cut between them.
 const MERGES: [&str; 9] = ["Ġ t", "h e", "Ġt he", "i n", "e r", "a n", "o n", "e Ì", "eÌ ģ"];
@@ -293,6 +357,33 @@ fn vocabulary() -> Vec<String> {
         char::from_u32(if shown(b) { b } else { hidden }).unwrap().to_string()
     });
     bytes.chain(MERGES.iter().map(|m| m.replace(' ', ""))).chain(SPECIAL.map(String::from)).collect()
+}
+
+type Value<'a> = &'a mut dyn FnMut(&mut Rng) -> f32;
+
+/// Outputs of a matrix are about as large as its inputs times `gain`.
+fn mat(gain: f32, cols: usize) -> impl FnMut(&mut Rng) -> f32 {
+    move |r| r.bell() * gain / (cols as f32).sqrt()
+}
+
+fn norm(r: &mut Rng) -> f32 {
+    1.0 + 0.3 * r.even()
+}
+
+/// The matrices that mix the streams for one block. `joined` is `None` for a mix that nothing is added after.
+fn hyper_connection(add: &mut dyn FnMut(&str, &[usize], Value), q: &Qwen4, d: usize, joined: Option<bool>) {
+    let wide = q.streams * d;
+    // The products are divided by the number of streams.
+    let gain = 2.0 * q.streams as f32;
+    add("norm", &[wide], &mut { norm });
+    add("up", &[q.rank, wide], &mut mat(2.0, q.rank));
+    if joined == Some(true) {
+        return add("down_inject", &[wide, q.rank + q.streams], &mut mat(gain, wide));
+    }
+    add("down", &[wide, q.rank], &mut mat(gain, wide));
+    if joined.is_some() {
+        add("inject", &[wide, q.streams], &mut mat(gain, wide));
+    }
 }
 
 pub fn model(s: &Sizes) -> Gguf {
@@ -330,6 +421,32 @@ pub fn model(s: &Sizes) -> Gguf {
             g.set(&format!("{arch}.expert_shared_feed_forward_length"), Meta::U32(e.shared_ff as u32));
         }
     }
+    if let Some(q) = &s.qwen4 {
+        for (k, v) in [
+            ("hyper_connection.count", q.streams),
+            ("hyper_connection.low_rank", q.rank),
+            ("attention.indexer.head_count", q.index_heads),
+            ("attention.indexer.key_length", q.index_dim),
+            ("attention.indexer.top_k", q.top_k),
+        ] {
+            g.set(&format!("{arch}.{k}"), Meta::U32(v as u32));
+        }
+        let ratios = if q.ratios.len() == 1 { Meta::U32(q.ratios[0] as u32) } else { Meta::I32s(q.ratios.clone()) };
+        g.set(&format!("{arch}.attention.compress_ratios"), ratios);
+        if let Some(t) = &q.table {
+            let starts = (0..t.rows.len()).map(|i| t.rows[..i].iter().sum()).collect();
+            g.set(&format!("{arch}.ple.layers"), Meta::I32s(vec![t.layer as i32]));
+            g.set(&format!("{arch}.ple.ngram_size"), Meta::U32(t.size as u32));
+            g.set(&format!("{arch}.ple.heads_per_ngram"), Meta::U32((t.rows.len() / (t.size - 1)) as u32));
+            g.set(&format!("{arch}.ple.conv_kernel"), Meta::U32(t.kernel as u32));
+            g.set(&format!("{arch}.ple.eos_token_id"), Meta::U32(t.eos));
+            g.set(&format!("{arch}.embedding_length_per_layer_input"), Meta::U32(t.row_dim as u32));
+            // The factors of Qwen4-35B-A3B.
+            g.set(&format!("{arch}.ple.layer_multipliers"), Meta::U64s(vec![23703573157769, 20109073645365, 8052911324071]));
+            g.set(&format!("{arch}.ple.head_offsets"), Meta::U64s(starts));
+            g.set(&format!("{arch}.ple.head_vocab_sizes"), Meta::U64s(t.rows.clone()));
+        }
+    }
     g.set("general.architecture", Meta::Str(arch.into()));
     g.set("general.name", Meta::Str("tiny".into()));
     g.set(&format!("{arch}.rope.dimension_sections"), Meta::I32s(s.sections.to_vec()));
@@ -342,7 +459,7 @@ pub fn model(s: &Sizes) -> Gguf {
         g.set(&format!("{arch}.nextn_predict_layers"), Meta::U32(1));
     }
     g.set("tokenizer.ggml.model", Meta::Str("gpt2".into()));
-    g.set("tokenizer.ggml.pre", Meta::Str("qwen35".into()));
+    g.set("tokenizer.ggml.pre", Meta::Str(if s.qwen4.is_some() { "qwen4" } else { "qwen35" }.into()));
     g.set("tokenizer.ggml.tokens", Meta::Strs(tokens));
     g.set("tokenizer.ggml.token_type", Meta::I32s((0..vocab).map(|i| if i < special { 1 } else { 3 }).collect()));
     g.set("tokenizer.ggml.merges", Meta::Strs(MERGES.map(String::from).to_vec()));
@@ -351,24 +468,55 @@ pub fn model(s: &Sizes) -> Gguf {
     g.set("tokenizer.chat_template", Meta::Str(TEMPLATE.into()));
 
     let mut rng = Rng(0x5eed_1234_abcd_0035);
-    let mut add = |name: String, dims: &[usize], value: &mut dyn FnMut(&mut Rng) -> f32| {
+    let mut add = |name: String, dims: &[usize], value: Value| {
         let data = (0..dims.iter().product()).map(|_| value(&mut rng)).collect();
         g.tensors.push(Tensor { name, dims: dims.to_vec(), data });
     };
-    // Outputs of a matrix are about as large as its inputs times `gain`.
-    let mat = |gain: f32, cols: usize| move |r: &mut Rng| r.bell() * gain / (cols as f32).sqrt();
-    let norm = |r: &mut Rng| 1.0 + 0.3 * r.even();
     let d = s.n_embd;
     // Tied embeddings also make the scores of the next token, which have to differ clearly between tokens.
     add("token_embd.weight".into(), &[d, vocab], &mut mat(4.0, d));
-    add("output_norm.weight".into(), &[d], &mut { norm });
+    if let Some(q) = &s.qwen4 {
+        hyper_connection(&mut |name, dims, value| add(format!("output_hc_{name}.weight"), dims, value), q, d, None);
+        if let Some(t) = &q.table {
+            // A few more rows than the heads need, as in the real files.
+            let rows = t.rows.iter().sum::<u64>() as usize + 3;
+            add("per_layer_token_embd.weight".into(), &[t.row_dim, rows], &mut |r| r.bell());
+            if let Some(scale) = t.scale {
+                add("per_layer_token_embd.scale".into(), &[1], &mut |_| scale);
+            }
+        }
+    } else {
+        add("output_norm.weight".into(), &[d], &mut { norm });
+    }
     if !s.tied {
         add("output.weight".into(), &[d, vocab], &mut mat(4.0, d));
     }
     for i in 0..blocks {
-        let mut add = |name: &str, dims: &[usize], value: &mut dyn FnMut(&mut Rng) -> f32| add(format!("blk.{i}.{name}"), dims, value);
-        add("attn_norm.weight", &[d], &mut { norm });
-        add("post_attention_norm.weight", &[d], &mut { norm });
+        let mut add = |name: &str, dims: &[usize], value: Value| add(format!("blk.{i}.{name}"), dims, value);
+        if let Some(q) = &s.qwen4 {
+            for block in ["attn", "ffn"] {
+                let mut add = |name: &str, dims: &[usize], value: Value| add(&format!("hc_{block}_{name}.weight"), dims, value);
+                hyper_connection(&mut add, q, d, Some(s.joined));
+            }
+            if s.layers.get(i) != Some(&true) {
+                add("indexer.q_proj.weight", &[d, q.index_heads * q.index_dim], &mut mat(1.0, d));
+                add("indexer.k_proj.weight", &[d, q.index_dim], &mut mat(1.0, d));
+                add("indexer.q_norm.weight", &[q.index_dim], &mut { norm });
+                add("indexer.k_norm.weight", &[q.index_dim], &mut { norm });
+            }
+            if let Some(t) = q.table.as_ref().filter(|t| t.layer == i) {
+                let (read, wide) = (t.row_dim * t.rows.len(), q.streams * d);
+                add("ple_key.weight", &[read, wide], &mut mat(1.0, read));
+                add("ple_value.weight", &[read, d], &mut mat(3.0, read));
+                add("ple_norm_key.weight", &[wide], &mut { norm });
+                add("ple_norm_query.weight", &[wide], &mut { norm });
+                add("ple_norm_conv.weight", &[wide], &mut { norm });
+                add("ple_conv1d.weight", &[t.kernel, wide], &mut |r| r.bell());
+            }
+        } else {
+            add("attn_norm.weight", &[d], &mut { norm });
+            add("post_attention_norm.weight", &[d], &mut { norm });
+        }
         if let Some(e) = &s.experts {
             // Routes clearly, so that rounding seldom picks another expert.
             add("ffn_gate_inp.weight", &[d, e.count], &mut mat(3.0, d));
@@ -417,7 +565,13 @@ pub fn model(s: &Sizes) -> Gguf {
         if i == s.layers.len() {
             add("nextn.eh_proj.weight", &[2 * d, d], &mut mat(1.0, 2 * d));
             add("nextn.enorm.weight", &[d], &mut { norm });
-            add("nextn.hnorm.weight", &[d], &mut { norm });
+            match &s.qwen4 {
+                Some(q) => {
+                    add("nextn.hnorm.weight", &[q.streams * d], &mut { norm });
+                    hyper_connection(&mut |name, dims, value| add(&format!("nextn.hc_head_{name}.weight"), dims, value), q, d, None);
+                }
+                None => add("nextn.hnorm.weight", &[d], &mut { norm }),
+            }
         }
     }
     g
