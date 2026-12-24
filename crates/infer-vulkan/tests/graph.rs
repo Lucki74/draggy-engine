@@ -16,6 +16,14 @@ const N_EMBD: usize = 512;
 const N_FF: usize = 1024;
 const N_LAYER: usize = 2;
 
+/// GGUF ids of the weight types the graph has kernels for.
+const F32: u32 = 0;
+const Q8_0: u32 = 8;
+const Q4_K: u32 = 12;
+const Q5_K: u32 = 13;
+const Q6_K: u32 = 14;
+const BF16: u32 = 30;
+
 /// What differs between the test models.
 #[derive(Clone, Copy)]
 struct Shape {
@@ -23,14 +31,25 @@ struct Shape {
     heads_kv: usize,
     head_dim: usize,
     vocab: usize,
-    /// GGUF id of the type of separate output weights.
+    /// The type of separate output weights.
     output: Option<u32>,
+    /// The types in each layer: queries, keys, values, attention output, gate, up and down.
+    types: [[u32; 7]; N_LAYER],
     /// Experts in each layer, and how many of them a token uses. Without any, the layers have a dense network.
     experts: usize,
     used: usize,
 }
 
-const SHAPE: Shape = Shape { heads: 8, heads_kv: 2, head_dim: 64, vocab: 1000, output: None, experts: 0, used: 0 };
+const SHAPE: Shape = Shape {
+    heads: 8,
+    heads_kv: 2,
+    head_dim: 64,
+    vocab: 1000,
+    output: None,
+    types: [[Q4_K, Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K], [Q4_K; 7]],
+    experts: 0,
+    used: 0,
+};
 /// A token uses all experts, as rounding could turn the choice between two that are almost equal.
 const EXPERTS: Shape = Shape { experts: 4, used: 4, ..SHAPE };
 
@@ -69,24 +88,47 @@ impl Rng {
     }
 
     /// Random weights centred on 0, with a spread near 1/sqrt(512).
-    fn q4_k(&mut self, elements: usize) -> Vec<u8> {
+    fn weights(&mut self, ty: u32, elements: usize) -> Vec<u8> {
+        let scale = |v: f32| half::f16::from_f32(v).to_le_bytes();
         let mut out = Vec::new();
-        for _ in 0..elements / 256 {
-            let d = 3e-4;
-            out.extend(half::f16::from_f32(d).to_le_bytes());
-            out.extend(half::f16::from_f32(d * 7.5).to_le_bytes());
-            out.extend(self.bytes(12).iter().map(|b| 16 + b % 32));
-            out.extend(self.bytes(128));
-        }
-        out
-    }
-
-    fn q6_k(&mut self, elements: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        for _ in 0..elements / 256 {
-            out.extend(self.bytes(192));
-            out.extend(self.bytes(16).iter().map(|b| (b % 64) as i8 as u8));
-            out.extend(half::f16::from_f32(8e-5).to_le_bytes());
+        match ty {
+            F32 | BF16 => {
+                for _ in 0..elements {
+                    let v = ((self.next() >> 24) as u16 as f32 / 65536.0 - 0.5) * 0.15;
+                    out.extend(&v.to_le_bytes()[if ty == BF16 { 2 } else { 0 }..]);
+                }
+            }
+            Q8_0 => {
+                for _ in 0..elements / 32 {
+                    out.extend(scale(6e-4));
+                    out.extend(self.bytes(32));
+                }
+            }
+            Q4_K | Q5_K => {
+                // Of 4 or 5 bits, less half of the largest number.
+                let (d, half, bytes) = if ty == Q4_K { (3e-4, 7.5, 128) } else { (1.5e-4, 15.5, 160) };
+                for _ in 0..elements / 256 {
+                    out.extend(scale(d));
+                    out.extend(scale(d * half));
+                    // Eight scales of 6 bits and eight offsets close to them. The upper two bits of the last four are
+                    // in the bytes of the first four.
+                    let scales: Vec<u8> = self.bytes(8).iter().map(|b| 18 + b % 28).collect();
+                    let offsets: Vec<u8> = self.bytes(8).iter().zip(&scales).map(|(b, s)| s - 2 + b % 5).collect();
+                    for v in [&scales, &offsets] {
+                        out.extend((0..4).map(|i| v[i] | v[i + 4] >> 4 << 6));
+                    }
+                    out.extend((0..4).map(|i| scales[i + 4] & 15 | offsets[i + 4] << 4));
+                    out.extend(self.bytes(bytes));
+                }
+            }
+            Q6_K => {
+                for _ in 0..elements / 256 {
+                    out.extend(self.bytes(192));
+                    out.extend(self.bytes(16).iter().map(|b| b % 64));
+                    out.extend(scale(8e-5));
+                }
+            }
+            _ => panic!("no weights of type {ty}"),
         }
         out
     }
@@ -97,19 +139,18 @@ fn text(v: &mut Vec<u8>, s: &str) {
     v.extend(s.as_bytes());
 }
 
-/// A Llama-shaped GGUF with random Q4_K and Q6_K weights.
+/// A Llama-shaped GGUF with random weights.
 fn model_file(shape: Shape) -> Vec<u8> {
     let n_vocab = shape.vocab;
     let mut rng = Rng(0x9e3779b97f4a7c15);
     let mut tensors: Vec<(String, Vec<usize>, u32, Vec<u8>)> = Vec::new();
     let ones = |rng: &mut Rng| (0..N_EMBD).flat_map(|_| (0.5 + (rng.next() % 1000) as f32 / 1000.0).to_le_bytes()).collect();
-    tensors.push(("token_embd.weight".into(), vec![N_EMBD, n_vocab], 14, rng.q6_k(N_EMBD * n_vocab)));
+    tensors.push(("token_embd.weight".into(), vec![N_EMBD, n_vocab], Q6_K, rng.weights(Q6_K, N_EMBD * n_vocab)));
     if let Some(ty) = shape.output {
-        let data = if ty == 14 { rng.q6_k(N_EMBD * n_vocab) } else { rng.q4_k(N_EMBD * n_vocab) };
-        tensors.push(("output.weight".into(), vec![N_EMBD, n_vocab], ty, data));
+        tensors.push(("output.weight".into(), vec![N_EMBD, n_vocab], ty, rng.weights(ty, N_EMBD * n_vocab)));
     }
     tensors.push(("output_norm.weight".into(), vec![N_EMBD], 0, ones(&mut rng)));
-    for i in 0..N_LAYER {
+    for (i, types) in shape.types.into_iter().enumerate() {
         for norm in ["attn_norm", "ffn_norm"] {
             tensors.push((format!("blk.{i}.{norm}.weight"), vec![N_EMBD], 0, ones(&mut rng)));
         }
@@ -119,22 +160,22 @@ fn model_file(shape: Shape) -> Vec<u8> {
             let router = (0..N_EMBD * shape.experts).flat_map(|_| ((rng.next() % 2001) as f32 / 1e4 - 0.1).to_le_bytes()).collect();
             tensors.push((format!("blk.{i}.ffn_gate_inp.weight"), vec![N_EMBD, shape.experts], 0, router));
         }
-        for (name, cols, rows, q6) in [
-            ("attn_q", N_EMBD, q, false),
-            ("attn_k", N_EMBD, kv, false),
-            ("attn_v", N_EMBD, kv, i == 0),
-            ("attn_output", q, N_EMBD, false),
-            ("ffn_gate", N_EMBD, N_FF, false),
-            ("ffn_up", N_EMBD, N_FF, false),
-            ("ffn_down", N_FF, N_EMBD, i == 0),
-        ] {
+        let mats = [
+            ("attn_q", N_EMBD, q),
+            ("attn_k", N_EMBD, kv),
+            ("attn_v", N_EMBD, kv),
+            ("attn_output", q, N_EMBD),
+            ("ffn_gate", N_EMBD, N_FF),
+            ("ffn_up", N_EMBD, N_FF),
+            ("ffn_down", N_FF, N_EMBD),
+        ];
+        for ((name, cols, rows), ty) in mats.into_iter().zip(types) {
             let (name, dims) = match of_experts(name) {
                 true => (format!("{name}_exps"), vec![cols, rows, shape.experts]),
                 false => (name.into(), vec![cols, rows]),
             };
-            let elements = dims.iter().product();
-            let data = if q6 { rng.q6_k(elements) } else { rng.q4_k(elements) };
-            tensors.push((format!("blk.{i}.{name}.weight"), dims, if q6 { 14 } else { 12 }, data));
+            let data = rng.weights(ty, dims.iter().product());
+            tensors.push((format!("blk.{i}.{name}.weight"), dims, ty, data));
         }
     }
 
@@ -311,6 +352,57 @@ fn graph_matches_the_cpu_with_and_without_card_features() {
     }
 }
 
+/// Compares a model with the CPU, with and without some features of the card.
+fn compare_types(name: &str, types: [[u32; 7]; N_LAYER], output: u32, without: &[Without]) {
+    if no_gpu() {
+        return;
+    }
+    let file = TestModel::new(name, Shape { types, output: Some(output), ..SHAPE });
+    let cpu = logits(file.cpu());
+    for without in without {
+        let (m, how) = file.gpu(*without).unwrap();
+        assert_close(&format!("{name}, {how}"), &logits(m), &cpu);
+    }
+}
+
+#[test]
+fn float_weights_match_the_cpu() {
+    let none = Without::default();
+    for (name, ty) in [("f32", F32), ("bf16", BF16)] {
+        compare_types(name, [[ty; 7]; N_LAYER], ty, &[none, Without { subgroup_64: true, wide_vectors: true, ..none }]);
+    }
+}
+
+#[test]
+fn q8_0_and_q5_k_weights_match_the_cpu() {
+    let none = Without::default();
+    for (name, ty) in [("q8_0", Q8_0), ("q5_k", Q5_K)] {
+        compare_types(name, [[ty; 7]; N_LAYER], ty, &[none, Without { int_matrix: true, wide_vectors: true, ..none }]);
+    }
+}
+
+/// Matrices that share their activations but read them in different forms.
+#[test]
+fn a_mix_of_weight_types_matches_the_cpu() {
+    let types = [[Q8_0, BF16, Q4_K, Q5_K, F32, Q6_K, BF16], [F32, Q5_K, Q8_0, BF16, Q4_K, F32, Q8_0]];
+    let none = Without::default();
+    let nv = Without { nv_hardware: true, background: true, ..none };
+    compare_types("mix", types, Q5_K, &[none, Without { int_matrix: true, ..none }, nv]);
+}
+
+/// With no weights of a type they know, the kernels for NVIDIA cards are not compiled in the background.
+#[test]
+fn cards_from_nvidia_use_the_usual_kernels_for_other_types() {
+    if no_gpu() {
+        return;
+    }
+    let file = TestModel::new("usual", Shape { types: [[Q8_0; 7], [F32; 7]], output: Some(BF16), ..SHAPE });
+    let mut m = Model::load(&file.0).unwrap();
+    let name = m.use_graph(open(Without { nv_hardware: true, background: true, ..Without::default() }).unwrap().as_ref()).unwrap();
+    assert!(!name.contains("workgroup matrices"), "{name}");
+    assert_close(&name, &logits(Arc::new(m)), &logits(file.cpu()));
+}
+
 #[test]
 fn experts_on_the_cpu_match_a_model_that_runs_there_as_a_whole() {
     if no_gpu() {
@@ -431,8 +523,8 @@ fn head_shapes_and_output_weights() {
         .into_iter()
         .map(|(h, kv, dim)| heads(h, kv, dim))
         .collect();
-    shapes.push(Shape { vocab: 1001, output: Some(12), ..SHAPE });
-    shapes.push(Shape { vocab: 1001, output: Some(14), ..SHAPE });
+    shapes.push(Shape { vocab: 1001, output: Some(Q4_K), ..SHAPE });
+    shapes.push(Shape { vocab: 1001, output: Some(Q6_K), ..SHAPE });
     for (i, shape) in shapes.into_iter().enumerate() {
         let file = TestModel::new(&format!("shape{i}"), shape);
         let run = |m: Arc<Model>| -> Vec<Vec<f32>> {
@@ -507,7 +599,7 @@ fn wrong_wide_kernels_give_way_to_narrow_ones() {
     if no_gpu() {
         return;
     }
-    let file = TestModel::new("wide", Shape { vocab: 1001, output: Some(14), ..SHAPE });
+    let file = TestModel::new("wide", Shape { vocab: 1001, output: Some(Q6_K), ..SHAPE });
     let (_, usual) = file.gpu(Without::default()).unwrap();
     if usual.contains("subgroups of 8,") {
         return eprintln!("skipped: only wide kernels run on small subgroups");

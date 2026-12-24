@@ -1,4 +1,4 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
@@ -7,13 +7,16 @@ pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache};
 use crate::cpu::matmul::{products, Product};
 use crate::cpu::{math, Cpu, Pool};
-use crate::delta_net::{self, sigmoid, DeltaNet, Memory};
+use crate::delta_net::{self, DeltaNet, Memory};
 use crate::error::{Code, Error, Result};
+use crate::gate::{self, Gate};
+use crate::gemma4::{self, Gemma4};
 use crate::gguf::Gguf;
 use crate::graph::{
     part, Decoder, DecoderFfn, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
+use crate::minicpm5;
 use crate::mmap::Bytes;
 use crate::ngram::{self, Ngrams};
 use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
@@ -132,6 +135,11 @@ impl Mat {
         self
     }
 
+    /// Size in the file.
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.rows * self.rb) as u64
+    }
+
     /// Asks the OS to read this matrix into memory ahead of use.
     fn prefetch(&self) {
         self.bytes.prefetch(self.start, self.rows * self.rb);
@@ -205,8 +213,7 @@ enum Mixer {
 }
 
 struct FullAttention {
-    /// With `gated`, each head has a second set of rows that compute a gate on its output.
-    gated: bool,
+    gate: Option<Gate>,
     wq: Mat,
     wk: Mat,
     wv: Mat,
@@ -290,6 +297,8 @@ pub struct Model {
     out_norm: Entry,
     out: Mat,
     layers: Vec<Layer>,
+    /// The layers of Gemma 4, which then stand in for `layers`.
+    gemma4: Option<Gemma4>,
     inv_freq: Vec<f32>,
     /// Frequencies for sliding-window layers when they use a different base.
     inv_freq_local: Vec<f32>,
@@ -540,10 +549,16 @@ struct Extra {
     moe_scale: f32,
     moe_groups: usize,
     moe_groups_used: usize,
+    /// Layers at the start that have no experts though the others do, and the length of their feed-forward networks.
+    dense_first: usize,
+    dense_ff: usize,
+    /// A matrix in each layer computes a gate on the output of the attention.
+    own_gate: bool,
     linear: Option<delta_net::Plan>,
     hyper: Option<hyper::Shape>,
     ngrams: Option<ngram::Plan>,
     index: Option<block_index::Plan>,
+    gemma4: Option<gemma4::Plan>,
 }
 
 impl Default for Extra {
@@ -568,10 +583,14 @@ impl Default for Extra {
             moe_scale: 1.0,
             moe_groups: 1,
             moe_groups_used: 1,
+            dense_first: 0,
+            dense_ff: 0,
+            own_gate: false,
             linear: None,
             hyper: None,
             ngrams: None,
             index: None,
+            gemma4: None,
         }
     }
 }
@@ -686,7 +705,8 @@ impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "phi3" => RopeStyle::Neox,
+            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
+            | "minicpm5_moe" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         let k = |s: &str| format!("{arch}.{s}");
@@ -781,11 +801,27 @@ impl Meta {
                     }
                 }
             }
+            "gemma4" => {
+                if !matches!(scaling, RopeScaling::None | RopeScaling::Linear { .. }) {
+                    return Err(Error::new(Code::UnsupportedArch, "this rope scaling is not supported for Gemma 4"));
+                }
+                let plan = gemma4::Plan::from_gguf(g, n_layer, n_embd, n_head)?;
+                x.embd_scale = (n_embd as f32).sqrt();
+                x.gelu = true;
+                x.final_softcap = plan.final_softcap;
+                x.gemma4 = Some(plan);
+            }
             "granite" | "granitemoe" => {
                 x.embd_scale = f("embedding_scale").unwrap_or(1.0);
                 x.attn_scale = f("attention.scale");
                 x.residual_scale = f("residual_scale").unwrap_or(1.0);
                 x.logit_scale = f("logit_scale").unwrap_or(1.0);
+            }
+            "minicpm5_moe" => {
+                let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
+                x.own_gate = true;
+                x.moe_sigmoid = plan.sigmoid;
+                (x.dense_first, x.dense_ff) = (plan.dense_first, plan.dense_ff);
             }
             _ => {}
         }
@@ -802,7 +838,10 @@ impl Meta {
                 Some(v) if x.n_expert > 0 => v as usize,
                 // As in llama.cpp, the length is then that of all the experts that a token uses.
                 _ if x.linear.is_some() && x.n_expert > 0 => need("feed_forward_length")? as usize / x.n_expert_used.max(1),
-                _ => need("feed_forward_length")? as usize,
+                _ => match &x.gemma4 {
+                    Some(plan) => plan.n_ff(),
+                    None => need("feed_forward_length")? as usize,
+                },
             },
             n_ctx_train,
             eps: g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
@@ -1061,8 +1100,14 @@ impl Model {
         };
         let out_norm = entry("output_norm.weight", "output_hc", false)?;
         let (qd, kvd) = (n_head * head_dim, n_head_kv * head_dim);
-        let mut layers = Vec::with_capacity(n_layer);
-        for i in 0..n_layer {
+        let gemma4 = x.gemma4.as_ref().map(|plan| {
+            let freqs = |factors: &[f32]| rope_frequencies(rope_base, n_rot, Some(factors), scaling).0;
+            Gemma4::load(&src, plan, [n_embd, n_head, n_vocab], freqs, off)
+        });
+        let gemma4 = gemma4.transpose()?;
+        let n_plain = if gemma4.is_some() { 0 } else { n_layer };
+        let mut layers = Vec::with_capacity(n_plain);
+        for i in 0..n_plain {
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
                 Some(plan) if plan.layers[i] => {
@@ -1071,8 +1116,11 @@ impl Model {
                     Mixer::Linear(DeltaNet::load(&src, i, plan, ngrams, n_embd, off)?)
                 }
                 _ => {
-                    let gated = x.linear.is_some();
-                    let q_rows = if gated { 2 * qd } else { qd };
+                    let gate = match x.own_gate {
+                        true => Some(Gate::Own(off(src.mat(&b("attn_gate.weight"), n_embd, qd)?))),
+                        false => x.linear.is_some().then_some(Gate::InQuery),
+                    };
+                    let q_rows = if matches!(gate, Some(Gate::InQuery)) { 2 * qd } else { qd };
                     let (wq, wk, wv) = if src.has(&b("attn_qkv.weight")) {
                         let f = off(src.mat(&b("attn_qkv.weight"), n_embd, q_rows + 2 * kvd)?);
                         (f.sub(0, q_rows), f.sub(q_rows, kvd), f.sub(q_rows + kvd, kvd))
@@ -1083,12 +1131,12 @@ impl Model {
                             off(src.mat(&b("attn_v.weight"), n_embd, kvd)?),
                         )
                     };
-                    let head_norm = |name: &str| match gated {
+                    let head_norm = |name: &str| match x.linear.is_some() {
                         true => src.f32_tensor(&b(name), head_dim).map(Some),
                         false => src.opt_f32(&b(name), head_dim),
                     };
                     Mixer::Attention(FullAttention {
-                        gated,
+                        gate,
                         wq,
                         wk,
                         wv,
@@ -1109,7 +1157,9 @@ impl Model {
                     })
                 }
             };
-            let ffn = if x.n_expert > 0 {
+            let dense = i < x.dense_first;
+            let n_ff = if dense { x.dense_ff } else { n_ff };
+            let ffn = if x.n_expert > 0 && !dense {
                 let ne = x.n_expert;
                 let stacked = |name: &str, cols, rows| src.mat3(&b(name), cols, rows, ne).map(|m| Experts::stacked(off(m), rows));
                 // Newer files may join the two matrices of each expert that multiply the same input.
@@ -1211,6 +1261,7 @@ impl Model {
             out_norm,
             out,
             layers,
+            gemma4,
             inv_freq,
             inv_freq_local,
             rope_mscale,
@@ -1253,6 +1304,7 @@ impl Model {
     fn decoder(&self) -> std::result::Result<Decoder<'_>, String> {
         let hp = &self.hp;
         let extras = [
+            (self.gemma4.is_some(), "layers that share keys and values"),
             (self.linear_layers().any(|l| l.is_some()), "linear attention"),
             (hp.rope_style != RopeStyle::Norm, "rotary positions on split halves"),
             (hp.n_rot != hp.head_dim, "partial rotary positions"),
@@ -1273,7 +1325,7 @@ impl Model {
                 (true, _, _) => Err(unsupported("attention biases")),
                 (_, true, _) => Err(unsupported("extra norms")),
                 (_, _, true) => Err(unsupported("attention sinks")),
-                _ if a.gated => Err(unsupported("a gate on the attention output")),
+                _ if a.gate.is_some() => Err(unsupported("a gate on the attention output")),
                 _ if a.index.is_some() => Err(unsupported("sparse attention")),
                 _ => Ok(()),
             }
@@ -1335,6 +1387,9 @@ impl Model {
 
     /// Cache bytes needed per token position across all layers (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
+        if let Some(g) = &self.gemma4 {
+            return g.kv_bytes_per_token();
+        }
         let cached = self.linear_layers().filter(|l| l.is_none()).count();
         (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
     }
@@ -1344,9 +1399,11 @@ impl Model {
         self.file_bytes - self.bytes_read_as_needed()
     }
 
-    /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the n-gram table.
+    /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the
+    /// n-gram table and the per-layer embeddings.
     pub fn bytes_read_as_needed(&self) -> u64 {
-        self.linear_layers().flatten().filter_map(|l| l.ngrams.as_ref()).map(|n| n.table_bytes()).sum()
+        let ngrams = self.linear_layers().flatten().filter_map(|l| l.ngrams.as_ref()).map(|n| n.table_bytes());
+        ngrams.sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
     /// Bytes that a session needs whatever the length of its text.
@@ -1375,7 +1432,7 @@ pub(crate) struct Worker {
 const TOKENS: usize = 8;
 
 impl Worker {
-    fn new() -> Worker {
+    pub fn new() -> Worker {
         Worker { cpu: Cpu::get(), pool: crate::cpu::pool(), encoded: Vec::new(), chosen: None }
     }
 
@@ -1443,7 +1500,7 @@ impl Worker {
     }
 
     /// `out = down(act(gate(x)) * up(x))` for each set of matrices and its input.
-    fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
+    pub fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
         let hidden = |(m, x, _): &([&Mat; 3], &[f32], &mut [f32])| x.len() / m[0].cols * m[0].rows;
         let total: usize = parts.iter().map(hidden).sum();
         let (mut g, mut u) = (vec![0f32; total], vec![0f32; total]);
@@ -1527,7 +1584,10 @@ impl Session {
         let rows = |linear: bool| if linear || graph.is_some() { 0 } else { n_ctx };
         Session {
             n_ctx,
-            cache: model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+            cache: match &model.gemma4 {
+                Some(g) => g.caches(kv, rows(false)),
+                None => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+            },
             keys: model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
             graph,
             memory: Memory::new(model.linear_layers()),
@@ -1724,9 +1784,13 @@ impl Session {
             Some((orig, long)) if self.n_ctx > *orig => long,
             _ => &m.inv_freq,
         };
-        let turns = Turns::new(pos0, n, global_freqs, m.rope_mscale, hp);
-        let local_turns = Turns::new(pos0, n, &m.inv_freq_local, 1.0, hp);
+        let turns = Turns::new(pos0, n, global_freqs, m.rope_mscale, hp.rope_style);
+        let local_turns = Turns::new(pos0, n, &m.inv_freq_local, 1.0, hp.rope_style);
 
+        if let Some(g) = &m.gemma4 {
+            let batch = gemma4::Batch { toks, pos: pos0, all, eps: hp.eps };
+            x = g.forward(&mut w, &batch, x, &mut self.cache, &self.cancel)?;
+        }
         for (li, l) in m.layers.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(Code::Cancelled, "cancelled"));
@@ -1747,17 +1811,25 @@ impl Session {
             };
             let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
             q.resize(n * a.wq.rows, 0.0);
-            w.mul(vec![
+            let mut gates = Vec::new();
+            let mut jobs = vec![
                 Job { mat: &a.wq, x: &xn, out: &mut q },
                 Job { mat: &a.wk, x: &xn, out: &mut kk },
                 Job { mat: &a.wv, x: &xn, out: &mut vv },
-            ]);
+            ];
+            if let Some(Gate::Own(mat)) = &a.gate {
+                gates.resize(n * mat.rows, 0.0);
+                jobs.push(Job { mat, x: &xn, out: &mut gates });
+            }
+            w.mul(jobs);
             for (o, bias) in [(&mut q, &a.bq), (&mut kk, &a.bk), (&mut vv, &a.bv)] {
                 if let Some(b) = bias {
                     w.tokens(o, b.len(), |cpu, _, row| math::add_scaled(cpu, row, b, 1.0));
                 }
             }
-            let gates = a.gated.then(|| take_gates(&mut q, hd));
+            if let Some(Gate::InQuery) = a.gate {
+                gates = gate::take_gates(&mut q, hd);
+            }
             let local = hp.layer_is_local(li);
             let turns = if local { &local_turns } else { &turns };
             for (o, dim, norm) in [(&mut q, qd, &a.q_norm), (&mut kk, kvd, &a.k_norm)] {
@@ -1773,7 +1845,7 @@ impl Session {
             let choice = a.index.as_ref().map(|index| {
                 let turn = |cpu: Cpu, v: &mut [f32], pos: usize, others: Option<&[f32]>| match others {
                     None => turns.turn(cpu, pos - pos0, v),
-                    Some(freqs) => Turns::new(pos, 1, freqs, m.rope_mscale, hp).turn(cpu, 0, v),
+                    Some(freqs) => Turns::new(pos, 1, freqs, m.rope_mscale, hp.rope_style).turn(cpu, 0, v),
                 };
                 index.choose(&mut w, &xn, pos0, hp.eps, &mut self.keys[li], turn)
             });
@@ -1790,8 +1862,8 @@ impl Session {
                 sees: sees.as_ref().map(|f| f as _),
             };
             how.run(w.cpu, w.pool, &q, pos0, &mut attn);
-            if let Some(gates) = gates {
-                attn.iter_mut().zip(gates).for_each(|(v, g)| *v *= sigmoid(g));
+            if a.gate.is_some() {
+                gate::apply(&w, &mut attn, qd, &gates);
             }
             w.mul(vec![Job { mat: &a.wo, x: &attn, out: &mut proj }]);
             finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
@@ -1799,10 +1871,9 @@ impl Session {
         }
         self.write_experts(&lines);
 
-        let first = if all { 0 } else { n - 1 };
-        let nout = n - first;
+        let nout = if all { n } else { 1 };
         let last = &mut xn[..nout * d];
-        m.out_norm.read(&mut w, &x[first * streams * d..], hp, last);
+        m.out_norm.read(&mut w, &x[x.len() - nout * streams * d..], hp, last);
         logits.resize(nout * hp.n_vocab, 0.0);
         w.mul(vec![Job { mat: &m.out, x: last, out: &mut logits[..] }]);
         if hp.logit_scale != 1.0 {
@@ -1813,17 +1884,6 @@ impl Session {
         }
         Ok(())
     }
-}
-
-/// Leaves only the queries in `q`, which holds a query and a gate for each head of `hd` values, and returns the gates.
-fn take_gates(q: &mut Vec<f32>, hd: usize) -> Vec<f32> {
-    let (mut queries, mut gates) = (Vec::with_capacity(q.len() / 2), Vec::with_capacity(q.len() / 2));
-    for head in q.chunks_exact(2 * hd) {
-        queries.extend_from_slice(&head[..hd]);
-        gates.extend_from_slice(&head[hd..]);
-    }
-    *q = queries;
-    gates
 }
 
 /// Adds the output of the attention in `proj` to `x`, then that of the feed-forward network. `xn` and `proj` end
@@ -1950,7 +2010,7 @@ fn add_experts(w: &mut Worker, moe: &Moe, hp: &Hparams, chosen: &[Routed], xn: &
 }
 
 /// The rotary position angles of a run of tokens, as cosines and sines.
-struct Turns {
+pub(crate) struct Turns {
     cos: Vec<f32>,
     sin: Vec<f32>,
     pairs: usize,
@@ -1958,15 +2018,14 @@ struct Turns {
 }
 
 impl Turns {
-    fn new(pos0: usize, n: usize, inv_freq: &[f32], mscale: f32, hp: &Hparams) -> Turns {
-        let pairs = inv_freq.len().min(hp.n_rot / 2);
-        let angles = (pos0..pos0 + n).flat_map(|pos| inv_freq[..pairs].iter().map(move |f| (pos as f32 * f).sin_cos()));
+    pub fn new(pos0: usize, n: usize, inv_freq: &[f32], mscale: f32, style: RopeStyle) -> Turns {
+        let angles = (pos0..pos0 + n).flat_map(|pos| inv_freq.iter().map(move |f| (pos as f32 * f).sin_cos()));
         let (sin, cos) = angles.map(|(s, c)| (s * mscale, c * mscale)).unzip();
-        Turns { cos, sin, pairs, style: hp.rope_style }
+        Turns { cos, sin, pairs: inv_freq.len(), style }
     }
 
     /// Turns a query or key head of token `t` of the run.
-    fn turn(&self, cpu: Cpu, t: usize, head: &mut [f32]) {
+    pub fn turn(&self, cpu: Cpu, t: usize, head: &mut [f32]) {
         let of = t * self.pairs..(t + 1) * self.pairs;
         math::rotate(cpu, head, &self.cos[of.clone()], &self.sin[of], self.style == RopeStyle::Neox);
     }
