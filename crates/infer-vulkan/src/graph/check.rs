@@ -5,7 +5,8 @@ use super::vk::{Buffer, Place, Slice, Traits};
 use super::{vector_kind, Acts, Builder, Heads, Mat, Net, Out, Tiles};
 use infer_core::graph::Timing;
 use infer_core::quant::{dequantize_row, GgmlType};
-use std::sync::Arc;
+use infer_core::threads::on_threads;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What differed from the CPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,20 +144,25 @@ fn batch_parts(tiles: &Tiles) -> Vec<Part<'static>> {
 /// Prepares the parts on a thread each, as the CPU takes far longer for the right values than the GPU for its own. The
 /// GPU then runs all of them at once.
 fn run(net: &Net, tiles: &Tiles, parts: Vec<Part>) -> Result<Option<Wrong>, String> {
-    let mut all = Check::new(net, tiles);
-    std::thread::scope(|s| {
-        let prepare = |part: Part| {
+    let n = parts.len();
+    let left = Mutex::new(parts.into_iter().enumerate());
+    let prepare = || {
+        let mut made = Vec::new();
+        loop {
+            let Some((i, part)) = left.lock().unwrap_or_else(PoisonError::into_inner).next() else { return made };
             let mut c = Check::new(net, tiles);
-            part(&mut c).map(|()| (c.b.steps, c.results))
-        };
-        let threads: Vec<_> = parts.into_iter().map(|p| s.spawn(move || prepare(p))).collect();
-        for t in threads {
-            let (steps, results) = t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-            all.b.steps.extend(steps);
-            all.results.extend(results);
+            made.push((i, part(&mut c).map(|()| (c.b.steps, c.results))));
         }
-        Ok::<_, String>(())
-    })?;
+    };
+    let mut made: Vec<_> = on_threads(n, "check", prepare).into_iter().flatten().collect();
+    // In the order of the parts, as the first wrong kernel is the one that gives way.
+    made.sort_by_key(|(i, _)| *i);
+    let mut all = Check::new(net, tiles);
+    for (_, part) in made {
+        let (steps, results) = part?;
+        all.b.steps.extend(steps);
+        all.results.extend(results);
+    }
     all.run()
 }
 

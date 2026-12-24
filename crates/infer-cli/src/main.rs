@@ -16,6 +16,7 @@ use infer_core::hardware;
 use infer_core::model::{Model, Session};
 use infer_core::sampler::{Sampler, SamplerParams};
 use infer_core::template::Message;
+use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
 use std::io::Write;
@@ -38,7 +39,7 @@ struct Cli {
 struct Common {
     /// Path to a .gguf model
     model: PathBuf,
-    /// Worker threads (default: physical cores)
+    /// Worker threads (default, and with 0: physical cores)
     #[arg(long)]
     threads: Option<usize>,
 }
@@ -136,7 +137,7 @@ enum Cmd {
         /// Read lines from stdin and print the answer, no full-screen UI
         #[arg(long)]
         plain: bool,
-        /// Worker threads (default: physical cores)
+        /// Worker threads (default, and with 0: physical cores)
         #[arg(long)]
         threads: Option<usize>,
         /// Continue the most recent chat
@@ -185,7 +186,12 @@ enum DataCmd {
 }
 
 fn setup_threads(n: Option<usize>) {
-    infer_core::cpu::set_threads(n.unwrap_or_else(|| hardware::default_threads(&hardware::probe())));
+    infer_core::cpu::set_threads(thread_count(n, || hardware::default_threads(&hardware::probe())));
+}
+
+/// The threads asked for, or `default` without a wish or with 0.
+fn thread_count(asked: Option<usize>, default: impl FnOnce() -> usize) -> usize {
+    asked.filter(|n| *n > 0).unwrap_or_else(default)
 }
 
 static BACKEND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -215,10 +221,7 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
     if kind == "vulkan-graph" {
         // Opening the card and reading the file's header and vocabulary don't need each other.
-        let (m, dev) = std::thread::scope(|s| {
-            let dev = s.spawn(|| open_graph(arg));
-            (Model::load(p), dev.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-        });
+        let (dev, m) = both("open the card", || open_graph(arg), || Model::load(p));
         let mut m = m?;
         match dev.map_err(LoadError::from).and_then(|d| m.use_graph(d.as_ref())) {
             Ok(name) => {
@@ -578,5 +581,15 @@ fn main() {
             log::error!("{e}: {}", e.detail);
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_thread_count_and_zero_mean_the_default() {
+        assert_eq!([None, Some(0), Some(1), Some(12)].map(|n| thread_count(n, || 6)), [6, 6, 1, 12]);
     }
 }

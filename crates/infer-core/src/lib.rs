@@ -21,6 +21,7 @@ pub mod safetensors;
 pub mod sampler;
 pub mod simd;
 pub mod template;
+pub mod threads;
 pub mod tokenizer;
 
 pub use error::{Code, Error, Result};

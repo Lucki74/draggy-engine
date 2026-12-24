@@ -2,7 +2,9 @@
 
     mkdir models
     DRAGGY_WRITE_MODELS=$PWD/models cargo test --release -p infer-core --test qwen35 -- --ignored
-    python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json
+    python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts
+
+For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite`.
 
 Uses llama.cpp's CPU code with unquantized caches. Needs only the Python standard library.
 """
@@ -60,7 +62,7 @@ def record(folder, model):
         server.wait()
 
 
-llama, models, out = sys.argv[1:]
+llama, models, out, *names = sys.argv[1:]
 with open(out, "w", newline="\n") as f:
-    json.dump({name: record(llama, f"{models}/{name}.gguf") for name in ["split", "joined", "experts", "joined_experts"]}, f, separators=(",", ":"))
+    json.dump({name: record(llama, f"{models}/{name}.gguf") for name in names}, f, separators=(",", ":"))
     f.write("\n")

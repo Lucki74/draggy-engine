@@ -250,6 +250,8 @@ mod tests {
     #[test]
     fn other_threads_work_while_the_caller_waits() {
         let pool = Pool::new(3);
+        // The threads are asleep by now, so the job has to wake them.
+        std::thread::sleep(LOOK * 5);
         let left = AtomicUsize::new(20);
         let seen = pool.run_beside(
             20,

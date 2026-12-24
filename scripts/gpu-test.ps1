@@ -59,6 +59,12 @@ $folders = @($Engine, $Work, $Model, $LlamaVulkan, $LlamaCuda, $PSScriptRoot | W
         ForEach-Object { "$(Split-Path $_.TrimEnd('\', '/'))".TrimEnd('\', '/') } | Where-Object { $_ } |
         ForEach-Object { $_; $_ -replace '\\', '/' } | Sort-Object Length -Descending -Unique)
 
+# Full paths from here on, as .NET looks for relative ones in the folder PowerShell started in.
+foreach ($name in 'Engine', 'Model', 'LlamaVulkan', 'LlamaCuda') {
+    $given = Get-Variable $name -ValueOnly
+    if ($given) { Set-Variable $name (Resolve-Path -LiteralPath $given).ProviderPath }
+}
+
 # Leaves only the last part of the paths the script was given, and replaces the home folder, the account and the PC by
 # neutral words.
 function Hide-Names($text) {
@@ -127,6 +133,7 @@ function Measure-FirstText($exe, $arguments) {
     $arguments | ForEach-Object { $info.ArgumentList.Add($_) }
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     $info.StandardOutputEncoding = $info.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $info.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
     $info.Environment['DRAGGY_ENGINE_HOME'] = Join-Path $work 'engine'
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $process = [Diagnostics.Process]::Start($info)

@@ -17,7 +17,8 @@ pub unsafe fn quantize_q8k(x: *const f32, out: *mut u8) -> bool {
     let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
     let mut top = _mm256_setzero_ps();
     for i in 0..32 {
-        top = _mm256_max_ps(top, _mm256_and_ps(abs, _mm256_loadu_ps(x.add(i * 8))));
+        // With NaN in the first operand the second is the result, so the largest value so far stays.
+        top = _mm256_max_ps(_mm256_and_ps(abs, _mm256_loadu_ps(x.add(i * 8))), top);
     }
     let mut lanes = [0f32; 8];
     _mm256_storeu_ps(lanes.as_mut_ptr(), top);
@@ -38,7 +39,11 @@ pub unsafe fn quantize_q8k(x: *const f32, out: *mut u8) -> bool {
     (out as *mut f32).write_unaligned(1.0 / iscale);
     let s = _mm256_set1_ps(iscale);
     let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    let at = |i: usize| _mm256_cvtps_epi32(_mm256_mul_ps(s, _mm256_loadu_ps(x.add(i))));
+    // NaN becomes 0, as in a cast. The conversion alone would make it the smallest number.
+    let at = |i: usize| {
+        let v = _mm256_mul_ps(s, _mm256_loadu_ps(x.add(i)));
+        _mm256_cvtps_epi32(_mm256_and_ps(v, _mm256_cmp_ps::<_CMP_ORD_Q>(v, v)))
+    };
     for i in 0..8 {
         let ab = _mm256_packs_epi32(at(i * 32), at(i * 32 + 8));
         let cd = _mm256_packs_epi32(at(i * 32 + 16), at(i * 32 + 24));
