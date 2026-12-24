@@ -2,7 +2,7 @@
 //! them with the CPU. Every model load does this, as nobody has tested most cards and drivers.
 
 use super::vk::{Buffer, Place, Slice, Traits};
-use super::{vector_kind, Acts, Builder, Heads, Mat, Net, Out, Tiles};
+use super::{has_nv_tiles, vector_kind, Acts, Builder, Heads, Mat, Net, Out, Reads, Tiles};
 use infer_core::graph::Timing;
 use infer_core::quant::{dequantize_row, GgmlType};
 use infer_core::threads::on_threads;
@@ -28,8 +28,8 @@ impl Wrong {
     /// Turns off the feature that may be the cause, or returns false when only the plain kernels are left.
     pub fn leave_out(self, t: &mut Traits) -> bool {
         let on = match self {
-            Wrong::Batch(_) if t.nv_matrix && t.decode_vector => &mut t.decode_vector,
-            Wrong::Batch(_) if t.nv_matrix => &mut t.nv_matrix,
+            Wrong::Batch(ty) if t.nv_matrix && has_nv_tiles(ty) && t.decode_vector => &mut t.decode_vector,
+            Wrong::Batch(ty) if t.nv_matrix && has_nv_tiles(ty) => &mut t.nv_matrix,
             Wrong::Batch(_) => &mut t.int_matrix,
             Wrong::Vector(_) if t.wide_vectors => &mut t.wide_vectors,
             Wrong::Vector(_) => &mut t.float_vectors,
@@ -83,11 +83,14 @@ impl Rng {
     fn weights(&mut self, ty: GgmlType, n: usize) -> Vec<u8> {
         let mut v: Vec<u8> = (0..ty.row_bytes(n)).map(|_| (self.next() >> 24) as u8).collect();
         for b in v.chunks_exact_mut(ty.type_size()) {
-            // 16-bit floats near 0.001 times 1/8, 1/4, 1/2 or 1: the scale, and for Q4_K the scale of the offsets, before
-            // the rest there and after it in Q6_K.
+            // 16-bit floats near 0.001 times 1/8, 1/4, 1/2 or 1: the scale, and for Q4_K and Q5_K the scale of the
+            // offsets, before the rest there and after it in Q6_K.
             let mut power = || (self.next() >> 30) as u8 * 4;
             match ty {
-                GgmlType::Q4K => b[..4].copy_from_slice(&[0x18, 0x08 + power(), 0x20, 0x10 + power()]),
+                GgmlType::F32 => b.copy_from_slice(&self.float().to_le_bytes()),
+                GgmlType::Bf16 => b.copy_from_slice(&self.float().to_le_bytes()[2..]),
+                GgmlType::Q4K | GgmlType::Q5K => b[..4].copy_from_slice(&[0x18, 0x08 + power(), 0x20, 0x10 + power()]),
+                GgmlType::Q8_0 => b[..2].copy_from_slice(&[0x18, 0x08 + power()]),
                 _ => b[208..].copy_from_slice(&[0x18, 0x08 + power()]),
             }
         }
@@ -247,8 +250,12 @@ impl<'a> Check<'a> {
     /// Products in the three forms the graph uses, with the kernel at `tile`, whichever the graph would pick.
     fn batches(&mut self, ty: GgmlType, tile: usize) -> Result<(), String> {
         let cols = 512;
-        let kernels = self.b.tiles.traits.matrices();
         let tiles = &self.b.tiles.by_type[&ty];
+        let nv_matrix = tiles[tile].reads == Reads::Halves;
+        let kernels = match tiles[tile].reads {
+            Reads::Floats => "floats".into(),
+            _ => Traits { nv_matrix, ..self.b.tiles.traits.clone() }.matrices(),
+        };
         let (tile_rows, size, last) = (tiles[tile].rows, tiles[tile].tokens, tile + 1 == tiles.len());
         self.b.tile = Some(tile);
         for rows in [ROWS, FEW_ROWS] {
@@ -256,9 +263,9 @@ impl<'a> Check<'a> {
             let kind = vector_kind(&self.b.net.traits, ty, rows, cols);
             let mat = Mat { ty, rows, cols, kind, at };
             // As many tokens as the kernel takes, a few less as most prompts have, and more, which start a second
-            // column of workgroups. With `nv_matrix` the larger kernels have other code for up to a quarter and up
+            // column of workgroups. The larger `mat_nv` kernels have other code for up to a quarter and up
             // to half a column.
-            let counts = match self.b.tiles.traits.nv_matrix {
+            let counts = match nv_matrix {
                 _ if rows == FEW_ROWS => vec![size - 3],
                 true if size > 64 => vec![size, size - 3, size + size / 4, size + size / 2 - 3],
                 false if last => vec![size, size - 3, size + 1],
