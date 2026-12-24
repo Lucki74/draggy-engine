@@ -554,7 +554,7 @@ fn guesses_taken_back_leave_nothing_behind() {
         let mut out = Vec::new();
         while s.len() < text.len() {
             let at = s.len();
-            let right = wrong.map_or(1, |_| 1 + at % 4).min(text.len() - at);
+            let right = wrong.map_or(1, |_| 1 + at / 2 % 4).min(text.len() - at);
             let guessed = wrong.map_or(vec![], |seed| tokens(seed + at as u64, 5 - right, SHAPE.vocab));
             let all = s.forward(&[&text[at..at + right], &guessed].concat(), true).unwrap();
             out.extend(all.chunks(SHAPE.vocab).take(right).map(|c| c.to_vec()));
