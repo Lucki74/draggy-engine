@@ -9,6 +9,7 @@ use super::math::{exp, fma, from_f16, per_level, to_f16};
 use super::{x86, Level};
 use super::{Cpu, Parts, Pool};
 use crate::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
+use std::ops::Range;
 
 /// Storage type of the key/value cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -165,7 +166,7 @@ pub struct Attention<'a> {
 type Sees<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 
 /// Cached rows per block. A block of keys and one of values fit the first-level cache for the usual head sizes.
-const BLOCK: usize = 64;
+pub const BLOCK: usize = 64;
 /// Queries answered together at most.
 const QUERIES: usize = 32;
 
@@ -186,9 +187,17 @@ impl Attention<'_> {
     /// Answers the queries of consecutive tokens, the first at row `row`. The cache already holds
     /// their keys. `q` and `out` have `heads` parts per token.
     pub fn run(&self, cpu: Cpu, pool: &Pool, q: &[f32], row: usize, out: &mut [f32]) {
+        let rows = |token: usize| (row + token + 1).saturating_sub(self.window)..row + token + 1;
+        self.run_over(cpu, pool, q, rows, out);
+    }
+
+    /// Like `run`, but `rows` says which cached rows each token sees, counted from the first query, and `window` is not used.
+    /// Rows that start at a multiple of `BLOCK` give the same bits wherever they lie in the cache.
+    pub fn run_over(&self, cpu: Cpu, pool: &Pool, q: &[f32], rows: impl Fn(usize) -> Range<usize> + Sync, out: &mut [f32]) {
         let (heads, dim, cached) = (self.heads, self.cache.dim, self.cache.heads);
         let n = q.len() / (heads * dim);
-        assert!(q.len() == n * heads * dim && out.len() == q.len() && row + n <= self.cache.rows && heads % cached == 0);
+        assert!(q.len() == n * heads * dim && out.len() == q.len() && heads % cached == 0);
+        assert!((0..n).all(|token| rows(token).end <= self.cache.rows));
         // Queries `head * per_head ..` read cached head `head`.
         let group = heads / cached;
         let per_head = n * group;
@@ -201,7 +210,7 @@ impl Attention<'_> {
                 .map(|j| {
                     let (token, h) = (j / group, head * group + j % group);
                     let at = (token * heads + h) * dim;
-                    let to = row + token + 1;
+                    let Range { start: from, end: to } = rows(token);
                     let sink = self.sinks.map(|s| s[h]);
                     // SAFETY: each head of each token is in one task only.
                     let out = unsafe { out.slice(at, dim) };
@@ -209,7 +218,7 @@ impl Attention<'_> {
                     Query {
                         q: &q[at..at + dim],
                         token,
-                        from: to.saturating_sub(self.window),
+                        from,
                         to,
                         top: sink.unwrap_or(f32::NEG_INFINITY),
                         sum: if sink.is_some() { 1.0 } else { 0.0 },

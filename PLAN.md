@@ -29,7 +29,7 @@ Draggy uses these parts of llama.cpp for text chat today, so the engine needs th
 - Tool calls whose output is limited to a fixed format. `serve` knows the formats of Qwen 2.5 to Qwen 4, LFM2 and Llama 3.1, and reads others from the chat template.
 - A second small model running next to the chat model, for summaries and small sub-agents.
 
-Text models only for now. Vision, audio, embeddings, and image and video generation are outside this plan. Draggy uses llama.cpp for document search (embeddings) and for pictures in chat with local models, and section 13 lists what happens to those two as an open question.
+Text models only for now. Vision, audio, and image and video generation are outside this plan. Draggy uses llama.cpp for document search (embeddings) and for pictures in chat with local models, and section 13 lists what happens to those two as an open question.
 
 ## 2. Principles
 
@@ -256,7 +256,7 @@ No part of the engine may assume that all weights sit in one buffer or on one de
 4. **A large mixture-of-experts model that does not fit on the card**, with the card and RAM together (section 9.4). The target is Qwen4-35B-A3B in Q4 on 8 GB of video memory and 32 GB of RAM. Its type, `qwen4exp`, is the hardest on the list below. It runs on the CPU. The first run of the real file (UD-Q4_K_M, on a PC with too little free memory) gave the same 8 words as llama.cpp, with a mean KL of 0.025, and 0.013 to 0.015 over 255 tokens. The usual limit is 0.02, so it needs a second, longer run. The speed is not measured yet.
 5. **The SSD** as the third place for weights.
 6. **Every model on Draggy's suggested list** (below).
-7. **The rest of what llama.cpp does for text generation and embeddings.**
+7. **The rest of what llama.cpp does for text generation and embeddings.** The model that Draggy searches documents with, nomic-embed-text v1.5 (`nomic-bert`), runs on the CPU through the library and `draggy-engine embed`. `serve` has no endpoint for it yet.
 8. **Following llama.cpp's updates.** A job on a low-cost model proposes a port when llama.cpp changes. A port is accepted only when the answers and the speed pass the tests in sections 11 and 14. This is a plan. Nothing is set up, and it needs its own decision on accounts, cost and where the GPU tests run.
 
 Macs and older cards come after the speed work. Image generation (sd-server in Draggy) comes much later.

@@ -11,6 +11,7 @@ mod tui;
 
 use clap::{Args, Parser, Subcommand};
 use infer_core::config;
+use infer_core::embed::Embedder;
 use infer_core::generate::generate;
 use infer_core::graph::{part, GraphDevice, LoadError, StepTime, Timing};
 use infer_core::hardware;
@@ -91,6 +92,13 @@ enum Cmd {
         prompt: String,
         #[arg(long, default_value_t = 10)]
         top: usize,
+    },
+    /// Print a vector for each text, as JSON with one vector per line
+    Embed {
+        #[command(flatten)]
+        c: Common,
+        /// The texts. Without any, a JSON array of strings is read from stdin
+        texts: Vec<String>,
     },
     /// Measure prompt processing and generation speed
     Bench {
@@ -187,7 +195,7 @@ enum DataCmd {
 }
 
 fn setup_threads(n: Option<usize>) {
-    infer_core::cpu::set_threads(thread_count(n, || hardware::default_threads(&hardware::probe())));
+    infer_core::cpu::set_threads(thread_count(n, hardware::default_threads));
 }
 
 /// The threads asked for, or `default` without a wish or with 0.
@@ -371,13 +379,12 @@ fn run() -> Result<()> {
                 println!("tensors: {} {:?}", g.tensors.len(), counts);
             }
             let m = load_model(&model)?;
-            let hw = infer_core::hardware::probe();
             let p = infer_core::plan::plan(
                 m.bytes_to_load(),
                 m.kv_bytes_per_token(),
                 m.hp.n_ctx_train,
                 0,
-                hw.ram_available.saturating_sub(m.memory_bytes()),
+                hardware::ram_available().saturating_sub(m.memory_bytes()),
             );
             println!(
                 "memory plan: weights {} MiB, kv {} KiB/token, max context {} tokens, fits: {}",
@@ -438,6 +445,27 @@ fn run() -> Result<()> {
             for i in idx.into_iter().take(top) {
                 println!("{:>8} {:>10.4} {:?}", i, l[i], m.tok.decode(&[i as u32], true));
             }
+        }
+        Cmd::Embed { c, mut texts } => {
+            setup_threads(c.threads);
+            if !on_cpu {
+                eprintln!("embeddings run on the CPU only");
+            }
+            if texts.is_empty() {
+                texts = serde_json::from_reader(std::io::stdin().lock())
+                    .map_err(|e| Error::new(Code::Invalid, format!("stdin holds no JSON array of strings: {e}")))?;
+            }
+            let m = Embedder::load(&c.model)?;
+            let t = Instant::now();
+            let tokens: Vec<Vec<u32>> = texts.iter().map(|text| m.encode(text)).collect();
+            let vectors = m.embed(&tokens)?;
+            let (seconds, count) = (t.elapsed().as_secs_f64(), tokens.iter().map(Vec::len).sum::<usize>());
+            let mut out = std::io::stdout().lock();
+            for v in &vectors {
+                writeln!(out, "{}", serde_json::to_string(v)?)?;
+            }
+            let n = texts.len();
+            eprintln!("{n} texts, {count} tokens in {seconds:.3} s ({:.1} texts/s, {:.0} t/s)", n as f64 / seconds, count as f64 / seconds);
         }
         Cmd::Bench { c, prompt_len, gen, repeat, times, kernels } => {
             setup_threads(c.threads);

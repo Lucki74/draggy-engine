@@ -5,7 +5,7 @@ Rust inference engine for local LLMs. Own Cargo workspace and git repo, independ
 ## Layout
 
 - `crates/infer-core`: formats (GGUF, safetensors), tokenizer, chat templates, quant kernels, model, sampler, memory planner, CPU backend.
-- `crates/infer-cli`: the `draggy-engine` binary (probe, info, tokenize, run, logits, bench, parity, serve, data). `src/serve` is the HTTP server. It answers like the llama-server build Draggy ships, so compare with that program before changing a reply.
+- `crates/infer-cli`: the `draggy-engine` binary (probe, info, tokenize, run, logits, embed, bench, parity, serve, data). `src/serve` is the HTTP server. It answers like the llama-server build Draggy ships, so compare with that program before changing a reply.
 - `crates/infer-vulkan`: wgpu matmul backend with WGSL kernels (Vulkan, and Metal on macOS), and `src/graph`, which runs whole tokens through `ash` with GLSL kernels ported from llama.cpp.
 - `crates/infer-cuda`: CUDA driver backend. Loads `nvcuda` at run time and JIT-compiles generated PTX.
 - `fuzz/`: cargo-fuzz targets for GGUF, safetensors and templates. Separate workspace.
@@ -37,6 +37,8 @@ cargo run --release -p infer-cli -- parity <model.gguf> --llama-dir .local/llama
 ```
 
 `crates/infer-core/tests/qwen35.rs`, `options.rs`, `gated.rs` and `gemma4.rs` compare small made-up models with scores recorded from llama.cpp, so they need neither a model nor llama.cpp. After a change to the models in `tests/common`, record the scores again with `scripts/record-llama.py`, which says how.
+
+`crates/infer-core/tests/embed.rs` does the same for `src/embed.rs`, which turns texts into vectors. `src/word_chars.rs` is written by `scripts/make-word-chars.py` from llama.cpp's Unicode tables.
 
 `parity --text` keeps llama.cpp's probabilities in a file in the temporary folder, about 130 MB per piece of text with a vocabulary of 250,000 tokens. llama-perplexity doesn't notice when a write fails, so error E3001 can mean that the folder is full. A user can have less room in `/tmp` than `df` shows, because systemd sets a quota there.
 
