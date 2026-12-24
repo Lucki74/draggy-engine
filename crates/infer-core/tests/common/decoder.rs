@@ -40,6 +40,17 @@ pub fn gemma2() -> Gguf {
     decoder("gemma2", &options, &Parts { layers: 4, post_norms: true, tied: true, ..Parts::default() })
 }
 
+/// The same type without its soft caps in the file, which are the usual ones then. The attention has scores and
+/// a share in the result that are large enough to notice that.
+pub fn gemma2_bare() -> Gguf {
+    let window = ("attention.sliding_window", Meta::U32(20));
+    let mut g = decoder("gemma2", &[window], &Parts { layers: 4, post_norms: true, tied: true, ..Parts::default() });
+    for (end, by) in [("attn_q.weight", 32.0), ("post_attention_norm.weight", 4.0)] {
+        g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).flat_map(|t| &mut t.data).for_each(|v| *v *= by);
+    }
+    g
+}
+
 /// Factors on the embeddings, the attention, the residual branches and the logits, biases, and stretched angles (YaRN).
 pub fn granite() -> Gguf {
     let options = [

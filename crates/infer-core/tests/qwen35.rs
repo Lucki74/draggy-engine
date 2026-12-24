@@ -3,10 +3,11 @@
 
 mod common;
 
+use common::compare::WholeTokens;
 use common::*;
 use infer_core::accel::Accel;
 use infer_core::generate::generate_with;
-use infer_core::graph::{Decoder, GraphDevice, GraphModel, LoadError};
+use infer_core::graph::LoadError;
 use infer_core::model::{KvType, Model, Session};
 use infer_core::quant::{dequantize_row, GgmlType};
 use infer_core::sampler::{Sampler, SamplerParams};
@@ -458,14 +459,6 @@ fn a_cancelled_run_leaves_the_memory_alone() {
         assert_eq!(stopped, 4);
         *acc.cancel.lock().unwrap() = None;
         assert!(largest_gap(&want, &s.forward(&toks[20..40], false).unwrap()) < SAME);
-    }
-}
-
-struct WholeTokens;
-
-impl GraphDevice for WholeTokens {
-    fn load(&self, _: &Decoder) -> Result<Arc<dyn GraphModel>, LoadError> {
-        panic!("the device got a model that it can't run")
     }
 }
 
