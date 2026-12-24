@@ -508,6 +508,20 @@ impl Src {
     }
 }
 
+/// The largest size that a model may give for a layer. The largest in a file is 24,576, for a feed-forward network. With
+/// this limit the product of three sizes fits into 64 bits, and a table for one fits into a few MiB.
+pub(crate) const MAX_SIZE: u64 = 1 << 20;
+/// The longest text that a model may say it was trained on. The longest known is 10,485,760 tokens.
+const MAX_TRAINED: u64 = 1 << 24;
+
+/// A number from the metadata or the config of a model, when it is between 1 and `most`.
+pub(crate) fn checked(name: &str, v: u64, most: u64, code: Code) -> Result<usize> {
+    match (1..=most).contains(&v) {
+        true => Ok(v as usize),
+        false => Err(Error::new(code, format!("{name} is {v}, which has to be between 1 and {most}"))),
+    }
+}
+
 /// Hyperparameters and rope setup, independent of the file format.
 struct Meta {
     arch: String,
@@ -711,16 +725,18 @@ impl Meta {
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         let k = |s: &str| format!("{arch}.{s}");
-        let need = |s: &str| -> Result<u64> {
-            g.get_u64(&k(s)).ok_or_else(|| Error::new(Code::GgufCorrupt, format!("missing metadata {}", k(s))))
+        // Everything below computes with these numbers, so each has to be a possible size.
+        let size = |s: &str, most: u64| g.get_u64(&k(s)).map(|v| checked(&k(s), v, most, Code::GgufCorrupt)).transpose();
+        let need = |s: &str| -> Result<usize> {
+            size(s, MAX_SIZE)?.ok_or_else(|| Error::new(Code::GgufCorrupt, format!("missing metadata {}", k(s))))
         };
-        let n_embd = need("embedding_length")? as usize;
-        let n_head = need("attention.head_count")? as usize;
-        let n_head_kv = g.get_u64(&k("attention.head_count_kv")).unwrap_or(n_head as u64) as usize;
-        let head_dim = g.get_u64(&k("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head.max(1));
-        let n_rot = g.get_u64(&k("rope.dimension_count")).map(|v| v as usize).unwrap_or(head_dim);
+        let n_embd = need("embedding_length")?;
+        let n_head = need("attention.head_count")?;
+        let n_head_kv = size("attention.head_count_kv", MAX_SIZE)?.unwrap_or(n_head);
+        let head_dim = size("attention.key_length", MAX_SIZE)?.unwrap_or(n_embd / n_head);
+        let n_rot = size("rope.dimension_count", MAX_SIZE)?.unwrap_or(head_dim);
         let factor = g.get_f64(&k("rope.scaling.factor")).unwrap_or(1.0) as f32;
-        let n_ctx_train = g.get_u64(&k("context_length")).unwrap_or(4096) as usize;
+        let n_ctx_train = size("context_length", MAX_TRAINED)?.unwrap_or(4096);
         let scaling = match g.get_str(&k("rope.scaling.type")) {
             None | Some("none") => RopeScaling::None,
             // llama3 scaling is stored in the rope_freqs tensor
@@ -740,8 +756,9 @@ impl Meta {
         };
         let scaling = rope_override().unwrap_or(scaling);
         let f = |s: &str| g.get_f64(&k(s)).map(|v| v as f32);
-        let mut x = Extra { n_expert: g.get_u64(&k("expert_count")).unwrap_or(0) as usize, ..Extra::default() };
-        x.n_expert_used = g.get_u64(&k("expert_used_count")).unwrap_or(0) as usize;
+        // Dense models may say 0.
+        let experts = |s: &str| if g.get_u64(&k(s)) == Some(0) { Ok(0) } else { size(s, MAX_SIZE).map(|v| v.unwrap_or(0)) };
+        let mut x = Extra { n_expert: experts("expert_count")?, n_expert_used: experts("expert_used_count")?, ..Extra::default() };
         x.moe_sigmoid = g.get_u64(&k("expert_gating_func")) == Some(2);
         x.moe_norm = g.get(&k("expert_weights_norm")).and_then(|v| v.as_bool()).unwrap_or(true);
         x.moe_scale = f("expert_weights_scale").filter(|v| *v > 0.0).unwrap_or(1.0);
@@ -751,7 +768,7 @@ impl Meta {
             x.attn_factor = f("rope.scaling.attn_factor").unwrap_or(1.0);
         }
         x.orig_ctx = g.get_u64(&k("rope.scaling.original_context_length")).map(|v| v as usize);
-        let blocks = need("block_count")? as usize;
+        let blocks = need("block_count")?;
         if blocks > g.tensors.len() {
             return Err(Error::new(Code::GgufCorrupt, format!("{blocks} layers but only {} tensors", g.tensors.len())));
         }
@@ -835,13 +852,13 @@ impl Meta {
             head_dim,
             n_rot,
             n_layer,
-            n_ff: match g.get_u64(&k("expert_feed_forward_length")) {
-                Some(v) if x.n_expert > 0 => v as usize,
+            n_ff: match if x.n_expert > 0 { size("expert_feed_forward_length", MAX_SIZE)? } else { None } {
+                Some(v) => v,
                 // As in llama.cpp, the length is then that of all the experts that a token uses.
-                _ if x.linear.is_some() && x.n_expert > 0 => need("feed_forward_length")? as usize / x.n_expert_used.max(1),
+                _ if x.linear.is_some() && x.n_expert > 0 => need("feed_forward_length")? / x.n_expert_used.max(1),
                 _ => match &x.gemma4 {
                     Some(plan) => plan.n_ff(),
-                    None => need("feed_forward_length")? as usize,
+                    None => need("feed_forward_length")?,
                 },
             },
             n_ctx_train,
@@ -857,19 +874,25 @@ impl Meta {
     /// adjacent-pair rope, so every architecture here uses split-half (neox) rotation.
     fn from_hf(cfg: &serde_json::Value) -> Result<Meta> {
         let bad = |what: &str| Error::new(Code::SafetensorsCorrupt, format!("config.json: {what}"));
-        let u = |k: &str| cfg.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+        let size = |k: &str, most: u64| {
+            cfg.get(k)
+                .and_then(|v| v.as_u64())
+                .map(|v| checked(&format!("config.json: {k}"), v, most, Code::SafetensorsCorrupt))
+                .transpose()
+        };
+        let u = |k: &str| size(k, MAX_SIZE);
         let f = |k: &str| cfg.get(k).and_then(|v| v.as_f64());
         let model_type = cfg.get("model_type").and_then(|v| v.as_str()).ok_or_else(|| bad("model_type missing"))?;
         let arch = match model_type {
             "llama" | "mistral" | "qwen2" | "qwen3" => model_type,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported for safetensors"))),
         };
-        let n_embd = u("hidden_size").ok_or_else(|| bad("hidden_size missing"))?;
-        let n_head = u("num_attention_heads").ok_or_else(|| bad("num_attention_heads missing"))?;
-        let head_dim = u("head_dim").unwrap_or(n_embd / n_head.max(1));
+        let n_embd = u("hidden_size")?.ok_or_else(|| bad("hidden_size missing"))?;
+        let n_head = u("num_attention_heads")?.ok_or_else(|| bad("num_attention_heads missing"))?;
+        let head_dim = u("head_dim")?.unwrap_or(n_embd / n_head);
         let partial = f("partial_rotary_factor").unwrap_or(1.0);
-        let n_rot = ((head_dim as f64 * partial) as usize) & !1;
-        let n_ctx_train = u("max_position_embeddings").unwrap_or(4096);
+        let n_rot = ((head_dim as f64 * partial) as usize).min(head_dim) & !1;
+        let n_ctx_train = size("max_position_embeddings", MAX_TRAINED)?.unwrap_or(4096);
         let rope_base = f("rope_theta").unwrap_or(10000.0) as f32;
         let mut scaling = RopeScaling::None;
         let mut freq_factors = None;
@@ -922,11 +945,11 @@ impl Meta {
             style: RopeStyle::Neox,
             n_embd,
             n_head,
-            n_head_kv: u("num_key_value_heads").unwrap_or(n_head),
+            n_head_kv: u("num_key_value_heads")?.unwrap_or(n_head),
             head_dim,
             n_rot,
-            n_layer: u("num_hidden_layers").ok_or_else(|| bad("num_hidden_layers missing"))?,
-            n_ff: u("intermediate_size").ok_or_else(|| bad("intermediate_size missing"))?,
+            n_layer: u("num_hidden_layers")?.ok_or_else(|| bad("num_hidden_layers missing"))?,
+            n_ff: u("intermediate_size")?.ok_or_else(|| bad("intermediate_size missing"))?,
             n_ctx_train,
             eps: f("rms_norm_eps").unwrap_or(1e-5) as f32,
             rope_base,
@@ -997,7 +1020,10 @@ impl Model {
         let meta = Meta::from_hf(&cfg)?;
         let emb_rows = {
             let (_, t) = ck.tensor("model.embed_tokens.weight").ok_or_else(|| missing("token_embd.weight"))?;
-            t.shape.first().copied().unwrap_or(0) as usize
+            match t.shape[..] {
+                [rows, cols] if cols == meta.n_embd as u64 => rows as usize,
+                _ => return Err(Error::new(Code::SafetensorsCorrupt, format!("the embeddings have shape {:?}", t.shape))),
+            }
         };
         let tok = Tokenizer::from_hf_dir(&dir, emb_rows)?;
         let tmpl = std::fs::read(dir.join("tokenizer_config.json"))
@@ -1107,7 +1133,8 @@ impl Model {
         });
         let gemma4 = gemma4.transpose()?;
         let n_plain = if gemma4.is_some() { 0 } else { n_layer };
-        let mut layers = Vec::with_capacity(n_plain);
+        // Grows with the layers that the file really has.
+        let mut layers = Vec::new();
         for i in 0..n_plain {
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
