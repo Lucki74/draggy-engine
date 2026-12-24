@@ -1,7 +1,8 @@
 #requires -Version 7
 <#
 Compares this engine's answers with llama.cpp on the CPU, for a model that is already on this PC. It was
-written for Qwen4-35B-A3B. The report goes to report.md, without the name of your account or of the PC.
+written for Qwen4-35B-A3B. The report goes to report.md, without the name of your account or of the PC. For
+a model with experts, experts.txt beside it says which of them each token used. It holds only numbers.
 
   ./cpu-test.ps1 D:\models\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 
@@ -32,9 +33,10 @@ $Work = (New-Item -ItemType Directory -Force $Work).FullName
 $reportFile = Join-Path $Work 'report.md'
 $engineHome = Join-Path $Work 'engine'
 $engineLog = Join-Path $engineHome 'logs/engine.log'
+$expertLog = Join-Path $Work 'experts.txt'
 # llama.cpp's probabilities go here, up to 130 MB.
 $temp = (New-Item -ItemType Directory -Force (Join-Path $Work 'temp')).FullName
-Remove-Item $reportFile, $engineLog, (Join-Path $temp 'draggy-parity-*.bin') -ErrorAction Ignore
+Remove-Item $reportFile, $engineLog, $expertLog, (Join-Path $temp 'draggy-parity-*.bin') -ErrorAction Ignore
 $report = [Collections.Generic.List[string]]::new()
 
 # The folders that hold what the script was given, longest first.
@@ -67,6 +69,8 @@ function Invoke-Engine($title, $arguments) {
     $start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.Encoding]::UTF8
     $start.Environment['DRAGGY_ENGINE_HOME'] = $engineHome
     $start.Environment['DRAGGY_BACKEND'] = 'cpu'
+    # bench reads the same few words over and over, which says nothing about the experts of a real text.
+    if ($arguments[0] -ne 'bench') { $start.Environment['DRAGGY_EXPERT_LOG'] = $expertLog }
     $start.Environment['TEMP'] = $start.Environment['TMP'] = $temp
     # Without repacking, both programs share the model's pages in memory.
     $start.Environment['DRAGGY_PARITY_ARGS'] = '--no-repack -np 1'
@@ -153,7 +157,11 @@ try {
     $long = (Get-Content $text -Raw) -replace '\s+', ' '
     $long = $long.Substring(0, [math]::Min(12000, $long.Length))
     Invoke-Engine 'A long prompt' ($parity + @('--steps', '1', '-p', $long)) | Out-Null
-    if (-not $short) { Invoke-Engine 'A piece of text' ($parity + @('--text', $text, '--pieces', '1')) | Out-Null }
+    if (-not $short) {
+        Invoke-Engine 'Speed' @('bench', $Model, '--repeat', '3') | Out-Null
+        Invoke-Engine 'A piece of text' ($parity + @('--text', $text, '--pieces', '1')) | Out-Null
+        Invoke-Engine 'A longer answer' @('run', $Model, '--chat', '-p', 'Write a Python function that merges two sorted lists, then explain how it works.', '-n', '300', '--ctx', '1024') | Out-Null
+    }
 } catch {
     $failure = Hide-Names "$_"
     $report.AddRange([string[]]@('', "**Stopped at an error.** $failure"))

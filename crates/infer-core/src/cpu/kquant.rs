@@ -1,4 +1,4 @@
-//! Q4_K, Q5_K and Q6_K weights times Q8_K activations. All three are blocks of 256 weights with a
+//! Q4_K, Q5_K, Q6_K and IQ4_XS weights times Q8_K activations. All four are blocks of 256 weights with a
 //! scale and an offset per 16 or 32 of them, so one unpacked form serves them all.
 
 use super::{Cpu, Level};
@@ -54,7 +54,7 @@ impl Panel {
     };
 }
 
-/// A K-quant and the processor level its kernels run on.
+/// One of those types and the processor level its kernels run on.
 #[derive(Clone, Copy)]
 pub struct Kernel {
     #[cfg(target_arch = "x86_64")]
@@ -65,12 +65,20 @@ pub struct Kernel {
 impl Kernel {
     /// None when there is no kernel for the type at this level.
     pub fn new(cpu: Cpu, ty: GgmlType) -> Option<Kernel> {
-        let known = matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K);
+        let known = matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs);
         (known && cpu.level() != Level::Plain).then_some(Kernel {
             #[cfg(target_arch = "x86_64")]
             cpu,
             ty,
         })
+    }
+
+    /// Whether `pack` and `strip` work. AVX2 alone adds up in 16 bits, which unpacked IQ4_XS weights don't fit.
+    pub fn packs(self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return self.ty != GgmlType::Iq4Xs || self.cpu.level() != Level::Avx2;
+        #[cfg(not(target_arch = "x86_64"))]
+        false
     }
 
     /// Dot product of a weight row with an activation row.
@@ -83,6 +91,7 @@ impl Kernel {
         // SAFETY: `cpu` proves the instructions, and both slices hold `blocks` blocks.
         unsafe {
             match (self.cpu.level(), self.ty) {
+                (_, GgmlType::Iq4Xs) => dot_iq4xs(w, a, blocks),
                 (Level::Avx512, GgmlType::Q4K) => dot_q4k_512(w, a, blocks),
                 (Level::Avx512, GgmlType::Q5K) => dot_q5k_512(w, a, blocks),
                 (Level::Avx512, _) => dot_q6k_512(w, a, blocks),
@@ -109,13 +118,14 @@ impl Kernel {
                     match self.ty {
                         GgmlType::Q4K => unpack_q4k(w, b),
                         GgmlType::Q5K => unpack_q5k(w, b),
+                        GgmlType::Iq4Xs => unpack_iq4xs(w, b),
                         _ => unpack_q6k(w, b),
                     }
                 }
             }
             // SAFETY: as above.
             unsafe { interleave(&blocks, p) };
-            // Q4_K and Q5_K have a scale per 32 weights, which `Block` holds twice.
+            // All but Q6_K have a scale per 32 weights, which `Block` holds twice.
             let step = if self.ty == GgmlType::Q6K { 1 } else { 2 };
             for (r, b) in blocks.iter().enumerate() {
                 for j in 0..16 / step {
