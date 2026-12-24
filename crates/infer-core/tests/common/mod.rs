@@ -6,6 +6,7 @@
 
 pub mod compare;
 pub mod decoder;
+pub mod encoder;
 pub mod gated;
 pub mod gemma4;
 
@@ -16,6 +17,7 @@ use infer_core::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
 pub enum Meta {
     U16(u16),
     U32(u32),
+    U64(u64),
     F32(f32),
     Str(String),
     Bool(bool),
@@ -38,6 +40,8 @@ pub struct Gguf {
     pub tensors: Vec<Tensor>,
     /// Stores the matrices as Q8_0 instead of F32.
     pub q8: bool,
+    /// Stores them as Q4_K, but for the token types, as llama.cpp can only add those in F32.
+    pub q4: bool,
 }
 
 fn string(out: &mut Vec<u8>, s: &str) {
@@ -94,6 +98,7 @@ impl Gguf {
             match v {
                 Meta::U16(v) => out.extend([&2u32.to_le_bytes()[..], &v.to_le_bytes()].concat()),
                 Meta::U32(v) => out.extend([4u32.to_le_bytes(), v.to_le_bytes()].concat()),
+                Meta::U64(v) => out.extend([&10u32.to_le_bytes()[..], &v.to_le_bytes()].concat()),
                 Meta::F32(v) => out.extend([6u32.to_le_bytes(), v.to_le_bytes()].concat()),
                 Meta::Bool(v) => out.extend([&7u32.to_le_bytes()[..], &[*v as u8]].concat()),
                 Meta::Str(v) => {
@@ -124,9 +129,12 @@ impl Gguf {
             string(&mut out, &t.name);
             out.extend((t.dims.len() as u32).to_le_bytes());
             t.dims.iter().for_each(|d| out.extend((*d as u64).to_le_bytes()));
-            out.extend(if self.quantized(t) { 8u32 } else { 0 }.to_le_bytes());
+            let q4 = self.q4 && t.dims.len() >= 2 && t.name != "token_types.weight";
+            out.extend(if q4 { 12 } else { 8 * self.quantized(t) as u32 }.to_le_bytes());
             out.extend((data.len() as u64).to_le_bytes());
-            if self.quantized(t) {
+            if q4 {
+                t.data.as_chunks().0.iter().for_each(|block| data.extend(encoder::q4_k(block)));
+            } else if self.quantized(t) {
                 for row in t.data.chunks_exact(t.dims[0]) {
                     let from = data.len();
                     data.resize(from + row.len() / 32 * 34, 0);

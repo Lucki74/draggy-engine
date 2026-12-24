@@ -6,6 +6,7 @@ pub use crate::delta_net::{Checkpoints, Shape as LinearShape};
 use crate::mmap::Bytes;
 use crate::quant::GgmlType;
 use std::collections::HashMap;
+use std::fs::File;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,9 +22,24 @@ pub struct Weight<'a> {
 }
 
 impl Weight<'_> {
-    /// Fills `out` with the weight's bytes from `at` on, straight from the file.
-    pub fn read(&self, at: usize, out: &mut [u8]) -> std::io::Result<()> {
-        self.file.read(self.start + at, out)
+    /// Fills `out` with the weight's bytes from `at` on, straight from the file. `own` is a handle from `Handles`.
+    pub fn read(&self, own: Option<&File>, at: usize, out: &mut [u8]) -> std::io::Result<()> {
+        self.file.read_through(own, self.start + at, out)
+    }
+}
+
+/// Handles of one thread to the files that weights lie in. Reads through one handle may take turns on Windows.
+#[derive(Default)]
+pub struct Handles(Vec<(*const Bytes, Option<File>)>);
+
+impl Handles {
+    pub fn of(&mut self, w: &Weight) -> Option<&File> {
+        let file = std::ptr::from_ref(w.file);
+        let i = self.0.iter().position(|(f, _)| *f == file).unwrap_or_else(|| {
+            self.0.push((file, w.file.reopen()));
+            self.0.len() - 1
+        });
+        self.0[i].1.as_ref()
     }
 }
 
