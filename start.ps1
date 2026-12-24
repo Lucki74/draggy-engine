@@ -27,8 +27,8 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         default { $engineArgs.Add([string]$args[$i]) }
     }
 }
-if ($backend -and $backend -notin 'cpu', 'cuda', 'vulkan', 'vulkan-graph', 'auto' -and $backend -notmatch '^(cuda|vulkan|vulkan-graph):\d+$') {
-    throw "Invalid backend '$backend'. Use cpu, cuda, vulkan, vulkan-graph or auto, or add a card as in cuda:N, vulkan:N and vulkan-graph:N."
+if ($backend -and $backend -notin 'cpu', 'cuda', 'vulkan', 'vulkan-graph', 'auto' -and $backend -notmatch '^((cuda|vulkan):\d+|vulkan-graph:.+)$') {
+    throw "Invalid backend '$backend'. Use cpu, cuda, vulkan, vulkan-graph or auto, or add a card as in cuda:N, vulkan:N and vulkan-graph:N. vulkan-graph also takes a part of the card's name."
 }
 
 # The folder and PATH belong to the whole PowerShell session, so they go back to what they were.

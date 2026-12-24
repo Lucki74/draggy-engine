@@ -28,7 +28,8 @@ use std::time::Instant;
 #[command(name = "draggy-engine", version, about = "Local LLM inference engine")]
 struct Cli {
     /// Compute backend: cpu, cuda, vulkan (metal on macOS), cuda:N or vulkan:N (device index), or auto.
-    /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest
+    /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest. It takes a number
+    /// too, or a part of the GPU's name: vulkan-graph:4070
     #[arg(long, global = true, env = "DRAGGY_BACKEND", default_value = "cpu")]
     backend: String,
     #[command(subcommand)]

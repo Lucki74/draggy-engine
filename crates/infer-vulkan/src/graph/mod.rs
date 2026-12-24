@@ -45,7 +45,7 @@ const COPIERS: usize = 4;
 /// Recordings of single tokens kept per session. One serves `KV_STEP` positions.
 const RECORDINGS: usize = 32;
 
-/// Opens the whole-token backend. `sel` is empty or "auto", or a Vulkan device index.
+/// Opens the whole-token backend. `sel` is empty or "auto", or the index or a part of the name of a Vulkan device.
 /// `DRAGGY_VULKAN_WITHOUT` lists card features to leave out, to compare the kernels on one card.
 pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
     let off = std::env::var("DRAGGY_VULKAN_WITHOUT").unwrap_or_default();
@@ -78,10 +78,6 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
 
 /// `open` as if the card lacked some features.
 pub fn open_without(sel: &str, without: Without) -> Result<Arc<dyn GraphDevice>, String> {
-    let sel = match sel.trim() {
-        "" | "auto" => None,
-        s => Some(s.parse().map_err(|_| format!("no GPU '{s}'"))?),
-    };
     let start = Instant::now();
     let gpu = Gpu::open(sel, without)?;
     log::debug!("load: {} ms to open the card", start.elapsed().as_millis());
@@ -226,7 +222,9 @@ fn vector_kind(t: &Traits, ty: GgmlType, rows: usize, cols: usize) -> VectorKind
     // The limits are llama.cpp's for NVIDIA cards. On a Radeon 780M, where it uses one subgroup, four made
     // generation 4% faster.
     let few = if ty == GgmlType::Q6K { rows < 4096 } else { rows <= 8192 };
-    (ty, ty == GgmlType::Q6K || (t.float_vectors && cols <= 4096), t.wide_vectors && few && cols >= 1024)
+    let wide = t.wide_vectors && few && cols >= 1024;
+    // The kernels need workgroups of 16 or more, which one small subgroup is not.
+    (ty, ty == GgmlType::Q6K || (t.float_vectors && cols <= 4096), wide || t.subgroup < 32)
 }
 
 /// Makes a pipeline from a kernel, its bindings, push constants in words, subgroup size and constants.
@@ -373,15 +371,16 @@ impl Kernels {
             (false, true) => (144, 144),
         };
         let fits = |c: &&Vec<u32>| c[0] <= t.invocations && c[1] * per_row + c[2] * per_token + 64 <= t.shared_bytes;
+        let sub = t.subgroup.min(32);
         let tile = |c: &Vec<u32>| {
             let [mul, mul_add, mul_kv] = spv;
             Ok(Tile {
                 rows: c[1] as usize,
                 tokens: c[2] as usize,
                 scratch: 0,
-                mul: make(mul, 3, 18, 32, c)?,
-                mul_add: make(mul_add, 4, 18, 32, c)?,
-                mul_kv: make(mul_kv, 4, 18, 32, c)?,
+                mul: make(mul, 3, 18, sub, c)?,
+                mul_add: make(mul_add, 4, 18, sub, c)?,
+                mul_kv: make(mul_kv, 4, 18, sub, c)?,
             })
         };
         consts.iter().filter(fits).map(tile).collect()
@@ -721,7 +720,7 @@ impl GraphModel for Loaded {
         let rare = [
             (t.float_matrix && !t.wide_attention, "narrow attention"),
             (t.float_vectors, "float vectors"),
-            (!t.wide_vectors, "narrow vectors"),
+            (!t.wide_vectors && t.subgroup >= 32, "narrow vectors"),
             (t.card_inputs, "inputs in card memory"),
             (t.card_logits, "logits in card memory"),
         ];

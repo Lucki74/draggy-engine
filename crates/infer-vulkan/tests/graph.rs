@@ -1,8 +1,9 @@
 //! Checks on the whole-token Vulkan graph. The comparison with the CPU makes its own small model
-//! and skips on machines without a GPU the graph runs on.
+//! and skips on machines without a GPU the graph runs on. `DRAGGY_TEST_GPU` names the GPU to use, by its number or a
+//! part of its name. Then a missing one is an error. `scripts/lavapipe-test.sh` does that with a driver that needs no GPU.
 #![cfg(not(target_os = "macos"))]
 
-use infer_core::graph::Timing;
+use infer_core::graph::{GraphDevice, Timing};
 use infer_core::model::{Model, Session};
 use infer_vulkan::graph::{open_without, Without};
 use sha2::{Digest, Sha256};
@@ -187,7 +188,7 @@ impl TestModel {
 
     /// The model on the GPU and how it runs there, or why it cannot.
     fn gpu(&self, without: Without) -> Result<(Arc<Model>, String), String> {
-        let dev = open_without("", without).unwrap();
+        let dev = open(without).unwrap();
         let mut m = Model::load(&self.0).unwrap();
         let name = m.use_graph(dev.as_ref()).map_err(|e| format!("{e:?}"))?;
         // Kernels that fail the check at loading give way to others, which must not hide that they are wrong.
@@ -209,9 +210,18 @@ impl Drop for TestModel {
     }
 }
 
-/// Without a GPU the graph runs on, the tests that need one end here.
+fn open(without: Without) -> Result<Arc<dyn GraphDevice>, String> {
+    open_without(&std::env::var("DRAGGY_TEST_GPU").unwrap_or_default(), without)
+}
+
+/// Without a GPU the graph runs on, the tests that need one end here, unless someone named a GPU.
 fn no_gpu() -> bool {
-    open_without("", Without::default()).map_err(|e| eprintln!("skipped: {e}")).is_err()
+    let missing = open(Without::default()).err();
+    if let Some(e) = &missing {
+        assert!(std::env::var("DRAGGY_TEST_GPU").is_err(), "{e}");
+        eprintln!("skipped: {e}");
+    }
+    missing.is_some()
 }
 
 fn variants() -> Vec<Without> {
@@ -361,7 +371,8 @@ fn kernels_compiled_in_the_background_take_over() {
             assert!(round > 0, "nothing ran before they were compiled");
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(120), "they never took over");
+        // A driver that computes on the CPU took two minutes with eight cores.
+        assert!(start.elapsed() < Duration::from_secs(600), "they never took over");
     }
     // A model that goes away before they are compiled doesn't wait for all of them, and leaves nothing behind.
     drop(file.gpu(without).unwrap());
@@ -392,6 +403,10 @@ fn wrong_wide_kernels_give_way_to_narrow_ones() {
         return;
     }
     let file = TestModel::new("wide", Shape { vocab: 1001, output: Some(14), ..SHAPE });
+    let (_, usual) = file.gpu(Without::default()).unwrap();
+    if usual.contains("subgroups of 8,") {
+        return eprintln!("skipped: only wide kernels run on small subgroups");
+    }
     let cpu = logits(file.cpu());
     for int_vectors in [false, true] {
         let (m, name) = file.gpu(Without { whole_wide: true, int_vectors, ..Without::default() }).unwrap();
