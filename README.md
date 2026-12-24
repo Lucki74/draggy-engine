@@ -108,7 +108,7 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`.
 | `vulkan-graph` | Q6_K and Q4_K, Llama models only | Runs the whole model on the GPU. Anything it can't run goes to `vulkan`, and the engine prints why |
 | `auto` | | Tries CUDA, then Vulkan, then the CPU |
 
-Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`.
+Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`. `vulkan-graph` also takes a part of the card's name, as in `vulkan-graph:4070`.
 
 On an AMD Ryzen 9 PRO 8945HS with 8 threads, the `cpu` backend reads a prompt of 512 tokens at 1,072 tokens per second and generates 63 per second, with Llama 3.2 1B Q4_K_M. llama.cpp's CPU build does 888 and 62 there with `--repack 0`, its fastest setting, and 652 and 60 by default. The answers of the two have a mean KL of 0.0029 over 2,295 tokens. [How correctness is checked](#how-correctness-is-checked) explains that number, and [PLAN.md](PLAN.md) has the ranges.
 

@@ -65,7 +65,7 @@ pub struct Traits {
     pub name: String,
     /// Compute units, or 0 when the driver does not say.
     pub cores: u32,
-    /// Subgroup size of the kernels that work with either: 64 where the card has it, else 32.
+    /// Subgroup size of the kernels that work with any: 64 where the card has it, else 32, or less without a card.
     pub subgroup: u32,
     /// Attention uses 16 x 16 x 16 products of 16-bit float matrices.
     pub float_matrix: bool,
@@ -311,8 +311,9 @@ pub enum Place {
 }
 
 impl Gpu {
-    /// Opens device `sel`, or the first discrete GPU, else the first that is not a CPU driver.
-    pub fn open(sel: Option<usize>, without: Without) -> Result<Arc<Gpu>, String> {
+    /// Opens the device with the number or name `sel`. With "" or "auto" that is the first discrete GPU, else the first
+    /// that is not a CPU driver.
+    pub fn open(sel: &str, without: Without) -> Result<Arc<Gpu>, String> {
         // SAFETY: loads the system's Vulkan loader, whose initializers we have to trust like any driver's.
         let entry = unsafe { ash::Entry::load() }.map_err(|e| err("no Vulkan loader", e))?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -350,22 +351,30 @@ impl Gpu {
     fn open_on(
         entry: &ash::Entry,
         instance: &ash::Instance,
-        sel: Option<usize>,
+        sel: &str,
         without: Without,
     ) -> Result<(ash::Device, u32, vk::PhysicalDeviceMemoryProperties, vk::PhysicalDeviceLimits, Clock, Vec<u32>, Traits), String> {
         // SAFETY: plain queries on a live instance.
         let all = unsafe { instance.enumerate_physical_devices() }.map_err(|e| err("no Vulkan device", e))?;
         // SAFETY: as above.
-        let kind = |p: &vk::PhysicalDevice| unsafe { instance.get_physical_device_properties(*p) }.device_type;
-        let pick = match sel {
-            Some(i) => all.get(i).copied(),
-            None => all
+        let props = |p: &vk::PhysicalDevice| unsafe { instance.get_physical_device_properties(*p) };
+        let kind = |p: &vk::PhysicalDevice| props(p).device_type;
+        let sel = sel.trim();
+        let pick = match sel.parse::<usize>() {
+            Ok(i) => all.get(i),
+            Err(_) if matches!(sel, "" | "auto") => all
                 .iter()
                 .find(|p| kind(p) == vk::PhysicalDeviceType::DISCRETE_GPU)
-                .or_else(|| all.iter().find(|p| kind(p) != vk::PhysicalDeviceType::CPU))
-                .copied(),
+                .or_else(|| all.iter().find(|p| kind(p) != vk::PhysicalDeviceType::CPU)),
+            Err(_) => all.iter().find(|p| {
+                let name = props(p).device_name_as_c_str().map(|n| n.to_string_lossy().to_lowercase());
+                name.is_ok_and(|n| n.contains(&sel.to_lowercase()))
+            }),
         };
-        let pd = pick.ok_or("no Vulkan GPU found")?;
+        let pd = *pick.ok_or_else(|| match sel {
+            "" | "auto" => "no Vulkan GPU found".into(),
+            s => format!("no Vulkan GPU '{s}'"),
+        })?;
 
         // SAFETY: as above; the names are NUL-terminated arrays filled by the driver.
         let ext = unsafe { instance.enumerate_device_extension_properties(pd) }.map_err(|e| err("no device extensions", e))?;
@@ -408,8 +417,11 @@ impl Gpu {
         if vk::api_version_major(p.api_version) < 1 || vk::api_version_minor(p.api_version) < 3 {
             return lacks("Vulkan 1.3");
         }
-        if sizes.min_subgroup_size > 32 || sizes.max_subgroup_size < 32 {
-            return lacks("subgroups of 32");
+        // Lavapipe, which runs the kernels on the CPU for tests, has only subgroups of 8. No card has been tested with
+        // fewer than 32.
+        let least = if p.device_type == vk::PhysicalDeviceType::CPU { 8 } else { 32 };
+        if sizes.min_subgroup_size > 32 || sizes.max_subgroup_size < least {
+            return lacks(&format!("subgroups of {least}"));
         }
         if p.limits.max_compute_shared_memory_size < LEAST_SHARED || p.limits.max_compute_work_group_invocations < LEAST_INVOCATIONS {
             return lacks("workgroups large enough for the kernels");
@@ -576,7 +588,7 @@ impl Gpu {
         let mapped = !without.mapping && of(MAPPED_CARD) == of(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         let traits = Traits {
             cores,
-            subgroup: if sizes.max_subgroup_size >= 64 && !without.subgroup_64 { 64 } else { 32 },
+            subgroup: if sizes.max_subgroup_size >= 64 && !without.subgroup_64 { 64 } else { sizes.max_subgroup_size.min(32) },
             float_matrix: float_matrix && !without.float_matrix,
             // AMD's own driver crashes on this kernel, says llama.cpp.
             wide_attention: !amd_own && !without.wide_attention,
