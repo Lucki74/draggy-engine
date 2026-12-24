@@ -25,6 +25,21 @@ pub const SCRIPTS: &[(&str, &[&str])] = &[
     // Written without the token for the tag, so this shares none with the script above.
     ("wrong", &["<tool", "_call>", "{\"name\": \"rocket\", \"arguments\": ", "{}}</tool", "_call> "]),
     ("almost", &["See <tool", "_ca"]),
+    // A call in the format of Qwen 3.5 that begins while the model still reasons.
+    (
+        "tagged",
+        &[
+            "<think",
+            ">Hm.\n<tool_",
+            "call>",
+            "\n<function=light>\n",
+            "<parameter=on>\n",
+            "true",
+            "\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
+        ],
+    ),
     ("sign", &["<s>", "!"]),
     ("turn", &["so", "<|eom_id|>", " on"]),
 ];
@@ -34,8 +49,14 @@ pub const COIN: (&str, [&str; 2]) = ("coin", ["heads", "tails"]);
 /// Long enough that a reply of the "loop" script never ends during a test.
 pub const LONG: usize = 200_000;
 
-const TEMPLATE: &str = "{% if tools %}{% for t in tools %}{{ t.function.name }} {% endfor %}{\"name\": <function-name>, \"arguments\": <args-json-object>}\n{% endif %}{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% if m.tool_calls %}{{ m.tool_calls | tojson }}\n{% endif %}{% endfor %}\
+pub const TEMPLATE: &str = "{% if tools %}{% for t in tools %}{{ t.function.name }} {% endfor %}{\"name\": <function-name>, \"arguments\": <args-json-object>}\n{% endif %}{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% if m.tool_calls %}{{ m.tool_calls | tojson }}\n{% endif %}{% endfor %}\
     {% if add_generation_prompt %}{% if messages[-1].role == 'user' %}<|{{ messages[-1].content.split(' ')[-1] }}|>{% endif %}{% if not enable_thinking %}<think></think>{% endif %}{% endif %}";
+
+/// The words with which the template asks for a call, and those of a template like the one of Qwen 3.5.
+pub const ASKS: [&str; 2] = [
+    "{\"name\": <function-name>, \"arguments\": <args-json-object>}",
+    "<tool_call>\n<function=example>\n<parameter=example_1>\nvalue_1\n</parameter>",
+];
 
 fn text(v: &mut Vec<u8>, s: &str) {
     v.extend((s.len() as u64).to_le_bytes());
@@ -43,6 +64,10 @@ fn text(v: &mut Vec<u8>, s: &str) {
 }
 
 pub fn model_file() -> Vec<u8> {
+    model_with(TEMPLATE)
+}
+
+pub fn model_with(template: &str) -> Vec<u8> {
     const NORMAL: i32 = 1;
     const CONTROL: i32 = 3;
     let mut tokens: Vec<(String, i32)> = vec![("<unk>".into(), 2), ("<s>".into(), CONTROL), ("</s>".into(), CONTROL)];
@@ -123,7 +148,7 @@ pub fn model_file() -> Vec<u8> {
     };
     key("general.architecture", 8, &word("llama"));
     key("tokenizer.ggml.model", 8, &word("llama"));
-    key("tokenizer.chat_template", 8, &word(TEMPLATE));
+    key("tokenizer.chat_template", 8, &word(template));
     key("tokenizer.ggml.add_space_prefix", 7, &[0]);
     for (name, value) in [
         ("llama.block_count", 1),

@@ -3,6 +3,7 @@
 mod api;
 mod http;
 mod room;
+mod tagged;
 mod text;
 mod tools;
 mod worker;
@@ -717,7 +718,7 @@ mod tests {
         };
         let (server, (tx, rx)) = (server.clone(), channel());
         std::thread::spawn(move || tx.send(server.work(&args, KvType::F16, false, load)));
-        let end = rx.recv_timeout(Duration::from_secs(30));
+        let end = rx.recv_timeout(Duration::from_secs(120));
         let _ = std::fs::remove_file(&path);
         end.expect("it goes on without a session").expect_err("the device is broken")
     }

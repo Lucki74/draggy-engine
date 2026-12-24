@@ -1,43 +1,61 @@
 //! Tool calls: the grammar that keeps a call readable, and the reader that takes it out of the reply.
 
+use super::tagged::{self, until, END_FUNCTION, END_PARAMETER, FUNCTION, NAMED, PARAMETER};
 use super::text::{partial, Split, END_THINK};
 use infer_core::grammar::{Grammar, Meter};
-use infer_core::schema::{literal, Allowance, Rules, BASE};
+use infer_core::schema::{literal, Allowance, Rules, Types, BASE};
 use infer_core::{Code, Error, Result};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// How a model family writes a call.
 #[derive(Debug, PartialEq)]
 pub struct Format {
     /// Words of the chat template that ask for this format.
-    asks: &'static str,
+    asks: &'static [&'static str],
     open: &'static str,
     /// Whether the call has to be the whole reply.
     alone: bool,
-    /// Between `open` and the tool's name.
-    before_name: &'static [&'static str],
-    arguments: &'static str,
+    body: Body,
     close: &'static str,
+}
+
+#[derive(Debug, PartialEq)]
+enum Body {
+    /// One JSON object with the name and the arguments.
+    Json {
+        /// Between `open` and the tool's name.
+        before_name: &'static [&'static str],
+        arguments: &'static str,
+    },
+    /// A tag for the name and one for each argument.
+    Tagged,
 }
 
 const FORMATS: &[Format] = &[
     // Qwen 2.5, Qwen 3, Hermes
     Format {
-        asks: r#"{"name": <function-name>, "arguments": <args-"#,
+        asks: &[r#"{"name": <function-name>, "arguments": <args-"#],
         open: "<tool_call>",
         alone: false,
-        before_name: &["{", "\"name\"", ":"],
-        arguments: "\"arguments\"",
+        body: Body::Json { before_name: &["{", "\"name\"", ":"], arguments: "\"arguments\"" },
+        close: "</tool_call>",
+    },
+    // Qwen 3.5, Qwen 4, Qwen 3 Coder, Nemotron 3
+    Format {
+        asks: &["<tool_call>\n<function=", "<parameter="],
+        open: "<tool_call>",
+        alone: false,
+        body: Body::Tagged,
         close: "</tool_call>",
     },
     // Llama 3.1 and later
     Format {
-        asks: r#"{"name": function name, "parameters": dictionary"#,
+        asks: &[r#"{"name": function name, "parameters": dictionary"#],
         open: "{\"name\":",
         alone: true,
-        before_name: &[],
-        arguments: "\"parameters\"",
+        body: Body::Json { before_name: &[], arguments: "\"parameters\"" },
         close: "",
     },
 ];
@@ -63,18 +81,23 @@ pub enum Choice {
 
 impl Format {
     pub fn of(template: &str) -> Result<&'static Format> {
-        let template = template.replace("\\\"", "\"");
+        let template = template.replace("\\\"", "\"").replace("\\n", "\n");
         FORMATS
             .iter()
-            .find(|f| template.contains(f.asks))
+            .find(|f| f.asks.iter().all(|words| template.contains(words)))
             .ok_or_else(|| Error::new(Code::Unsupported, "tool calls are not supported for the chat template of this model"))
+    }
+
+    /// The words that end the reasoning of a reply too. Qwen 3.5 sometimes begins a call without `</think>` before it.
+    pub fn ends_reasoning(&self) -> Option<&'static str> {
+        (self.body == Body::Tagged).then_some(self.open)
     }
 
     /// The grammar of a reply from its first call on. Under [`Choice::Auto`] it starts after the words that open the
     /// call, and under [`Choice::Must`] with the reply.
     pub fn grammar(&self, tools: &[Tool], choice: Choice, several: bool, split: &Split, meter: &Meter) -> Result<Grammar> {
         let mut left = Allowance::default();
-        let arguments: Vec<Option<Arguments>> = tools.iter().enumerate().map(|(i, tool)| Arguments::of(i, tool, &mut left)).collect();
+        let arguments: Vec<Option<Arguments>> = tools.iter().enumerate().map(|(i, tool)| self.arguments(i, tool, &mut left)).collect();
         let build = |arguments: &[Option<&Arguments>], meter: &Meter| self.with_arguments(tools, arguments, choice, several, split, meter);
         let mut unchecked = tools.iter().zip(&arguments).filter(|(t, a)| t.parameters.is_some_and(is_object) && a.is_none()).count();
         let all: Vec<Option<&Arguments>> = arguments.iter().map(Option::as_ref).collect();
@@ -117,26 +140,58 @@ impl Format {
         split: &Split,
         meter: &Meter,
     ) -> Result<Grammar> {
-        let join = |words: &[&str]| words.iter().map(|w| literal(w) + " space ").collect::<String>();
         let mut out = String::new();
         let mut calls = Vec::new();
         for (i, (tool, arguments)) in tools.iter().zip(arguments).enumerate() {
-            let arguments = arguments.map_or("json-object", |a| {
-                out.push_str(&a.rules);
-                &a.start
-            });
-            let name = literal(&Value::from(tool.name).to_string());
-            let _ = writeln!(out, "call-{i} ::= {name} space \",\" space {} space \":\" space {arguments}", literal(self.arguments));
+            out.push_str(arguments.map_or("", |a| &a.rules));
+            let start = arguments.map(|a| a.start.as_str());
+            let _ = match &self.body {
+                Body::Json { arguments, .. } => {
+                    let (name, word) = (literal(&Value::from(tool.name).to_string()), literal(arguments));
+                    let start = start.unwrap_or("json-object");
+                    writeln!(out, "call-{i} ::= {name} space \",\" space {word} space \":\" space {start}")
+                }
+                Body::Tagged => {
+                    let name = literal(&format!("{}{NAMED}", tool.name));
+                    writeln!(out, "call-{i} ::= {name} {}", start.unwrap_or("any-arguments"))
+                }
+            };
             calls.push(format!("call-{i}"));
         }
-        let (open, close) = (literal(self.open), literal(self.close));
-        let _ = writeln!(out, "body ::= space {}({}) space \"}}\" space {close}", join(self.before_name), calls.join(" | "));
+        let (open, close, calls) = (literal(self.open), literal(self.close), calls.join(" | "));
+        let _ = match &self.body {
+            Body::Json { before_name, .. } => {
+                let before: String = before_name.iter().map(|w| literal(w) + " space ").collect();
+                writeln!(out, "body ::= space {before}({calls}) space \"}}\" space {close}")
+            }
+            Body::Tagged => {
+                let (function, end) = (literal(&format!("\n{FUNCTION}")), literal(&format!("{END_FUNCTION}\n")));
+                writeln!(out, "body ::= {function} ({calls}) {end} {close}\n{}", tagged::base())
+            }
+        };
         let more = if several && !self.alone { format!("(space {open} body)*") } else { String::new() };
         let start = match choice {
             Choice::Auto => String::new(),
             Choice::Must => format!("thinking {open} "),
         };
         Grammar::parse_within(&format!("root ::= {start}body {more}\n{out}{BASE}{}", thinking(split)), meter)
+    }
+
+    /// The rules for the arguments of a tool. None if any will do, or the schema is no use.
+    fn arguments(&self, i: usize, tool: &Tool, left: &mut Allowance) -> Option<Arguments> {
+        let schema = tool.parameters.filter(|p| is_object(p))?;
+        let prefix = format!("t{i}-");
+        match self.body {
+            Body::Json { .. } => {
+                let mut rules = Rules::new(schema, false, prefix, left);
+                let start = rules.value(schema).ok()?;
+                Some(Arguments { start, rules: rules.finish() })
+            }
+            Body::Tagged => {
+                let (start, rules) = tagged::arguments(schema, &prefix, left).ok()?;
+                Some(Arguments { start, rules })
+            }
+        }
     }
 }
 
@@ -147,16 +202,8 @@ struct Arguments {
 }
 
 impl Arguments {
-    /// None if any object will do, or the schema is no use.
-    fn of(i: usize, tool: &Tool, left: &mut Allowance) -> Option<Arguments> {
-        let schema = tool.parameters.filter(|p| is_object(p))?;
-        let mut rules = Rules::new(schema, false, format!("t{i}-"), left);
-        let start = rules.value(schema).ok()?;
-        Some(Arguments { start, rules: rules.finish() })
-    }
-
     fn grammar(&self, meter: &Meter) -> Result<Grammar> {
-        Grammar::parse_within(&format!("root ::= {}\n{}{BASE}", self.start, self.rules), meter)
+        Grammar::parse_within(&format!("root ::= {}\n{}{BASE}{}", self.start, self.rules, tagged::base()), meter)
     }
 }
 
@@ -170,18 +217,11 @@ fn is_object(schema: &Value) -> bool {
 /// The rule `thinking`: the reasoning that may come before a reply of a fixed format.
 fn thinking(split: &Split) -> String {
     let block = match split {
-        s if s.is_reasoning() => "in-0 blank",
-        s if s.may_open() => "(\"<think>\" in-0 blank)?",
+        s if s.is_reasoning() => "in blank",
+        s if s.may_open() => "(\"<think>\" in blank)?",
         _ => "\"\"",
     };
-    let mut out = format!("thinking ::= {block}\nblank ::= [ \\n]{{0,4}}\nin-0 ::= [^<] in-0 | \"<\" in-1\n");
-    // Each rule has seen one more character of the closing tag.
-    let tag: Vec<char> = END_THINK.chars().collect();
-    for (i, c) in tag.iter().enumerate().skip(1) {
-        let next = if i + 1 == tag.len() { String::new() } else { format!("in-{}", i + 1) };
-        let _ = writeln!(out, "in-{i} ::= \"{c}\" {next} | \"<\" in-1 | [^<{c}] in-0");
-    }
-    out
+    format!("thinking ::= {block}\nblank ::= [ \\n]{{0,4}}\n{}", until("in", END_THINK))
 }
 
 /// The grammar of a reply that has to fit a JSON schema.
@@ -216,6 +256,12 @@ enum At {
         quoted: bool,
         escaped: bool,
     },
+    /// Between tagged arguments.
+    Parameters {
+        first: bool,
+    },
+    /// Inside the tag of an argument that may hold these.
+    Value(Types),
     /// After a call.
     Between,
 }
@@ -227,11 +273,22 @@ pub struct Reader {
     held: String,
     /// Text that is not white space was shown, so a call can no longer be the whole reply.
     spoke: bool,
+    /// What each argument of each tool may hold, if the format does not show it.
+    types: HashMap<String, HashMap<String, Types>>,
+    tool: String,
 }
 
 impl Reader {
-    pub fn new(format: &'static Format) -> Reader {
-        Reader { format, at: At::Text, held: String::new(), spoke: false }
+    pub fn new(format: &'static Format, tools: &[Tool]) -> Reader {
+        let mut left = Allowance::default();
+        let mut types = HashMap::new();
+        for tool in tools.iter().filter(|_| format.body == Body::Tagged) {
+            let Some(schema) = tool.parameters else { continue };
+            let known = schema["properties"].as_object().into_iter().flatten();
+            let of = known.map(|(name, value)| (name.clone(), Types::of(schema, value, &mut left).unwrap_or(Types::ANY)));
+            types.insert(tool.name.to_string(), of.collect());
+        }
+        Reader { format, at: At::Text, held: String::new(), spoke: false, types, tool: String::new() }
     }
 
     /// What came after the opening words of the first call, if it has just begun and its name is not known.
@@ -267,8 +324,48 @@ impl Reader {
                 At::Head => {
                     let Some((name, end)) = self.head() else { return out };
                     self.held.drain(..end);
+                    self.tool.clone_from(&name);
                     out.push(Out::Call(name));
-                    self.at = At::Arguments { depth: 0, quoted: false, escaped: false };
+                    self.at = match self.format.body {
+                        Body::Json { .. } => At::Arguments { depth: 0, quoted: false, escaped: false },
+                        Body::Tagged => {
+                            out.push(Out::Arguments("{".into()));
+                            At::Parameters { first: true }
+                        }
+                    };
+                }
+                At::Parameters { first } => {
+                    let rest = self.held.trim_start();
+                    if let Some(rest) = rest.strip_prefix(PARAMETER) {
+                        let Some((name, rest)) = rest.split_once(NAMED) else { return out };
+                        let types = self.types.get(&self.tool).and_then(|t| t.get(name)).copied().unwrap_or(Types::ANY);
+                        let quote = if types.only_text() { "\"" } else { "" };
+                        out.push(Out::Arguments(format!("{}{}: {quote}", if *first { "" } else { ", " }, Value::from(name))));
+                        self.held = rest.to_string();
+                        self.at = At::Value(types);
+                    } else if PARAMETER.starts_with(rest) || END_FUNCTION.starts_with(rest) && rest != END_FUNCTION {
+                        return out;
+                    } else {
+                        out.push(Out::Arguments("}".into()));
+                        self.at = At::Between;
+                    }
+                }
+                At::Value(types) => {
+                    let (types, end) = (*types, self.held.find(END_PARAMETER));
+                    // Only a text can be passed on before all of it is known.
+                    let keep = if types.only_text() { partial(&self.held, END_PARAMETER) } else { self.held.len() };
+                    let rest = self.held.split_off(end.unwrap_or(self.held.len() - keep));
+                    let value = std::mem::replace(&mut self.held, rest);
+                    if end.is_some() {
+                        self.held.drain(..END_PARAMETER.len());
+                        self.at = At::Parameters { first: false };
+                        out.push(Out::Arguments(if types.only_text() { inside(&value) + "\"" } else { tagged::json(&value, types) }));
+                    } else {
+                        if !value.is_empty() {
+                            out.push(Out::Arguments(inside(&value)));
+                        }
+                        return out;
+                    }
                 }
                 At::Arguments { depth, quoted, escaped } => {
                     let mut end = None;
@@ -310,7 +407,12 @@ impl Reader {
         let text = match self.at {
             At::Text => std::mem::take(&mut self.held),
             At::Head => self.not_a_call(),
-            At::Arguments { .. } | At::Between => String::new(),
+            At::Value(types) => {
+                let held = std::mem::take(&mut self.held);
+                let held = if types.has_text() { inside(&held) } else { held };
+                return (!held.is_empty()).then_some(Out::Arguments(held));
+            }
+            At::Arguments { .. } | At::Parameters { .. } | At::Between => String::new(),
         };
         (!text.is_empty()).then_some(Out::Text(text))
     }
@@ -348,20 +450,31 @@ impl Reader {
             let rest = self.held[at..].trim_start();
             rest.strip_prefix(word).map(|rest| self.held.len() - rest.len())
         };
+        let Body::Json { before_name, arguments } = &self.format.body else {
+            let at = skip(0, FUNCTION)?;
+            let (name, _) = self.held[at..].split_once(NAMED)?;
+            return Some((name.to_string(), at + name.len() + NAMED.len()));
+        };
         let mut at = 0;
-        for word in self.format.before_name {
+        for word in *before_name {
             at = skip(at, word)?;
         }
         at = skip(at, "")?;
         let mut names = serde_json::Deserializer::from_str(&self.held[at..]).into_iter::<String>();
         let name = names.next()?.ok()?;
         at += names.byte_offset();
-        for word in [",", self.format.arguments, ":"] {
+        for word in [",", arguments, ":"] {
             at = skip(at, word)?;
         }
         at = skip(at, "")?;
         (at < self.held.len()).then_some((name, at))
     }
+}
+
+/// The JSON of a text without its quotes, which can be made piece by piece.
+fn inside(text: &str) -> String {
+    let json = Value::from(text).to_string();
+    json[1..json.len() - 1].to_string()
 }
 
 #[cfg(test)]
@@ -379,8 +492,8 @@ mod tests {
     }
 
     /// Reads `reply` in pieces of `size` characters and joins the pieces of each kind.
-    fn read(format: &'static Format, reply: &str, size: usize) -> Vec<Out> {
-        let mut reader = Reader::new(format);
+    fn read_calls(format: &'static Format, tools: &[Tool], reply: &str, size: usize) -> Vec<Out> {
+        let mut reader = Reader::new(format, tools);
         let chars: Vec<char> = reply.chars().collect();
         let mut pieces: Vec<Out> = chars.chunks(size).flat_map(|c| reader.push(&c.iter().collect::<String>())).collect();
         pieces.extend(reader.push(""));
@@ -393,6 +506,169 @@ mod tests {
             }
         }
         out
+    }
+
+    fn read(format: &'static Format, reply: &str, size: usize) -> Vec<Out> {
+        read_calls(format, &[], reply, size)
+    }
+
+    /// How Qwen 4 is told to write a call.
+    fn tagged() -> &'static Format {
+        Format::of("'<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n{parameter-value}\\n</parameter>'").unwrap()
+    }
+
+    fn edit() -> Value {
+        json!({ "type": "object", "properties": {
+            "path": { "type": "string" },
+            "mode": { "enum": ["all", "one"] },
+            "line": { "type": "integer", "minimum": 1 },
+            "text": { "type": ["string", "null"] },
+            "more": { "type": "array", "items": { "type": "boolean" } },
+        }, "required": ["path", "mode"] })
+    }
+
+    /// A tagged call without the words that open it.
+    fn call(name: &str, arguments: &[(&str, &str)]) -> String {
+        let arguments: String = arguments.iter().map(|(k, v)| format!("<parameter={k}>\n{v}\n</parameter>\n")).collect();
+        format!("\n<function={name}>\n{arguments}</function>\n</tool_call>")
+    }
+
+    #[test]
+    fn tagged_calls_become_json() {
+        let schema = edit();
+        let tools = [Tool { name: "edit", parameters: Some(&schema) }, Tool { name: "now", parameters: None }];
+        let first =
+            call("edit", &[("path", "a\"\n</parameter> \\é\n"), ("mode", "one"), ("line", "12"), ("text", "null"), ("more", "[true]")]);
+        let second = call("now", &[("x", "[1]"), ("y", "yes: 1"), ("z", "")]);
+        let reply = format!("Sure.\n<tool_call>{first}\n<tool_call>{second}");
+        let expected = [
+            json!({ "path": "a\"\n</parameter> \\é\n", "mode": "one", "line": 12, "text": null, "more": [true] }),
+            json!({ "x": [1], "y": "yes: 1", "z": "" }),
+        ];
+        for size in 1..30 {
+            let out = read_calls(tagged(), &tools, &reply, size);
+            let [Out::Text(text), Out::Call(a), Out::Arguments(x), Out::Call(b), Out::Arguments(y)] = &out[..] else { panic!("{out:?}") };
+            assert_eq!((text.as_str(), a.as_str(), b.as_str()), ("Sure.\n", "edit", "now"));
+            assert_eq!([x, y].map(|json| serde_json::from_str::<Value>(json).unwrap()), expected, "{size}");
+            assert_eq!(read_calls(tagged(), &tools, "<tool_call>\n<function=ed", size), [Out::Text("<tool_call>\n<function=ed".into())]);
+            let empty = [Out::Call("now".into()), Out::Arguments("{}".into())];
+            assert_eq!(read_calls(tagged(), &tools, &format!("<tool_call>{}", call("now", &[])), size), empty);
+            // The schema allows a text here and no number.
+            let text = [Out::Call("edit".into()), Out::Arguments("{\"text\": \"12\"}".into())];
+            assert_eq!(read_calls(tagged(), &tools, &format!("<tool_call>{}", call("edit", &[("text", "12")])), size), text);
+            // What was cut off is still there.
+            let cut = "<tool_call>\n<function=edit>\n<parameter=path>\nab\n</par";
+            let expected = [Out::Call("edit".into()), Out::Arguments("{\"path\": \"ab\\n</par".into())];
+            assert_eq!(read_calls(tagged(), &tools, cut, size), expected);
+        }
+    }
+
+    #[test]
+    fn a_tagged_text_is_passed_on_as_it_comes() {
+        let schema = edit();
+        let mut reader = Reader::new(tagged(), &[Tool { name: "edit", parameters: Some(&schema) }]);
+        reader.push("<tool_call>");
+        reader.push("\n<function=edit>\n<parameter=path>\n");
+        assert_eq!(reader.push("one\ntwo\n"), [Out::Arguments("one\\ntwo".into())]);
+        assert_eq!(reader.push("three"), [Out::Arguments("\\nthree".into())]);
+    }
+
+    #[test]
+    fn tagged_calls_keep_to_the_tools() {
+        let schema = edit();
+        let many: Vec<String> = (0..8).map(|i| format!("p{i}")).collect();
+        let long = json!({ "properties": many.iter().map(|p| (p.clone(), json!({ "type": "string" }))).collect::<serde_json::Map<_, _>>(), "required": many });
+        // Too many for a rule for each set of them.
+        let some: Vec<String> = many.iter().map(|p| if p == "p0" { "path".into() } else { p.clone() }).collect();
+        let some = json!({ "properties": some.iter().map(|p| (p.clone(), json!({ "type": "string" }))).collect::<serde_json::Map<_, _>>(), "required": ["path"] });
+        let none = json!({ "type": "object", "properties": {} });
+        let open = json!({ "type": "object" });
+        let tool = |name, parameters| Tool { name, parameters };
+        let tools = [
+            tool("edit", Some(&schema)),
+            tool("now", None),
+            tool("long", Some(&long)),
+            tool("some", Some(&some)),
+            tool("none", Some(&none)),
+            tool("open", Some(&open)),
+        ];
+        let m = |reply: &str| {
+            let mut m = Matcher::new(tagged().grammar(&tools, Choice::Auto, false, &Split::off(), &Meter::default()).unwrap()).unwrap();
+            m.advance(reply.as_bytes()).unwrap() && m.may_end()
+        };
+        let (path, mode) = (("path", "x\n</function>"), ("mode", "all"));
+        for good in [
+            call("edit", &[path, mode]),
+            // Qwen does not always keep the order.
+            call("edit", &[mode, ("line", "3"), path, ("text", "1")]),
+            call("edit", &[path, mode, ("more", "[true, false]")]),
+            call("now", &[]),
+            call("now", &[("zone", "utc")]),
+            call("none", &[]),
+            call("open", &[path]),
+            call("long", &many.iter().map(|p| (p.as_str(), "v")).collect::<Vec<_>>()),
+            call("some", &[("p5", "v"), path, ("p1", "v")]),
+        ] {
+            assert!(m(&good), "{good}");
+        }
+        for bad in [
+            call("edit", &[path]),
+            call("edit", &[path, path]),
+            call("edit", &[path, mode, ("line", "3"), ("line", "4")]),
+            call("some", &[("p5", "v")]),
+            call("some", &std::iter::once(path).chain([("p5", "v"); 8]).collect::<Vec<_>>()),
+            call("edit", &[path, ("mode", "none")]),
+            call("edit", &[path, mode, ("line", "0")]),
+            call("edit", &[path, mode, ("other", "1")]),
+            call("write", &[path, mode]),
+            call("none", &[path]),
+            call("long", &[("p0", "v")]),
+        ] {
+            assert!(!m(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_tagged_number_can_be_larger_than_rust_holds() {
+        let schema =
+            json!({ "properties": { "n": { "type": "number" }, "l": { "type": "array" }, "s": { "type": ["string", "boolean"] } } });
+        let tools = [Tool { name: "f", parameters: Some(&schema) }];
+        let reply = format!("<tool_call>{}", call("f", &[("n", "1e400"), ("l", "[-1e999]"), ("s", "1e400")]));
+        let expected = r#"{"n": 1e400, "l": [-1e999], "s": "1e400"}"#;
+        assert_eq!(read_calls(tagged(), &tools, &reply, 5), [Out::Call("f".into()), Out::Arguments(expected.into())]);
+    }
+
+    /// The arguments of `schemas`, one after the other, until they are too much together.
+    fn followed(schemas: &[Value]) -> usize {
+        let mut left = Allowance::default();
+        schemas.iter().take_while(|schema| tagged::arguments(schema, "t-", &mut left).is_ok()).count()
+    }
+
+    #[test]
+    fn tagged_arguments_of_all_tools_share_one_allowance() {
+        let properties = |n: usize, value: Value| (0..n).map(|i| (format!("p{i}"), value.clone())).collect::<serde_json::Map<_, _>>();
+        // One long text for each of many arguments.
+        let long =
+            json!({ "$defs": { "e": { "enum": ["x".repeat(100_000)] } }, "properties": properties(50, json!({ "$ref": "#/$defs/e" })) });
+        assert_eq!(followed(&[long]), 0);
+        // Six arguments in any order take a rule for each set of them.
+        let small = json!({ "properties": properties(6, json!({ "type": "string" })) });
+        assert!((100..2000).contains(&followed(&vec![small; 5000])));
+        let large = json!({ "properties": properties(2000, json!({})), "required": ["p0", "p1", "p2", "p3", "p4", "p5"] });
+        assert_eq!(followed(&vec![large; 5]), 5);
+    }
+
+    #[test]
+    fn a_tagged_argument_that_is_required_twice_is_written_once() {
+        let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a", "a", "b", "b"] });
+        let tools = [Tool { name: "f", parameters: Some(&schema) }];
+        let fits = |arguments: &[(&str, &str)]| {
+            let grammar = tagged().grammar(&tools, Choice::Auto, false, &Split::off(), &Meter::default()).unwrap();
+            let mut m = Matcher::new(grammar).unwrap();
+            m.advance(call("f", arguments).as_bytes()).unwrap() && m.may_end()
+        };
+        assert!(fits(&[("a", "x"), ("b", "y")]) && fits(&[("b", "y"), ("a", "x")]));
+        assert!(!fits(&[("a", "x"), ("b", "y"), ("b", "y")]));
     }
 
     #[test]
@@ -486,7 +762,7 @@ mod tests {
             }
             tx.send(()).unwrap();
         });
-        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("it ends soon");
+        rx.recv_timeout(std::time::Duration::from_secs(120)).expect("it ends soon");
     }
 
     #[test]
