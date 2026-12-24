@@ -6,6 +6,7 @@ use crate::cpu::math;
 use crate::cpu::matmul::PACK_FROM;
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
+use crate::known;
 use crate::model::{rope_frequencies, Job, Mat, RopeScaling, Src, Worker};
 use crate::quant::dequantize_row;
 use crate::tokenizer::Tokenizer;
@@ -63,26 +64,26 @@ fn unsupported(what: impl std::fmt::Display) -> Error {
     Error::new(Code::UnsupportedArch, format!("this embedding model is not supported: {what}"))
 }
 
-/// Reads tensors and remembers how many.
-struct Reader {
-    src: Src,
-    read: usize,
-}
+/// What a file can set. The last six are only right with one value.
+const SETTINGS: [&str; 14] = [
+    "block_count",
+    "context_length",
+    "embedding_length",
+    "feed_forward_length",
+    "attention.head_count",
+    "attention.layer_norm_epsilon",
+    "pooling_type",
+    "rope.freq_base",
+    "attention.causal",
+    "attention.head_count_kv",
+    "attention.key_length",
+    "attention.value_length",
+    "rope.dimension_count",
+    "rope.scaling.type",
+];
 
-impl Reader {
-    fn mat(&mut self, name: &str, cols: usize, rows: usize) -> Result<Mat> {
-        self.read += 1;
-        self.src.mat(name, cols, rows)
-    }
-
-    fn vector(&mut self, name: &str, n: usize) -> Result<Vec<f32>> {
-        self.read += 1;
-        self.src.f32_tensor(name, n)
-    }
-
-    fn norm(&mut self, name: &str, n: usize) -> Result<Norm> {
-        Ok(Norm { weight: self.vector(&format!("{name}.weight"), n)?, bias: self.vector(&format!("{name}.bias"), n)? })
-    }
+fn norm(src: &Src, name: &str, n: usize) -> Result<Norm> {
+    Ok(Norm { weight: src.f32_tensor(&format!("{name}.weight"), n)?, bias: src.f32_tensor(&format!("{name}.bias"), n)? })
 }
 
 impl Embedder {
@@ -92,6 +93,7 @@ impl Embedder {
         if arch != ARCH {
             return Err(Error::new(Code::UnsupportedArch, format!("'{arch}' is not a supported type of embedding model")));
         }
+        known::settings(&g, ARCH, &SETTINGS)?;
         let key = |s: &str| format!("{ARCH}.{s}");
         let need = |s: &str| {
             let missing = || Error::new(Code::GgufCorrupt, format!("missing metadata {}", key(s)));
@@ -117,7 +119,7 @@ impl Embedder {
                 return Err(unsupported(format!("{name} is {v}")));
             }
         }
-        if g.get_str(&key("rope.scaling.type")).is_some_and(|s| s != "none") || g.get(&key("rope.scaling.factor")).is_some() {
+        if g.get_str(&key("rope.scaling.type")).is_some_and(|s| s != "none") {
             return Err(unsupported("it stretches positions"));
         }
         if g.get(&key("attention.causal")).and_then(Value::as_bool) != Some(false) {
@@ -129,16 +131,28 @@ impl Embedder {
             other => return Err(unsupported(format!("its pooling type is {other:?}"))),
         };
         let base = g.get_f64(&key("rope.freq_base")).unwrap_or(10000.0) as f32;
-        let (freqs, _) = rope_frequencies(base, head_dim, None, RopeScaling::None);
 
         let tok = Tokenizer::from_gguf(&g)?;
         let name = g.get_str("general.name").unwrap_or(ARCH).to_string();
         let kinds = g.get_u64("tokenizer.ggml.token_type_count").unwrap_or(0) as usize;
-        let count = g.tensors.len();
-        let mut r = Reader { src: Src::Gguf(g), read: 0 };
-        let tokens = r.mat("token_embd.weight", dim, tok.n_vocab())?;
-        let kind = if r.src.has("token_types.weight") {
-            let all = r.mat("token_types.weight", dim, kinds)?;
+        // Queries, keys and values are in one matrix or in three.
+        let joined = |i: usize| g.tensor(&format!("blk.{i}.attn_qkv.weight")).is_some();
+        known::weights(&g, |layer, name| match (layer, name) {
+            (None, "token_embd.weight" | "token_types.weight" | "token_embd_norm.weight" | "token_embd_norm.bias") => true,
+            (Some(i), "attn_qkv.weight") => i < blocks,
+            (Some(i), "attn_q.weight" | "attn_k.weight" | "attn_v.weight") => i < blocks && !joined(i),
+            (Some(i), "attn_output.weight" | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight") => i < blocks,
+            (Some(i), "attn_output_norm.weight" | "attn_output_norm.bias" | "layer_output_norm.weight" | "layer_output_norm.bias") => {
+                i < blocks
+            }
+            _ => false,
+        })?;
+        let src = Src::Gguf(g);
+        // Now `dim` is known to fit in the file. Before this, a damaged one could ask for any amount of memory.
+        let tokens = src.mat("token_embd.weight", dim, tok.n_vocab())?;
+        let (freqs, _) = rope_frequencies(base, head_dim, None, RopeScaling::None);
+        let kind = if src.has("token_types.weight") {
+            let all = src.mat("token_types.weight", dim, kinds)?;
             if kinds == 0 {
                 return Err(Error::new(Code::GgufCorrupt, "the model has no token types"));
             }
@@ -148,32 +162,29 @@ impl Embedder {
         } else {
             None
         };
-        let norm = r.norm("token_embd_norm", dim)?;
         let mut layers = Vec::with_capacity(blocks);
         for i in 0..blocks {
             let name = |s: &str| format!("blk.{i}.{s}");
-            let [q, k, v] = if r.src.has(&name("attn_qkv.weight")) {
-                let all = r.mat(&name("attn_qkv.weight"), dim, 3 * dim)?;
+            let [q, k, v] = if src.has(&name("attn_qkv.weight")) {
+                let all = src.mat(&name("attn_qkv.weight"), dim, 3 * dim)?;
                 [0, 1, 2].map(|part| all.sub(part * dim, dim))
             } else {
-                let mut one = |s: &str| r.mat(&name(s), dim, dim);
+                let one = |s: &str| src.mat(&name(s), dim, dim);
                 [one("attn_q.weight")?, one("attn_k.weight")?, one("attn_v.weight")?]
             };
             layers.push(Layer {
                 q,
                 k,
                 v,
-                out: r.mat(&name("attn_output.weight"), dim, dim)?,
-                attn_norm: r.norm(&name("attn_output_norm"), dim)?,
-                gate: r.mat(&name("ffn_gate.weight"), dim, ff)?,
-                up: r.mat(&name("ffn_up.weight"), dim, ff)?,
-                down: r.mat(&name("ffn_down.weight"), ff, dim)?,
-                ff_norm: r.norm(&name("layer_output_norm"), dim)?,
+                out: src.mat(&name("attn_output.weight"), dim, dim)?,
+                attn_norm: norm(&src, &name("attn_output_norm"), dim)?,
+                gate: src.mat(&name("ffn_gate.weight"), dim, ff)?,
+                up: src.mat(&name("ffn_up.weight"), dim, ff)?,
+                down: src.mat(&name("ffn_down.weight"), ff, dim)?,
+                ff_norm: norm(&src, &name("layer_output_norm"), dim)?,
             });
         }
-        if r.read != count {
-            return Err(unsupported(format!("{} of its {count} tensors are unknown", count - r.read)));
-        }
+        let norm = norm(&src, "token_embd_norm", dim)?;
         Ok(Embedder { tok, name, dim, heads, max_tokens, eps, pooling, freqs, tokens, kind, norm, layers })
     }
 

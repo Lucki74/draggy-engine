@@ -8,6 +8,8 @@ pub mod cpu;
 mod delta_net;
 pub mod embed;
 pub mod error;
+mod gate;
+mod gemma4;
 pub mod generate;
 pub mod gguf;
 pub mod grammar;
@@ -16,6 +18,8 @@ pub mod hardware;
 mod hyper;
 #[rustfmt::skip]
 mod iq_tables;
+mod known;
+mod minicpm5;
 pub mod mmap;
 pub mod model;
 mod ngram;

@@ -36,7 +36,7 @@ Parity against llama.cpp (the oracle):
 cargo run --release -p infer-cli -- parity <model.gguf> --llama-dir .local/llama
 ```
 
-`crates/infer-core/tests/qwen35.rs` compares small made-up models with scores recorded from llama.cpp, so it needs neither a model nor llama.cpp. After a change to the models in `tests/common`, record the scores again with `scripts/record-llama.py`, which says how.
+`crates/infer-core/tests/qwen35.rs`, `options.rs`, `gated.rs` and `gemma4.rs` compare small made-up models with scores recorded from llama.cpp, so they need neither a model nor llama.cpp. After a change to the models in `tests/common`, record the scores again with `scripts/record-llama.py`, which says how.
 
 `crates/infer-core/tests/embed.rs` does the same for `src/embed.rs`, which turns texts into vectors. `src/word_chars.rs` is written by `scripts/make-word-chars.py` from llama.cpp's Unicode tables.
 

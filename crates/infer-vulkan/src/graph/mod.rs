@@ -11,8 +11,8 @@ mod vk;
 
 use check::Wrong;
 use infer_core::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times,
-    Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime,
+    Times, Timing, Weight,
 };
 use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
@@ -105,10 +105,21 @@ macro_rules! spv {
     };
 }
 
+/// The form in which a kernel reads activations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    Floats,
+    /// 16-bit floats.
+    Halves,
+    /// 8-bit numbers with a scale for every 32.
+    Bytes,
+}
+
 /// A matrix kernel whose workgroups each compute `rows` rows for `tokens` tokens.
 struct Tile {
     rows: usize,
     tokens: usize,
+    reads: Reads,
     /// Floats a workgroup needs when the kernel is emulated.
     scratch: usize,
     mul: Arc<Pipeline>,
@@ -142,12 +153,12 @@ impl Tiles {
     }
 
     /// The tile for products of `m` tokens with `rows` rows. The first tiles take up to as many tokens as they have.
-    /// With `nv_matrix` there are five, and llama.cpp's rule picks from the last three so that the tiles keep all
-    /// cores busy.
+    /// Of the `mat_nv` kernels there are five, and llama.cpp's rule picks from the last three so that the tiles keep
+    /// all cores busy.
     fn pick(&self, ty: GgmlType, rows: usize, m: usize) -> &Tile {
         let tiles = &self.by_type[&ty];
         let last = &tiles[tiles.len() - 1];
-        if !self.traits.nv_matrix || m <= tiles[1].tokens {
+        if last.reads != Reads::Halves || m <= tiles[1].tokens {
             return tiles.iter().find(|t| t.tokens >= m).unwrap_or(last);
         }
         let (small, medium, cores) = (&tiles[2], &tiles[3], self.traits.cores as usize);
@@ -214,8 +225,7 @@ struct Vector {
     mul_kv: Arc<Pipeline>,
     /// Rows one workgroup computes.
     rows: usize,
-    /// It reads 8-bit activations instead of floats.
-    quantized: bool,
+    reads: Reads,
 }
 
 /// Which `Vector` a matrix uses: its type, float activations, and a workgroup of four subgroups.
@@ -227,7 +237,17 @@ fn vector_kind(t: &Traits, ty: GgmlType, rows: usize, cols: usize) -> VectorKind
     let few = if ty == GgmlType::Q6K { rows < 4096 } else { rows <= 8192 };
     let wide = t.wide_vectors && few && cols >= 1024;
     // The kernels need workgroups of 16 or more, which one small subgroup is not.
-    (ty, ty == GgmlType::Q6K || (t.float_vectors && cols <= 4096), wide || t.subgroup < 32)
+    let floats = match ty {
+        GgmlType::Q4K => t.float_vectors && cols <= 4096,
+        GgmlType::Q5K | GgmlType::Q8_0 => false,
+        _ => true,
+    };
+    (ty, floats, wide || t.subgroup < 32)
+}
+
+/// Whether there are `mat_nv` kernels for weights of this type.
+fn has_nv_tiles(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
 }
 
 /// Makes a pipeline from a kernel, its bindings, push constants in words, subgroup size and constants.
@@ -286,12 +306,20 @@ impl Kernels {
                     (GgmlType::Q4K, true, true) => (spv!("mat_vec_q4_k_float_wide"), spv!("mat_vec_q4_k_float_wide_kv"), 2),
                     (GgmlType::Q6K, _, false) => (spv!("mat_vec_q6_k"), spv!("mat_vec_q6_k_kv"), 2),
                     (GgmlType::Q6K, _, true) => (spv!("mat_vec_q6_k_wide"), spv!("mat_vec_q6_k_wide_kv"), 2),
+                    (GgmlType::Q5K, _, false) => (spv!("mat_vec_q5_k"), spv!("mat_vec_q5_k_kv"), 1),
+                    (GgmlType::Q5K, _, true) => (spv!("mat_vec_q5_k_wide"), spv!("mat_vec_q5_k_wide_kv"), 1),
+                    (GgmlType::Q8_0, _, false) => (spv!("mat_vec_q8_0"), spv!("mat_vec_q8_0_kv"), 1),
+                    (GgmlType::Q8_0, _, true) => (spv!("mat_vec_q8_0_wide"), spv!("mat_vec_q8_0_wide_kv"), 1),
+                    (GgmlType::Bf16, _, false) => (spv!("mat_vec_bf16"), spv!("mat_vec_bf16_kv"), 2),
+                    (GgmlType::Bf16, _, true) => (spv!("mat_vec_bf16_wide"), spv!("mat_vec_bf16_wide_kv"), 2),
+                    (GgmlType::F32, _, false) => (spv!("mat_vec_f32"), spv!("mat_vec_f32_kv"), 1),
+                    (GgmlType::F32, _, true) => (spv!("mat_vec_f32_wide"), spv!("mat_vec_f32_wide_kv"), 1),
                     (o, ..) => return Err(format!("the whole-token graph has no kernels for {} weights", o.name())),
                 };
                 let c = [if kind.2 { sub * 4 } else { sub }, rows as u32, 1];
                 let (mul, mul_kv) = (make(mul, 5, 13, sub, &c)?, make(mul_kv, 5, 13, sub, &c)?);
                 let rows = if t.half_wide && kind.2 { rows * 2 } else { rows };
-                e.insert(Vector { mul, mul_kv, rows, quantized: !kind.1 });
+                e.insert(Vector { mul, mul_kv, rows, reads: if kind.1 { Reads::Floats } else { Reads::Bytes } });
             }
         }
         let made = Kernels {
@@ -331,6 +359,7 @@ impl Kernels {
                 Ok(Tile {
                     rows: c[1] as usize,
                     tokens: c[2] as usize,
+                    reads: Reads::Halves,
                     scratch: emulate::scratch_len(c[1] as usize, c[2] as usize, c[3] as usize),
                     mul: make(mul, 3, 30, 0, &consts)?,
                     mul_add: make(mul_add, 4, 30, 0, &consts)?,
@@ -341,19 +370,29 @@ impl Kernels {
     }
 
     fn tiles(t: &Traits, ty: GgmlType, make: &Make) -> Result<Vec<Tile>, String> {
-        if t.nv_matrix {
+        if t.nv_matrix && has_nv_tiles(ty) {
             return Kernels::nv_tiles(t, ty, make);
         }
+        let floats = matches!(ty, GgmlType::F32 | GgmlType::Bf16);
         let q6 = ty == GgmlType::Q6K;
-        let spv = match (q6, t.int_matrix) {
-            (false, true) => [spv!("mat_mul_q4_k"), spv!("mat_mul_q4_k_add"), spv!("mat_mul_q4_k_kv")],
-            (true, true) => [spv!("mat_mul_q6_k"), spv!("mat_mul_q6_k_add"), spv!("mat_mul_q6_k_kv")],
-            (false, false) => [spv!("mat_dot_q4_k"), spv!("mat_dot_q4_k_add"), spv!("mat_dot_q4_k_kv")],
-            (true, false) => [spv!("mat_dot_q6_k"), spv!("mat_dot_q6_k_add"), spv!("mat_dot_q6_k_kv")],
+        let spv = match (ty, t.int_matrix) {
+            (GgmlType::Q4K, true) => [spv!("mat_mul_q4_k"), spv!("mat_mul_q4_k_add"), spv!("mat_mul_q4_k_kv")],
+            (GgmlType::Q5K, true) => [spv!("mat_mul_q5_k"), spv!("mat_mul_q5_k_add"), spv!("mat_mul_q5_k_kv")],
+            (GgmlType::Q6K, true) => [spv!("mat_mul_q6_k"), spv!("mat_mul_q6_k_add"), spv!("mat_mul_q6_k_kv")],
+            (GgmlType::Q8_0, true) => [spv!("mat_mul_q8_0"), spv!("mat_mul_q8_0_add"), spv!("mat_mul_q8_0_kv")],
+            (GgmlType::Q4K, false) => [spv!("mat_dot_q4_k"), spv!("mat_dot_q4_k_add"), spv!("mat_dot_q4_k_kv")],
+            (GgmlType::Q5K, false) => [spv!("mat_dot_q5_k"), spv!("mat_dot_q5_k_add"), spv!("mat_dot_q5_k_kv")],
+            (GgmlType::Q6K, false) => [spv!("mat_dot_q6_k"), spv!("mat_dot_q6_k_add"), spv!("mat_dot_q6_k_kv")],
+            (GgmlType::Q8_0, false) => [spv!("mat_dot_q8_0"), spv!("mat_dot_q8_0_add"), spv!("mat_dot_q8_0_kv")],
+            (GgmlType::Bf16, _) => [spv!("mat_float_bf16"), spv!("mat_float_bf16_add"), spv!("mat_float_bf16_kv")],
+            (GgmlType::F32, _) => [spv!("mat_float_f32"), spv!("mat_float_f32_add"), spv!("mat_float_f32_kv")],
+            (o, _) => return Err(format!("the whole-token graph has no kernels for {} weights", o.name())),
         };
         // Workgroup size, rows, tokens, depth, rows and tokens per subgroup of 32, passes, then the split of those
         // into registers or matrices.
-        let consts: Vec<Vec<u32>> = if t.int_matrix {
+        let consts: Vec<Vec<u32>> = if floats {
+            vec![vec![32, 32, 32, 16, 32, 32, 2, 2, 2, 1, 32, 0], vec![128, 64, 64, 16, 32, 32, 2, 4, 2, 1, 32, 0]]
+        } else if t.int_matrix {
             let order = if t.wrong_order { 5 } else { 0 };
             [(16, 16, 16), (64, 32, 16), (64, 64, 32), (if q6 { 64 } else { 128 }, 128, 32)]
                 .iter()
@@ -370,11 +409,14 @@ impl Kernels {
             ]
         };
         // Bytes of shared memory per row and per token: values, scales, and what removes offsets.
-        let (per_row, per_token) = match (t.int_matrix, q6) {
-            (true, _) => (176, 176),
-            (false, false) => (80, 144),
-            (false, true) => (144, 144),
+        let (per_row, per_token) = match (ty, t.int_matrix) {
+            (GgmlType::F32, _) => (136, 136),
+            (GgmlType::Bf16, _) => (72, 72),
+            (_, true) => (176, 176),
+            (GgmlType::Q4K, false) => (80, 144),
+            _ => (144, 144),
         };
+        let (reads, push) = if floats { (Reads::Floats, 30) } else { (Reads::Bytes, 18) };
         let fits = |c: &&Vec<u32>| c[0] <= t.invocations && c[1] * per_row + c[2] * per_token + 64 <= t.shared_bytes;
         let sub = t.subgroup.min(32);
         let tile = |c: &Vec<u32>| {
@@ -382,10 +424,11 @@ impl Kernels {
             Ok(Tile {
                 rows: c[1] as usize,
                 tokens: c[2] as usize,
+                reads,
                 scratch: 0,
-                mul: make(mul, 3, 18, sub, c)?,
-                mul_add: make(mul_add, 4, 18, sub, c)?,
-                mul_kv: make(mul_kv, 4, 18, sub, c)?,
+                mul: make(mul, 3, push, sub, c)?,
+                mul_add: make(mul_add, 4, push, sub, c)?,
+                mul_kv: make(mul_kv, 4, push, sub, c)?,
             })
         };
         consts.iter().filter(fits).map(tile).collect()
@@ -411,12 +454,13 @@ struct Mat {
 
 struct Layer {
     attn_norm: Slice,
-    wq: Mat,
-    wk: Mat,
-    wv: Mat,
-    wo: Mat,
+    mixer: Mixer,
     ffn_norm: Slice,
     ffn: Ffn,
+}
+
+enum Mixer {
+    Attention { wq: Mat, wk: Mat, wv: Mat, wo: Mat },
 }
 
 enum Ffn {
@@ -431,25 +475,33 @@ enum Ffn {
 
 impl Layer {
     fn mats(&self) -> impl Iterator<Item = &Mat> {
+        let mixer = match &self.mixer {
+            Mixer::Attention { wq, wk, wv, wo } => vec![wq, wk, wv, wo],
+        };
         let ffn = match &self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
             Ffn::Experts => vec![],
         };
-        [&self.wq, &self.wk, &self.wv, &self.wo].into_iter().chain(ffn)
+        mixer.into_iter().chain(ffn)
     }
 
     fn mats_mut(&mut self) -> impl Iterator<Item = &mut Mat> {
+        let mixer = match &mut self.mixer {
+            Mixer::Attention { wq, wk, wv, wo } => vec![wq, wk, wv, wo],
+        };
         let ffn = match &mut self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
             Ffn::Experts => vec![],
         };
-        [&mut self.wq, &mut self.wk, &mut self.wv, &mut self.wo].into_iter().chain(ffn)
+        mixer.into_iter().chain(ffn)
     }
 }
 
 /// The matrices of a layer that go to the card.
 fn weights<'a>(l: &DecoderLayer<'a>) -> Vec<Weight<'a>> {
-    let mut all = vec![l.wq, l.wk, l.wv, l.wo];
+    let mut all = match &l.mixer {
+        DecoderMixer::Attention { wq, wk, wv, wo } => vec![*wq, *wk, *wv, *wo],
+    };
     if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
         all.extend([*gate, *up, *down]);
     }
@@ -613,7 +665,8 @@ impl Net {
         }
         let share = (d.n_head / d.n_head_kv) as u32;
         let start = Instant::now();
-        let special = std::mem::take(&mut t.nv_matrix).then(|| Traits { nv_matrix: true, ..t.clone() });
+        let special =
+            (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| has_nv_tiles(m.0))).then(|| Traits { nv_matrix: true, ..t.clone() });
         let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, &mats)?;
         log::debug!("kernels: {} ms to compile with {}", start.elapsed().as_millis(), t.matrices());
         let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
@@ -626,10 +679,11 @@ impl Net {
         for l in &d.layers {
             layers.push(Layer {
                 attn_norm: p.floats(l.attn_norm)?,
-                wq: p.mat(&l.wq)?,
-                wk: p.mat(&l.wk)?,
-                wv: p.mat(&l.wv)?,
-                wo: p.mat(&l.wo)?,
+                mixer: match &l.mixer {
+                    DecoderMixer::Attention { wq, wk, wv, wo } => {
+                        Mixer::Attention { wq: p.mat(wq)?, wk: p.mat(wk)?, wv: p.mat(wv)?, wo: p.mat(wo)? }
+                    }
+                },
                 ffn_norm: p.floats(l.ffn_norm)?,
                 ffn: match &l.ffn {
                     DecoderFfn::Dense { gate, up, down } => Ffn::Dense { gate: p.mat(gate)?, up: p.mat(up)?, down: p.mat(down)? },
@@ -926,20 +980,24 @@ impl State {
             let xn = self.xn.at(0, n as u64 * row);
             b.norm(&x, &l.attn_norm, &xn, n);
             let xq = acts(xn, n);
-            b.convert(&xq, &[(&l.wq, m), (&l.wk, n), (&l.wv, n)]);
-            b.mat(&l.wq, &xq, m, Out::Plain(&self.q.all()));
-            b.mat(&l.wk, &xq, n, Out::Plain(&self.k.all()));
-            let stored = if n == 1 { &last_pos } else { &every_pos };
-            b.mat(&l.wv, &xq, n, Out::Cache(&vc.all(), stored));
-            b.rope(&self.q.all(), &self.q.all(), pos, net.n_head, m, false);
-            b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, true);
-            b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv);
-
-            let from = self.row_of(&x, n - m, m);
             let to = self.x.at(0, m as u64 * row);
-            let a = acts(self.attn.all(), m);
-            b.convert(&a, &[(&l.wo, m)]);
-            b.mat(&l.wo, &a, m, Out::Add(&to, &from));
+            match &l.mixer {
+                Mixer::Attention { wq, wk, wv, wo } => {
+                    b.convert(&xq, &[(wq, m), (wk, n), (wv, n)]);
+                    b.mat(wq, &xq, m, Out::Plain(&self.q.all()));
+                    b.mat(wk, &xq, n, Out::Plain(&self.k.all()));
+                    let stored = if n == 1 { &last_pos } else { &every_pos };
+                    b.mat(wv, &xq, n, Out::Cache(&vc.all(), stored));
+                    b.rope(&self.q.all(), &self.q.all(), pos, net.n_head, m, false);
+                    b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, true);
+                    b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv);
+
+                    let from = self.row_of(&x, n - m, m);
+                    let a = acts(self.attn.all(), m);
+                    b.convert(&a, &[(wo, m)]);
+                    b.mat(wo, &a, m, Out::Add(&to, &from));
+                }
+            }
 
             let xn = self.xn.at(0, m as u64 * row);
             b.norm(&to, &l.ffn_norm, &xn, m);
@@ -1081,6 +1139,16 @@ struct Acts {
     n: usize,
 }
 
+impl Acts {
+    fn read_as(&self, r: Reads) -> &Slice {
+        match r {
+            Reads::Floats => &self.f,
+            Reads::Halves => &self.h,
+            Reads::Bytes => &self.q,
+        }
+    }
+}
+
 /// The queries of attention, its result, and room for the parts of one token.
 #[derive(Clone)]
 struct Heads {
@@ -1140,14 +1208,16 @@ impl Builder<'_> {
     /// Converts `a` to what the products of `mats` with that many tokens read.
     fn convert(&mut self, a: &Acts, mats: &[(&Mat, usize)]) {
         let k = &self.net.kernels;
-        let halves = self.tiles.traits.nv_matrix;
         let ne = a.n * mats[0].0.cols;
-        if mats.iter().any(|(w, m)| if *m > 1 { !halves } else { k.vectors[&w.kind].quantized }) {
+        let form = |w: &Mat, m: usize| if m > 1 { self.tiles.by_type[&w.ty][0].reads } else { k.vectors[&w.kind].reads };
+        let read = |r| mats.iter().any(|(w, m)| form(w, *m) == r);
+        let (bytes, halves) = (read(Reads::Bytes), read(Reads::Halves));
+        if bytes {
             let groups = ne.div_ceil(self.net.traits.subgroup as usize * 4);
             let bind = vec![(a.f.clone(), Use::Read), (a.q.clone(), Use::Write)];
             self.push("quantize", &k.quantize, bind, vec![ne as u32, groups as u32], [groups.min(65535) as u32, 1, 1]);
         }
-        if halves && mats.iter().any(|(_, m)| *m > 1) {
+        if halves {
             let mut p = vec![0; 30]; // the shapes, offsets and parameters after `ne` are unused
             p[0] = ne as u32;
             let bind = vec![(a.f.clone(), Use::Read), (a.h.clone(), Use::Write)];
@@ -1168,9 +1238,8 @@ impl Builder<'_> {
             debug_assert_eq!(m, a.n);
             let t = m as u32;
             let traits = &self.tiles.traits;
-            let acts = if traits.nv_matrix { &a.h } else { &a.q };
-            let mut bind = vec![(w.at.clone(), Use::Read), (acts.clone(), Use::Read)];
             let k = self.tile.map_or_else(|| self.tiles.pick(w.ty, w.rows, m), |i| &self.tiles.by_type[&w.ty][i]);
+            let mut bind = vec![(w.at.clone(), Use::Read), (a.read_as(k.reads).clone(), Use::Read)];
             let pipe = match out {
                 Out::Plain(d) => {
                     bind.push((d.clone(), Use::Write));
@@ -1189,9 +1258,9 @@ impl Builder<'_> {
             // ne02 ne12 broadcast2 broadcast3, scale_per_expert scale_ne0
             let mut p = vec![rows, t, cols, cols, cols, rows, rows * cols, cols * t, rows * t, 0, 1, cols, 1, 1, 1, 1, 0, 0];
             let groups = [w.rows.div_ceil(k.rows), m.div_ceil(k.tokens)];
-            if traits.nv_matrix {
-                // padded_N: the last tile reads activations past the last token, which the buffer has room for, and
-                // drops what it computes from them. The rest is for batches and Stream-K.
+            if k.reads != Reads::Bytes {
+                // padded_N: the last tile of `mat_nv` reads activations past the last token, which the buffer has room
+                // for, and drops what it computes from them. The rest is for batches and Stream-K.
                 p.push(t.next_multiple_of(k.tokens as u32));
                 p.resize(30, 0);
             }
@@ -1204,7 +1273,6 @@ impl Builder<'_> {
         }
         let net = self.net;
         let k = &net.kernels.vectors[&w.kind];
-        let acts = if k.quantized { &a.q } else { &a.f };
         let (pipe, d, extra, flags) = match out {
             Out::Plain(d) => (&k.mul, d, d, 0),
             Out::Add(d, r) => (&k.mul, d, r, 1), // MAT_VEC_FUSION_FLAGS_BIAS0
@@ -1212,7 +1280,7 @@ impl Builder<'_> {
         };
         let bind = vec![
             (w.at.clone(), Use::Read),
-            (acts.clone(), Use::Read),
+            (a.read_as(k.reads).clone(), Use::Read),
             (d.clone(), Use::Write),
             (extra.clone(), Use::Read),
             (extra.clone(), Use::Read),

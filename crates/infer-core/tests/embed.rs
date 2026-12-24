@@ -2,12 +2,12 @@
 
 mod common;
 
+use common::compare::{largest_gap, through_file};
 use common::encoder::{nomic, nomic_first};
 use common::{Gguf, Meta, Tensor};
 use infer_core::embed::Embedder;
 use infer_core::{Code, Result};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Named = (&'static str, fn() -> Gguf, f32);
 /// Each with the most that a value may differ from llama.cpp. The values are about 0.06 in the first and 0.12 in the second.
@@ -26,14 +26,7 @@ fn write_models() {
 }
 
 fn load(g: &Gguf) -> Result<Embedder> {
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let name = format!("draggy-embed-{}-{}.gguf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-    let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, g.bytes()).unwrap();
-    let m = Embedder::load(&path);
-    // Windows can't remove a file that is mapped, so there it stays until the system cleans up.
-    let _ = std::fs::remove_file(&path);
-    m
+    through_file(g, Embedder::load)
 }
 
 struct Recorded {
@@ -52,8 +45,7 @@ fn recorded(name: &str) -> Vec<Recorded> {
 fn gap(m: &Embedder, want: &[Recorded]) -> f32 {
     let tokens: Vec<Vec<u32>> = want.iter().map(|r| r.tokens.clone()).collect();
     let got = m.embed(&tokens).unwrap();
-    let pairs = got.iter().zip(want).flat_map(|(got, want)| got.iter().zip(&want.vector));
-    pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    got.iter().zip(want).map(|(got, want)| largest_gap(got, &want.vector)).fold(0.0, f32::max)
 }
 
 #[test]
@@ -140,6 +132,7 @@ fn models_it_would_get_wrong_are_an_error() {
         ("nomic-bert.attention.causal", Meta::Bool(true)),
         ("nomic-bert.attention.head_count_kv", Meta::U32(2)),
         ("nomic-bert.rope.scaling.type", Meta::Str("yarn".into())),
+        ("nomic-bert.expert_count", Meta::U32(4)),
     ] {
         refused(key, Code::UnsupportedArch, &|g| g.set(key, v.clone()));
     }
@@ -157,5 +150,28 @@ fn models_it_would_get_wrong_are_an_error() {
             let Some((_, Meta::Strs(tokens))) = g.meta.iter_mut().find(|(k, _)| k == "tokenizer.ggml.tokens") else { panic!() };
             tokens[1] = token.clone();
         });
+    }
+}
+
+/// A size from the file must not decide how much memory is asked for before a tensor has confirmed it.
+#[test]
+fn huge_sizes_are_an_error() {
+    for size in [1 << 50, 1 << 62, u64::MAX - 7] {
+        for key in ["embedding_length", "feed_forward_length", "block_count", "attention.head_count"] {
+            for heads in [1, 4] {
+                let mut g = nomic();
+                g.set("nomic-bert.attention.head_count", Meta::U32(heads));
+                g.set(&format!("nomic-bert.{key}"), Meta::U64(size));
+                let got = load(&g).err().unwrap_or_else(|| panic!("{key} = {size} loads"));
+                assert_eq!(got.code, Code::GgufCorrupt, "{key} = {size}: {got}");
+            }
+        }
+        let mut g = nomic();
+        g.set("tokenizer.ggml.token_type_count", Meta::U64(size));
+        assert_eq!(load(&g).err().unwrap().code, Code::GgufCorrupt);
+        // This one is only a limit for the length of a text.
+        let mut g = nomic();
+        g.set("nomic-bert.context_length", Meta::U64(size));
+        assert_eq!(load(&g).unwrap().embed(&[vec![5]]).unwrap()[0].len(), 256);
     }
 }

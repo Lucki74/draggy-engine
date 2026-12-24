@@ -4,8 +4,11 @@
 // Every file with tests compiles this module for itself and uses only a part of it.
 #![allow(dead_code)]
 
+pub mod compare;
 pub mod decoder;
 pub mod encoder;
+pub mod gated;
+pub mod gemma4;
 
 use infer_core::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
 
@@ -14,6 +17,7 @@ use infer_core::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
 pub enum Meta {
     U16(u16),
     U32(u32),
+    U64(u64),
     F32(f32),
     Str(String),
     Bool(bool),
@@ -94,6 +98,7 @@ impl Gguf {
             match v {
                 Meta::U16(v) => out.extend([&2u32.to_le_bytes()[..], &v.to_le_bytes()].concat()),
                 Meta::U32(v) => out.extend([4u32.to_le_bytes(), v.to_le_bytes()].concat()),
+                Meta::U64(v) => out.extend([&10u32.to_le_bytes()[..], &v.to_le_bytes()].concat()),
                 Meta::F32(v) => out.extend([6u32.to_le_bytes(), v.to_le_bytes()].concat()),
                 Meta::Bool(v) => out.extend([&7u32.to_le_bytes()[..], &[*v as u8]].concat()),
                 Meta::Str(v) => {

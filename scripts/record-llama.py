@@ -5,6 +5,8 @@
     python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts sparse joined_sparse
 
 For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 granite`.
+For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5 minicpm5_q8 minicpm5_plain`.
+For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
 
 For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first`.
 
@@ -22,6 +24,8 @@ PORT = 18997
 TEXT = "The cat sat on the mat, then it ran away in the rain. Another one ate 12 of them; the hen (in a tin) sang on!"
 # An accent that follows its letter, runs of spaces, line ends and digits.
 SPLITS = ["cafe\u0301 the e\u0301\u0301n", "a  the\n\n  hen 1234 it's IT'S", "<|im_start|>user\nthe<|im_end|>", "e\u0301!\u0301 \u0301x\r\n\tthe"]
+# Runs of line ends and markers, which count in Gemma 4.
+SPLITS += ["it\n the\n\n\nhen\n\n\n\n the \n ", "<|turn>user\nthe <|tool_call>on<turn|>\n \u2581</s>"]
 # One token, a few, and more than the 64 that llama.cpp takes at once in a gated delta net.
 LENGTHS = [1, 2, 5, 40, 80]
 # For models that turn a text into a vector: nothing, a word, accents, other alphabets, special tokens, and 63 tokens and more.
@@ -70,7 +74,7 @@ def record(folder, model):
     with server(folder, model, "-c", "1024"):
         vocab = json.load(urllib.request.urlopen(f"http://127.0.0.1:{PORT}/v1/models"))["data"][0]["meta"]["n_vocab"]
         ids = tokens(TEXT)
-        [letter] = tokens("a")
+        *_, letter = tokens("a")
         return {"texts": [[t, tokens(t)] for t in SPLITS], "prompt": ids, "scores": [[n, scores(ids[:n], vocab, letter)] for n in LENGTHS]}
 
 
