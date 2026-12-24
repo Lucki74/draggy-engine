@@ -825,11 +825,12 @@ mod tests {
             "root ::= root \"a\" | \"b\"",
             "root ::= \"x\" a\na ::= b? a \"y\"\nb ::= \"b\"",
             &nested,
-            // Nothing takes memory too, once there is enough of it.
-            &format!("root ::= {}", "|".repeat(MAX_OPS)),
         ] {
             assert_eq!(Grammar::parse(g).err().map(|e| e.code), Some(Code::Invalid), "{}", &g[..g.len().min(80)]);
         }
+        // Empty alternatives take memory too, so the end of these is never read.
+        let e = Grammar::parse(&format!("root ::= {} )", "|".repeat(MAX_OPS))).err().unwrap();
+        assert!(e.message.contains("too large"), "{e}");
         // Calling itself at the end, or around nothing, is fine.
         assert!(whole("root ::= \"a\" root | \"\"", &"a".repeat(100_000)));
         assert!(whole("root ::= (\"a\"*)*", "aaa"));

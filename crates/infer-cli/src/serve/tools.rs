@@ -490,6 +490,15 @@ mod tests {
     }
 
     #[test]
+    fn trying_out_tools_counts_for_the_request() {
+        let meter = Meter::default();
+        let large = format!("root ::= {}", "[a-z]{0,2000} ".repeat(50));
+        while Grammar::parse_within(&large, &meter).is_ok() {}
+        let tool = Tool { name: "t", parameters: None };
+        assert!(tags().grammar(&[tool], Choice::Must, false, &Split::off(), &meter).is_err());
+    }
+
+    #[test]
     fn a_schema_can_follow_reasoning() {
         let fits = |split: &Split, reply: &str| {
             let mut m = Matcher::new(schema_grammar(&json!({ "type": "integer" }), split, &Meter::default()).unwrap()).unwrap();
