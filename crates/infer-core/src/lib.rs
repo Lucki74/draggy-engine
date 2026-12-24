@@ -8,6 +8,7 @@ pub mod cpu;
 mod delta_net;
 pub mod error;
 mod gate;
+mod gemma4;
 pub mod generate;
 pub mod gguf;
 pub mod grammar;

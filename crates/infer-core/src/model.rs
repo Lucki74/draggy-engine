@@ -1,4 +1,4 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, minicpm5_moe, mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
@@ -10,6 +10,7 @@ use crate::cpu::{math, Cpu, Pool};
 use crate::delta_net::{self, DeltaNet, Memory};
 use crate::error::{Code, Error, Result};
 use crate::gate::{self, Gate};
+use crate::gemma4::{self, Gemma4};
 use crate::gguf::Gguf;
 use crate::graph::{
     part, Decoder, DecoderFfn, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
@@ -132,6 +133,11 @@ impl Mat {
             }
         }
         self
+    }
+
+    /// Size in the file.
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.rows * self.rb) as u64
     }
 
     /// Asks the OS to read this matrix into memory ahead of use.
@@ -291,6 +297,8 @@ pub struct Model {
     out_norm: Entry,
     out: Mat,
     layers: Vec<Layer>,
+    /// The layers of Gemma 4, which then stand in for `layers`.
+    gemma4: Option<Gemma4>,
     inv_freq: Vec<f32>,
     /// Frequencies for sliding-window layers when they use a different base.
     inv_freq_local: Vec<f32>,
@@ -550,6 +558,7 @@ struct Extra {
     hyper: Option<hyper::Shape>,
     ngrams: Option<ngram::Plan>,
     index: Option<block_index::Plan>,
+    gemma4: Option<gemma4::Plan>,
 }
 
 impl Default for Extra {
@@ -581,6 +590,7 @@ impl Default for Extra {
             hyper: None,
             ngrams: None,
             index: None,
+            gemma4: None,
         }
     }
 }
@@ -695,9 +705,8 @@ impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "phi3" | "minicpm5_moe" => {
-                RopeStyle::Neox
-            }
+            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
+            | "minicpm5_moe" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         let k = |s: &str| format!("{arch}.{s}");
@@ -792,6 +801,16 @@ impl Meta {
                     }
                 }
             }
+            "gemma4" => {
+                if !matches!(scaling, RopeScaling::None | RopeScaling::Linear { .. }) {
+                    return Err(Error::new(Code::UnsupportedArch, "this rope scaling is not supported for Gemma 4"));
+                }
+                let plan = gemma4::Plan::from_gguf(g, n_layer, n_embd, n_head)?;
+                x.embd_scale = (n_embd as f32).sqrt();
+                x.gelu = true;
+                x.final_softcap = plan.final_softcap;
+                x.gemma4 = Some(plan);
+            }
             "granite" | "granitemoe" => {
                 x.embd_scale = f("embedding_scale").unwrap_or(1.0);
                 x.attn_scale = f("attention.scale");
@@ -819,7 +838,10 @@ impl Meta {
                 Some(v) if x.n_expert > 0 => v as usize,
                 // As in llama.cpp, the length is then that of all the experts that a token uses.
                 _ if x.linear.is_some() && x.n_expert > 0 => need("feed_forward_length")? as usize / x.n_expert_used.max(1),
-                _ => need("feed_forward_length")? as usize,
+                _ => match &x.gemma4 {
+                    Some(plan) => plan.n_ff(),
+                    None => need("feed_forward_length")? as usize,
+                },
             },
             n_ctx_train,
             eps: g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
@@ -1078,8 +1100,13 @@ impl Model {
         };
         let out_norm = entry("output_norm.weight", "output_hc", false)?;
         let (qd, kvd) = (n_head * head_dim, n_head_kv * head_dim);
+        let gemma4 = x.gemma4.as_ref().map(|plan| {
+            let freqs = |factors: &[f32]| rope_frequencies(rope_base, n_rot, Some(factors), scaling).0;
+            Gemma4::load(&src, plan, [n_embd, n_head, n_vocab], freqs, off)
+        });
+        let gemma4 = gemma4.transpose()?;
         let mut layers = Vec::with_capacity(n_layer);
-        for i in 0..n_layer {
+        for i in 0..if gemma4.is_some() { 0 } else { n_layer } {
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
                 Some(plan) if plan.layers[i] => {
@@ -1233,6 +1260,7 @@ impl Model {
             out_norm,
             out,
             layers,
+            gemma4,
             inv_freq,
             inv_freq_local,
             rope_mscale,
@@ -1275,6 +1303,7 @@ impl Model {
     fn decoder(&self) -> std::result::Result<Decoder<'_>, String> {
         let hp = &self.hp;
         let extras = [
+            (self.gemma4.is_some(), "layers that share keys and values"),
             (self.linear_layers().any(|l| l.is_some()), "linear attention"),
             (hp.rope_style != RopeStyle::Norm, "rotary positions on split halves"),
             (hp.n_rot != hp.head_dim, "partial rotary positions"),
@@ -1357,6 +1386,9 @@ impl Model {
 
     /// Cache bytes needed per token position across all layers (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
+        if let Some(g) = &self.gemma4 {
+            return g.kv_bytes_per_token();
+        }
         let cached = self.linear_layers().filter(|l| l.is_none()).count();
         (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
     }
@@ -1366,9 +1398,11 @@ impl Model {
         self.file_bytes - self.bytes_read_as_needed()
     }
 
-    /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the n-gram table.
+    /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the
+    /// n-gram table and the per-layer embeddings.
     pub fn bytes_read_as_needed(&self) -> u64 {
-        self.linear_layers().flatten().filter_map(|l| l.ngrams.as_ref()).map(|n| n.table_bytes()).sum()
+        let ngrams = self.linear_layers().flatten().filter_map(|l| l.ngrams.as_ref()).map(|n| n.table_bytes());
+        ngrams.sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
     /// Bytes that a session needs whatever the length of its text.
@@ -1465,7 +1499,7 @@ impl Worker {
     }
 
     /// `out = down(act(gate(x)) * up(x))` for each set of matrices and its input.
-    fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
+    pub fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
         let hidden = |(m, x, _): &([&Mat; 3], &[f32], &mut [f32])| x.len() / m[0].cols * m[0].rows;
         let total: usize = parts.iter().map(hidden).sum();
         let (mut g, mut u) = (vec![0f32; total], vec![0f32; total]);
@@ -1549,7 +1583,10 @@ impl Session {
         let rows = |linear: bool| if linear || graph.is_some() { 0 } else { n_ctx };
         Session {
             n_ctx,
-            cache: model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+            cache: match &model.gemma4 {
+                Some(g) => g.caches(kv, rows(false)),
+                None => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+            },
             keys: model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
             graph,
             memory: Memory::new(model.linear_layers()),
@@ -1746,9 +1783,13 @@ impl Session {
             Some((orig, long)) if self.n_ctx > *orig => long,
             _ => &m.inv_freq,
         };
-        let turns = Turns::new(pos0, n, global_freqs, m.rope_mscale, hp);
-        let local_turns = Turns::new(pos0, n, &m.inv_freq_local, 1.0, hp);
+        let turns = Turns::new(pos0, n, global_freqs, m.rope_mscale, hp.rope_style);
+        let local_turns = Turns::new(pos0, n, &m.inv_freq_local, 1.0, hp.rope_style);
 
+        if let Some(g) = &m.gemma4 {
+            let batch = gemma4::Batch { toks, pos: pos0, all, eps: hp.eps };
+            x = g.forward(&mut w, &batch, x, &mut self.cache, &self.cancel)?;
+        }
         for (li, l) in m.layers.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(Code::Cancelled, "cancelled"));
@@ -1803,7 +1844,7 @@ impl Session {
             let choice = a.index.as_ref().map(|index| {
                 let turn = |cpu: Cpu, v: &mut [f32], pos: usize, others: Option<&[f32]>| match others {
                     None => turns.turn(cpu, pos - pos0, v),
-                    Some(freqs) => Turns::new(pos, 1, freqs, m.rope_mscale, hp).turn(cpu, 0, v),
+                    Some(freqs) => Turns::new(pos, 1, freqs, m.rope_mscale, hp.rope_style).turn(cpu, 0, v),
                 };
                 index.choose(&mut w, &xn, pos0, hp.eps, &mut self.keys[li], turn)
             });
@@ -1829,10 +1870,9 @@ impl Session {
         }
         self.write_experts(&lines);
 
-        let first = if all { 0 } else { n - 1 };
-        let nout = n - first;
+        let nout = if all { n } else { 1 };
         let last = &mut xn[..nout * d];
-        m.out_norm.read(&mut w, &x[first * streams * d..], hp, last);
+        m.out_norm.read(&mut w, &x[x.len() - nout * streams * d..], hp, last);
         logits.resize(nout * hp.n_vocab, 0.0);
         w.mul(vec![Job { mat: &m.out, x: last, out: &mut logits[..] }]);
         if hp.logit_scale != 1.0 {
@@ -1969,7 +2009,7 @@ fn add_experts(w: &mut Worker, moe: &Moe, hp: &Hparams, chosen: &[Routed], xn: &
 }
 
 /// The rotary position angles of a run of tokens, as cosines and sines.
-struct Turns {
+pub(crate) struct Turns {
     cos: Vec<f32>,
     sin: Vec<f32>,
     pairs: usize,
@@ -1977,15 +2017,14 @@ struct Turns {
 }
 
 impl Turns {
-    fn new(pos0: usize, n: usize, inv_freq: &[f32], mscale: f32, hp: &Hparams) -> Turns {
-        let pairs = inv_freq.len().min(hp.n_rot / 2);
-        let angles = (pos0..pos0 + n).flat_map(|pos| inv_freq[..pairs].iter().map(move |f| (pos as f32 * f).sin_cos()));
+    pub fn new(pos0: usize, n: usize, inv_freq: &[f32], mscale: f32, style: RopeStyle) -> Turns {
+        let angles = (pos0..pos0 + n).flat_map(|pos| inv_freq.iter().map(move |f| (pos as f32 * f).sin_cos()));
         let (sin, cos) = angles.map(|(s, c)| (s * mscale, c * mscale)).unzip();
-        Turns { cos, sin, pairs, style: hp.rope_style }
+        Turns { cos, sin, pairs: inv_freq.len(), style }
     }
 
     /// Turns a query or key head of token `t` of the run.
-    fn turn(&self, cpu: Cpu, t: usize, head: &mut [f32]) {
+    pub fn turn(&self, cpu: Cpu, t: usize, head: &mut [f32]) {
         let of = t * self.pairs..(t + 1) * self.pairs;
         math::rotate(cpu, head, &self.cos[of.clone()], &self.sin[of], self.style == RopeStyle::Neox);
     }
