@@ -245,7 +245,7 @@ impl Server {
         let start = Instant::now();
         let defaults = defaults(args)?;
         let model = load(&args.model)?;
-        let n_ctx = context(args, &model, kv, on_cpu, hardware::probe().ram_available)?;
+        let n_ctx = context(args, &model, kv, on_cpu, hardware::ram_available())?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let sess = worker::session(&model, n_ctx, kv)?;
         let renderer = model.template.clone().map(Renderer::new);

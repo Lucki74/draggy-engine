@@ -11,8 +11,8 @@ mod vk;
 
 use check::Wrong;
 use infer_core::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime,
-    Times, Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, Handles, LoadError,
+    StepTime, Times, Timing, Weight,
 };
 use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 pub use vk::Without;
@@ -65,6 +65,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "nv-hardware" => without.nv_hardware = true,
             "background" => without.background = true,
             "driver-cache" => without.driver_cache = true,
+            "own-handles" => without.own_handles = true,
             "direct-reads" => without.direct_reads = true,
             "mapping" => without.mapping = true,
             "int-vectors" => without.int_vectors = true,
@@ -623,20 +624,28 @@ fn copy_beside_check(
 fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)], stop: &AtomicBool) -> Result<(), String> {
     let start = Instant::now();
     let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..w.data.len()).step_by(PIECE).map(move |at| (to, w, at))).collect();
-    let copied = AtomicUsize::new(0);
-    let copy = |up: &mut Uploader, i: usize| {
+    let (copied, reading) = (AtomicUsize::new(0), AtomicU64::new(0));
+    let copy = |(up, handles): &mut (Uploader, Handles), i: usize| {
         let (to, w, at) = &pieces[i];
         let len = PIECE.min(w.data.len() - at);
-        up.copy(to, *at as u64, len, |off, out| w.read(at + off, out).map_err(|e| format!("cannot read the model: {e}")))?;
+        let own = if gpu.traits.own_handles { handles.of(w) } else { None };
+        up.copy(to, *at as u64, len, |off, out| {
+            let start = Instant::now();
+            let read = w.read(own, at + off, out).map_err(|e| format!("cannot read the model: {e}"));
+            reading.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            read
+        })?;
         copied.fetch_add(1, Ordering::Relaxed);
         Ok(())
     };
-    let done = share_out(pieces.len(), stop, || Uploader::new(gpu), copy);
+    let done = share_out(pieces.len(), stop, || (Uploader::new(gpu), Handles::default()), copy);
     let (copied, took) = (copied.into_inner(), start.elapsed().as_millis());
     if copied < pieces.len() {
         log::debug!("load: stopped after {took} ms with {copied} of {} pieces of the weights copied", pieces.len());
     } else {
-        log::debug!("load: {took} ms to copy the weights to the card");
+        let through = if gpu.traits.own_handles { "a file handle per thread" } else { "one file handle" };
+        log::debug!("load: {took} ms to copy the weights to the card through {through}");
+        log::debug!("load: {} ms to read them through {through}, summed over the threads", reading.into_inner() / 1_000_000);
     }
     done
 }
