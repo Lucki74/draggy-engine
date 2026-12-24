@@ -3,13 +3,13 @@
 mod common;
 
 use common::compare::{divergence, largest_gap, load, prompt, read, LIMIT, SAME};
-use common::decoder::{gemma2, gemma3, granite, numbers, HEADS, HEAD_DIM};
+use common::decoder::{gemma2, gemma2_bare, gemma3, granite, numbers, HEADS, HEAD_DIM};
 use common::{Gguf, Meta, Tensor};
 use infer_core::model::{KvType, Session};
 use std::path::PathBuf;
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 4] = [("gemma3", gemma3), ("gemma2", gemma2), ("granite", granite), ("numbers", numbers)];
+const ALL: [Named; 5] = [("gemma3", gemma3), ("gemma2", gemma2), ("gemma2_bare", gemma2_bare), ("granite", granite), ("numbers", numbers)];
 
 /// Writes the models for `scripts/record-llama.py`.
 #[test]
@@ -69,6 +69,9 @@ fn every_option_counts() {
     ] {
         far(name, key, &|g| g.set(&format!("{name}.{key}"), Meta::F32(v)));
     }
+    for key in ["attn_logit_softcapping", "final_logit_softcapping"] {
+        far("gemma2_bare", &format!("no {key}"), &|g| g.set(&format!("gemma2.{key}"), Meta::F32(0.0)));
+    }
     for (name, tokens) in [("gemma3", 19), ("gemma3", 21), ("gemma2", 19), ("gemma2", 21)] {
         far(name, &format!("a window of {tokens}"), &|g| g.set(&format!("{name}.attention.sliding_window"), Meta::U32(tokens)));
     }
@@ -111,7 +114,8 @@ fn pieces_and_cuts_give_the_same_answers() {
 
 #[test]
 fn a_quantized_cache_changes_little() {
-    for (name, g) in ALL {
+    // The bare Gemma 2 has very large attention scores on purpose, and rounding changes those more.
+    for (name, g) in ALL.into_iter().filter(|m| m.0 != "gemma2_bare") {
         let m = load(&g());
         let toks = prompt(&recorded(name));
         let want = read(&mut Session::new(m.clone(), 128), &toks, 64);
