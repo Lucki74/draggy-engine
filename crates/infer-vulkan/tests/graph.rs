@@ -489,8 +489,20 @@ fn small_passes_with_narrow_vectors() {
 
 #[test]
 fn small_passes_with_an_output_layer_of_its_own() {
-    let shape = Shape { vocab: 1001, output: Some(14), ..SHAPE };
+    let shape = Shape { vocab: 1001, output: Some(Q6_K), ..SHAPE };
     small_passes_match_the_cpu("small-output", shape, Without::default(), &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_with_q8_0_and_q5_k_weights() {
+    let shape = Shape { types: [[Q8_0; 7], [Q5_K; 7]], ..SHAPE };
+    small_passes_match_the_cpu("small-bytes", shape, Without::default(), &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_with_float_weights() {
+    let shape = Shape { types: [[BF16; 7], [F32; 7]], ..SHAPE };
+    small_passes_match_the_cpu("small-floats", shape, Without::default(), &[1, 2, 8, 9], &[2, 8]);
 }
 
 #[test]
@@ -537,35 +549,41 @@ fn kernels_for_few_tokens_take_over_later() {
     Session::new(file.gpu(without).unwrap().0, 64).forward(&prompt, false).unwrap();
 }
 
-/// Tokens that a pass read and that were then taken back must not change anything that follows.
+/// Tokens that a pass read and that were then taken back must not change anything that follows. Attention with float
+/// matrices is left out: a Radeon adds the values of two cache rows in one step, and there the row after the last one
+/// changes how the sum is rounded, although its weight is 0.
 #[test]
 fn guesses_taken_back_leave_nothing_behind() {
     if no_gpu() {
         return;
     }
     let file = TestModel::new("guesses", SHAPE);
-    let (m, _) = file.gpu(Without { background: true, ..Without::default() }).unwrap();
+    let (m, _) = file.gpu(Without { background: true, float_matrix: true, ..Without::default() }).unwrap();
     let text = tokens(30, 300, SHAPE.vocab);
-    // Reads the text from 230 on in passes with one to four tokens of it, then wrong ones up to five, which are taken
-    // back. Without wrong ones it reads one token at a time.
+    // Reads the text from 230 on in passes of five tokens. The first one to four are right, and the others are taken
+    // back. Every third pass is one token instead, and without wrong tokens all of them are.
     let run = |wrong: Option<u64>| -> Vec<Vec<f32>> {
         let mut s = Session::new(m.clone(), 512);
         s.forward(&text[..230], false).unwrap();
         let mut out = Vec::new();
-        while s.len() < text.len() {
+        for i in 0.. {
             let at = s.len();
-            let right = wrong.map_or(1, |_| 1 + at / 2 % 4).min(text.len() - at);
-            let guessed = wrong.map_or(vec![], |seed| tokens(seed + at as u64, 5 - right, SHAPE.vocab));
+            if at == text.len() {
+                break;
+            }
+            let seed = wrong.filter(|_| i % 3 < 2);
+            let right = seed.map_or(1, |_| 1 + i % 4).min(text.len() - at);
+            let guessed = seed.map_or(vec![], |seed| tokens(seed + at as u64, 5 - right, SHAPE.vocab));
             let all = s.forward(&[&text[at..at + right], &guessed].concat(), true).unwrap();
             out.extend(all.chunks(SHAPE.vocab).take(right).map(|c| c.to_vec()));
             assert_eq!(s.truncate(at + right), at + right);
         }
         out
     };
-    let bits = |v: Vec<Vec<f32>>| v.concat().iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let bits = |v: &[Vec<f32>]| v.concat().iter().map(|f| f.to_bits()).collect::<Vec<_>>();
     let (one, other, none) = (run(Some(100)), run(Some(1000)), run(None));
     assert_close("with guesses taken back", &one, &none);
-    assert!(bits(one) == bits(other), "the results depend on tokens that were taken back");
+    assert!(bits(&one) == bits(&other), "the results depend on tokens that were taken back");
 }
 
 /// The lines about experts of a session that reads some prompts, by position and layer.
