@@ -54,6 +54,8 @@ pub struct Tokenizer {
     pub add_eos: bool,
     add_space_prefix: bool,
     ignore_merges: bool,
+    /// Cuts numbers into groups of three digits, counted from their end.
+    numbers_in_threes: bool,
     byte_enc: [char; 256],
     byte_dec: HashMap<char, u8>,
 }
@@ -63,6 +65,8 @@ const QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|
 const QWEN35: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// The same, but it keeps a number whole, which `in_threes` cuts afterwards.
+const TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DEEPSEEK3: [&str; 3] = [
     r"\p{N}{1,3}",
     "[一-龥぀-ゟ゠-ヿ]+",
@@ -83,6 +87,7 @@ fn pre_patterns(pre: &str) -> Result<Vec<String>> {
             vec![r"\p{N}", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"]
         }
         "tekken" | "pixtral" => vec![TEKKEN],
+        "tekken-num3" => vec![TEKKEN_NUM3],
         "deepseek-v3" => DEEPSEEK3.to_vec(),
         "falcon" => {
             vec![r"[\p{P}\$\+<=>\^~\|`]+", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)", r"[0-9][0-9][0-9]"]
@@ -339,6 +344,7 @@ impl Tokenizer {
             add_eos: false,
             add_space_prefix: false,
             ignore_merges: false,
+            numbers_in_threes: false,
             byte_enc,
             byte_dec,
         };
@@ -353,9 +359,23 @@ impl Tokenizer {
                 tk.ranks = ranks.ok_or_else(|| missing("tokenizer.ggml.merges"))?;
                 tk.ignore_merges = matches!(
                     pre,
-                    "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "glm4" | "lfm2" | "falcon3" | "qwen4" | "minicpm5"
+                    "llama3"
+                        | "llama-v3"
+                        | "llama-bpe"
+                        | "tekken"
+                        | "tekken-num3"
+                        | "pixtral"
+                        | "glm4"
+                        | "lfm2"
+                        | "falcon3"
+                        | "qwen4"
+                        | "minicpm5"
                 );
-                tk.add_bos = matches!(pre, "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "lfm2" | "falcon3" | "falcon-h1");
+                tk.add_bos = matches!(
+                    pre,
+                    "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "tekken-num3" | "pixtral" | "lfm2" | "falcon3" | "falcon-h1"
+                );
+                tk.numbers_in_threes = pre == "tekken-num3";
             }
             "llama" => {
                 tk.model = Model::Spm;
@@ -571,6 +591,7 @@ impl Tokenizer {
             add_eos: cfg.get("add_eos_token").and_then(|b| b.as_bool()).unwrap_or(false),
             add_space_prefix: false,
             ignore_merges: m.get("ignore_merges").and_then(|b| b.as_bool()).unwrap_or(false),
+            numbers_in_threes: false,
             ids,
             byte_enc,
             byte_dec,
@@ -666,7 +687,11 @@ impl Tokenizer {
     }
 
     fn encode_bpe(&self, text: &str, out: &mut Vec<u32>) {
-        for piece in Self::pre_split(&self.pre, text) {
+        let mut pieces = Self::pre_split(&self.pre, text);
+        if self.numbers_in_threes {
+            pieces = pieces.into_iter().flat_map(in_threes).collect();
+        }
+        for piece in pieces {
             let mapped: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
             if self.ignore_merges {
                 if let Some(id) = self.ids.get(&mapped) {
@@ -773,6 +798,18 @@ impl Tokenizer {
     }
 }
 
+/// Cuts a number into groups of three digits, counted from its end, and leaves other text whole. llama.cpp does this with
+/// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`, which looks at the rest of the number again for each group.
+fn in_threes(piece: &str) -> Vec<&str> {
+    if !piece.starts_with(char::is_numeric) {
+        return vec![piece];
+    }
+    let starts: Vec<usize> = piece.char_indices().map(|(at, _)| at).chain([piece.len()]).collect();
+    let digits = starts.len() - 1;
+    let cuts: Vec<usize> = [0].into_iter().chain((1..=digits).filter(|i| (digits - i) % 3 == 0)).collect();
+    cuts.windows(2).map(|c| &piece[starts[c[0]]..starts[c[1]]]).collect()
+}
+
 fn parse_byte_token(t: &str) -> Option<u8> {
     let h = t.strip_prefix("<0x")?.strip_suffix('>')?;
     u8::from_str_radix(h, 16).ok()
@@ -851,17 +888,33 @@ mod tests {
     fn a_run_of_one_character_never_blocks_the_split() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "deepseek-v3", "default"] {
+            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "tekken-num3", "deepseek-v3", "default"] {
                 let pre: Vec<Regex> = pre_patterns(name).unwrap().iter().map(|p| Regex::new(p).unwrap()).collect();
                 for c in [" ", "a", "!", "\n", "1", "é"] {
                     let text = format!("Hi {} there", c.repeat(1_200_000));
                     let pieces = Tokenizer::pre_split(&pre, &text);
                     assert!(pieces.concat() == text && pieces[0] == "Hi", "{name} {c:?}");
+                    assert!(pieces.into_iter().flat_map(in_threes).collect::<String>() == text, "{name} {c:?}");
                 }
             }
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(60)).expect("it ends and loses no text");
+    }
+
+    #[test]
+    fn numbers_are_cut_from_their_end() {
+        for (number, groups) in [
+            ("1", vec!["1"]),
+            ("123", vec!["123"]),
+            ("1234", vec!["1", "234"]),
+            ("12345678", vec!["12", "345", "678"]),
+            ("٣٤٥٦½", vec!["٣٤", "٥٦½"]),
+            (" 1234", vec![" 1234"]),
+            ("abcd", vec!["abcd"]),
+        ] {
+            assert_eq!(in_threes(number), groups);
+        }
     }
 
     #[test]
@@ -1042,6 +1095,7 @@ mod tests {
             add_eos: false,
             add_space_prefix: false,
             ignore_merges: false,
+            numbers_in_threes: false,
             byte_enc: enc,
             byte_dec: dec,
         }
