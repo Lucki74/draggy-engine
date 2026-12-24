@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tiny::{model_file, model_with, ASKS, COIN, LONG, TEMPLATE, WIDE};
+use tiny::{model_file, model_with, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
 
 /// A folder of its own for the model and the program's data, removed at the end.
 struct Dir(PathBuf);
@@ -613,6 +613,38 @@ fn a_template_program_that_ended_is_replaced() {
     assert_ne!(children(), first);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_of_the_program_leaves_a_running_server_alone() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Dir::new();
+    // The name is not Unicode, which a path does not have to be.
+    let program = dir.0.join(std::ffi::OsStr::from_bytes(b"engine-\xff"));
+    // Not with fs::copy: a child of another test could hold the file open for writing for a moment, and then it can't start.
+    assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_draggy-engine")).arg(&program).status().unwrap().success());
+    let s = Server::start_model(4096, &model_with("{{ messages[0].content }}"), "127.0.0.1", |c| {
+        let mut copy = Command::new(&program);
+        copy.args(c.get_args()).envs(c.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        copy.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        copy
+    });
+    let prompt = || s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }] })).1["prompt"].clone();
+    assert_eq!(prompt(), "x");
+    let new = dir.0.join("new");
+    std::fs::write(&new, "another version").unwrap();
+    std::fs::rename(&new, &program).unwrap();
+    assert!(Command::new("pkill").args(["-9", "-P", &s.child.id().to_string()]).status().unwrap().success());
+    assert_eq!(prompt(), "x");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argument_need_not_be_unicode() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(env!("CARGO_BIN_EXE_draggy-engine")).arg(std::ffi::OsStr::from_bytes(b"\xff")).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 fn light() -> Value {
     let on = json!({ "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] });
     json!([{ "type": "function", "function": { "name": "light", "description": "Switch the light", "parameters": on } }])
@@ -737,6 +769,31 @@ fn a_tagged_tool_call_is_read_and_limited() {
     let function = &v["choices"][0]["message"]["tool_calls"][0]["function"];
     assert_eq!(function["name"], "light", "{v}");
     assert!(serde_json::from_str::<Value>(function["arguments"].as_str().unwrap()).unwrap()["on"].is_boolean());
+}
+
+#[test]
+fn a_tool_call_in_the_format_of_the_template_is_read_and_limited() {
+    assert!(TEMPLATE.contains(CALLS));
+    let marked = "{% for c in m.tool_calls %}[TOOL_CALLS]{{ c.function.name }}[ARGS]{{ c.function.arguments | tojson }}{% endfor %}";
+    let template = TEMPLATE.replace(ASKS[0], "").replace(CALLS, marked);
+    let s = Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c);
+    let (_, v) = s.chat("marked", json!({ "tools": light() }));
+    let message = &v["choices"][0]["message"];
+    assert_eq!(message["content"], "Sure. ", "{v}");
+    assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": false}" }));
+    let off = json!({ "enable_thinking": false });
+    let (_, v) = s.chat("hello", json!({ "tools": light(), "tool_choice": "required", "chat_template_kwargs": off }));
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "light", "{v}");
+}
+
+#[test]
+fn a_model_that_shows_no_format_for_calls_answers_in_text() {
+    let template = TEMPLATE.replace(ASKS[0], "").replace(CALLS, "");
+    let s = Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c);
+    let (status, v) = s.chat("hello", json!({ "tools": light() }));
+    assert_eq!((status, content(&v)), (200, "Hello world"), "{v}");
+    assert!(s.log().contains("nothing shows how this model writes tool calls"));
+    refused(s.chat("hello", json!({ "tools": light(), "tool_choice": "required" })), 400, "E7003");
 }
 
 #[test]
