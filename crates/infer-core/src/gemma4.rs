@@ -10,7 +10,7 @@ use crate::cpu::math;
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
 use crate::known;
-use crate::model::{rope_frequencies, Job, Mat, RopeScaling, RopeStyle, Src, Turns, Worker};
+use crate::model::{checked, rope_frequencies, Job, Mat, RopeScaling, RopeStyle, Src, Turns, Worker, MAX_SIZE};
 use crate::quant::dequantize_row;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -101,10 +101,9 @@ pub(crate) struct Plan {
 impl Plan {
     pub fn from_gguf(g: &Gguf, n_layer: usize, n_embd: usize, n_head: usize) -> Result<Plan> {
         let key = |s: &str| format!("gemma4.{s}");
-        // Sizes this small can be multiplied with each other without an overflow.
         let size = |s: &str, v: Option<u64>| {
             let v = v.ok_or_else(|| corrupt(format!("{} is missing or invalid", key(s))))?;
-            (1..=1 << 20).contains(&v).then_some(v as usize).ok_or_else(|| corrupt(format!("{} is {v}", key(s))))
+            checked(&key(s), v, MAX_SIZE, Code::GgufCorrupt)
         };
         let need = |s: &str| size(s, g.get_u64(&key(s)));
         let or = |s: &str, other: usize| if g.get(&key(s)).is_some() { need(s) } else { Ok(other) };
@@ -123,8 +122,6 @@ impl Plan {
         if g.get(&key("attention.causal")).and_then(Value::as_bool) == Some(false) {
             return Err(unsupported("Gemma 4 with attention to later tokens is not supported"));
         }
-        size("embedding_length", Some(n_embd as u64))?;
-        size("attention.head_count", Some(n_head as u64))?;
         let pattern = key("attention.sliding_window_pattern");
         let local: Option<Vec<bool>> = g.get(&pattern).and_then(Value::as_arr).and_then(|a| a.iter().map(Value::as_bool).collect());
         let local = local.filter(|l| l.len() == n_layer).ok_or_else(|| corrupt(format!("{pattern} is missing or invalid")))?;

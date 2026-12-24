@@ -3,6 +3,7 @@
 mod common;
 
 use common::decoder::{gemma2, gemma3, granite};
+use common::gemma4::gemma4;
 use common::*;
 use infer_core::gguf::Gguf as Reader;
 use infer_core::mmap::Bytes;
@@ -56,7 +57,7 @@ fn a_size_has_to_be_possible() {
         "attention.key_length",
         "rope.dimension_count",
     ];
-    for g in [gemma2(), gemma3(), granite(), model(&split())] {
+    for g in [gemma2(), gemma3(), gemma4(), granite(), model(&split())] {
         let arch = g.meta.iter().find_map(|(k, v)| if let ("general.architecture", Meta::Str(v)) = (&k[..], v) { Some(v) } else { None });
         let arch = arch.unwrap();
         dir.load(&g).unwrap();
