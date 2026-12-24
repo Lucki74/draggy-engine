@@ -40,6 +40,8 @@ pub const SCRIPTS: &[(&str, &[&str])] = &[
             "</tool_call>",
         ],
     ),
+    // Calls in a format that only the template shows.
+    ("marked", &["Sure. ", "[TOOL_CALLS]", "light[ARGS]", "{\"on\": false}"]),
     ("sign", &["<s>", "!"]),
     ("turn", &["so", "<|eom_id|>", " on"]),
 ];
@@ -57,6 +59,9 @@ pub const ASKS: [&str; 2] = [
     "{\"name\": <function-name>, \"arguments\": <args-json-object>}",
     "<tool_call>\n<function=example>\n<parameter=example_1>\nvalue_1\n</parameter>",
 ];
+
+/// How the template writes earlier calls.
+pub const CALLS: &str = "{{ m.tool_calls | tojson }}";
 
 fn text(v: &mut Vec<u8>, s: &str) {
     v.extend((s.len() as u64).to_le_bytes());
@@ -87,7 +92,7 @@ pub fn model_with(template: &str) -> Vec<u8> {
             let id = tokens.iter().position(|(t, _)| t == piece).unwrap_or_else(|| {
                 let text = if *piece == "#" { "#".repeat(WIDE) } else { piece.to_string() };
                 // Qwen 4 marks the tags of a call as control tokens too, and Qwen 3 as text.
-                let tag = ["<think>", "</think>", "<tool_call>", "</tool_call>"].contains(piece);
+                let tag = ["<think>", "</think>", "<tool_call>", "</tool_call>", "[TOOL_CALLS]"].contains(piece);
                 tokens.push((text, if tag { CONTROL } else { NORMAL }));
                 tokens.len() - 1
             });

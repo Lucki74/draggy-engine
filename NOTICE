@@ -21,6 +21,9 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   The parts that only Qwen4 has (hyper.rs, ngram.rs and block_index.rs in
   crates/infer-core/src) follow src/models/qwen4exp.cpp and
   ggml/src/ggml-cpu/ops.cpp at the same commit.
+  How the server finds out the format of tool calls from a chat template
+  (crates/infer-cli/src/serve/format.rs) follows the idea of
+  common/chat-diff-analyzer.cpp at the same commit.
   llama.cpp also serves as the comparison oracle in the parity tests; its
   binaries are not distributed with this project.
   The Vulkan shaders in crates/infer-vulkan/shaders/ggml, and the compiled

@@ -320,9 +320,10 @@ fn gpu_times(s: &mut Session, ids: &[u32], gen: usize) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let mut words = std::env::args().skip(1);
+    // Neither the arguments nor the path of the program need to be Unicode.
+    let mut words = std::env::args_os().skip(1);
     if words.next().is_some_and(|w| w == renderer::COMMAND) {
-        return Ok(renderer::serve(words.next().and_then(|w| w.parse().ok()))?);
+        return Ok(renderer::serve(words.next().and_then(|w| w.to_str()?.parse().ok()))?);
     }
     let started = Instant::now();
     config::init_logging();

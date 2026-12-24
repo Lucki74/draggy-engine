@@ -1,69 +1,15 @@
 //! Tool calls: the grammar that keeps a call readable, and the reader that takes it out of the reply.
 
-use super::tagged::{self, until, END_FUNCTION, END_PARAMETER, FUNCTION, NAMED, PARAMETER};
+use super::format::{self, next, Body, Exact, Format, Next, Tags};
+use super::tagged::{self, until};
 use super::text::{partial, Split, END_THINK};
 use infer_core::grammar::{Grammar, Meter};
 use infer_core::schema::{literal, Allowance, Rules, Types, BASE};
-use infer_core::{Code, Error, Result};
+use infer_core::Result;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write;
-
-/// How a model family writes a call.
-#[derive(Debug, PartialEq)]
-pub struct Format {
-    /// Words of the chat template that ask for this format.
-    asks: &'static [&'static str],
-    open: &'static str,
-    /// Whether the call has to be the whole reply.
-    alone: bool,
-    body: Body,
-    close: &'static str,
-}
-
-#[derive(Debug, PartialEq)]
-enum Body {
-    /// One JSON object with the name and the arguments.
-    Json {
-        /// Between `open` and the tool's name.
-        before_name: &'static [&'static str],
-        arguments: &'static str,
-    },
-    /// A tag for the name and one for each argument.
-    Tagged,
-}
-
-const FORMATS: &[Format] = &[
-    // Qwen 2.5, Qwen 3, Hermes
-    Format {
-        asks: &[r#"{"name": <function-name>, "arguments": <args-"#],
-        open: "<tool_call>",
-        alone: false,
-        body: Body::Json { before_name: &["{", "\"name\"", ":"], arguments: "\"arguments\"" },
-        close: "</tool_call>",
-    },
-    // Qwen 3.5, Qwen 4, Qwen 3 Coder, Nemotron 3
-    Format {
-        asks: &["<tool_call>\n<function=", "<parameter="],
-        open: "<tool_call>",
-        alone: false,
-        body: Body::Tagged,
-        close: "</tool_call>",
-    },
-    // Llama 3.1 and later
-    Format {
-        asks: &[r#"{"name": function name, "parameters": dictionary"#],
-        open: "{\"name\":",
-        alone: true,
-        body: Body::Json { before_name: &[], arguments: "\"parameters\"" },
-        close: "",
-    },
-];
-
-/// Whether a token with this text is part of how a call is written.
-pub fn is_mark(token: &str) -> bool {
-    FORMATS.iter().any(|f| f.open == token || f.close == token)
-}
+use std::sync::Arc;
 
 /// A tool that the model may call.
 pub struct Tool<'a> {
@@ -80,19 +26,6 @@ pub enum Choice {
 }
 
 impl Format {
-    pub fn of(template: &str) -> Result<&'static Format> {
-        let template = template.replace("\\\"", "\"").replace("\\n", "\n");
-        FORMATS
-            .iter()
-            .find(|f| f.asks.iter().all(|words| template.contains(words)))
-            .ok_or_else(|| Error::new(Code::Unsupported, "tool calls are not supported for the chat template of this model"))
-    }
-
-    /// The words that end the reasoning of a reply too. Qwen 3.5 sometimes begins a call without `</think>` before it.
-    pub fn ends_reasoning(&self) -> Option<&'static str> {
-        (self.body == Body::Tagged).then_some(self.open)
-    }
-
     /// The grammar of a reply from its first call on. Under [`Choice::Auto`] it starts after the words that open the
     /// call, and under [`Choice::Must`] with the reply.
     pub fn grammar(&self, tools: &[Tool], choice: Choice, several: bool, split: &Split, meter: &Meter) -> Result<Grammar> {
@@ -106,7 +39,7 @@ impl Format {
         let mut grammar = build(&all, &trial);
         if grammar.is_err() {
             // The schemas are too much together. The largest go first, and only as many as needed.
-            let size = |a: &Arguments| a.grammar(&trial).map_or(usize::MAX, |g| g.size());
+            let size = |a: &Arguments| a.grammar(&self.base(), &trial).map_or(usize::MAX, |g| g.size());
             let mut order: Vec<_> = arguments.iter().enumerate().filter_map(|(i, a)| a.as_ref().map(|a| (size(a), i))).collect();
             order.sort_unstable_by(|a, b| b.cmp(a));
             let without = |n: usize| {
@@ -147,29 +80,38 @@ impl Format {
             let start = arguments.map(|a| a.start.as_str());
             let _ = match &self.body {
                 Body::Json { arguments, .. } => {
-                    let (name, word) = (literal(&Value::from(tool.name).to_string()), literal(arguments));
                     let start = start.unwrap_or("json-object");
+                    let (name, word) = (literal(&Value::from(tool.name).to_string()), literal(arguments));
                     writeln!(out, "call-{i} ::= {name} space \",\" space {word} space \":\" space {start}")
                 }
-                Body::Tagged => {
-                    let name = literal(&format!("{}{NAMED}", tool.name));
-                    writeln!(out, "call-{i} ::= {name} {}", start.unwrap_or("any-arguments"))
+                Body::Exact(e) => {
+                    let name = literal(&self.written(tool.name));
+                    let any = if e.tags.is_some() { "any-arguments" } else { "json-object" };
+                    writeln!(out, "call-{i} ::= {name} {} {}", format::rule(&e.after), start.unwrap_or(any))
                 }
             };
             calls.push(format!("call-{i}"));
         }
-        let (open, close, calls) = (literal(self.open), literal(self.close), calls.join(" | "));
+        let (open, calls) = (literal(&self.open), calls.join(" | "));
+        let mut anew = several && !self.alone;
         let _ = match &self.body {
-            Body::Json { before_name, .. } => {
+            Body::Json { before_name, close, .. } => {
+                let close = literal(close);
                 let before: String = before_name.iter().map(|w| literal(w) + " space ").collect();
                 writeln!(out, "body ::= space {before}({calls}) space \"}}\" space {close}")
             }
-            Body::Tagged => {
-                let (function, end) = (literal(&format!("\n{FUNCTION}")), literal(&format!("{END_FUNCTION}\n")));
-                writeln!(out, "body ::= {function} ({calls}) {end} {close}\n{}", tagged::base())
+            Body::Exact(e) => {
+                let more = match &e.again {
+                    Some(again) if several => {
+                        anew = false;
+                        format!("({} ({calls}))*", format::rule(again))
+                    }
+                    _ => String::new(),
+                };
+                writeln!(out, "body ::= {} ({calls}) {more} {}\n{}", format::rule(&e.before), format::rule(&e.end), self.base())
             }
         };
-        let more = if several && !self.alone { format!("(space {open} body)*") } else { String::new() };
+        let more = if anew { format!("(space {open} body)*") } else { String::new() };
         let start = match choice {
             Choice::Auto => String::new(),
             Choice::Must => format!("thinking {open} "),
@@ -177,21 +119,43 @@ impl Format {
         Grammar::parse_within(&format!("root ::= {start}body {more}\n{out}{BASE}{}", thinking(split)), meter)
     }
 
+    fn exact(&self) -> Option<&Exact> {
+        match &self.body {
+            Body::Exact(e) => Some(e),
+            Body::Json { .. } => None,
+        }
+    }
+
+    fn tags(&self) -> Option<&Tags> {
+        self.exact()?.tags.as_ref()
+    }
+
+    /// The rules that the arguments of every tool can use.
+    fn base(&self) -> String {
+        self.tags().map_or(String::new(), tagged::base)
+    }
+
+    /// A tool's name as it stands in a call.
+    fn written(&self, name: &str) -> String {
+        let quoted = self.exact().is_some_and(|e| if e.before.is_empty() { &self.open } else { &e.before }.ends_with("\": \""));
+        if quoted {
+            inside(name)
+        } else {
+            name.to_string()
+        }
+    }
+
     /// The rules for the arguments of a tool. None if any will do, or the schema is no use.
     fn arguments(&self, i: usize, tool: &Tool, left: &mut Allowance) -> Option<Arguments> {
         let schema = tool.parameters.filter(|p| is_object(p))?;
         let prefix = format!("t{i}-");
-        match self.body {
-            Body::Json { .. } => {
-                let mut rules = Rules::new(schema, false, prefix, left);
-                let start = rules.value(schema).ok()?;
-                Some(Arguments { start, rules: rules.finish() })
-            }
-            Body::Tagged => {
-                let (start, rules) = tagged::arguments(schema, &prefix, left).ok()?;
-                Some(Arguments { start, rules })
-            }
+        if let Some(tags) = self.tags() {
+            let (start, rules) = tagged::arguments(schema, &prefix, tags, left).ok()?;
+            return Some(Arguments { start, rules });
         }
+        let mut rules = Rules::new(schema, false, prefix, left);
+        let start = rules.value(schema).ok()?;
+        Some(Arguments { start, rules: rules.finish() })
     }
 }
 
@@ -202,8 +166,8 @@ struct Arguments {
 }
 
 impl Arguments {
-    fn grammar(&self, meter: &Meter) -> Result<Grammar> {
-        Grammar::parse_within(&format!("root ::= {}\n{}{BASE}{}", self.start, self.rules, tagged::base()), meter)
+    fn grammar(&self, base: &str, meter: &Meter) -> Result<Grammar> {
+        Grammar::parse_within(&format!("root ::= {}\n{}{BASE}{base}", self.start, self.rules), meter)
     }
 }
 
@@ -251,6 +215,8 @@ enum At {
     Text,
     /// Between the opening words and the arguments.
     Head,
+    /// Before the name of a further call in the same block.
+    Name,
     Arguments {
         depth: usize,
         quoted: bool,
@@ -260,35 +226,58 @@ enum At {
     Parameters {
         first: bool,
     },
-    /// Inside the tag of an argument that may hold these.
-    Value(Types),
+    /// Before the value of an argument.
+    Named(String),
+    /// Inside the value of an argument.
+    Value(Kind),
     /// After a call.
     Between,
 }
 
+/// What the value of an argument is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Text,
+    /// Text between the two texts of [`Tags::wrap`].
+    Wrapped,
+    /// One of these, and nothing around it says which.
+    Any(Types),
+    Json,
+    Python,
+}
+
+impl Kind {
+    /// Whether it is known to be a text, so that each piece of it can be passed on.
+    fn is_text(self) -> bool {
+        matches!(self, Kind::Text | Kind::Wrapped)
+    }
+}
+
 /// Separates the calls in a reply from its text.
 pub struct Reader {
-    format: &'static Format,
+    format: Arc<Format>,
     at: At,
     held: String,
     /// Text that is not white space was shown, so a call can no longer be the whole reply.
     spoke: bool,
     /// What each argument of each tool may hold, if the format does not show it.
     types: HashMap<String, HashMap<String, Types>>,
+    names: Vec<String>,
     tool: String,
 }
 
 impl Reader {
-    pub fn new(format: &'static Format, tools: &[Tool]) -> Reader {
+    pub fn new(format: Arc<Format>, tools: &[Tool]) -> Reader {
         let mut left = Allowance::default();
         let mut types = HashMap::new();
-        for tool in tools.iter().filter(|_| format.body == Body::Tagged) {
+        for tool in tools.iter().filter(|_| format.tags().is_some_and(Tags::alike)) {
             let Some(schema) = tool.parameters else { continue };
             let known = schema["properties"].as_object().into_iter().flatten();
             let of = known.map(|(name, value)| (name.clone(), Types::of(schema, value, &mut left).unwrap_or(Types::ANY)));
             types.insert(tool.name.to_string(), of.collect());
         }
-        Reader { format, at: At::Text, held: String::new(), spoke: false, types, tool: String::new() }
+        let names = tools.iter().map(|t| t.name.to_string()).collect();
+        Reader { format, at: At::Text, held: String::new(), spoke: false, types, names, tool: String::new() }
     }
 
     /// What came after the opening words of the first call, if it has just begun and its name is not known.
@@ -321,45 +310,57 @@ impl Reader {
                     }
                     return out;
                 }
-                At::Head => {
+                At::Head | At::Name => {
                     let Some((name, end)) = self.head() else { return out };
                     self.held.drain(..end);
                     self.tool.clone_from(&name);
                     out.push(Out::Call(name));
-                    self.at = match self.format.body {
-                        Body::Json { .. } => At::Arguments { depth: 0, quoted: false, escaped: false },
-                        Body::Tagged => {
-                            out.push(Out::Arguments("{".into()));
-                            At::Parameters { first: true }
-                        }
-                    };
-                }
-                At::Parameters { first } => {
-                    let rest = self.held.trim_start();
-                    if let Some(rest) = rest.strip_prefix(PARAMETER) {
-                        let Some((name, rest)) = rest.split_once(NAMED) else { return out };
-                        let types = self.types.get(&self.tool).and_then(|t| t.get(name)).copied().unwrap_or(Types::ANY);
-                        let quote = if types.only_text() { "\"" } else { "" };
-                        out.push(Out::Arguments(format!("{}{}: {quote}", if *first { "" } else { ", " }, Value::from(name))));
-                        self.held = rest.to_string();
-                        self.at = At::Value(types);
-                    } else if PARAMETER.starts_with(rest) || END_FUNCTION.starts_with(rest) && rest != END_FUNCTION {
-                        return out;
-                    } else {
-                        out.push(Out::Arguments("}".into()));
-                        self.at = At::Between;
+                    self.at = At::Arguments { depth: 0, quoted: false, escaped: false };
+                    if self.format.tags().is_some() {
+                        out.push(Out::Arguments("{".into()));
+                        self.at = At::Parameters { first: true };
                     }
                 }
-                At::Value(types) => {
-                    let (types, end) = (*types, self.held.find(END_PARAMETER));
+                At::Parameters { first } => {
+                    let first = *first;
+                    match self.parameter(first) {
+                        None => return out,
+                        Some(Some((name, rest))) => {
+                            out.push(Out::Arguments(format!("{}{}: ", if first { "" } else { ", " }, Value::from(name.as_str()))));
+                            self.held.drain(..self.held.len() - rest);
+                            self.at = At::Named(name);
+                        }
+                        Some(None) => {
+                            out.push(Out::Arguments("}".into()));
+                            self.at = At::Between;
+                        }
+                    }
+                }
+                At::Named(name) => {
+                    let types = self.types.get(&self.tool).and_then(|t| t.get(name)).copied().unwrap_or(Types::ANY);
+                    let Some((kind, rest)) = self.opened(types) else { return out };
+                    self.held.drain(..self.held.len() - rest);
+                    if kind.is_text() {
+                        out.push(Out::Arguments("\"".into()));
+                    }
+                    self.at = At::Value(kind);
+                }
+                At::Value(kind) => {
+                    let kind = *kind;
+                    let (end, mark) = self.end_of_value(kind);
                     // Only a text can be passed on before all of it is known.
-                    let keep = if types.only_text() { partial(&self.held, END_PARAMETER) } else { self.held.len() };
+                    let keep = if kind.is_text() { partial(&self.held, &mark) } else { self.held.len() };
                     let rest = self.held.split_off(end.unwrap_or(self.held.len() - keep));
                     let value = std::mem::replace(&mut self.held, rest);
                     if end.is_some() {
-                        self.held.drain(..END_PARAMETER.len());
+                        self.held.drain(..mark.len());
                         self.at = At::Parameters { first: false };
-                        out.push(Out::Arguments(if types.only_text() { inside(&value) + "\"" } else { tagged::json(&value, types) }));
+                        out.push(Out::Arguments(match kind {
+                            Kind::Text | Kind::Wrapped => inside(&value) + "\"",
+                            Kind::Any(types) => tagged::json(&value, types),
+                            Kind::Json => tagged::plain(&value),
+                            Kind::Python => tagged::python(&value),
+                        }));
                     } else {
                         if !value.is_empty() {
                             out.push(Out::Arguments(inside(&value)));
@@ -394,12 +395,77 @@ impl Reader {
                     self.at = At::Between;
                 }
                 At::Between => {
-                    let Some(i) = self.held.find(self.format.open).filter(|_| !self.format.alone) else { return out };
-                    self.held.drain(..i + self.format.open.len());
+                    if let Some(again) = self.format.exact().and_then(|e| e.again.as_deref()) {
+                        let Next::Found(rest) = next(&self.held, again) else { return out };
+                        self.held = rest.to_string();
+                        self.at = At::Name;
+                        continue;
+                    }
+                    let open = &self.format.open;
+                    let Some(i) = self.held.find(&**open).filter(|_| !self.format.alone) else { return out };
+                    self.held.drain(..i + open.len());
                     self.at = At::Head;
                 }
             }
         }
+    }
+
+    /// The name of the next argument and how much is held after it, or that there is none. None if that is not known yet.
+    fn parameter(&self, first: bool) -> Option<Option<(String, usize)>> {
+        let (exact, tags) = (self.format.exact()?, self.format.tags()?);
+        let before = if first { tags.before.to_string() } else { format!("{}{}", tags.between, tags.before) };
+        let ends = [Some(&exact.end), exact.again.as_ref()].map(|end| end.map_or(Next::No, |end| next(&self.held, end)));
+        // Without words before a name, only the end of the call can be told apart from one.
+        if ends.iter().any(|end| matches!(end, Next::Found(_))) {
+            return Some(None);
+        }
+        let rest = match next(&self.held, &before) {
+            Next::Found(rest) => rest,
+            Next::More => return None,
+            Next::No => return Some(None),
+        };
+        let mark = tags.name_end();
+        let (name, _) = rest.split_once(mark)?;
+        Some(Some((name.to_string(), rest.len() - name.len())))
+    }
+
+    /// What kind of value begins and how much is held after the words that open it.
+    fn opened(&self, types: Types) -> Option<(Kind, usize)> {
+        let tags = self.format.tags()?;
+        let (text, other) = (next(&self.held, &tags.text_open), next(&self.held, &tags.other_open));
+        if let (Next::Found(rest), Some((open, _)), true) = (&text, &tags.wrap, types.has_text()) {
+            match next(rest, open) {
+                Next::Found(rest) => return Some((Kind::Wrapped, rest.len())),
+                Next::More => return None,
+                Next::No => {}
+            }
+        }
+        match (text, other) {
+            (Next::Found(rest), _) if tags.python => Some((Kind::Python, rest.len())),
+            (Next::Found(rest), _) if tags.alike() => Some((if types.only_text() { Kind::Text } else { Kind::Any(types) }, rest.len())),
+            // One can be the start of the other.
+            (Next::Found(_), Next::Found(rest)) if tags.other_open.len() > tags.text_open.len() => Some((Kind::Json, rest.len())),
+            (Next::Found(_), Next::More) | (Next::More, _) => None,
+            (Next::Found(rest), _) => Some((Kind::Text, rest.len())),
+            (Next::No, Next::Found(rest)) => Some((Kind::Json, rest.len())),
+            (Next::No, _) => None,
+        }
+    }
+
+    /// Where the value ends, if that is known, and the text that ends it.
+    fn end_of_value(&self, kind: Kind) -> (Option<usize>, String) {
+        let (Some(exact), Some(tags)) = (self.format.exact(), self.format.tags()) else { return (None, String::new()) };
+        let mark = match (kind, &tags.wrap) {
+            (Kind::Wrapped, Some((_, end))) => format!("{end}{}", tags.text_end),
+            (Kind::Text, _) => tags.text_end.to_string(),
+            _ => tags.other_end.to_string(),
+        };
+        if !mark.is_empty() {
+            return (self.held.find(&mark), mark);
+        }
+        let after = [Some(&tags.between), Some(&exact.end), exact.again.as_ref()];
+        let stops: Vec<char> = after.into_iter().flatten().filter_map(|t| t.chars().next()).collect();
+        (tagged::end_of_value(&self.held, &stops), String::new())
     }
 
     /// The text held back, once no more follows. A call that was cut off before its arguments is text too.
@@ -407,19 +473,19 @@ impl Reader {
         let text = match self.at {
             At::Text => std::mem::take(&mut self.held),
             At::Head => self.not_a_call(),
-            At::Value(types) => {
+            At::Value(kind) => {
                 let held = std::mem::take(&mut self.held);
-                let held = if types.has_text() { inside(&held) } else { held };
+                let held = if kind.is_text() || matches!(kind, Kind::Any(_)) { inside(&held) } else { held };
                 return (!held.is_empty()).then_some(Out::Arguments(held));
             }
-            At::Arguments { .. } | At::Parameters { .. } | At::Between => String::new(),
+            At::Name | At::Arguments { .. } | At::Parameters { .. } | At::Named(_) | At::Between => String::new(),
         };
         (!text.is_empty()).then_some(Out::Text(text))
     }
 
     /// Takes the text up to a call out of what is held, and tells whether a call begins there.
     fn text(&mut self) -> (String, bool) {
-        let open = self.format.open;
+        let open: &str = &self.format.open;
         let keep = if self.format.alone {
             let start = self.held.trim_start();
             if self.spoke || start.is_empty() {
@@ -450,10 +516,16 @@ impl Reader {
             let rest = self.held[at..].trim_start();
             rest.strip_prefix(word).map(|rest| self.held.len() - rest.len())
         };
-        let Body::Json { before_name, arguments } = &self.format.body else {
-            let at = skip(0, FUNCTION)?;
-            let (name, _) = self.held[at..].split_once(NAMED)?;
-            return Some((name.to_string(), at + name.len() + NAMED.len()));
+        let (before_name, arguments) = match &self.format.body {
+            Body::Json { before_name, arguments, .. } => (before_name, *arguments),
+            Body::Exact(e) => {
+                let before = if self.at == At::Name { "" } else { &*e.before };
+                let Next::Found(rest) = next(&self.held, before) else { return None };
+                return self.names.iter().find_map(|name| match next(rest.strip_prefix(&*self.format.written(name))?, &e.after) {
+                    Next::Found(rest) => Some((name.clone(), self.held.len() - rest.len())),
+                    _ => None,
+                });
+            }
         };
         let mut at = 0;
         for word in *before_name {
@@ -483,16 +555,20 @@ mod tests {
     use infer_core::grammar::Matcher;
     use serde_json::json;
 
-    fn tags() -> &'static Format {
-        Format::of(r#"{\"name\": <function-name>, \"arguments\": <args-json-object>}"#).unwrap()
+    fn listed(template: &str) -> Arc<Format> {
+        Arc::new(Format::listed(template).unwrap())
     }
 
-    fn plain() -> &'static Format {
-        Format::of(r#"{"name": function name, "parameters": dictionary of argument name and its value}"#).unwrap()
+    fn tags() -> Arc<Format> {
+        listed(r#"{\"name\": <function-name>, \"arguments\": <args-json-object>}"#)
+    }
+
+    fn plain() -> Arc<Format> {
+        listed(r#"{"name": function name, "parameters": dictionary of argument name and its value}"#)
     }
 
     /// Reads `reply` in pieces of `size` characters and joins the pieces of each kind.
-    fn read_calls(format: &'static Format, tools: &[Tool], reply: &str, size: usize) -> Vec<Out> {
+    fn read_calls(format: Arc<Format>, tools: &[Tool], reply: &str, size: usize) -> Vec<Out> {
         let mut reader = Reader::new(format, tools);
         let chars: Vec<char> = reply.chars().collect();
         let mut pieces: Vec<Out> = chars.chunks(size).flat_map(|c| reader.push(&c.iter().collect::<String>())).collect();
@@ -508,13 +584,13 @@ mod tests {
         out
     }
 
-    fn read(format: &'static Format, reply: &str, size: usize) -> Vec<Out> {
+    fn read(format: Arc<Format>, reply: &str, size: usize) -> Vec<Out> {
         read_calls(format, &[], reply, size)
     }
 
     /// How Qwen 4 is told to write a call.
-    fn tagged() -> &'static Format {
-        Format::of("'<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n{parameter-value}\\n</parameter>'").unwrap()
+    fn tagged() -> Arc<Format> {
+        listed("'<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n{parameter-value}\\n</parameter>'")
     }
 
     fn edit() -> Value {
@@ -641,7 +717,7 @@ mod tests {
     /// The arguments of `schemas`, one after the other, until they are too much together.
     fn followed(schemas: &[Value]) -> usize {
         let mut left = Allowance::default();
-        schemas.iter().take_while(|schema| tagged::arguments(schema, "t-", &mut left).is_ok()).count()
+        schemas.iter().take_while(|schema| tagged::arguments(schema, "t-", tagged().tags().unwrap(), &mut left).is_ok()).count()
     }
 
     #[test]
@@ -695,7 +771,7 @@ mod tests {
         let path = json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] });
         let odd = json!({ "type": "object", "properties": { "n": { "type": "integer", "multipleOf": 3 } } });
         let tools = [Tool { name: "read", parameters: Some(&path) }, Tool { name: "odd", parameters: Some(&odd) }];
-        let fits = |format: &Format, choice, several, split: &Split, reply: &str| {
+        let fits = |format: Arc<Format>, choice, several, split: &Split, reply: &str| {
             let mut m = Matcher::new(format.grammar(&tools, choice, several, split, &Meter::default()).unwrap()).unwrap();
             m.advance(reply.as_bytes()).unwrap() && m.may_end()
         };

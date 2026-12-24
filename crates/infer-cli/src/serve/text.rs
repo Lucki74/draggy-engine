@@ -58,7 +58,7 @@ pub struct Split {
     at: At,
     held: String,
     /// Words of the answer that end the reasoning without `</think>`.
-    or: Option<&'static str>,
+    or: Option<String>,
 }
 
 impl Split {
@@ -83,7 +83,7 @@ impl Split {
     }
 
     /// Lets `words` end the reasoning too. They belong to the answer.
-    pub fn also_ends_at(&mut self, words: Option<&'static str>) {
+    pub fn also_ends_at(&mut self, words: Option<String>) {
         self.or = words;
     }
 
@@ -134,7 +134,7 @@ impl Split {
                     self.at = if self.at == At::Opened { At::Reasoning } else { At::Answer };
                 }
                 At::Reasoning => {
-                    let (end, or) = (self.held.find(END_THINK), self.or.and_then(|or| self.held.find(or)));
+                    let (end, or) = (self.held.find(END_THINK), self.or.as_ref().and_then(|or| self.held.find(or)));
                     if let Some(i) = or.filter(|i| end.is_none_or(|end| *i < end)) {
                         let rest = self.held.split_off(i);
                         emit(Part::Reasoning, std::mem::replace(&mut self.held, rest));
@@ -149,7 +149,7 @@ impl Split {
                         continue;
                     }
                     let held = |word| partial(&self.held, word);
-                    let keep = if last { 0 } else { held(END_THINK).max(self.or.map_or(0, held)) };
+                    let keep = if last { 0 } else { held(END_THINK).max(self.or.as_deref().map_or(0, held)) };
                     let tail = self.held.split_off(self.held.len() - keep);
                     emit(Part::Reasoning, std::mem::replace(&mut self.held, tail));
                     break;
@@ -208,7 +208,7 @@ mod tests {
     fn a_call_can_end_the_reasoning() {
         let new = || {
             let mut s = Split::inside();
-            s.also_ends_at(Some("<tool_call>"));
+            s.also_ends_at(Some("<tool_call>".into()));
             s
         };
         assert_eq!(split(new, "a <tool\n<tool_call>\n</think>"), pair("a <tool\n", "<tool_call>\n</think>"));
