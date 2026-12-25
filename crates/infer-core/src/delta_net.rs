@@ -151,6 +151,12 @@ impl DeltaNet {
         })
     }
 
+    /// Lengths of what the layer remembers, in the order of `State`.
+    pub fn state_sizes(&self) -> [usize; 3] {
+        let s = self.shape;
+        [(s.kernel - 1) * s.channels(), s.head_dim * s.head_dim * s.value_heads, self.ngrams.as_ref().map_or(0, |n| n.memory())]
+    }
+
     /// Runs the tokens of `x` one after the other from the memory `before`, which leaves `after`, and writes the
     /// output of each to `out`.
     pub fn forward(&self, w: &mut Worker, x: &[f32], eps: f32, before: &State, after: &mut State, out: &mut [f32]) {
@@ -218,21 +224,16 @@ impl DeltaNet {
 #[derive(Clone, Default)]
 pub(crate) struct State {
     /// Inputs of the convolution for the last `kernel - 1` tokens, the oldest first.
-    conv: Vec<f32>,
-    /// A square matrix per value head.
-    heads: Vec<f32>,
+    pub conv: Vec<f32>,
+    /// A matrix per value head, with a row for each value.
+    pub heads: Vec<f32>,
     pub ngrams: Vec<f32>,
 }
 
 impl State {
-    fn new(net: Option<&DeltaNet>) -> State {
-        let [conv, heads, ngrams] = net.map_or([0; 3], State::sizes).map(|n| vec![0.0; n]);
+    fn new(sizes: [usize; 3]) -> State {
+        let [conv, heads, ngrams] = sizes.map(|n| vec![0.0; n]);
         State { conv, heads, ngrams }
-    }
-
-    fn sizes(net: &DeltaNet) -> [usize; 3] {
-        let s = net.shape;
-        [(s.kernel - 1) * s.channels(), s.head_dim * s.head_dim * s.value_heads, net.ngrams.as_ref().map_or(0, |n| n.memory())]
     }
 
     fn clear(&mut self) {
@@ -256,17 +257,17 @@ pub(crate) struct Memory {
 }
 
 impl Memory {
-    /// `None` when no layer has linear attention.
-    pub fn new<'a>(layers: impl Iterator<Item = Option<&'a DeltaNet>> + Clone) -> Option<Memory> {
-        layers.clone().any(|l| l.is_some()).then(|| {
-            let now: Vec<State> = layers.map(State::new).collect();
+    /// `layers` has the lengths for each layer, all 0 for those without linear attention. `None` when no layer has any.
+    pub fn new(layers: &[[usize; 3]]) -> Option<Memory> {
+        layers.iter().any(|l| *l != [0; 3]).then(|| {
+            let now: Vec<State> = layers.iter().copied().map(State::new).collect();
             Memory { next: now.clone(), now, checkpoints: Vec::new() }
         })
     }
 
     /// Bytes that a session needs besides its key/value cache.
-    pub fn bytes<'a>(layers: impl Iterator<Item = Option<&'a DeltaNet>>) -> u64 {
-        let values: usize = layers.flatten().flat_map(State::sizes).sum();
+    pub fn bytes(layers: &[[usize; 3]]) -> u64 {
+        let values: usize = layers.iter().flatten().sum();
         (values * size_of::<f32>() * (2 + CHECKPOINTS)) as u64
     }
 
@@ -324,7 +325,7 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn softplus(x: f32) -> f32 {
+pub(crate) fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else {

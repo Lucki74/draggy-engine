@@ -1,6 +1,7 @@
 //! `serve`: a local HTTP server with the part of llama-server's API that Draggy uses.
 
 mod api;
+mod format;
 mod http;
 mod room;
 mod tagged;
@@ -11,6 +12,7 @@ mod worker;
 use crate::renderer::Renderer;
 use api::{Form, Labels, Refusal, Served};
 use clap::Args;
+use format::Format;
 use infer_core::gguf::Gguf;
 use infer_core::hardware;
 use infer_core::model::{KvType, Model};
@@ -113,6 +115,8 @@ struct Loaded {
     n_ctx: usize,
     defaults: SamplerParams,
     renderer: Option<Renderer>,
+    /// How the model writes tool calls.
+    format: Option<Arc<Format>>,
 }
 
 struct Server {
@@ -249,10 +253,15 @@ impl Server {
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let sess = worker::session(&model, n_ctx, kv)?;
         let renderer = model.template.clone().map(Renderer::new);
-        let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer };
+        let format = renderer.as_ref().and_then(|r| {
+            let ends: Vec<&str> =
+                (0..model.tok.tokens.len()).filter(|id| model.tok.is_eog(*id as u32)).map(|id| &*model.tok.tokens[id]).collect();
+            Format::of(r.template().source(), &|vars| r.render(vars).ok(), &ends, &model.tok.tokens).map(Arc::new)
+        });
+        let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, format: format.clone() };
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
-        worker::run(model, sess, kv, &self.queue)
+        worker::run(model, sess, kv, format.as_deref(), &self.queue)
     }
 
     /// Ends the replies and gives them a moment to say so.
@@ -328,7 +337,13 @@ impl Server {
             return Ok(Err(Refusal::not_found()));
         }
         let Some(loaded) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
-        let served = Served { model: &loaded.model, n_ctx: loaded.n_ctx, defaults: &loaded.defaults, renderer: loaded.renderer.as_ref() };
+        let served = Served {
+            model: &loaded.model,
+            n_ctx: loaded.n_ctx,
+            defaults: &loaded.defaults,
+            renderer: loaded.renderer.as_ref(),
+            format: loaded.format.as_ref(),
+        };
         if REPLIES.contains(&r.path.as_str()) {
             return self.generate(sock, &served, r);
         }

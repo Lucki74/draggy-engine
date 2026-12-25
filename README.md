@@ -75,6 +75,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
 | Gemma 4 without experts, text only | `gemma4` | GGUF |
 | MiniCPM5 with experts | `minicpm5_moe` | GGUF |
+| NemoChonk, texts of up to 2,048 tokens | `nemochonk` | GGUF |
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
 | Nomic Embed Text, for `embed` only | `nomic-bert` | GGUF |
@@ -88,6 +89,8 @@ Llama 3.2, SmolLM2, Gemma 3, Gemma 4, Qwen 3, Qwen 3.5 and Qwen4 have recorded [
 The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Qwen4 (`qwen4exp`) has been run with Qwen4-35B-A3B. All three types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
 
 MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of MiniCPM5 15B-A2.5B match too. Nobody has run the 9 GB model itself yet. The engine doesn't read its tool calls.
+
+NemoChonk (`nemochonk`) has only run small made-up models on the CPU, which match llama.cpp, and its tokenizer matches with the real vocabulary. Nobody has run the real model, whose smallest file is 21.5 GB. In longer texts an index picks the tokens that some of its layers look at. The engine has no such index yet, so it stops with error `E2202` when a text has more tokens than the index would pick, which is 2,048 for NemoChonk Nano 95B-A7B. Its chat template and tool calls are untested.
 
 The small Gemma 4 models, such as E2B, hold a table with a vector for each token and layer. The engine reads one row of it per token from the file and never loads it as a whole. `gemma4` is tested on the CPU only, and `vulkan-graph` doesn't support it.
 
@@ -199,7 +202,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 
 It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
 
-A request can limit what the model writes with a GBNF `grammar`, a JSON schema or `tools`. The engine then only picks tokens that fit, so a tool call always names a tool you sent and its arguments are valid JSON. As in `llama-server`, a model whose template can write several calls may make several, unless `parallel_tool_calls` is `false`. Tool calls work with chat templates in the format of Qwen 2.5 and Qwen 3, of Qwen 3.5, Qwen 4 and Qwen 3 Coder, or of Llama 3.1 and later. Other models answer a request with `tools` with `E7003`.
+A request can limit what the model writes with a GBNF `grammar`, a JSON schema or `tools`. The engine then only picks tokens that fit, so a tool call always names a tool you sent and its arguments are valid JSON. As in `llama-server`, a model whose template can write several calls may make several, unless `parallel_tool_calls` is `false`. The formats of Qwen 2.5 to Qwen 4, LFM2 and LFM2.5, and Llama 3.1 and later are built in. For other models the server reads the format from the chat template, by letting it write a call. If that shows none, the model still sees the tools, but its calls stay in the text, and a request that demands a call gets `E7003`.
 
 A schema is followed as far as `llama-server` follows it: types, properties, `required`, `enum`, `const`, `anyOf`, `allOf`, `$ref`, lengths, the limits of whole numbers, and the formats `date`, `time`, `date-time` and `uuid`. Other keywords, such as `multipleOf` and `pattern`, are left out, and the log names them. If the schemas of many tools are too large together, the largest ones aren't checked, and the log says how many.
 
@@ -246,7 +249,7 @@ Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS,
 
 A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
 
-CI compares sixteen small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type and two are Gemma 4 models. The other five are two Gemma 2 models, a Gemma 3, a Granite and a plain Llama model, of which the last splits numbers like NemoChonk. The weights are made up, so they show that the math matches and not that the text is good.
+CI compares eighteen small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type and two are Gemma 4 models. Two are NemoChonk models. The other five are two Gemma 2 models, a Gemma 3, a Granite and a plain Llama model, of which the last splits numbers like NemoChonk. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
 
