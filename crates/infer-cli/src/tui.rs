@@ -41,7 +41,16 @@ pub enum Ev {
     Answer(String),
     Done(String),
     Error(String),
-    Loaded { history: Vec<StoredMessage>, title: String, model: String },
+    /// A message that got no reply, and why.
+    Unanswered {
+        text: String,
+        why: String,
+    },
+    Loaded {
+        history: Vec<StoredMessage>,
+        title: String,
+        model: String,
+    },
     Chats(Vec<Conversation>),
     Info(String),
 }
@@ -71,7 +80,7 @@ fn worker(mut chat: Chat, rx: Receiver<Cmd>, tx: Sender<Ev>) {
                         st.prefill_tps(),
                         st.stop
                     )),
-                    Err(e) => Ev::Error(e.to_string()),
+                    Err(e) => Ev::Unanswered { text, why: e.to_string() },
                 });
                 // reload so the stored copy (trimmed text) is what the screen shows
                 loaded(&chat, &tx);
@@ -138,14 +147,8 @@ fn worker(mut chat: Chat, rx: Receiver<Cmd>, tx: Sender<Ev>) {
                     Err(e) => Ev::Error(e.to_string()),
                 });
             }
-            Cmd::Model(p) => match crate::load_model(&p) {
-                Ok(m) => {
-                    chat.model_name = m.name.clone();
-                    chat.sess = infer_core::model::Session::new(m.clone(), chat.sess.n_ctx.min(m.hp.n_ctx_train.max(256)));
-                    chat.model = m;
-                    let _ = chat.new_chat();
-                    loaded(&chat, &tx);
-                }
+            Cmd::Model(p) => match crate::load_model(&p).and_then(|m| chat.use_model(m)) {
+                Ok(()) => loaded(&chat, &tx),
                 Err(e) => {
                     let _ = tx.send(Ev::Error(e.to_string()));
                 }
@@ -251,6 +254,7 @@ impl App {
         self.busy = true;
         self.scroll_up = 0;
         self.status = "thinking…".into();
+        self.cancel.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Send(t));
     }
 
@@ -348,6 +352,15 @@ impl App {
             Ev::Error(s) => {
                 self.busy = false;
                 self.status = s;
+            }
+            Ev::Unanswered { text, why } => {
+                self.busy = false;
+                self.status = why;
+                // Back to the input line, before what was typed since.
+                let since = !self.input.is_empty();
+                let text: Vec<char> = text.chars().chain(since.then_some('\n')).collect();
+                self.cursor += text.len();
+                self.input.splice(..0, text);
             }
             Ev::Loaded { history, title, model } => {
                 self.history = history;
@@ -861,10 +874,8 @@ mod tests {
         assert!(segs[0].1.add_modifier.contains(Modifier::BOLD));
     }
 
-    #[test]
-    fn release_events_are_ignored() {
-        let (tx, _rx) = channel();
-        let mut app = App {
+    fn app(tx: Sender<Cmd>) -> App {
+        App {
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
             keys: KeyMap::default(),
@@ -887,7 +898,30 @@ mod tests {
             list: ListState::default(),
             filter: String::new(),
             quit: false,
-        };
+        }
+    }
+
+    #[test]
+    fn a_message_without_a_reply_comes_back_to_the_input() {
+        let mut model = Arc::into_inner(crate::chat::tests::model("none", "")).unwrap();
+        model.template = None;
+        let chat = Chat::new(Arc::new(model), crate::store::Store::memory().unwrap(), Default::default()).unwrap();
+        let ((tx, commands), (events, seen)) = (channel(), channel());
+        let mut app = app(tx);
+        app.send_text("hello".into());
+        app.input = "more".chars().collect();
+        app.cursor = 2;
+        app.tx.send(Cmd::Quit).unwrap();
+        worker(chat, commands, events);
+        seen.iter().for_each(|ev| app.on_event(ev));
+        assert_eq!((app.input.iter().collect::<String>(), app.cursor), ("hello\nmore".to_string(), 8));
+        assert!(!app.busy && app.history.is_empty() && app.status.contains("no chat template"), "{}", app.status);
+    }
+
+    #[test]
+    fn release_events_are_ignored() {
+        let (tx, _rx) = channel();
+        let mut app = app(tx);
         let mut k = key(KeyCode::Char('a'), KeyModifiers::NONE);
         k.kind = KeyEventKind::Release;
         app.on_key(k);
