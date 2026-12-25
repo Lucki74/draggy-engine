@@ -641,7 +641,7 @@ mod made_up;
 #[cfg(test)]
 #[path = "../../tests/tiny/mod.rs"]
 #[allow(dead_code)]
-mod tiny;
+pub mod tiny;
 
 #[cfg(test)]
 mod tests {
