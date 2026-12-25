@@ -7,6 +7,11 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 /// In thousandths.
 static SHARE: AtomicU32 = AtomicU32::new(0);
 
+/// Another model is about to be loaded, and nothing of it is there yet.
+pub fn reset() {
+    SHARE.store(0, Relaxed);
+}
+
 /// A copy of about `bytes` of weights starts.
 pub fn expect(bytes: u64) {
     DONE.store(0, Relaxed);
@@ -44,5 +49,7 @@ mod tests {
         assert_eq!(share(), 0.75);
         add(1000);
         assert_eq!(share(), 1.0);
+        reset();
+        assert_eq!(share(), 0.0);
     }
 }

@@ -1018,7 +1018,12 @@ impl Model {
         acc: Option<Arc<dyn Accel>>,
     ) -> Result<Model> {
         if acc.is_some() {
-            loading::expect(file_bytes);
+            // The table with vectors for each token stays in the file, so no card ever gets it.
+            let table = match &src {
+                Src::Gguf(g) => g.tensor("per_layer_token_embd.weight").map_or(0, |t| t.nbytes),
+                Src::St(_) => 0,
+            };
+            loading::expect(file_bytes - table);
         }
         let off = |m: Mat| m.offload(acc.as_ref());
         let Meta {
