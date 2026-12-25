@@ -99,6 +99,8 @@ LFM3 (`lfm3`) runs on the CPU, and LFM3 1.7B matches llama.cpp there. Most of it
 
 Muse Glimmer (`muse-glimmer`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of Muse Glimmer 1.5 30B match too. Nobody has run the real model, whose smallest file is over 10 GB. The engine doesn't read its tool calls, so they stay in the text, and it can't look at pictures.
 
+ModernBERT (`modern-bert`) runs on the CPU, and two files of Bekko Embedding match llama.cpp there. The tokens are the same, and the vectors are as close as two ways of running llama.cpp are to each other.
+
 NemoChonk (`nemochonk`) has only run small made-up models on the CPU, which match llama.cpp, and its tokenizer matches with the real vocabulary. Nobody has run the real model, whose smallest file is 21.5 GB. In texts of more than 2,048 tokens, an index picks the tokens that some of its layers look at. When several tokens fit equally well, the engine picks the same ones as llama.cpp built with GCC. Another build of llama.cpp may pick others. The prompts from its chat template match llama.cpp, and its tool calls are tested with made-up replies.
 
 The small Gemma 4 models, such as E2B, hold a table with a vector for each token and layer. The engine reads one row of it per token from the file and never loads it as a whole. Most layers of Gemma 4 only look at the last tokens, 512 of them in E2B, so their cache holds little more than that, however long the chat is. When you cut a chat back by more than 512 tokens, the engine may have to read a part of it again. `gemma4` is tested on the CPU only, and `vulkan-graph` doesn't support it.
