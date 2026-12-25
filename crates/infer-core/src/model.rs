@@ -942,7 +942,7 @@ impl Model {
 
     fn load_gguf(path: &Path, acc: Option<Arc<dyn Accel>>) -> Result<Model> {
         let start = Instant::now();
-        let g = Gguf::open(path)?;
+        let g = Gguf::open_with_weights(path)?;
         log::debug!("load: {} ms for the file's header", start.elapsed().as_millis());
         let file_bytes = g.size();
         let arch =
