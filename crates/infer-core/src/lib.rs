@@ -24,6 +24,7 @@ mod memory;
 mod minicpm5;
 pub mod mmap;
 pub mod model;
+mod muse_glimmer;
 mod ngram;
 pub mod plan;
 pub mod quant;

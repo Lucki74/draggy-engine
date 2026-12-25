@@ -27,7 +27,8 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   output (gate.rs) and MiniCPM5 (minicpm5.rs) follow
   src/models/minicpm5-moe.cpp at the same commit, LFM3 (lfm3.rs and
   short_conv.rs) follows src/models/lfm3.cpp and src/models/lfm-base.cpp
-  there, and the scores in
+  there, Muse Glimmer (muse_glimmer.rs) follows src/models/muse-glimmer.cpp,
+  and the scores in
   crates/infer-core/tests/data/gated.json were computed with llama.cpp.
   The embedding models (crates/infer-core/src/embed.rs) follow
   src/models/bert.cpp and nomic-bert.cpp, and wordpiece.rs there follows

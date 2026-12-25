@@ -17,13 +17,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 6] = [
+const ALL: [Named; 9] = [
     ("minicpm5", minicpm5),
     ("minicpm5_q8", minicpm5_q8),
     ("minicpm5_plain", minicpm5_plain),
     ("lfm3", lfm3),
     ("lfm3_q8", lfm3_q8),
     ("lfm3_plain", lfm3_plain),
+    ("muse", muse),
+    ("muse_q8", muse_q8),
+    ("muse_plain", muse_plain),
 ];
 
 /// Writes the models for `scripts/record-llama.py`.
@@ -161,6 +164,27 @@ fn every_part_counts() {
     }
     for end in ["post_attention_norm.weight", "post_ffw_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight"] {
         far("lfm3", end, &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).for_each(|t| t.data.fill(2.0)));
+    }
+    for (name, key, v) in [
+        ("muse", "logit_scale", Meta::F32(1.0)),
+        ("muse", "logit_scale", Meta::F32(1.0 / 0.4)),
+        ("muse", "final_logit_softcapping", Meta::F32(1e6)),
+        ("muse", "rope.freq_base", Meta::F32(10000.0)),
+        ("muse", "attention.layer_norm_rms_epsilon", Meta::F32(1e-5)),
+        ("muse", "attention.sliding_window", Meta::U32(11)),
+        ("muse", "attention.sliding_window", Meta::U32(13)),
+        ("muse", "attention.sliding_window_pattern", Meta::Bools(vec![true; 4])),
+        ("muse", "attention.sliding_window_pattern", Meta::Bools(vec![false, true, true, true])),
+        ("muse_plain", "logit_scale", Meta::F32(1.0)),
+        ("muse_plain", "rope.freq_base_swa", Meta::F32(500_000.0)),
+        ("muse_plain", "attention.sliding_window_pattern", Meta::U32(4)),
+    ] {
+        far(name, key, &|g| g.set(&format!("muse-glimmer.{key}"), v.clone()));
+    }
+    for (end, v) in
+        [("attn_gate.weight", 0.0), ("attn_q_norm.weight", 1.0), ("post_attention_norm.weight", 1.0), ("post_ffw_norm.weight", 1.0)]
+    {
+        far("muse", end, &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).for_each(|t| t.data.fill(v)));
     }
     far("lfm3", "attn_gate", &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with("attn_gate.weight")).for_each(|t| t.data.fill(0.0)));
     // With zeros, a gate is half open everywhere.
@@ -334,7 +358,7 @@ fn refusal(g: &Gguf, what: &str) -> Error {
 }
 
 /// A model of each type, and the start of the names of its settings.
-const TYPES: [Named; 2] = [("minicpm5_moe.", minicpm5), ("lfm3.", lfm3)];
+const TYPES: [Named; 3] = [("minicpm5_moe.", minicpm5), ("lfm3.", lfm3), ("muse-glimmer.", muse)];
 
 #[test]
 fn unknown_settings_and_weights_are_refused() {
@@ -365,6 +389,8 @@ fn unknown_settings_and_weights_are_refused() {
         (lfm3, "lfm3.attention.value_length", Meta::U32(16)),
         (lfm3, "lfm3.attention.head_count_kv", Meta::I32s(vec![0, 0, 2, 0, 4])),
         (lfm3, "lfm3.attention.head_count_kv", Meta::I32s(vec![0; 5])),
+        (muse, "muse-glimmer.attention.value_length", Meta::U32(16)),
+        (muse, "muse-glimmer.expert_count", Meta::U32(4)),
     ] {
         let mut g = whole();
         g.set(key, v);
@@ -381,6 +407,9 @@ fn unknown_settings_and_weights_are_refused() {
         (lfm3, "blk.2.shortconv.conv.weight"),
         (lfm3, "blk.2.attn_output.bias"),
         (lfm3, "blk.5.attn_norm.weight"),
+        (muse, "rope_freqs.weight"),
+        (muse, "blk.1.attn_output.bias"),
+        (muse, "blk.4.attn_norm.weight"),
     ] {
         let mut g = whole();
         g.tensors.push(Tensor { name: name.into(), dims: vec![EMBD], data: vec![1.0; EMBD] });
@@ -395,7 +424,7 @@ fn each_missing_weight_or_setting_is_refused() {
         let whole = whole();
         for t in &whole.tensors {
             // Without a matrix for the output, the embeddings take its place.
-            if t.name == "output.weight" {
+            if t.name == "output.weight" && arch != "muse-glimmer." {
                 continue;
             }
             let mut g = whole.clone();
@@ -404,7 +433,10 @@ fn each_missing_weight_or_setting_is_refused() {
         }
         let own = ["rope.dimension_count", "context_length"].map(|s| format!("{arch}{s}"));
         for (key, _) in whole.meta.iter().filter(|(k, _)| k.starts_with(arch) && !own.contains(k)) {
-            if key == "minicpm5_moe.rope.freq_base" {
+            // These have a default in llama.cpp too.
+            if ["minicpm5_moe.rope.freq_base", "muse-glimmer.attention.sliding_window_pattern", "muse-glimmer.final_logit_softcapping"]
+                .contains(&key.as_str())
+            {
                 continue;
             }
             let mut g = whole.clone();
@@ -451,6 +483,8 @@ fn wrong_shapes_and_values_are_refused() {
         (lfm3, "blk.0.shortconv.conv.weight"),
         (lfm3, "blk.0.shortconv.in_proj.weight"),
         (lfm3, "blk.0.shortconv.out_proj.weight"),
+        (muse, "blk.0.attn_gate.weight"),
+        (muse, "blk.0.attn_q_norm.weight"),
     ] {
         let mut g = whole();
         let t = g.tensor(name);
@@ -466,6 +500,11 @@ fn wrong_shapes_and_values_are_refused() {
         (lfm3, "lfm3.attention.sliding_window", Meta::U32(0)),
         (lfm3, "lfm3.attention.sliding_window_pattern", Meta::Bools(vec![true; 4])),
         (lfm3, "lfm3.attention.head_count_kv", Meta::U32(2)),
+        (muse, "muse-glimmer.logit_scale", Meta::F32(0.0)),
+        (muse, "muse-glimmer.attention.sliding_window", Meta::U32(0)),
+        (muse, "muse-glimmer.attention.sliding_window_pattern", Meta::U32(0)),
+        (muse, "muse-glimmer.attention.sliding_window_pattern", Meta::Bools(vec![true; 3])),
+        (muse, "muse-glimmer.final_logit_softcapping", Meta::Str("20".into())),
     ] {
         let mut g = whole();
         g.set(key, v);

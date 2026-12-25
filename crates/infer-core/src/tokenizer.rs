@@ -67,6 +67,7 @@ const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]
 const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// The same, but it keeps a number whole, which `in_threes` cuts afterwards.
 const TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DEEPSEEK3: [&str; 3] = [
     r"\p{N}{1,3}",
     "[一-龥぀-ゟ゠-ヿ]+",
@@ -87,6 +88,7 @@ fn pre_patterns(pre: &str) -> Result<Vec<String>> {
             vec![r"\p{N}", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"]
         }
         "tekken" | "pixtral" => vec![TEKKEN],
+        "inkling2" => vec![O200K],
         "tekken-num3" => vec![TEKKEN_NUM3],
         "deepseek-v3" => DEEPSEEK3.to_vec(),
         "falcon" => {
@@ -370,6 +372,7 @@ impl Tokenizer {
                         | "falcon3"
                         | "qwen4"
                         | "minicpm5"
+                        | "inkling2"
                 );
                 tk.add_bos = matches!(
                     pre,
@@ -888,7 +891,7 @@ mod tests {
     fn a_run_of_one_character_never_blocks_the_split() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "tekken-num3", "deepseek-v3", "default"] {
+            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "tekken-num3", "inkling2", "deepseek-v3", "default"] {
                 let pre: Vec<Regex> = pre_patterns(name).unwrap().iter().map(|p| Regex::new(p).unwrap()).collect();
                 for c in [" ", "a", "!", "\n", "1", "é"] {
                     let text = format!("Hi {} there", c.repeat(1_200_000));
@@ -926,6 +929,15 @@ mod tests {
         assert_eq!(split("minicpm5", "a  1234 b"), ["a", "  ", "123", "4", " b"]);
         // The other types leave the last space before a number on its own.
         assert_eq!(split("llama3", "a  1234 b"), ["a", " ", " ", "123", "4", " b"]);
+    }
+
+    #[test]
+    fn inkling2_cuts_words_where_capitals_start() {
+        let pre: Vec<Regex> = pre_patterns("inkling2").unwrap().iter().map(|p| Regex::new(p).unwrap()).collect();
+        let split = |text: &'static str| Tokenizer::pre_split(&pre, text);
+        assert_eq!(split("camelCase HTMLPage it's 12345"), ["camel", "Case", " HTMLPage", " it's", " ", "123", "45"]);
+        // A slash on the line after punctuation still belongs to it.
+        assert_eq!(split("x.\n/y"), ["x", ".\n/", "y"]);
     }
 
     #[test]
