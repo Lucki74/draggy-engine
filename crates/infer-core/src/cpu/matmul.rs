@@ -50,7 +50,7 @@ impl FourBit {
         // SAFETY: `new` saw that the processor has the features, and both slices hold `blocks` blocks.
         return unsafe { super::x86::dot_4bit(self.0, w.as_ptr(), act.as_ptr(), blocks) };
         #[cfg(not(target_arch = "x86_64"))]
-        unreachable!("`new` makes none here")
+        unreachable!("`new` makes none here, not even for {:?}", self.0)
     }
 }
 
