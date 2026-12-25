@@ -65,7 +65,13 @@ pub fn nemochonk_index() -> Gguf {
 
 /// The other choice wherever there is one, and the same sizes in all layers.
 pub fn nemochonk_plain() -> Gguf {
-    let mut g = build(&[kind(true, 0, 48, 2), kind(false, 0, 48, 2), kind(true, 0, 48, 2)], 0, 1, "logit", 300);
+    nemochonk_of(&[true, false, true])
+}
+
+/// Like `nemochonk_plain` with other layers, `true` for linear attention.
+pub fn nemochonk_of(layers: &[bool]) -> Gguf {
+    let layers: Vec<_> = layers.iter().map(|linear| kind(*linear, 0, 48, 2)).collect();
+    let mut g = build(&layers, 0, 1, "logit", 300);
     g.set("nemochonk.expert_weights_norm", Meta::Bool(false));
     g.set("nemochonk.expert_weights_scale", Meta::F32(1.0));
     g.set("nemochonk.feed_forward_length", Meta::U32(0));
