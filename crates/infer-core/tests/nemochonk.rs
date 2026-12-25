@@ -3,15 +3,16 @@
 mod common;
 
 use common::compare::{divergence, largest_gap, load, prompt, read, try_load, LIMIT, SAME};
-use common::nemochonk::{nemochonk, nemochonk_plain, EMBD};
+use common::nemochonk::{nemochonk, nemochonk_index, nemochonk_plain, EMBD, PICKED};
 use common::{Gguf, Meta, Tensor};
-use infer_core::model::{KvType, Session};
+use infer_core::model::{KvType, Model, Session};
 use infer_core::Code;
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 2] = [("nemochonk", nemochonk), ("nemochonk_plain", nemochonk_plain)];
+const ALL: [Named; 3] = [("nemochonk", nemochonk), ("nemochonk_index", nemochonk_index), ("nemochonk_plain", nemochonk_plain)];
 
 /// Writes the models for `scripts/record-llama.py`.
 #[test]
@@ -60,9 +61,17 @@ fn every_part_counts() {
     for (name, bias) in [("nemochonk", "logit"), ("nemochonk_plain", "score")] {
         far(name, &format!("the bias on the {bias}"), &set("router_bias_space", Meta::Str(bias.into())));
         far(name, "another epsilon", &set("attention.layer_norm_rms_epsilon", Meta::F32(1e-6)));
-        for of in ALL.iter().find(|m| m.0 == name).unwrap().1().tensors {
-            // The index has nothing to choose in a short text, and the last layer only guesses ahead.
-            if of.name.contains("indexer") || name == "nemochonk" && of.name.starts_with("blk.6.") {
+    }
+    far("nemochonk_index", "another epsilon of the index", &set("attention.layer_norm_epsilon", Meta::F32(1e-6)));
+    far("nemochonk_index", "one token more", &set("attention.indexer.top_k", Meta::U32(PICKED as u32 + 1)));
+    for (name, g) in ALL {
+        for of in g().tensors {
+            // Only one of the models has an index with something to choose in this text, and its second index changes little.
+            if of.name.contains("indexer") != (name == "nemochonk_index") || name == "nemochonk_index" && !of.name.starts_with("blk.2.") {
+                continue;
+            }
+            // The last layer only guesses ahead.
+            if name == "nemochonk" && of.name.starts_with("blk.6.") {
                 continue;
             }
             // All streams are the same at first, and a norm takes away how much of them is read.
@@ -142,37 +151,43 @@ fn quantized_weights_and_caches_change_little() {
         let cache = apart(&scores(&g, KvType::F16), &scores(&g, KvType::Q8_0), vocab);
         let weights = apart(&scores(&packed.unpacked(), KvType::F16), &scores(&packed, KvType::F16), vocab);
         println!("{name}: {cache:.6} with a quantized cache, {weights:.6} with quantized weights");
-        assert!(cache > 0.0 && cache < 0.01 && weights > 0.0 && weights < 0.01, "{name}: {cache} {weights}");
+        // With other weights the index picks a few other tokens. llama.cpp's answers change in the same way.
+        assert!(cache > 0.0 && cache < 0.01 && weights > 0.0 && weights < 0.02, "{name}: {cache} {weights}");
     }
 }
 
-/// From there on llama.cpp lets an index choose the tokens that the attention sees, so other answers would be wrong.
+/// Up to its limit the index lets everything through, and from the next token on it doesn't.
 #[test]
-fn a_text_that_takes_the_index_is_refused() {
-    let mut g = nemochonk();
-    g.set("nemochonk.attention.indexer.top_k", Meta::U32(60));
-    let m = load(&g);
-    assert_eq!(m.hp.n_ctx_train, 60);
-    let toks = prompt(&recorded("nemochonk"));
-    for size in [1, 61] {
+fn the_index_starts_past_its_limit() {
+    let toks = prompt(&recorded("nemochonk_index"));
+    let [with, without] = [nemochonk_index(), nemochonk()].map(|g| load(&g));
+    let after = |m: &Arc<Model>, n: usize| Session::new(m.clone(), 128).forward(&toks[..n], false).unwrap();
+    assert_eq!(after(&with, PICKED), after(&without, PICKED));
+    let gap = largest_gap(&after(&with, PICKED + 1), &after(&without, PICKED + 1));
+    assert!(gap > 10.0 * SAME, "{gap}");
+}
+
+/// Like a model that writes past the limit after a prompt that is shorter, just as long, or one token longer.
+#[test]
+fn a_text_grows_past_the_limit() {
+    let toks = prompt(&recorded("nemochonk_index"));
+    let m = load(&nemochonk_index());
+    let whole = read(&mut Session::new(m.clone(), 128), &toks, 128);
+    for given in [PICKED - 1, PICKED, PICKED + 1] {
         let mut s = Session::new(m.clone(), 128);
-        assert_eq!(s.n_ctx, 60);
-        let read: Result<Vec<_>, _> = toks[..61].chunks(size).map(|piece| s.forward(piece, false)).collect();
-        let e = read.expect_err("reads the whole text");
-        assert!(e.code == Code::ContextOverflow && e.to_string().contains("up to 60 tokens"), "{e}");
-        assert_eq!(s.len(), if size == 1 { 60 } else { 0 });
+        let mut scores = read(&mut s, &toks[..given], 128);
+        scores.extend(read(&mut s, &toks[given..], 1));
+        let gap = largest_gap(&whole, &scores);
+        assert!(gap < SAME, "after {given} tokens: {gap}");
     }
-    // Up to there nothing depends on the index.
-    let [short, long] = [m, load(&nemochonk())].map(|m| Session::new(m, 128).forward(&toks[..60], false).unwrap());
-    assert_eq!(short, long);
 }
 
 /// Only the layers with ordinary attention take memory for each token, and only the others take some for a session.
 #[test]
 fn memory_is_counted() {
     let m = load(&nemochonk());
-    // Layers 2 and 4 with a key and a value of 32 values in 16 bits.
-    assert_eq!(m.kv_bytes_per_token(), 2 * 2 * 32 * 2);
+    // Layers 2 and 4 with a key and a value of 32 values, and 16 values for the index. In 16 bits.
+    assert_eq!(m.kv_bytes_per_token(), 2 * (2 * 32 + 16) * 2);
     // Layers 0, 1, 3 and 5 with two heads: 3 tokens for the convolution, and the matrices. In 32 bits and four copies.
     assert_eq!(m.memory_bytes(), 4 * (3 * (256 + 3 * (256 + 128)) + 2 * 64 * 128) * 4 * 4);
 }
@@ -221,6 +236,9 @@ fn what_is_not_supported_is_an_error() {
         "ssm.group_count",
         "ssm.state_size",
         "attention.layer_norm_rms_epsilon",
+        "attention.layer_norm_epsilon",
+        "attention.indexer.head_count",
+        "attention.indexer.key_length",
     ] {
         fails(Code::GgufCorrupt, key, &|g| g.remove(&format!("nemochonk.{key}")));
     }
@@ -245,8 +263,7 @@ fn what_is_not_supported_is_an_error() {
     fails(Code::GgufCorrupt, "decay_min", &set("ssm.decay_min", Meta::F32(f32::NAN)));
     fails(Code::GgufCorrupt, "head_count_kv", &set("attention.head_count_kv", Meta::I32s(vec![-1; 7])));
     // Every weight that something is computed with has to be there.
-    let index_or_last = |name: &str| name.contains("indexer") || name.starts_with("blk.6.");
-    for t in nemochonk().tensors.iter().filter(|t| !index_or_last(&t.name)) {
+    for t in nemochonk().tensors.iter().filter(|t| !t.name.starts_with("blk.6.")) {
         fails(Code::MissingTensor, &t.name, &|g| g.remove(&t.name));
     }
 }

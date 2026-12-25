@@ -7,7 +7,7 @@
 For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 gemma2_bare granite numbers`.
 For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5 minicpm5_q8 minicpm5_plain lfm3 lfm3_q8 lfm3_plain`.
 For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
-For those in tests/common/nemochonk.rs it is `--test nemochonk` and `nemochonk.json nemochonk nemochonk_plain`.
+For those in tests/common/nemochonk.rs it is `--test nemochonk` and `nemochonk.json nemochonk nemochonk_index nemochonk_plain`.
 
 For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first`.
 
@@ -16,6 +16,7 @@ Uses llama.cpp's CPU code with unquantized caches. Needs only the Python standar
 
 import contextlib
 import json
+import pathlib
 import socket
 import subprocess
 import sys
@@ -31,6 +32,8 @@ SPLITS += ["it\n the\n\n\nhen\n\n\n\n the \n ", "<|turn>user\nthe <|tool_call>on
 SPLITS += ["1 12 123 1234 12345678 x1234567.8901 \u0663\u0664\u0665\u0666 45\u0301678"]
 # One token, a few, and more than the 64 that llama.cpp takes at once in a gated delta net.
 LENGTHS = [1, 2, 5, 40, 80]
+# Around the 40 tokens that the index of this model picks.
+MORE_LENGTHS = {"nemochonk_index": [39, 41]}
 # For models that turn a text into a vector: nothing, a word, accents, other alphabets, special tokens, and 63 tokens and more.
 TEXTS = ["", "cat", "The cat sat on the mat.", "Caf\u00e9 CAFE\u0301 na\u00efve", "\u4f60\u597d \u043c\u0438\u0440 \ud55c\uae00", "a[SEP]b [MASK] [UNK] [sep]"]
 TEXTS += ["if (x != 0) {\n\treturn a+b;\n}", TEXT, "the " * 61, "the " * 62, "the " * 63, TEXT * 4]
@@ -86,7 +89,8 @@ def record(folder, model):
         vocab = json.load(urllib.request.urlopen(f"{url}/v1/models"))["data"][0]["meta"]["n_vocab"]
         ids = tokens(url, TEXT)
         *_, letter = tokens(url, "a")
-        return {"texts": [[t, tokens(url, t)] for t in SPLITS], "prompt": ids, "scores": [[n, scores(url, ids[:n], vocab, letter)] for n in LENGTHS]}
+        lengths = sorted(LENGTHS + MORE_LENGTHS.get(pathlib.Path(model).stem, []))
+        return {"texts": [[t, tokens(url, t)] for t in SPLITS], "prompt": ids, "scores": [[n, scores(url, ids[:n], vocab, letter)] for n in lengths]}
 
 
 def vector(url, text):
