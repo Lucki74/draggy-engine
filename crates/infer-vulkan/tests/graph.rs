@@ -12,6 +12,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "graph/gated.rs"]
+mod gated;
 #[path = "graph/linear.rs"]
 mod linear;
 
@@ -318,12 +320,21 @@ fn tokens(seed: u64, n: usize, vocab: usize) -> Vec<u32> {
 /// Compares lists of logits. The largest gap measured is 0.046, from the different rounding of activations. A wrong
 /// mask or position gives more than 1.
 fn assert_close(what: &str, ours: &[Vec<f32>], theirs: &[Vec<f32>]) {
-    assert_eq!(ours.len(), theirs.len());
-    for (i, (a, b)) in ours.iter().zip(theirs).enumerate() {
-        let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|e| (e * e) as f64).sum::<f64>().sqrt();
-        let off = norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied());
-        assert!(off < 0.1, "{what}: result {i} is {off:.3} away from the CPU");
+    assert_within(0.1, what, ours, theirs);
+}
+
+fn assert_within(most: f64, what: &str, ours: &[Vec<f32>], theirs: &[Vec<f32>]) {
+    for (i, off) in distances(ours, theirs).into_iter().enumerate() {
+        assert!(off < most, "{what}: result {i} is {off:.4} away from the CPU");
     }
+}
+
+/// How far each list is from the other, relative to the length of the other as a vector.
+fn distances(ours: &[Vec<f32>], theirs: &[Vec<f32>]) -> Vec<f64> {
+    assert_eq!(ours.len(), theirs.len());
+    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|e| (e * e) as f64).sum::<f64>().sqrt();
+    let one = |(a, b): (&Vec<f32>, &Vec<f32>)| norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied());
+    ours.iter().zip(theirs).map(one).collect()
 }
 
 /// Logits after each of several batch sizes, then of every token of a last batch.

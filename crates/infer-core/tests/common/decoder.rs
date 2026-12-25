@@ -30,6 +30,11 @@ pub fn gemma3() -> Gguf {
     decoder("gemma3", &[window, base], &Parts { layers: 7, post_norms: true, head_norms: true, ..Parts::default() })
 }
 
+/// Norms on queries and keys and nothing else besides the usual parts.
+pub fn qwen3() -> Gguf {
+    decoder("qwen3", &[], &Parts { layers: 3, head_norms: true, ..Parts::default() })
+}
+
 /// Soft caps on the scores of the attention and of the tokens, and a window in every second layer.
 pub fn gemma2() -> Gguf {
     let options = [

@@ -1,0 +1,23 @@
+// Multiplies the heads of attention by the sigmoid of their gates, which lie behind the queries of each head.
+#version 450
+
+layout(constant_id = 0) const uint HEAD_DIM = 128;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    // Values of all heads and tokens.
+    uint count;
+};
+
+layout(binding = 0) readonly buffer AskedBuf { float data_asked[]; };
+layout(binding = 1) buffer HeadBuf           { float data_heads[]; };
+
+void main() {
+    const uint group = gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint i = group * 256 + gl_LocalInvocationID.x;
+    if (i < count) {
+        // Each head has HEAD_DIM values of its query, then as many of its gate.
+        const float gate = data_asked[i + (i / HEAD_DIM + 1) * HEAD_DIM];
+        data_heads[i] /= 1.0 + exp(-gate);
+    }
+}

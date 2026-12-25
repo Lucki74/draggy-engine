@@ -79,6 +79,8 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
     c halve contig_copy.comp -DA_TYPE=float -DD_TYPE=float16_t
     c rope rope_norm.comp -DA_TYPE=float -DROPE_D_TYPE=float
     c rope_kv rope_norm.comp -DA_TYPE=float -DROPE_D_TYPE=float16_t
+    c rope_halves rope_neox.comp -DA_TYPE=float -DROPE_D_TYPE=float
+    c rope_halves_kv rope_neox.comp -DA_TYPE=float -DROPE_D_TYPE=float16_t
     c attention_one flash_attn_cm1.comp $fa -DCOOPMAT=1 -DDATA_A_IQ4_NL=1
     c attention flash_attn_cm1_flip.comp $fa -DCOOPMAT=1
     c attention_plain flash_attn.comp $fa -DDATA_A_IQ4_NL=1
@@ -89,5 +91,6 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
     c delta_keep delta_keep.comp
     c gated_delta_net gated_delta_net.comp
     c delta_gate delta_gate.comp
+    c attention_gate attention_gate.comp
 }
 cat build.sh ggml/*.comp ggml/*.glsl | sha256sum | cut -d' ' -f1 > spv/SOURCES.sha256
