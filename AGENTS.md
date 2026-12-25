@@ -26,7 +26,7 @@ cargo test --release --workspace -q
 When code that only Windows builds has changed, run `scripts/check-windows.sh` on Linux before pushing. It runs clippy for Windows.
 It needs `rustup target add x86_64-pc-windows-msvc` once (115 MB) and no Windows compiler. It links and runs nothing, so CI still has to pass.
 
-The CPU backend picks its kernels when it starts: AVX-512, AVX-VNNI, AVX2 or plain code. `DRAGGY_CPU=avx512`, `avx-vnni`, `avx2` or `plain` picks one the processor has, and `probe` prints the choice. The tests in `src/cpu` run every level the processor has and compare it with the plain code.
+The CPU backend picks its kernels when it starts: AVX-512, AVX-VNNI or AVX2 on x86-64, NEON with or without SDOT on 64-bit ARM, or plain code. `DRAGGY_CPU=avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain` picks one the processor has, and `probe` prints the choice. The tests in `src/cpu` run every level the processor has and compare it with the plain code.
 
 Model tests read `DRAGGY_TEST_MODEL` (a small Llama-family GGUF, for example `.local/models/smollm2-Q8_0.gguf`). Without it they skip and print a note.
 
