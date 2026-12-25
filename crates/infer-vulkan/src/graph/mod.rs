@@ -18,12 +18,12 @@ mod measure;
 mod spirv;
 mod vk;
 
-use attention::{attention_bytes, Attention, Heads};
+use attention::{attention_bytes, Attention, Heads, View};
 use check::Wrong;
 use few::Few;
 use infer_core::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, Handles,
-    LinearShape, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, DecoderView, Experts, GraphDevice, GraphModel, GraphSession, GraphStats,
+    Handles, LinearShape, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use infer_core::loading;
 use infer_core::quant::GgmlType;
@@ -314,10 +314,8 @@ struct Kernels {
     halve: Arc<Pipeline>,
     rope: Arc<Pipeline>,
     rope_kv: Arc<Pipeline>,
-    attention_one: Arc<Pipeline>,
-    attention: Arc<Pipeline>,
-    /// Tokens per workgroup of `attention`.
-    attention_rows: usize,
+    /// One for each of `Net::views`.
+    attention: Vec<attention::Kernels>,
     attention_reduce: Arc<Pipeline>,
     /// The norm of a head.
     head_norm: Option<Arc<Pipeline>>,
@@ -339,28 +337,12 @@ impl Kernels {
         head_dim: u32,
         share: u32,
         extras: Extras,
+        views: &[DecoderView],
         mats: &[(GgmlType, usize, usize)],
     ) -> Result<Kernels, String> {
         let list = List::new(gpu, t);
         let make: &Make = &|spv, bindings, push, subgroup, consts| list.add(spv, bindings, push, subgroup, consts);
-        // Row block, column block, head sizes, subgroup layout and flags of ggml's flash attention.
-        // Flag 2 is the mask, 64 the row-owning variant and 1024 interleaved splits.
-        let (sub, staged) = (t.subgroup, !t.direct_reads as u32);
-        let heads = |size, rows, cols, split, flags| {
-            [size, rows, cols, head_dim, head_dim, 0, 8, split, sub, staged, flags, 0, 1, 1, 2, 2, 0, 1, 16]
-        };
-        let (attention_one, attention, attention_rows) = if t.float_matrix {
-            let one = make(spv!("attention_one"), 10, 32, sub, &heads(sub * 4, 16, 64, 4, 2 | 1024))?;
-            let (spv, rows, consts) = if t.wide_attention {
-                (spv!("attention"), 64, heads(sub * 4, 64, 32, 4, 2 | 64 | 1024))
-            } else {
-                (spv!("attention_one"), 16, heads(sub * 4, 16, 64, 4, 2))
-            };
-            (one, make(spv, 10, 32, sub, &consts)?, rows)
-        } else {
-            let one = make(spv!("attention_plain"), 10, 32, sub, &heads(128, share.next_multiple_of(4), 32, 1, 2))?;
-            (one, make(spv!("attention_plain"), 10, 32, sub, &heads(128, 8, 32, 1, 2))?, 8)
-        };
+        let sub = t.subgroup;
         let mut vectors = HashMap::new();
         for &(ty, rows, cols) in mats {
             let kind = vector_kind(t, ty, rows, cols);
@@ -380,9 +362,7 @@ impl Kernels {
             halve: make(spv!("halve"), 2, 30, 0, &[])?,
             rope: make(if extras.halves { spv!("rope_halves") } else { spv!("rope") }, 5, 32, 0, &[])?,
             rope_kv: make(if extras.halves { spv!("rope_halves_kv") } else { spv!("rope_kv") }, 5, 32, 0, &[])?,
-            attention_one,
-            attention,
-            attention_rows,
+            attention: views.iter().map(|v| attention::Kernels::new(t, head_dim, share, v, make)).collect::<Result<_, _>>()?,
             attention_reduce: make(spv!("attention_reduce"), 3, 6, 0, &[64, 8])?,
             head_norm: match extras.head_norms {
                 true => Some(make(spv!("rms_norm"), 3, 29, sub, &[0, 1, 0, head_dim.next_multiple_of(sub), 1])?),
@@ -584,12 +564,7 @@ struct Net {
     layers: Vec<Layer>,
     out_norm: Slice,
     out: Mat,
-    /// Inverse of the rotary frequencies, the form the rope kernel divides by. A pair that stays as it is has the largest
-    /// number, as kernels need not know infinity.
-    rope_factors: Slice,
-    /// How many values of a head are rotated.
-    n_rot: usize,
-    rope_mscale: f32,
+    views: Vec<View>,
     query_growth: Option<QueryGrowth>,
     n_embd: usize,
     /// 0 if every layer has experts.
@@ -767,7 +742,7 @@ impl Net {
         let start = Instant::now();
         let special =
             (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| has_nv_tiles(m.0))).then(|| Traits { nv_matrix: true, ..t.clone() });
-        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, extras, &mats)?;
+        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, extras, &d.views, &mats)?;
         log::debug!("kernels: {} ms to compile with {}", start.elapsed().as_millis(), t.matrices());
         let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
 
@@ -781,7 +756,8 @@ impl Net {
             let floats = more.into_iter().chain([d.n_embd; 2]).chain(post).map(|n| n * 4);
             weights(l).into_iter().map(|w| w.data.len()).chain(floats)
         });
-        p.left = sizes.chain([d.out.data.len(), d.n_embd * 4, d.inv_freq.len() * 4]).map(|n| p.padded(n)).sum();
+        p.left =
+            sizes.chain([d.out.data.len(), d.n_embd * 4]).chain(d.views.iter().map(|v| v.inv_freq.len() * 4)).map(|n| p.padded(n)).sum();
         let mut layers = Vec::with_capacity(d.layers.len());
         for l in &d.layers {
             layers.push(Layer {
@@ -803,15 +779,13 @@ impl Net {
             traits: t,
             out_norm: p.floats(d.out_norm)?,
             out: p.mat(&d.out)?,
-            rope_factors: p.floats(&d.inv_freq.iter().map(|f| (1.0 / f).min(f32::MAX)).collect::<Vec<_>>())?,
-            n_rot: 2 * d.inv_freq.len(),
+            views: d.views.iter().map(|v| View::load(&mut p, v)).collect::<Result<_, _>>()?,
             gpu: gpu.clone(),
             kernels,
             extras,
             late: late.as_ref().map(Late::slot),
             n_ff: if layers.iter().any(|l| matches!(l.ffn, Ffn::Dense { .. })) { d.n_ff } else { 0 },
             layers,
-            rope_mscale: d.rope_mscale,
             query_growth: d.query_growth,
             n_embd: d.n_embd,
             n_head: d.n_head,
@@ -823,16 +797,22 @@ impl Net {
             scratch: Mutex::new(None),
         });
         // The check brings its own numbers, so it need not wait for the weights.
-        copy_beside_check(|stop| copy_weights(gpu, &p.weights, stop), || net.check(late.as_ref(), share, &mats))?;
+        copy_beside_check(|stop| copy_weights(gpu, &p.weights, stop), || net.check(late.as_ref(), share, &d.views, &mats))?;
         Ok(Loaded { net, late: late.map(Arc::new), few: Arc::default() })
     }
 
     /// Checks the kernels and replaces those that compute something wrongly.
-    fn check(self: &mut Arc<Self>, late: Option<&Late>, share: u32, mats: &[(GgmlType, usize, usize)]) -> Result<(), String> {
+    fn check(
+        self: &mut Arc<Self>,
+        late: Option<&Late>,
+        share: u32,
+        views: &[DecoderView],
+        mats: &[(GgmlType, usize, usize)],
+    ) -> Result<(), String> {
         let (gpu, start) = (self.gpu.clone(), Instant::now());
         let net = self;
         while let Some(wrong) = check::usual(net, late.is_none())? {
-            net.leave_out(wrong, share, mats)?;
+            net.leave_out(wrong, share, views, mats)?;
         }
         if let Some(l) = late {
             l.settle(net, !gpu.traits.background);
@@ -841,7 +821,7 @@ impl Net {
             }
             if net.late_tiles().is_none() {
                 while let Some(wrong) = check::batches(net, &net.kernels.tiles)? {
-                    net.leave_out(wrong, share, mats)?;
+                    net.leave_out(wrong, share, views, mats)?;
                 }
                 l.give(net);
             }
@@ -851,7 +831,13 @@ impl Net {
     }
 
     /// Replaces the kernels that computed something wrongly.
-    fn leave_out(self: &mut Arc<Self>, wrong: Wrong, share: u32, mats: &[(GgmlType, usize, usize)]) -> Result<(), String> {
+    fn leave_out(
+        self: &mut Arc<Self>,
+        wrong: Wrong,
+        share: u32,
+        views: &[DecoderView],
+        mats: &[(GgmlType, usize, usize)],
+    ) -> Result<(), String> {
         let n = Arc::get_mut(self).expect("the check keeps nothing");
         let (t, what) = (&mut n.traits, wrong.what());
         if !wrong.leave_out(t) {
@@ -861,7 +847,7 @@ impl Net {
         if !t.float_matrix && n.head_dim % 32 != 0 {
             return Err(format!("{} has no working attention kernel for heads of size {}", t.name, n.head_dim));
         }
-        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, n.extras, mats)?;
+        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, n.extras, views, mats)?;
         for l in &mut n.layers {
             for m in l.mats_mut() {
                 m.kind = vector_kind(t, m.ty, m.rows, m.cols);
@@ -1119,9 +1105,10 @@ impl State {
                     b.mat(&a.wk, &xq, n, Out::Plain(&k));
                     let stored = if n == 1 { &last_pos } else { &every_pos };
                     b.mat(&a.wv, &xq, n, Out::Cache(&vc.all(), stored));
-                    b.turned(asked.as_ref(), a.q_norm.as_ref(), &q, &q, pos, net.n_head, m, false);
-                    b.turned(None, a.k_norm.as_ref(), &k, &kc.all(), stored, net.n_head_kv, n, true);
-                    b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv, f32::from_bits(scale));
+                    let view = &net.views[a.view];
+                    b.turned(asked.as_ref(), a.q_norm.as_ref(), view, &q, &q, pos, net.n_head, m, false);
+                    b.turned(None, a.k_norm.as_ref(), view, &k, &kc.all(), stored, net.n_head_kv, n, true);
+                    b.attention(a.view, view.window, &heads, (&kc.all(), &vc.all()), pos, m, n_kv, f32::from_bits(scale));
                     if let Some(asked) = &asked {
                         b.attention_gate(asked, &heads.out, m);
                     }

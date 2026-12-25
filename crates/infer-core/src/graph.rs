@@ -85,10 +85,22 @@ pub struct DecoderAttention<'a> {
     /// `wq` has twice the rows: for each head its query, then a gate for each value that the head gives. The sigmoid of
     /// the gate multiplies the value before `wo`.
     pub gated: bool,
+    /// Which of `Decoder::views` the heads have.
+    pub view: usize,
     /// Scales of an RMS norm over each query, before it is rotated.
     pub q_norm: Option<&'a [f32]>,
     /// The same for the keys.
     pub k_norm: Option<&'a [f32]>,
+}
+
+/// How the heads of some layers see the text.
+#[derive(Clone, Copy)]
+pub struct DecoderView<'a> {
+    /// How many tokens each token sees, with itself as the last of them. Without a number it sees all before it.
+    pub window: Option<usize>,
+    /// One for each pair of values that is rotated. The values of a head after these pairs stay as they are.
+    pub inv_freq: &'a [f32],
+    pub rope_mscale: f32,
 }
 
 /// What follows the first norm of a layer.
@@ -133,8 +145,8 @@ impl QueryGrowth {
     }
 }
 
-/// A decoder like that of Llama: pre-norm, rotary positions, grouped-query attention over the whole context or linear
-/// attention, and a gated feed-forward network or a mixture of them, without biases.
+/// A decoder like that of Llama: pre-norm, rotary positions, grouped-query attention over the whole context or a window
+/// of it, or linear attention, and a gated feed-forward network or a mixture of them, without biases.
 pub struct Decoder<'a> {
     pub n_embd: usize,
     pub n_ff: usize,
@@ -144,11 +156,10 @@ pub struct Decoder<'a> {
     pub n_vocab: usize,
     pub eps: f32,
     pub attn_scale: f32,
-    /// One for each pair of values that is rotated. The values of a head after these pairs stay as they are.
-    pub inv_freq: &'a [f32],
+    /// Never empty.
+    pub views: Vec<DecoderView<'a>>,
     /// Pair `i` of `n` is made of the values `i` and `i + n`. Otherwise it is made of neighbours.
     pub halves: bool,
-    pub rope_mscale: f32,
     pub query_growth: Option<QueryGrowth>,
     /// The gate of the feed-forward networks is GELU in its tanh form. Otherwise it is SiLU.
     pub gelu: bool,

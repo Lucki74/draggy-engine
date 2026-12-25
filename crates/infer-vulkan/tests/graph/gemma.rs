@@ -1,5 +1,5 @@
-//! What the types of Gemma have and Llama hasn't: norms on what a layer adds to the text, a GELU gate, and a soft cap on
-//! the scores of the tokens.
+//! What the types of Gemma have and Llama hasn't: norms on what a layer adds to the text, a GELU gate, a soft cap on the
+//! scores of the tokens, and layers that see a window of the last tokens only and rotate in their own way.
 
 use super::linear::{both, common, read, session, tokens};
 use super::{assert_within, logits, no_gpu, open, tokens as prompt, TestModel, EXPERTS, SHAPE};
@@ -12,8 +12,20 @@ use std::sync::Arc;
 /// Most distance from the CPU with 32-bit weights.
 const MOST: f64 = 0.01;
 
-/// The graph has no window yet.
-fn gemma3() -> Gguf {
+/// The kernels for cards without float matrices.
+fn plain() -> Without {
+    Without { float_matrix: true, subgroup_64: true, host_logits: true, ..Without::default() }
+}
+
+/// Two of three layers see this many tokens.
+fn gemma3(window: u32) -> Gguf {
+    let mut g = decoder::gemma3();
+    g.set("gemma3.attention.sliding_window", Meta::U32(window));
+    g
+}
+
+/// All layers see the whole text.
+fn gemma3_whole() -> Gguf {
     let mut g = decoder::gemma3();
     g.remove("gemma3.attention.sliding_window");
     g
@@ -34,11 +46,9 @@ fn output_norms_and_gelu_match_the_cpu() {
     }
     // Waiting for the kernels for few tokens makes the pieces of two to four use them.
     let none = Without { background: true, ..Without::default() };
-    for (name, g, without) in [
-        ("Gemma 3", gemma3(), none),
-        ("Gemma 3 with plain kernels", gemma3(), Without { float_matrix: true, subgroup_64: true, host_logits: true, ..none }),
-        ("Gemma 2", gemma2(), none),
-    ] {
+    for (name, g, without) in
+        [("Gemma 3", gemma3_whole(), none), ("Gemma 3 with plain kernels", gemma3_whole(), plain()), ("Gemma 2", gemma2(), none)]
+    {
         let [cpu, gpu] = both(&g, without);
         let (toks, pieces) = (tokens(1, 420), [1, 1, 2, 3, 4, 1, 40, 128, 1, 200]);
         let [want, got] = [&cpu, &gpu].map(|m| read(&mut session(m), &toks, &pieces, false));
@@ -49,6 +59,26 @@ fn output_norms_and_gelu_match_the_cpu() {
         let cap = if name == "Gemma 2" { 8.0 } else { f32::MAX };
         assert!(got.iter().flatten().all(|v| v.abs() <= cap), "{name}: a score above {cap}");
         assert!(name != "Gemma 2" || got.iter().flatten().any(|v| v.abs() > 0.5 * cap), "the cap changes nothing");
+    }
+}
+
+/// The kernels skip blocks of 32 or 64 rows that no token sees, so windows end before, on and after the edge of a block.
+#[test]
+fn windows_match_the_cpu() {
+    if no_gpu() {
+        return;
+    }
+    let none = Without::default();
+    let mut cases = vec![("narrow", 20, Without { wide_attention: true, ..none }), ("plain", 20, plain()), ("plain", 65, plain())];
+    cases.extend([1, 20, 63, 64, 65, 300].map(|window| ("usual", window, none)));
+    for (kernels, window, without) in cases {
+        let [cpu, gpu] = both(&gemma3(window), without);
+        let name = format!("a window of {window} with {kernels} kernels");
+        let (toks, pieces) = (tokens(1, 420), [1, 1, 2, 60, 1, 3, 130, 1, 200, 1]);
+        let [want, got] = [&cpu, &gpu].map(|m| read(&mut session(m), &toks, &pieces, false));
+        assert_within(MOST, &name, &got, &want);
+        let [want, got] = [&cpu, &gpu].map(|m| read(&mut session(m), &toks[..100], &[70, 30], true));
+        assert_within(MOST, &format!("{name}, every token"), &got, &want);
     }
 }
 
@@ -76,9 +106,9 @@ fn only_layers_with_output_norms_take_more_steps() {
         s.forward(&prompt(1, n, 200), false).unwrap();
         s.graph_stats().unwrap().dispatches
     };
-    let mut without = gemma3();
+    let mut without = gemma3_whole();
     without.tensors.retain(|t| !t.name.contains(".post_"));
-    let [with, without] = [gemma3(), without].map(|g| both(&g, Without::default())[1].clone());
+    let [with, without] = [gemma3_whole(), without].map(|g| both(&g, Without::default())[1].clone());
     for n in [1, 100] {
         assert_eq!(steps(&with, n), steps(&without, n) + 2 * 7, "one more for each norm in 7 layers, {n} tokens");
     }
@@ -92,8 +122,7 @@ fn the_rest_of_gemma_is_refused_by_name() {
     }
     let dev = open(Without::default()).unwrap();
     for (name, g, says) in [
-        ("3", decoder::gemma3(), "a sliding attention window"),
-        ("2", decoder::gemma2_bare(), "a sliding attention window"),
+        ("2", decoder::gemma2_bare(), "a soft cap on the scores of the attention"),
         ("4", gemma4::gemma4(), "layers that share keys and values"),
         ("4-plain", gemma4::gemma4_plain(), "layers that share keys and values"),
     ] {

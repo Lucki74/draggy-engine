@@ -41,14 +41,14 @@ fn write_models() {
     }
 }
 
-/// The graph has gates that come with the queries, but not those of a matrix of their own, no sliding window and no
+/// The graph has gates that come with the queries, but not those of a matrix of their own, no short convolutions and no
 /// norm after the embeddings.
 #[test]
 fn whole_token_backends_never_get_the_model() {
     for (name, g) in ALL {
         let Err(LoadError::Unsupported(why)) = open(&g()).unwrap().use_graph(&WholeTokens) else { panic!("no refusal") };
         let lacks = match name.split('_').next() {
-            Some("lfm3") => "a sliding attention window",
+            Some("lfm3") if name != "lfm3_plain" => "short convolutions",
             Some("muse") => "a norm after the embeddings",
             _ => "a matrix for the gate",
         };

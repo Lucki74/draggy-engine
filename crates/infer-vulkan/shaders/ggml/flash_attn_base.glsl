@@ -29,6 +29,8 @@ layout (constant_id = 16) const uint32_t BiasBins = 0;
 layout (constant_id = 17) const uint32_t GQA_TOK = 1;
 // Native fp8 FA variants: K dimension of the fp8 coopmat MMA (16 or 32)
 layout (constant_id = 18) const uint32_t FP8_K = 16;
+// draggy-engine: each token sees only the last p.window tokens, with itself as the last of them.
+layout (constant_id = 19) const uint32_t Windowed = 0;
 
 const bool USE_MASK_OPT    = (Flags & 1) != 0;
 const bool MASK_ENABLE     = (Flags & 2) != 0;
@@ -60,7 +62,8 @@ layout (push_constant) uniform parameter {
     uint32_t ne3;
 
     uint32_t neq2;
-    uint32_t n_kv_cache;
+    // draggy-engine: upstream has n_kv_cache here, which only GATHER_KV reads. Nothing sets that here.
+    uint32_t window;
     uint32_t nek2;
     uint32_t nek3;
     uint32_t nev2;
@@ -96,18 +99,25 @@ layout (push_constant) uniform parameter {
 #define N_LOG2_MASK 0xFFFF
 
 #ifdef DRAGGY_CAUSAL
-// draggy-engine: the mask is always causal, so it is computed from the position of the first
-// query row instead of being uploaded and scanned (flash_attn_mask_opt.comp upstream).
+// draggy-engine: the mask is always causal, with or without a window, so it is computed from the
+// position of the first query row instead of being uploaded and scanned (flash_attn_mask_opt.comp upstream).
 layout (binding = 3) readonly buffer Pos {uint data_pos[];};
 float16_t causal_mask(const uint32_t idx) {
-    return idx % p.KV <= data_pos[0] + idx / p.KV ? float16_t(0.0) : float16_t(-65504.0);
+    const uint32_t col = idx % p.KV;
+    const uint32_t row = data_pos[0] + idx / p.KV;
+    return col <= row && (Windowed == 0 || row - col < p.window) ? float16_t(0.0) : float16_t(-65504.0);
 }
 #define MASK_AT(idx) causal_mask(idx)
 // Same codes as data_mask_opt for the query rows row0 to row1 and the Bc columns of block j.
 uint32_t causal_mask_opt(const uint32_t row0, const uint32_t row1, const uint32_t j) {
     const uint32_t first = data_pos[0] + row0;
     const uint32_t last  = data_pos[0] + row1;
-    return j * Bc > last ? 1 : ((j + 1) * Bc - 1 <= first ? 2 : 0);
+    const uint32_t from  = j * Bc;
+    const uint32_t to    = from + Bc - 1;
+    if (from > last || (Windowed != 0 && to + p.window <= first)) {
+        return 1;
+    }
+    return to <= first && (Windowed == 0 || last - from < p.window) ? 2 : 0;
 }
 #else
 #define MASK_AT(idx) data_m[idx]
@@ -312,7 +322,7 @@ bool fa_kv_index(uint lin, out uint kv_col) {
             return false;
         }
         uint idx = uint(data_kv_indices[kv_indices_base + lin]);
-        bool valid = idx < p.n_kv_cache;
+        bool valid = idx < p.window;
         kv_col = valid ? idx : 0;
         return valid;
     }
@@ -350,7 +360,7 @@ void fa_kv_rows_load(const uint32_t j) {
         if (idx < kv_rows_sh_size) {
             const uint32_t lin = kv_rows_sh_base + idx;
             const uint32_t row = lin < KV ? uint(data_kv_indices[kv_indices_base + lin]) : FA_KV_ROW_INVALID;
-            kv_rows_sh[idx] = row < p.n_kv_cache ? row : FA_KV_ROW_INVALID;
+            kv_rows_sh[idx] = row < p.window ? row : FA_KV_ROW_INVALID;
         }
     }
     barrier();

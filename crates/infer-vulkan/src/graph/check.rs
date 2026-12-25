@@ -55,6 +55,9 @@ const ROWS: usize = 136;
 const FEW_ROWS: usize = 48;
 /// Cache rows that attention sees.
 const KV: usize = 256;
+/// The largest window of the check, so that some rows are older than the window, some blocks of rows as a whole are, and
+/// others are inside it as a whole.
+const WINDOW: u32 = 120;
 /// Largest difference allowed, relative to the root mean square of the right values. Correct kernels round to
 /// 16-bit floats on the way and stay under 0.013. A misplaced element is off by about 1.
 const TOLERANCE: f32 = 0.05;
@@ -151,7 +154,8 @@ fn kinds(net: &Net) -> Vec<(VectorKind, usize)> {
 pub fn usual(net: &Net, batches: bool) -> Result<Option<Wrong>, String> {
     let kinds = kinds(net);
     let mut parts: Vec<Part> = vec![Box::new(|c| kinds.into_iter().try_for_each(|(kind, cols)| c.vector(kind, cols)))];
-    parts.extend([1, 70].map(|n| Box::new(move |c: &mut Check| c.attention(n)) as Part));
+    let views = 0..net.views.len();
+    parts.extend(views.flat_map(|v| [1, 70].map(move |n| Box::new(move |c: &mut Check| c.attention(v, n)) as Part)));
     if let Some(s) = net.extras.linear {
         parts.extend(
             [(1, 1, false), (5, 5, true), (9, 1, false)]
@@ -362,10 +366,11 @@ impl<'a> Check<'a> {
         Ok(())
     }
 
-    /// `n` tokens at the end of a cache whose last rows none of them may see.
-    fn attention(&mut self, n: usize) -> Result<(), String> {
+    /// `n` tokens at the end of a cache whose last rows none of them may see. `view` is a number in `Net::views`.
+    fn attention(&mut self, view: usize, n: usize) -> Result<(), String> {
         let net = self.b.net;
         let (hd, h, kvh) = (net.head_dim, net.n_head, net.n_head_kv);
+        let window = net.views[view].window.min(WINDOW);
         let first = KV - 20 - n;
         // Steps of 1/64 are exact in 16 bits. The keys are large enough that a few of them win.
         let mut cache =
@@ -379,19 +384,21 @@ impl<'a> Check<'a> {
         let out = self.buffer(n * h * hd * 4)?;
         let splits = self.buffer((h * hd + h * 2) * net.split(KV).0 * 4)?;
         let heads = Heads { q: self.of_floats(&q)?, out: out.clone(), splits };
-        self.b.attention(&heads, (&kc, &vc), &pos, n, KV, self.b.net.attn_scale);
+        self.b.attention(view, window, &heads, (&kc, &vc), &pos, n, KV, net.attn_scale);
 
         let mut want = Vec::with_capacity(n * h * hd);
         for t in 0..n {
             for head in 0..h {
                 let q = &q[(t * h + head) * hd..][..hd];
                 let row = |c: usize| (c * kvh + head * kvh / h) * hd;
-                let scores: Vec<f32> =
-                    (0..=first + t).map(|c| q.iter().zip(&k[row(c)..]).map(|(a, b)| a * b).sum::<f32>() * net.attn_scale).collect();
+                let from = if window == 0 { 0 } else { (first + t + 1).saturating_sub(window as usize) };
+                let seen = from..=first + t;
+                let score = |c: usize| q.iter().zip(&k[row(c)..]).map(|(a, b)| a * b).sum::<f32>() * net.attn_scale;
+                let scores: Vec<f32> = seen.clone().map(score).collect();
                 let top = scores.iter().copied().fold(f32::MIN, f32::max);
                 let mut sum = 0.0;
                 let mut mix = vec![0.0; hd];
-                for (c, s) in scores.iter().enumerate() {
+                for (c, s) in seen.zip(&scores) {
                     let p = (s - top).exp();
                     sum += p;
                     mix.iter_mut().zip(&v[row(c)..]).for_each(|(m, v)| *m += p * v);
