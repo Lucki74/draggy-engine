@@ -197,9 +197,10 @@ fn store(from: &[f32], to: &mut [u16]) {
 
 /// The places of the `k` highest scores, with 0 < k < scores.len(), in no order. Many can be exactly 0, so which of
 /// them win matters. This follows llama.cpp as built with GCC's C++ library (libstdc++), because the order of equal
-/// scores comes from `std::partial_sort`. A build with another library may choose others of them. That one keeps the best so far in a heap with the lowest on top, which gives way to
-/// each later score that is higher. Which of the equal scores is on top then depends on how the heap is put in order.
-/// The bottom-up way (I. Wegener, 1993), with the right one of two equal children, gives what llama.cpp chooses.
+/// scores comes from `std::partial_sort`. A build with another library may choose others. GCC's keeps the best so far
+/// in a heap with the lowest on top, which gives way to each later score that is higher. Which of the equal scores is
+/// on top then depends on how the heap is put in order. The bottom-up way (I. Wegener, 1993), with the right one of
+/// two equal children, gives what llama.cpp chooses.
 pub(crate) fn best(scores: &[f32], k: usize) -> Vec<usize> {
     let mut heap: Vec<usize> = (0..k).collect();
     // Puts `place` into the part of the heap below `top`, in which everything else is in order.
