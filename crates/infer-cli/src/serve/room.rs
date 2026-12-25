@@ -1,6 +1,7 @@
 //! Bounds the memory of requests that are read at the same time.
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// A number of bytes that all requests share.
 pub struct Room {
@@ -23,11 +24,15 @@ impl Room {
         self.free.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits until `bytes` are free, which must not be more than there are in all.
-    pub fn take(&self, bytes: usize) -> Taken<'_> {
-        let mut free = self.freed.wait_while(self.free(), |free| *free < bytes).unwrap_or_else(PoisonError::into_inner);
+    /// Waits until `bytes` are free, but no longer than `most`.
+    pub fn take(&self, bytes: usize, most: Duration) -> Option<Taken<'_>> {
+        let wait = self.freed.wait_timeout_while(self.free(), most, |free| *free < bytes);
+        let (mut free, _) = wait.unwrap_or_else(PoisonError::into_inner);
+        if *free < bytes {
+            return None;
+        }
         *free -= bytes;
-        Taken { room: self, bytes }
+        Some(Taken { room: self, bytes })
     }
 }
 
@@ -42,7 +47,6 @@ impl Drop for Taken<'_> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use std::time::Duration;
 
     #[test]
     fn what_is_taken_at_once_never_exceeds_the_room() {
@@ -52,7 +56,7 @@ mod tests {
                 let (room, now, most) = (&room, &now, &most);
                 s.spawn(move || {
                     let bytes = [1, 4, 10][i % 3];
-                    let _taken = room.take(bytes);
+                    let _taken = room.take(bytes, Duration::from_secs(60)).unwrap();
                     most.fetch_max(now.fetch_add(bytes, SeqCst) + bytes, SeqCst);
                     std::thread::sleep(Duration::from_millis(1));
                     now.fetch_sub(bytes, SeqCst);
@@ -61,5 +65,9 @@ mod tests {
         });
         assert!((4..=10).contains(&most.load(SeqCst)), "{most:?}");
         assert_eq!(*room.free(), 10);
+        let all = room.take(10, Duration::ZERO);
+        assert!(all.is_some() && room.take(1, Duration::from_millis(1)).is_none());
+        drop(all);
+        assert!(room.take(1, Duration::ZERO).is_some());
     }
 }

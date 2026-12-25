@@ -5,6 +5,7 @@ mod embeddings;
 mod format;
 mod gemma;
 mod http;
+mod lobby;
 mod room;
 mod tagged;
 mod text;
@@ -23,6 +24,7 @@ use infer_core::model::{KvType, Model};
 use infer_core::reasoning::Part;
 use infer_core::sampler::SamplerParams;
 use infer_core::{Code, Error, Result};
+use lobby::Lobby;
 use room::Room;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -32,13 +34,20 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) use text::{Marks, Split, MARKS};
 use worker::{Event, Job, Queue};
 
-/// Connections served at once. As many again are told that the server is busy, and the rest are dropped.
-const MAX_CONNECTIONS: usize = 64;
+/// Requests served at once. More are told that the server is busy.
+const MAX_SERVED: usize = 64;
+/// Connections there can be in all. Those that are served and those in the lobby are half of them, and the others are
+/// about to leave.
+const MAX_CONNECTIONS: usize = 4 * MAX_SERVED;
+/// How long a request waits for room to read its body into.
+const ROOM_TIME: Duration = Duration::from_secs(30);
+/// How long a client that sent its end is left alone, until it is asked for a sign that it is still there.
+const FIRST_SIGN: Duration = Duration::from_secs(1);
 /// Another name for `--api-key`, the same as in llama-server.
 const KEY_VARIABLE: &str = "LLAMA_API_KEY";
 /// How long running replies get to end when the server stops.
@@ -147,6 +156,8 @@ struct Server {
     /// In place of `loaded` and `queue` when the server has an embedding model.
     embeddings: Option<Embeddings>,
     connections: AtomicUsize,
+    lobby: Lobby,
+    served: AtomicUsize,
     room: Room,
     stopping: AtomicBool,
 }
@@ -298,6 +309,8 @@ impl Server {
             queue: Queue::default(),
             embeddings: None,
             connections: AtomicUsize::new(0),
+            lobby: Lobby::new(MAX_SERVED),
+            served: AtomicUsize::new(0),
             // Room for one of the largest, or for many of the usual ones.
             room: Room::new(http::MAX_BODY),
             stopping: AtomicBool::new(false),
@@ -345,6 +358,10 @@ impl Server {
 
     fn accept(self: Arc<Self>, listener: TcpListener) {
         loop {
+            // The lobby has told its oldest ones to leave, which takes them a moment.
+            while self.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let sock = match listener.accept() {
                 Ok((sock, _)) => sock,
                 Err(_) => {
@@ -353,84 +370,109 @@ impl Server {
                     continue;
                 }
             };
-            let others = self.connections.fetch_add(1, Ordering::SeqCst);
+            self.connections.fetch_add(1, Ordering::SeqCst);
             let server = self.clone();
             let serve = move || {
                 let _place = Place(&server.connections);
                 // An error here is a client that left.
-                let _ = server.connection(sock, others >= MAX_CONNECTIONS);
+                let _ = server.connection(sock);
             };
-            let spare = others < 2 * MAX_CONNECTIONS && !self.stopping.load(Ordering::SeqCst);
-            if !spare || std::thread::Builder::new().name("connection".into()).spawn(serve).is_err() {
+            if self.stopping.load(Ordering::SeqCst) || std::thread::Builder::new().name("connection".into()).spawn(serve).is_err() {
                 // The closure was dropped with the socket in it, so nothing counted this connection down.
                 self.connections.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
 
-    fn connection(&self, mut sock: TcpStream, full: bool) -> io::Result<()> {
+    fn connection(&self, mut sock: TcpStream) -> io::Result<()> {
         http::prepare(&sock)?;
-        let outcome = if full {
-            Err(Error::new(Code::Busy, "too many connections; try again in a moment").into())
-        } else {
-            match http::read(&mut sock, self.address, &self.keys)? {
-                Ok(request) => self.route(&mut sock, request)?,
-                Err(refusal) => Err(refusal),
-            }
+        let guest = self.lobby.enter();
+        let mut read = http::read_head(&mut sock, self.address, &self.keys, &|| guest.may_stay())?;
+        if let Ok(head) = &mut read {
+            // Other names that llama-server has for these, which its clients may use.
+            let other = match head.path.as_str() {
+                "/v1/health" => Some("/health"),
+                "/models" => Some("/v1/models"),
+                "/chat/completions" => Some("/v1/chat/completions"),
+                _ => None,
+            };
+            head.path = other.map_or(std::mem::take(&mut head.path), String::from);
+        }
+        let outcome = match read {
+            // This takes no place, so that whoever started the server can always see how it is.
+            Ok(head) if head.is("GET", "/health") => match self.ready() {
+                true => Ok(http::reply(&mut sock, 200, &json!({ "status": "ok" }).to_string())?),
+                false => Err(Refusal::loading()),
+            },
+            Ok(head) => match self.place() {
+                Some(_place) => {
+                    drop(guest);
+                    self.route(&mut sock, head)?
+                }
+                None => Err(Error::new(Code::Busy, "too many connections; try again in a moment").into()),
+            },
+            Err(refusal) => Err(refusal),
         };
         if let Err(refusal) = outcome {
             http::reply(&mut sock, refusal.status, &refusal.body().to_string())?;
-            http::close_after_refusal(&mut sock);
+            let guest = self.lobby.enter();
+            http::close_after_refusal(&mut sock, &|| guest.may_stay());
         }
         Ok(())
     }
 
+    /// A place among the requests that are served, if one is free.
+    fn place(&self) -> Option<Place<'_>> {
+        let more = |n| (n < MAX_SERVED).then_some(n + 1);
+        self.served.fetch_update(Ordering::SeqCst, Ordering::SeqCst, more).ok().map(|_| Place(&self.served))
+    }
+
+    /// Reads the body of a request once there is room for it.
+    fn body(&self, sock: &mut TcpStream, r: &mut http::Head) -> io::Result<std::result::Result<Body<'_>, Refusal>> {
+        // What a body turns into can take 90 times its size. The room is there before the first byte is read.
+        let Some(room) = self.room.take(r.length, ROOM_TIME) else {
+            return Ok(Err(Error::new(Code::Busy, "too many large requests at once; try again in a moment").into()));
+        };
+        Ok(Ok(Body { bytes: http::read_body(sock, r)?, _room: room }))
+    }
+
     /// Answers a request, or says why it is refused. An I/O error means that the client left.
-    fn route(&self, sock: &mut TcpStream, mut r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
+    fn route(&self, sock: &mut TcpStream, mut r: http::Head) -> io::Result<std::result::Result<(), Refusal>> {
+        const GETS: [&str; 2] = ["/props", "/v1/models"];
         const POSTS: [&str; 2] = ["/tokenize", "/apply-template"];
         const REPLIES: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
-        // Other names that llama-server has for these, which its clients may use.
-        let other = match r.path.as_str() {
-            "/v1/health" => Some("/health"),
-            "/models" => Some("/v1/models"),
-            "/chat/completions" => Some("/v1/chat/completions"),
-            _ => None,
-        };
-        if let Some(other) = other {
-            r.path = other.into();
-        }
         if let Some(embeddings) = &self.embeddings {
             return embeddings.route(self, sock, r);
         }
-        let is = |method: &str, path: &str| r.method == method && r.path == path;
-        if is("POST", embeddings::PATH) {
+        if r.is("POST", embeddings::PATH) {
             return Ok(Err(embeddings::not_here("this server has a model that writes text. Start one with --embedding for vectors")));
         }
-        if is("GET", "/models/sse") {
-            return self.while_there(sock, |sock, gone| self.follow_load(sock, r.chunked, gone).map(Ok));
+        if r.is("GET", "/models/sse") {
+            // Nothing may come in it for a long time. So here the end of the input still counts as leaving.
+            return self.while_there(sock, false, |sock, client| self.follow_load(sock, r.http11, client.cancel).map(Ok));
         }
-        let known = r.method == "GET" && ["/health", "/props", "/v1/models"].contains(&r.path.as_str())
-            || r.method == "POST" && POSTS.iter().chain(&REPLIES).any(|p| *p == r.path);
+        let known = GETS.iter().any(|p| r.is("GET", p)) || POSTS.iter().chain(&REPLIES).any(|p| r.is("POST", p));
         if !known {
             return Ok(Err(Refusal::not_found()));
         }
         let Some(served) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
+        let body = match self.body(sock, &mut r)? {
+            Ok(body) => body,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         if REPLIES.contains(&r.path.as_str()) {
-            return self.while_there(sock, |sock, cancel| self.write(sock, served, r, cancel));
+            return self.while_there(sock, r.http11, |sock, client| self.write(sock, served, &r, body, client));
         }
-        // What a body turns into can take 90 times its size.
-        let room = self.room.take(r.body.len());
-        let body = match r.path.as_str() {
-            "/health" => Ok(json!({ "status": "ok" })),
+        let answer = match r.path.as_str() {
             "/props" => Ok(api::props(served, &self.path)),
             "/v1/models" => Ok(api::models(served, &self.path, now())),
-            "/tokenize" => api::parse_body(&r.body).and_then(|b| served.tokenize(&b)),
-            _ => api::parse_body(&r.body).and_then(|b| served.apply_template(&b)),
+            "/tokenize" => api::parse_body(&body.bytes).and_then(|b| served.tokenize(&b)),
+            _ => api::parse_body(&body.bytes).and_then(|b| served.apply_template(&b)),
         };
-        let body = body.map(|b| b.to_string());
+        let answer = answer.map(|a| a.to_string());
         // A client that reads its reply slowly, or never, keeps no room from the others.
-        drop((room, r.body));
-        match body {
+        drop(body);
+        match answer {
             Ok(body) => http::reply(sock, 200, &body).map(Ok),
             Err(refusal) => Ok(Err(refusal)),
         }
@@ -468,32 +510,25 @@ impl Server {
     fn while_there(
         &self,
         sock: &mut TcpStream,
-        answer: impl FnOnce(&mut TcpStream, &Arc<AtomicBool>) -> io::Result<std::result::Result<(), Refusal>>,
+        http11: bool,
+        answer: impl FnOnce(&mut TcpStream, Client) -> io::Result<std::result::Result<(), Refusal>>,
     ) -> io::Result<std::result::Result<(), Refusal>> {
         let cancel = Arc::new(AtomicBool::new(false));
         // A client that leaves closes its end, which the read below notices at once. The timeout is for Windows, where the
         // shutdown at the end does not wake a read.
         sock.set_read_timeout(Some(Duration::from_millis(250)))?;
-        let mut ear = sock.try_clone()?;
-        let gone = cancel.clone();
-        let listener = std::thread::Builder::new().name("client".into()).spawn(move || {
-            use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
-            let mut rest = [0; 1024];
-            while !gone.load(Ordering::Relaxed) {
-                match ear.read(&mut rest) {
-                    Ok(n) if n > 0 => {}
-                    Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => {}
-                    _ => gone.store(true, Ordering::Relaxed),
-                }
-            }
-        });
+        let ear = sock.try_clone()?;
+        let (gone, begun) = (cancel.clone(), Arc::new(Mutex::new(false)));
+        let answered = begun.clone();
+        let listener = std::thread::Builder::new().name("client".into()).spawn(move || listen(ear, http11, &gone, &answered));
         let Ok(listener) = listener else {
             return Ok(Err(Error::new(Code::Busy, "too many threads are running").into()));
         };
         let leave = Leave(&cancel);
-        let outcome = answer(sock, &cancel);
+        let outcome = answer(sock, Client { cancel: &cancel, begun: &begun });
         drop(leave);
         if matches!(outcome, Ok(Err(_))) {
+            begin(&begun);
             // The refusal is still to be written, and the listener leaves when the client does.
             return outcome;
         }
@@ -506,19 +541,16 @@ impl Server {
         &self,
         sock: &mut TcpStream,
         served: &Loaded,
-        r: http::Request,
-        cancel: &Arc<AtomicBool>,
+        r: &http::Head,
+        body: Body,
+        client: Client,
     ) -> io::Result<std::result::Result<(), Refusal>> {
-        // What a body turns into can take 90 times its size.
-        let room = self.room.take(r.body.len());
-        let wanted = match cancel.load(Ordering::Relaxed) {
-            true => Err(Error::new(Code::Cancelled, "cancelled").into()),
-            false => api::parse_body(&r.body).and_then(|b| match r.path.as_str() {
-                "/v1/completions" => served.completion(&b, cancel),
-                _ => served.chat(&b, cancel),
-            }),
-        };
-        drop((room, r.body));
+        let cancel = client.cancel;
+        let wanted = api::parse_body(&body.bytes).and_then(|b| match r.path.as_str() {
+            "/v1/completions" => served.completion(&b, cancel),
+            _ => served.chat(&b, cancel),
+        });
+        drop(body);
         if cancel.load(Ordering::Relaxed) {
             say(format_args!("a client left before its request was ready for the model"));
             return Err(io::ErrorKind::ConnectionAborted.into());
@@ -533,10 +565,67 @@ impl Server {
             return Ok(Err(e.into()));
         }
         let labels = Labels { id: new_id("chatcmpl-"), created: now(), model: self.path.clone() };
-        let next = Incoming { events, cancel };
+        let next = Incoming { events, client };
         match g.form.stream {
-            true => stream(sock, &labels, &g.form, &next, r.chunked),
+            true => stream(sock, &labels, &g.form, &next, r.http11),
             false => whole(sock, &labels, &g.form, &next, g.begun),
+        }
+    }
+}
+
+/// The bytes of a request and the room they take.
+struct Body<'a> {
+    bytes: Vec<u8>,
+    _room: room::Taken<'a>,
+}
+
+/// What a reply and the thread that listens to its client tell each other.
+#[derive(Clone, Copy)]
+struct Client<'a> {
+    /// The client left, or the reply is over.
+    cancel: &'a Arc<AtomicBool>,
+    /// The reply has begun, so nothing may be written in between.
+    begun: &'a Mutex<bool>,
+}
+
+fn begin(begun: &Mutex<bool>) {
+    *begun.lock().unwrap_or_else(PoisonError::into_inner) = true;
+}
+
+/// Finds out when the client leaves. One that only closed its sending side still waits for the reply. The two look the
+/// same until something is written, so from then on it gets interim replies, more and more rarely. HTTP/1.0 has none, and
+/// there the end counts as leaving, as in llama-server.
+fn listen(mut sock: TcpStream, http11: bool, gone: &AtomicBool, begun: &Mutex<bool>) {
+    let mut rest = [0; 1024];
+    let mut ended = None;
+    while !gone.load(Ordering::Relaxed) {
+        let left = match &mut ended {
+            None => match sock.read(&mut rest) {
+                Ok(0) if http11 => {
+                    ended = Some((Instant::now() + FIRST_SIGN, FIRST_SIGN));
+                    false
+                }
+                Ok(n) => n == 0,
+                Err(e) => !http::is_wait(&e),
+            },
+            Some((next, pause)) => {
+                std::thread::sleep(Duration::from_millis(50));
+                let mut left = !matches!(sock.take_error(), Ok(None));
+                if !left && Instant::now() >= *next {
+                    let begun = begun.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *begun {
+                        // Now the reply itself finds out.
+                        return;
+                    }
+                    left = http::go_on(&mut sock).is_err();
+                    *pause = (*pause * 2).min(30 * FIRST_SIGN);
+                    *next = Instant::now() + *pause;
+                }
+                left
+            }
+        };
+        if left {
+            gone.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -544,7 +633,7 @@ impl Server {
 /// The events of one reply, for as long as the client is there.
 struct Incoming<'a, E = Event> {
     events: Receiver<E>,
-    cancel: &'a AtomicBool,
+    client: Client<'a>,
 }
 
 impl<E> Incoming<'_, E> {
@@ -552,7 +641,7 @@ impl<E> Incoming<'_, E> {
         loop {
             match self.events.recv_timeout(Duration::from_millis(100)) {
                 Ok(event) => return Ok(event),
-                Err(RecvTimeoutError::Timeout) if !self.cancel.load(Ordering::Relaxed) => {}
+                Err(RecvTimeoutError::Timeout) if !self.client.cancel.load(Ordering::Relaxed) => {}
                 Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
             }
         }
@@ -598,6 +687,7 @@ fn whole(
                     if form.legacy { labels.text(&content, Some(finish)) } else { labels.whole_chat(&reasoning, &content, calls, finish) };
                 body["usage"] = api::usage(&stats);
                 body["timings"] = api::timings(&stats);
+                begin(events.client.begun);
                 return http::reply(sock, 200, &body.to_string()).map(Ok);
             }
         }
@@ -616,6 +706,7 @@ fn stream(
     if let Event::Failed(e) = event {
         return Ok(Err(e.into()));
     }
+    begin(events.client.begun);
     let mut out = http::Events::start(sock, chunked)?;
     let mut send = |v: &Value| out.send(&v.to_string());
     let mut begun = form.legacy;
@@ -874,13 +965,13 @@ mod tests {
     fn a_follower_that_leaves_gives_up_its_place_before_the_model_is_loaded() {
         let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-        let (mut sock, _) = listener.accept().unwrap();
+        client.write_all(b"GET /models/sse HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n").unwrap();
+        let (sock, _) = listener.accept().unwrap();
         let (following, (done, ended)) = (server.clone(), channel());
         std::thread::spawn(move || {
-            let request = http::Request { method: "GET".into(), path: "/models/sse".into(), body: Vec::new(), chunked: false };
-            let _ = following.route(&mut sock, request);
+            let _ = following.connection(sock);
             let _ = done.send(());
         });
         // The client leaves after the only line that a load without progress sends.
@@ -890,6 +981,22 @@ mod tests {
         let left = ended.recv_timeout(Duration::from_secs(20));
         server.stopping.store(true, Ordering::SeqCst);
         left.expect("the feed ends with its client");
+    }
+
+    #[test]
+    fn a_connection_beyond_the_most_waits_until_another_one_ends() {
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
+        server.connections.store(MAX_CONNECTIONS, Ordering::SeqCst);
+        let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n").unwrap();
+        let accepting = server.clone();
+        std::thread::spawn(move || accepting.accept(door));
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert!(client.read(&mut [0]).is_err(), "answered at once");
+        server.connections.fetch_sub(1, Ordering::SeqCst);
+        client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        assert_eq!(client.read(&mut [0]).unwrap(), 1);
     }
 
     #[test]
@@ -904,6 +1011,25 @@ mod tests {
         {
             use std::os::unix::ffi::OsStringExt;
             assert!(keys(None, Some(OsString::from_vec(vec![b'a', 0xff]))).is_err());
+        }
+    }
+
+    #[test]
+    fn a_sign_never_goes_into_a_reply() {
+        let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        for (answered, sent) in [(false, "HTTP/1.1 100 Continue\r\n\r\n"), (true, "")] {
+            let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            let sock = door.accept().unwrap().0;
+            client.shutdown(Shutdown::Write).unwrap();
+            let gone = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| listen(sock, true, &gone, &Mutex::new(answered)));
+                std::thread::sleep(FIRST_SIGN + FIRST_SIGN / 2);
+                assert!(!gone.swap(true, Ordering::Relaxed), "the client is still there");
+            });
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            assert_eq!(got, sent);
         }
     }
 
@@ -950,7 +1076,7 @@ mod tests {
         client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let (mut sock, _) = listener.accept().unwrap();
         let answer = std::thread::spawn(move || {
-            let _ = server.while_there(&mut sock, |_, _| panic!("made up"));
+            let _ = server.while_there(&mut sock, true, |_, _| panic!("made up"));
         });
         assert!(answer.join().is_err());
         assert_eq!(client.read(&mut [0]).expect("the server closes the connection"), 0);
