@@ -259,10 +259,14 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
         }
     }
     let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
-    if let Some(a) = &acc {
-        eprintln!("backend: {}", a.name());
-    }
-    Ok(Arc::new(Model::load_with(p, acc)?))
+    let model = match acc {
+        Some(a) => {
+            eprintln!("backend: {}", a.name());
+            Model::load_with(p, Some(a))
+        }
+        None => Model::load_for_cpu(p),
+    };
+    Ok(Arc::new(model?))
 }
 
 /// Opens a GPU that runs whole tokens.
