@@ -13,6 +13,8 @@ const EXPERTS: usize = 7;
 const LATENT: usize = 32;
 const INDEX_HEADS: usize = 2;
 const INDEX_DIM: usize = 16;
+/// Tokens that the index of `nemochonk_index` picks.
+pub const PICKED: usize = 40;
 
 /// What a layer has.
 #[derive(Clone, Copy)]
@@ -48,6 +50,16 @@ pub fn nemochonk() -> Gguf {
     g.set("nemochonk.feed_forward_length", all(&|l| l.dense));
     g.set("nemochonk.expert_feed_forward_length", all(&|l| l.expert));
     g.set("nemochonk.expert_used_count", all(&|l| l.used));
+    g
+}
+
+/// The first of these with an index that picks 40 tokens. Many of them fit equally badly, so which of those are picked
+/// shows in the answers.
+pub fn nemochonk_index() -> Gguf {
+    let mut g = nemochonk();
+    g.set("nemochonk.attention.indexer.top_k", Meta::U32(PICKED as u32));
+    // Large enough to notice where it goes.
+    g.set("nemochonk.attention.layer_norm_epsilon", Meta::F32(0.5));
     g
 }
 
