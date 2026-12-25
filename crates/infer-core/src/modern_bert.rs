@@ -32,15 +32,20 @@ pub(crate) struct Plan {
     pub near_base: f32,
 }
 
+/// By the name in the file. Without one it is GELU.
+fn activation(name: Option<&str>) -> Result<Act> {
+    match name {
+        None | Some("gelu" | "gelu_python") => Ok(Act::GeluErf),
+        Some("silu" | "swish" | "swiglu") => Ok(Act::Silu),
+        Some(other) => Err(unsupported(format!("hidden_activation is {other:?}"))),
+    }
+}
+
 impl Plan {
     pub fn read(s: &Settings, n_layer: usize) -> Result<Plan> {
         const PATTERN: &str = "attention.sliding_window_pattern";
         let whole = |s: &Settings, key: &str| s.value(key).and_then(Value::as_u64).ok_or_else(|| s.bad(key));
-        let act = match s.value("hidden_activation").map(|v| v.as_str()) {
-            None | Some(Some("gelu" | "gelu_python")) => Act::GeluErf,
-            Some(Some("silu" | "swish" | "swiglu")) => Act::Silu,
-            Some(other) => return Err(unsupported(format!("hidden_activation is {other:?}"))),
-        };
+        let act = activation(s.value("hidden_activation").map(|v| v.as_str().unwrap_or_default()))?;
         let near: Vec<bool> = match s.value(PATTERN) {
             Some(Value::Arr(_)) => s.flags(PATTERN, n_layer)?,
             _ => {
@@ -75,5 +80,23 @@ impl Plan {
             after: [None, None],
             reach: self.reach[i],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::{math::gated_act, Cpu};
+
+    /// The tanh form is up to 0.0004 off, which is too little for the small models in tests/embed.rs to notice.
+    #[test]
+    fn gelu_is_the_exact_one() {
+        // From Python: x * (1 + math.erf(x / math.sqrt(2))) / 2.
+        let (x, want) = ([-3.0, -1.0, -0.5, 0.5, 1.0, 3.0], [-0.0040496941, -0.15865525, -0.15426877, 0.34573123, 0.84134475, 2.9959503]);
+        for name in [None, Some("gelu"), Some("gelu_python")] {
+            let mut got = x;
+            gated_act(Cpu::get(), &mut got, &[1.0; 6], activation(name).unwrap());
+            assert!(got.iter().zip(want).all(|(a, b): (&f32, f32)| (a - b).abs() < 1e-6), "{name:?}: {got:?}");
+        }
     }
 }
