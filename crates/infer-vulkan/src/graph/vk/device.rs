@@ -66,6 +66,8 @@ pub struct Traits {
     pub card_inputs: bool,
     /// Logits are written into card memory and then copied, instead of written into CPU memory by the kernel.
     pub card_logits: bool,
+    /// Waits ask the GPU all the time near their end, which wakes the thread sooner than the driver does.
+    pub polls: bool,
     /// Shared memory and invocations a workgroup may have.
     pub shared_bytes: u32,
     pub invocations: u32,
@@ -108,6 +110,8 @@ pub struct Without {
     pub int_vectors: bool,
     pub host_inputs: bool,
     pub host_logits: bool,
+    /// Sleeps until the GPU is done instead of asking all the time near the end.
+    pub polling: bool,
     /// Goes without the hardware for the kernels that need VK_NV_cooperative_matrix2 and runs them slowly.
     pub nv_hardware: bool,
     /// Finishes the kernels that compile in the background before a model counts as loaded, or before the first pass that
@@ -490,6 +494,7 @@ fn traits(card: Card, matrices: &Matrices, mapped: bool, without: Without) -> Tr
         mapped,
         card_inputs: mapped && without.host_inputs,
         card_logits: without.host_logits,
+        polls: !without.polling,
         shared_bytes: p.limits.max_compute_shared_memory_size.min(if without.large_groups { LEAST_SHARED } else { u32::MAX }),
         invocations: p.limits.max_compute_work_group_invocations.min(if without.large_groups { LEAST_INVOCATIONS } else { u32::MAX }),
         name: card.name,

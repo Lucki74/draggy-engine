@@ -86,6 +86,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "few-tokens" => without.few_tokens = true,
             "host-inputs" => without.host_inputs = true,
             "host-logits" => without.host_logits = true,
+            "polling" => without.polling = true,
             _ => return Err(format!("DRAGGY_VULKAN_WITHOUT has no feature '{f}'")),
         }
     }
@@ -965,7 +966,9 @@ impl GraphModel for Loaded {
     }
 
     fn measure_kernels(&self) -> Result<Vec<StepTime>, String> {
-        measure::kernels(&self.net)
+        let mut times = measure::kernels(&self.net)?;
+        times.extend(measure::copies(&self.net.gpu)?);
+        Ok(times)
     }
 }
 

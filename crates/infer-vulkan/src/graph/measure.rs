@@ -1,8 +1,11 @@
-//! Times every matrix kernel on the shapes of a loaded model, to see which one a card should use for which matrix.
+//! Times every matrix kernel on the shapes of a loaded model, to see which one a card should use for which matrix, and
+//! how fast weights get to the card.
 
-use super::vk::{Place, Slice};
+use super::vk::{Gpu, Place, Slice};
 use super::{Acts, Builder, Mat, Net, Out, BATCH};
 use infer_core::graph::{StepTime, Timing};
+use std::sync::Arc;
+use std::time::Instant;
 
 /// How often each kernel runs. The first time does not count.
 const TIMES: usize = 9;
@@ -49,9 +52,45 @@ pub fn kernels(net: &Net) -> Result<Vec<StepTime>, String> {
             }
         }
     }
-    let middle = |(name, mut ms): (String, Vec<f64>)| {
-        ms.sort_by(f64::total_cmp);
-        StepTime { name, count: ms.len() as u64, ms: ms[ms.len() / 2] }
-    };
     Ok(times.into_iter().map(middle).collect())
+}
+
+fn middle((name, mut ms): (String, Vec<f64>)) -> StepTime {
+    ms.sort_by(f64::total_cmp);
+    StepTime { name, count: ms.len() as u64, ms: ms[ms.len() / 2] }
+}
+
+/// The median time to bring pieces of 2, 8 and 64 MiB to the card, each step on its own.
+pub fn copies(gpu: &Arc<Gpu>) -> Result<Vec<StepTime>, String> {
+    /// More than the caches of most processors hold, so that the pieces come from memory.
+    const ALL: usize = 64 << 20;
+    let data = vec![1u8; ALL];
+    let host = gpu.buffer(ALL as u64, Place::Host)?;
+    let card = gpu.buffer(ALL as u64, Place::Device)?.all();
+    let mapped = if gpu.traits.mapped { Some(gpu.buffer(ALL as u64, Place::Upload)?) } else { None };
+    let mut out = Vec::new();
+    for size in [2 << 20, 8 << 20, ALL] {
+        let mut time = |what: &str, step: &dyn Fn(usize) -> Result<(), String>| {
+            let mut ms = Vec::with_capacity(TIMES);
+            for i in 0..TIMES {
+                let start = Instant::now();
+                step(i * size % ALL)?;
+                ms.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            out.push(middle((format!("{what}, {} MiB", size >> 20), ms)));
+            Ok::<_, String>(())
+        };
+        time("the CPU writes into CPU memory for the card", &|at| {
+            host.write(at as u64, &data[at..at + size]);
+            Ok(())
+        })?;
+        time("the card copies from CPU memory", &|at| gpu.fetch(&host, &card, at as u64, size as u64))?;
+        if let Some(mapped) = &mapped {
+            time("the CPU writes into card memory", &|at| {
+                mapped.write(at as u64, &data[at..at + size]);
+                Ok(())
+            })?;
+        }
+    }
+    Ok(out)
 }
