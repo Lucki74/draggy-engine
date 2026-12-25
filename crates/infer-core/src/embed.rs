@@ -12,6 +12,7 @@ use crate::quant::dequantize_row;
 use crate::tokenizer::Tokenizer;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ARCH: &str = "nomic-bert";
 /// Tokens computed together, unless one text has more. This only limits the memory: the vectors don't depend on it.
@@ -193,6 +194,14 @@ impl Embedder {
         self.dim
     }
 
+    /// How the vectors of the tokens become one, by llama.cpp's name for it.
+    pub fn pooling(&self) -> &'static str {
+        match self.pooling {
+            Pooling::Mean => "mean",
+            Pooling::First => "cls",
+        }
+    }
+
     /// The most tokens a text can have.
     pub fn max_tokens(&self) -> usize {
         self.max_tokens
@@ -203,8 +212,8 @@ impl Embedder {
         self.tok.encode(text, true, true)
     }
 
-    /// One vector of length 1 for each text, given as tokens. A vector has the same bits whichever texts come with it.
-    pub fn embed(&self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+    /// Whether `embed` can take these texts.
+    pub fn check(&self, texts: &[Vec<u32>]) -> Result<()> {
         for (i, text) in texts.iter().enumerate() {
             if text.is_empty() {
                 return Err(Error::new(Code::Invalid, format!("text {i} has no tokens")));
@@ -217,10 +226,24 @@ impl Embedder {
                 return Err(Error::new(Code::Invalid, format!("token id {id} outside the vocabulary")));
             }
         }
+        Ok(())
+    }
+
+    /// One vector of length 1 for each text, given as tokens. A vector has the same bits whichever texts come with it.
+    pub fn embed(&self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        self.embed_until(texts, &AtomicBool::new(false))
+    }
+
+    /// Like `embed`, but gives up with `Code::Cancelled` once `cancel` is set. It looks after every 2,048 tokens or so.
+    pub fn embed_until(&self, texts: &[Vec<u32>], cancel: &AtomicBool) -> Result<Vec<Vec<f32>>> {
+        self.check(texts)?;
         let mut out = Vec::with_capacity(texts.len());
         let mut w = Worker::new();
         let mut rest = texts;
         while !rest.is_empty() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::new(Code::Cancelled, "cancelled"));
+            }
             let mut size = 0;
             let fits = |text: &&Vec<u32>| {
                 size += text.len();
