@@ -9,13 +9,14 @@
 use crate::delta_net::{corrupt, sigmoid, silu, MAX_STATE};
 use crate::error::Result;
 use crate::gguf::Gguf;
+use crate::graph::DecoderNgrams;
 use crate::hyper::norm_streams;
 use crate::model::{Job, Mat, Src, Worker};
 use crate::quant::dequantize_row;
 use std::ops::Range;
 
 /// Longest n-gram and most rows per token, as in llama.cpp.
-const MAX_SIZE: usize = 8;
+pub(crate) const MAX_SIZE: usize = 8;
 const MAX_HEADS: usize = 64;
 
 /// How tokens become rows of the table.
@@ -157,6 +158,20 @@ impl Ngrams {
         })
     }
 
+    /// The weights for a device, which gets the rows from `look_up`.
+    pub fn weights(&self) -> DecoderNgrams<'_> {
+        DecoderNgrams {
+            key: self.key.weight(),
+            value: self.value.weight(),
+            norm_key: &self.norm_key,
+            norm_query: &self.norm_query,
+            norm_conv: &self.norm_conv,
+            conv: &self.conv,
+            kernel: self.kernel,
+            apart: self.hash.size,
+        }
+    }
+
     /// Bytes of the table in the file.
     pub fn table_bytes(&self) -> u64 {
         (self.table.rows * self.table.ty.row_bytes(self.table.cols)) as u64
@@ -172,15 +187,11 @@ impl Ngrams {
         self.reach() * self.norm_conv.len()
     }
 
-    /// Adds what the table says about `toks`, which follow the text `earlier`, to their streams in `x`. `before` is the
-    /// memory of the earlier text, and `after` gets the new one.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add(&self, w: &mut Worker, earlier: &[u32], toks: &[u32], x: &mut [f32], eps: f32, before: &[f32], after: &mut [f32]) {
-        let (wide, d, n) = (self.norm_conv.len(), self.value.rows, toks.len());
+    /// Reads the rows of the table for `toks`, which follow the text `earlier`.
+    pub fn look_up(&self, w: &Worker, earlier: &[u32], toks: &[u32], found: &mut [f32]) {
         let old = earlier.len().min(self.hash.size - 1);
         let text = [&earlier[earlier.len() - old..], toks].concat();
-        let mut found = vec![0f32; n * self.key.cols];
-        w.tokens(&mut found, self.key.cols, |_, t, out| {
+        w.tokens(found, self.key.cols, |_, t, out| {
             for (out, row) in out.chunks_exact_mut(self.table.cols).zip(self.hash.rows(&text[..old + t + 1])) {
                 dequantize_row(self.table.ty, self.table.row(row), out);
             }
@@ -188,6 +199,15 @@ impl Ngrams {
                 out.iter_mut().for_each(|v| *v *= self.scale);
             }
         });
+    }
+
+    /// Adds what the table says about `toks`, which follow the text `earlier`, to their streams in `x`. `before` is the
+    /// memory of the earlier text, and `after` gets the new one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add(&self, w: &mut Worker, earlier: &[u32], toks: &[u32], x: &mut [f32], eps: f32, before: &[f32], after: &mut [f32]) {
+        let (wide, d, n) = (self.norm_conv.len(), self.value.rows, toks.len());
+        let mut found = vec![0f32; n * self.key.cols];
+        self.look_up(w, earlier, toks, &mut found);
         let (mut keys, mut values) = (vec![0f32; n * wide], vec![0f32; n * d]);
         w.mul(vec![Job { mat: &self.key, x: &found, out: &mut keys }, Job { mat: &self.value, x: &found, out: &mut values }]);
 

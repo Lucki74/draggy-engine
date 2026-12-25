@@ -1529,7 +1529,6 @@ impl Model {
                         k_norm: a.k_norm.as_deref(),
                     })
                 }
-                Mixer::Linear(net) if net.ngrams.is_some() => return Err(unsupported("an n-gram table")),
                 Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
                 Mixer::Convolution(_) => return Err(unsupported("short convolutions")),
             };
@@ -1636,14 +1635,18 @@ impl Model {
         self.file_bytes - self.bytes_read_as_needed()
     }
 
+    /// The n-gram inputs of the layers that have one.
+    fn ngrams(&self) -> impl Iterator<Item = &Ngrams> {
+        self.layers.iter().filter_map(|l| match &l.mixer {
+            Mixer::Linear(net) => net.ngrams.as_ref(),
+            _ => None,
+        })
+    }
+
     /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the
     /// n-gram table and the per-layer embeddings.
     pub fn bytes_read_as_needed(&self) -> u64 {
-        let ngrams = self.layers.iter().filter_map(|l| match &l.mixer {
-            Mixer::Linear(net) => net.ngrams.as_ref(),
-            _ => None,
-        });
-        ngrams.map(|n| n.table_bytes()).sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
+        self.ngrams().map(|n| n.table_bytes()).sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
     /// Bytes that a session needs whatever the length of its text: what linear attention remembers, and the caches of
@@ -2049,6 +2052,12 @@ impl Session {
                 self.times.lap(None);
                 m.embed(some, g.input(some.len()));
                 self.times.lap(Some(part::EMBED));
+                if let Some(table) = m.ngrams().next() {
+                    let before = pos0.saturating_sub(ngram::MAX_SIZE);
+                    let read = [&self.tokens[before..], &toks[..pos - pos0]].concat();
+                    table.look_up(&w, &read, some, g.rows(some.len()));
+                    self.times.lap(Some(part::ROWS));
+                }
                 let mut experts = |layer: usize, xn: &[f32], out: &mut [f32]| {
                     let Ffn::Moe(moe) = &m.layers[layer].ffn else { unreachable!("the device was told which layers have experts") };
                     if self.cancel.load(Ordering::Relaxed) {
