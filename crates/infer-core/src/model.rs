@@ -318,6 +318,8 @@ pub struct Model {
     pub hp: Hparams,
     pub tok: Tokenizer,
     pub template: Option<ChatTemplate>,
+    /// Some models have a second one, which is only for requests with tools.
+    pub tool_template: Option<ChatTemplate>,
     pub name: String,
     pub file_bytes: u64,
     embd: Mat,
@@ -425,6 +427,16 @@ fn hf_name(name: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("model.layers.{i}.{t}"))
+}
+
+/// The usual chat template and the one for requests with tools, from the `chat_template` of a `tokenizer_config.json`.
+fn templates(v: &serde_json::Value) -> [Option<String>; 2] {
+    let Some(list) = v.as_array() else { return [v.as_str().map(String::from), None] };
+    let source = |e: &serde_json::Value| Some(e["template"].as_str()?.to_string());
+    let named = |name: &str| list.iter().find(|e| e["name"] == name).and_then(source);
+    let tools = named("tool_use");
+    let usual = named("default").or_else(|| if tools.is_some() { None } else { list.first().and_then(source) });
+    [usual, tools]
 }
 
 fn missing(name: &str) -> Error {
@@ -1036,7 +1048,7 @@ impl Model {
         let start = Instant::now();
         let tok = Tokenizer::from_gguf(&g)?;
         log::debug!("load: {} ms for the tokenizer", start.elapsed().as_millis());
-        let tmpl = g.get_str("tokenizer.chat_template").map(String::from);
+        let tmpl = ["tokenizer.chat_template", "tokenizer.chat_template.tool_use"].map(|key| g.get_str(key).map(String::from));
         let name = g
             .get_str("general.name")
             .map(String::from)
@@ -1085,15 +1097,7 @@ impl Model {
         let tmpl = std::fs::read(dir.join("tokenizer_config.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|c| match c.get("chat_template")? {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Array(a) => a
-                    .iter()
-                    .find(|e| e.get("name").and_then(|n| n.as_str()) == Some("default"))
-                    .or_else(|| a.first())
-                    .and_then(|e| e.get("template")?.as_str().map(String::from)),
-                _ => None,
-            });
+            .map_or([None, None], |c| templates(&c["chat_template"]));
         let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let model = Self::build(Src::St(ck), meta, tok, tmpl, name, file_bytes, acc)?;
         if let Some(reading) = reading {
@@ -1106,7 +1110,7 @@ impl Model {
         src: Src,
         m: Meta,
         tok: Tokenizer,
-        template: Option<String>,
+        templates: [Option<String>; 2],
         name: String,
         file_bytes: u64,
         acc: Option<Arc<dyn Accel>>,
@@ -1350,17 +1354,19 @@ impl Model {
         known::weights(&src, n_layer)?;
         let local_base = x.local_base.unwrap_or(rope_base);
         let inv_freq_local = rope_frequencies(local_base, n_rot, None, RopeScaling::None).0;
-        let template = match template {
-            Some(t) => {
-                let tk = |id: Option<u32>| id.map(|i| tok.tokens[i as usize].clone()).unwrap_or_default();
-                Some(ChatTemplate::new(&t, &tk(tok.bos), &tk(tok.eos))?)
-            }
-            None => None,
-        };
+        let tk = |id: Option<u32>| id.map(|i| tok.tokens[i as usize].clone()).unwrap_or_default();
+        let compile = |t: &String| ChatTemplate::new(t, &tk(tok.bos), &tk(tok.eos));
+        let [template, tool_template] = templates.map(|t| t.filter(|t| !t.is_empty()));
+        let template = template.or_else(|| tool_template.clone()).as_ref().map(compile).transpose()?;
+        // Without it the model can still chat, as in llama.cpp.
+        let tool_template = tool_template.as_ref().and_then(|t| {
+            compile(t).inspect_err(|e| log::warn!("the chat template for tools is left out: {}: {}", e.message, e.detail)).ok()
+        });
         Ok(Model {
             hp,
             tok,
             template,
+            tool_template,
             name,
             file_bytes,
             embd,
@@ -2271,6 +2277,20 @@ impl Turns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checkpoint_can_have_a_template_for_tools() {
+        let list = |names: &[&str]| -> serde_json::Value {
+            names.iter().map(|n| serde_json::json!({ "name": n, "template": format!("the {n} one") })).collect()
+        };
+        let read = |v: serde_json::Value| templates(&v).map(|t| t.unwrap_or_default());
+        assert_eq!(read("one".into()), ["one", ""]);
+        assert_eq!(read(list(&["rag", "tool_use", "default"])), ["the default one", "the tool_use one"]);
+        assert_eq!(read(list(&["rag", "tool_use"])), ["", "the tool_use one"]);
+        assert_eq!(read(list(&["rag", "other"])), ["the rag one", ""]);
+        assert_eq!(read(list(&[])), ["", ""]);
+        assert_eq!(read(serde_json::Value::Null), ["", ""]);
+    }
 
     #[test]
     fn logits_that_are_not_numbers_are_an_error() {

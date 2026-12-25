@@ -423,7 +423,10 @@ impl Loaded {
     }
 
     fn prompt(&self, body: &Map<String, Value>) -> Answer<Prompt> {
-        let renderer = self.renderer.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
+        // As in llama-server, also when the request forbids calls. The chat can have earlier ones.
+        let tools = typed(body, "tools", "a list", Value::as_array)?.is_some_and(|t| !t.is_empty());
+        let renderer = self.tool_renderer.as_ref().filter(|_| tools).or(self.renderer.as_ref());
+        let renderer = renderer.ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let template = renderer.template();
         let mut prompt = render(renderer, body)?;
         // The tokenizer adds the first token itself.
@@ -760,7 +763,7 @@ pub fn timings(s: &GenStats) -> Value {
 pub fn props(served: &Loaded, path: &str) -> Value {
     let p = &served.defaults;
     let template = served.model.template.as_ref();
-    json!({
+    let mut props = json!({
         "default_generation_settings": {
             "n_ctx": served.n_ctx,
             "params": {
@@ -786,7 +789,11 @@ pub fn props(served: &Loaded, path: &str) -> Value {
         "bos_token": template.map_or("", |t| &t.bos_token),
         "eos_token": template.map_or("", |t| &t.eos_token),
         "build_info": fingerprint(),
-    })
+    });
+    if let Some(t) = &served.model.tool_template {
+        props["chat_template_tool_use"] = json!(t.source());
+    }
+    props
 }
 
 pub fn models(served: &Loaded, path: &str, created: u64) -> Value {
