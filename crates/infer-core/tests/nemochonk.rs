@@ -2,9 +2,10 @@
 
 mod common;
 
-use common::compare::{divergence, largest_gap, load, prompt, read, try_load, LIMIT, SAME};
-use common::nemochonk::{nemochonk, nemochonk_index, nemochonk_plain, EMBD, PICKED};
+use common::compare::{divergence, largest_gap, load, prompt, read, try_load, WholeTokens, LIMIT, SAME};
+use common::nemochonk::{nemochonk, nemochonk_index, nemochonk_of, nemochonk_plain, EMBD, PICKED};
 use common::{Gguf, Meta, Tensor};
+use infer_core::graph::LoadError;
 use infer_core::model::{KvType, Model, Session};
 use infer_core::Code;
 use std::cell::RefCell;
@@ -116,6 +117,7 @@ fn pieces_and_cuts_give_the_same_answers() {
             assert!(gap < SAME, "{name} in pieces of {size}: {gap}");
         }
         let mut s = Session::new(m, 128);
+        assert!(!s.cuts_anywhere());
         s.forward(&toks[..30], false).unwrap();
         s.checkpoint();
         for (cut, left) in [(35, 30), (29, 0)] {
@@ -126,6 +128,25 @@ fn pieces_and_cuts_give_the_same_answers() {
             assert!(gap < SAME, "{name} after a cut to {left}: {gap}");
             assert_eq!(s.truncate(left), left);
         }
+    }
+    // Ordinary attention alone has no memory that could hold it up.
+    let mut s = Session::new(load(&nemochonk_of(&[false; 2])), 128);
+    s.forward(&prompt(&recorded("nemochonk"))[..30], false).unwrap();
+    assert!(s.cuts_anywhere());
+    assert_eq!(s.truncate(17), 17);
+}
+
+/// The graph runs linear attention, but not that of NemoChonk, whichever kinds of layers a file has.
+#[test]
+fn whole_token_backends_never_get_the_model() {
+    let toks = prompt(&recorded("nemochonk"));
+    for g in [nemochonk(), nemochonk_index(), nemochonk_plain(), nemochonk_of(&[true; 2]), nemochonk_of(&[false; 2])] {
+        let want = Session::new(load(&g), 128).forward(&toks, false).unwrap();
+        let mut m = try_load(&g).unwrap();
+        let Err(LoadError::Unsupported(why)) = m.use_graph(&WholeTokens) else { panic!("no refusal") };
+        assert!(why.contains("the layers of NemoChonk"), "{why}");
+        // It still runs on the CPU.
+        assert_eq!(Session::new(m.into(), 128).forward(&toks, false).unwrap(), want);
     }
 }
 

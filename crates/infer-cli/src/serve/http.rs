@@ -2,6 +2,7 @@
 
 use super::api::Refusal;
 use infer_core::{Code, Error};
+use std::hint::black_box;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ struct Head {
     host: Option<String>,
     from_page: bool,
     length: usize,
+    keys: Vec<Vec<u8>>,
     expects_continue: bool,
 }
 
@@ -59,6 +61,7 @@ fn parse_head(bytes: &[u8]) -> Result<Option<(Head, usize)>, Refusal> {
         host: None,
         from_page: false,
         length: 0,
+        keys: Vec::new(),
         expects_continue: false,
     };
     let mut length = None;
@@ -68,6 +71,14 @@ fn parse_head(bytes: &[u8]) -> Result<Option<(Head, usize)>, Refusal> {
             "host" if head.host.is_some() => return Err(bad("two Host headers")),
             "host" => head.host = Some(value),
             "origin" => head.from_page = true,
+            // Simple requests of a page carry no Origin. "none" is an address that somebody typed.
+            "sec-fetch-site" => head.from_page |= value != "none",
+            "x-api-key" => head.keys.push(h.value.trim_ascii().to_vec()),
+            "authorization" => {
+                if let Some((_, key)) = h.value.split_at_checked(7).filter(|(scheme, _)| scheme.eq_ignore_ascii_case(b"bearer ")) {
+                    head.keys.push(key.trim_ascii().to_vec());
+                }
+            }
             "transfer-encoding" => return Err(Refusal::new(411, Error::new(Code::Invalid, "send the body with a Content-Length"))),
             "content-length" => {
                 let n = value.bytes().all(|b| b.is_ascii_digit()).then(|| value.parse().ok()).flatten();
@@ -99,8 +110,22 @@ fn check_source(head: &Head, address: SocketAddr) -> Result<(), Refusal> {
     }
 }
 
+/// Compares all of a key, so that the time it takes does not show how much of a guess is right.
+fn same_key(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |other, (a, b)| black_box(other | (a ^ b))) == 0
+}
+
+/// Without `keys` everybody may ask. As in llama-server nobody needs one to see whether the server is ready.
+fn check_key(head: &Head, keys: &[String]) -> Result<(), Refusal> {
+    let known = |given: &Vec<u8>| keys.iter().fold(false, |found, key| found | same_key(given, key.as_bytes()));
+    if keys.is_empty() || head.method == "GET" && head.path == "/health" || head.keys.iter().any(known) {
+        return Ok(());
+    }
+    Err(Refusal::new(401, Error::new(Code::Refused, "Invalid API Key")))
+}
+
 /// Reads a request. An I/O error means there is nobody to answer.
-pub fn read(sock: &mut TcpStream, address: SocketAddr) -> io::Result<Result<Request, Refusal>> {
+pub fn read(sock: &mut TcpStream, address: SocketAddr, keys: &[String]) -> io::Result<Result<Request, Refusal>> {
     let start = Instant::now();
     let mut part = vec![0; 64 << 10];
     let mut more = |sock: &mut TcpStream, into: &mut Vec<u8>| -> io::Result<()> {
@@ -126,7 +151,7 @@ pub fn read(sock: &mut TcpStream, address: SocketAddr) -> io::Result<Result<Requ
         }
     };
     // The source is checked before the body, so a web page cannot make the server take one in.
-    if let Err(e) = check_source(&head, address) {
+    if let Err(e) = check_source(&head, address).and_then(|_| check_key(&head, keys)) {
         return Ok(Err(e));
     }
     if head.length > MAX_BODY {
@@ -152,6 +177,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         411 => "Length Required",
@@ -250,6 +276,31 @@ mod tests {
     }
 
     #[test]
+    fn a_client_has_to_know_a_key() {
+        let keys = ["Secret-1".to_string(), "two".to_string()];
+        for (lines, ok) in [
+            ("Authorization: Bearer Secret-1", true),
+            ("authorization: bearer  two ", true),
+            ("X-Api-Key: two", true),
+            ("X: y", false),
+            ("Authorization: Secret-1", false),
+            ("Authorization: Bearer", false),
+            ("Authorization: Bearer ", false),
+            ("Authorization: Bearer secret-1", false),
+            ("Authorization: Bearer Secret-2", false),
+            ("Authorization: Bearer Secret-1x", false),
+            ("Authorization: Basic Secret-1", false),
+            ("X-Api-Key: tw", false),
+        ] {
+            let of = |method: &str, path: &str| head(&format!("{method} {path} HTTP/1.1\r\n{lines}\r\n\r\n")).unwrap();
+            assert_eq!(check_key(&of("GET", "/props"), &keys).is_ok(), ok, "{lines}");
+            assert!(check_key(&of("GET", "/props"), &[]).is_ok());
+            assert!(check_key(&of("GET", "/health"), &keys).is_ok());
+            assert_eq!(check_key(&of("POST", "/health"), &keys).is_ok(), ok, "{lines}");
+        }
+    }
+
+    #[test]
     fn only_this_computer_may_ask() {
         for (lines, ok) in [
             ("Host: 127.0.0.1:9", true),
@@ -260,6 +311,10 @@ mod tests {
             ("X: y", false),
             ("Host: 127.0.0.1:9\r\nOrigin: http://127.0.0.1:9", false),
             ("Host: 127.0.0.1:9\r\nOrigin: null", false),
+            ("Host: 127.0.0.1:9\r\nSec-Fetch-Site: cross-site", false),
+            ("Host: 127.0.0.1:9\r\nsec-fetch-site: same-site", false),
+            ("Host: 127.0.0.1:9\r\nSec-Fetch-Site: same-origin", false),
+            ("Host: 127.0.0.1:9\r\nSec-Fetch-Site: none", true),
         ] {
             let h = head(&format!("GET / HTTP/1.1\r\n{lines}\r\n\r\n")).unwrap();
             assert_eq!(check_source(&h, at("127.0.0.1:9")).is_ok(), ok, "{lines}");

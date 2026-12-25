@@ -871,6 +871,7 @@ dependencies = [
  "infer-core",
  "log",
  "pollster",
+ "serde_json",
  "sha2",
  "wgpu",
 ]

@@ -1,0 +1,27 @@
+// Keeps the last `kernel - 1` rows that the convolution of linear attention read, for the next batch.
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint kernel;
+    uint channels;
+    uint n_tokens;
+};
+
+layout(binding = 0) readonly  buffer MemoryBuf { float data_memory[]; };
+layout(binding = 1) readonly  buffer RowsBuf   { float data_rows[];   };
+// May be the same memory as the first buffer.
+layout(binding = 2) buffer DstBuf              { float data_dst[];    };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= channels) {
+        return;
+    }
+    // In ascending order, so that no row is overwritten before it was read.
+    for (uint i = 0; i + 1 < kernel; i++) {
+        const uint r = i + n_tokens;
+        data_dst[i * channels + c] = r + 1 < kernel ? data_memory[r * channels + c] : data_rows[(r + 1 - kernel) * channels + c];
+    }
+}

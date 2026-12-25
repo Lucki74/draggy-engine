@@ -23,6 +23,7 @@ use infer_core::sampler::SamplerParams;
 use infer_core::{Code, Error, Result};
 use room::Room;
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::fmt::Arguments;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -35,6 +36,8 @@ use worker::{Event, Job, Queue};
 
 /// Connections served at once. As many again are told that the server is busy, and the rest are dropped.
 const MAX_CONNECTIONS: usize = 64;
+/// Another name for `--api-key`, the same as in llama-server.
+const KEY_VARIABLE: &str = "LLAMA_API_KEY";
 /// How long running replies get to end when the server stops.
 const STOP_TIME: Duration = Duration::from_secs(2);
 
@@ -49,6 +52,10 @@ pub struct ServeArgs {
     host: IpAddr,
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    /// Key that clients have to send as `Authorization: Bearer KEY`, or several with commas between them. Other programs
+    /// can read a command line, so better put it into the variable LLAMA_API_KEY
+    #[arg(long)]
+    api_key: Option<String>,
     /// Context window in tokens, up to what the model was trained on. 0 takes the largest that fits
     #[arg(short, long, default_value_t = 0)]
     ctx_size: usize,
@@ -130,6 +137,8 @@ struct Loaded {
 struct Server {
     address: SocketAddr,
     path: String,
+    /// What a client has to know. If there are none, everybody on this computer may ask.
+    keys: Vec<String>,
     loaded: OnceLock<Loaded>,
     queue: Queue,
     /// In place of `loaded` and `queue` when the server has an embedding model.
@@ -156,11 +165,12 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
     if !args.host.is_loopback() {
         return Err(Error::new(Code::Refused, "the server only listens on this computer: use --host 127.0.0.1"));
     }
+    let keys = keys(args.api_key.clone(), std::env::var_os(KEY_VARIABLE))?;
     let listener = TcpListener::bind((args.host, args.port)).map_err(|e| {
         let message = format!("couldn't bind HTTP server socket to {}:{}: {e}", args.host, args.port);
         Error::new(Code::Io, message)
     })?;
-    let mut server = Server::new(listener.local_addr()?, &args.model);
+    let mut server = Server::new(listener.local_addr()?, &args.model, keys);
     server.embeddings = args.embedding.then(Embeddings::default);
     let server = Arc::new(server);
     // A panic message can quote the text it failed on.
@@ -182,22 +192,42 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
     end
 }
 
+/// The keys from the command line, or else those from the variable. A mistake in them must not open the server to all.
+fn keys(line: Option<String>, variable: Option<OsString>) -> Result<Vec<String>> {
+    let variable = variable.filter(|v| !v.is_empty()).map(OsString::into_string).transpose();
+    let Some(given) = line.map_or(variable, |line| Ok(Some(line))).map_err(|_| Error::new(Code::Invalid, "the API key is not Unicode"))?
+    else {
+        return Ok(Vec::new());
+    };
+    let keys: Vec<String> = given.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+    if keys.is_empty() {
+        return Err(Error::new(Code::Invalid, "the API key is empty"));
+    }
+    Ok(keys)
+}
+
 /// llama-server's defaults, then what the model file recommends, then the command line.
 fn defaults(args: &ServeArgs) -> Result<SamplerParams> {
     let mut p = SamplerParams { temperature: 0.8, ..Default::default() };
     if args.model.is_file() && args.model.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
         let g = Gguf::open(&args.model)?;
-        let get = |k: &str| g.get_f64(&format!("general.sampling.{k}")).map(|v| v as f32).filter(|v| v.is_finite());
-        for (name, slot) in [
-            ("temp", &mut p.temperature),
-            ("top_p", &mut p.top_p),
-            ("min_p", &mut p.min_p),
-            ("xtc_probability", &mut p.xtc_probability),
-            ("xtc_threshold", &mut p.xtc_threshold),
+        let any = f32::MIN..=f32::MAX;
+        for (name, slot, range) in [
+            ("temp", &mut p.temperature, any.clone()),
+            ("top_p", &mut p.top_p, any.clone()),
+            ("min_p", &mut p.min_p, any.clone()),
+            ("xtc_probability", &mut p.xtc_probability, any.clone()),
+            ("xtc_threshold", &mut p.xtc_threshold, any),
+            ("penalty_repeat", &mut p.repeat_penalty, api::REPEAT_PENALTIES),
         ] {
-            *slot = get(name).unwrap_or(*slot);
+            let Some(value) = g.get_f64(&format!("general.sampling.{name}")).map(|v| v as f32) else { continue };
+            // A request could not ask for it either.
+            if range.contains(&value) {
+                *slot = value;
+            } else {
+                say(format_args!("the model file recommends {value} for '{name}', which is out of range and not used"));
+            }
         }
-        p.repeat_penalty = get("penalty_repeat").filter(|v| *v > 0.0).unwrap_or(p.repeat_penalty);
         let whole = |k: &str| g.get(&format!("general.sampling.{k}")).and_then(|v| v.as_i64());
         p.top_k = whole("top_k").map_or(p.top_k, |k| k.clamp(0, u32::MAX as i64) as u32);
         p.penalty_last_n = whole("penalty_last_n").map_or(p.penalty_last_n, |n| usize::try_from(n).unwrap_or(usize::MAX));
@@ -249,10 +279,11 @@ impl Drop for Place<'_> {
 }
 
 impl Server {
-    fn new(address: SocketAddr, model: &Path) -> Server {
+    fn new(address: SocketAddr, model: &Path, keys: Vec<String>) -> Server {
         Server {
             address,
             path: model.to_string_lossy().into_owned(),
+            keys,
             loaded: OnceLock::new(),
             queue: Queue::default(),
             embeddings: None,
@@ -331,7 +362,7 @@ impl Server {
         let outcome = if full {
             Err(Error::new(Code::Busy, "too many connections; try again in a moment").into())
         } else {
-            match http::read(&mut sock, self.address)? {
+            match http::read(&mut sock, self.address, &self.keys)? {
                 Ok(request) => self.route(&mut sock, request)?,
                 Err(refusal) => Err(refusal),
             }
@@ -772,8 +803,23 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_key_does_not_open_the_server() {
+        let of = |line: Option<&str>, variable: Option<&str>| keys(line.map(Into::into), variable.map(Into::into));
+        assert_eq!(of(None, None).unwrap(), Vec::<String>::new());
+        assert_eq!(of(None, Some("")).unwrap(), Vec::<String>::new());
+        assert_eq!(of(None, Some("a, b,")).unwrap(), ["a", "b"]);
+        assert_eq!(of(Some("c"), Some("a")).unwrap(), ["c"]);
+        assert!(of(Some(""), None).is_err() && of(Some(" ,"), Some("a")).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(keys(None, Some(OsString::from_vec(vec![b'a', 0xff]))).is_err());
+        }
+    }
+
+    #[test]
     fn a_server_without_room_for_a_session_is_never_ready() {
-        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x")));
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
         let e = work(&server, 0);
         assert!(e.code == Code::Backend && e.detail == "no room", "{e}");
         assert!(server.loaded.get().is_none());
@@ -781,7 +827,7 @@ mod tests {
 
     #[test]
     fn a_failed_session_goes_before_the_next_one_comes() {
-        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x")));
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
         let (events, replies) = channel();
         for _ in 0..3 {
             let job = Job {
