@@ -1,0 +1,83 @@
+// From llama.cpp, ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+// at commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f.
+// MIT License, Copyright (c) 2023-2026 The ggml authors. Full text in LICENSE in this folder.
+// Changed for draggy-engine: queries, keys and values come from one buffer, the factors are computed here, and what
+// other models and several sequences need is left out.
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// A workgroup is one subgroup and computes one value of one head for every token. HEAD_DIM is a multiple of its size.
+layout(constant_id = 0) const uint SUBGROUP_SIZE = 32;
+layout(constant_id = 1) const uint HEAD_DIM = 128;
+
+const uint ROWS_PER_LANE = HEAD_DIM / SUBGROUP_SIZE;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint heads;
+    uint key_heads;
+    uint n_tokens;
+    float scale;
+};
+
+layout(binding = 0) readonly  buffer QkvBuf   { float data_qkv[];   };
+layout(binding = 1) readonly  buffer AlphaBuf { float data_alpha[]; };
+layout(binding = 2) readonly  buffer BetaBuf  { float data_beta[];  };
+// The bias of each head, then its decay.
+layout(binding = 3) readonly  buffer DecayBuf { float data_decay[]; };
+layout(binding = 4) readonly  buffer StateBuf { float data_state[]; };
+// May be the same memory as the state before.
+layout(binding = 5) buffer NewStateBuf        { float data_new[];   };
+layout(binding = 6) writeonly buffer DstBuf   { float data_dst[];   };
+
+float softplus(float x) {
+    return x > 20.0 ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint col = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint state_base = (head * HEAD_DIM + col) * HEAD_DIM + lane;
+    const uint channels = (2 * key_heads + heads) * HEAD_DIM;
+
+    float s_shard[ROWS_PER_LANE];
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+        s_shard[r] = data_state[state_base + r * SUBGROUP_SIZE];
+    }
+
+    for (uint t = 0; t < n_tokens; t++) {
+        const uint q_off = t * channels + (head % key_heads) * HEAD_DIM + lane;
+        const uint k_off = q_off + key_heads * HEAD_DIM;
+        const float v_val = data_qkv[t * channels + (2 * key_heads + head) * HEAD_DIM + col];
+        const float beta_val = 1.0 / (1.0 + exp(-data_beta[t * heads + head]));
+        const float g_exp = exp(softplus(data_alpha[t * heads + head] + data_decay[head]) * data_decay[heads + head]);
+
+        float k_reg[ROWS_PER_LANE];
+        float kv_shard = 0.0;
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            k_reg[r] = data_qkv[k_off + r * SUBGROUP_SIZE];
+            s_shard[r] *= g_exp;
+            kv_shard += s_shard[r] * k_reg[r];
+        }
+        const float delta_col = (v_val - subgroupAdd(kv_shard)) * beta_val;
+
+        float attn_partial = 0.0;
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            s_shard[r] += k_reg[r] * delta_col;
+            attn_partial += s_shard[r] * data_qkv[q_off + r * SUBGROUP_SIZE];
+        }
+        const float attn_col = subgroupAdd(attn_partial);
+        if (lane == 0) {
+            data_dst[(t * heads + head) * HEAD_DIM + col] = attn_col * scale;
+        }
+    }
+
+    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+        data_new[state_base + r * SUBGROUP_SIZE] = s_shard[r];
+    }
+}

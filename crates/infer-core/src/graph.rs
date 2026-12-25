@@ -2,6 +2,8 @@
 //! time (`accel`). The device holds the weights and the key/value cache, and one call runs every
 //! layer for a batch of tokens.
 
+pub use crate::delta_net::Shape as LinearShape;
+pub use crate::memory::Checkpoints;
 use crate::mmap::Bytes;
 use crate::quant::GgmlType;
 use std::collections::HashMap;
@@ -42,6 +44,27 @@ impl Handles {
     }
 }
 
+/// The weights of a layer with linear attention. The names are those of `delta_net`.
+pub struct DecoderLinear<'a> {
+    pub shape: LinearShape,
+    /// Queries, keys and values.
+    pub qkv: Weight<'a>,
+    /// Gate on the output.
+    pub gate: Weight<'a>,
+    /// How much of a new value is written, one row per value head.
+    pub beta: Weight<'a>,
+    /// How fast the memory fades, one row per value head: by `exp(softplus(alpha + decay_bias) * decay)`.
+    pub alpha: Weight<'a>,
+    pub decay_bias: &'a [f32],
+    pub decay: &'a [f32],
+    /// `kernel` weights per channel, the oldest token first.
+    pub conv: &'a [f32],
+    pub norm: &'a [f32],
+    pub out: Weight<'a>,
+    /// The gate becomes a factor through a sigmoid. Otherwise it is SiLU.
+    pub sigmoid_gate: bool,
+}
+
 pub struct DecoderLayer<'a> {
     pub attn_norm: &'a [f32],
     pub mixer: DecoderMixer<'a>,
@@ -52,6 +75,7 @@ pub struct DecoderLayer<'a> {
 /// What follows the first norm of a layer.
 pub enum DecoderMixer<'a> {
     Attention { wq: Weight<'a>, wk: Weight<'a>, wv: Weight<'a>, wo: Weight<'a> },
+    Linear(DecoderLinear<'a>),
 }
 
 /// What follows the second norm of a layer.
@@ -211,6 +235,18 @@ pub trait GraphSession: Send {
     /// token, or of every token with `all`, to `logits`. Cache rows from `pos` on are overwritten, so
     /// cutting a conversation short needs no call. `experts` runs once for each layer that has them, in order.
     fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String>;
+    /// The session holds `n` tokens now, those of the runs since the last call included. What linear attention remembers
+    /// can't be cut like the cache: until this call, a `forward` at the old position starts from the old memory, as
+    /// after a run that failed halfway.
+    fn commit(&mut self, _n: usize) {}
+    /// Keeps a copy of what linear attention remembers now.
+    fn checkpoint(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Goes back to `n` tokens, or to the latest position before that it has a copy for, and returns the position.
+    fn rewind(&mut self, n: usize) -> Result<usize, String> {
+        Ok(n)
+    }
     fn stats(&self) -> GraphStats;
     /// Measures from the next `forward` on, and forgets what was measured before.
     fn set_timing(&mut self, timing: Timing);

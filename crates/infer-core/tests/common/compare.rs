@@ -1,6 +1,7 @@
 //! Compares the answers of small models with those recorded from llama.cpp, and with each other.
 
 use super::Gguf;
+use infer_core::graph::{Decoder, GraphDevice, GraphModel, LoadError};
 use infer_core::model::{Model, Session};
 use infer_core::Result;
 use std::path::Path;
@@ -25,6 +26,15 @@ pub fn through_file<T>(g: &Gguf, load: impl Fn(&Path) -> Result<T>) -> Result<T>
     // Windows can't remove a file that is mapped, so there it stays until the system cleans up.
     let _ = std::fs::remove_file(&path);
     m
+}
+
+/// A device for whole tokens that must never get a model.
+pub struct WholeTokens;
+
+impl GraphDevice for WholeTokens {
+    fn load(&self, _: &Decoder) -> std::result::Result<Arc<dyn GraphModel>, LoadError> {
+        panic!("the device got a model that it can't run")
+    }
 }
 
 pub fn prompt(want: &serde_json::Value) -> Vec<u32> {
