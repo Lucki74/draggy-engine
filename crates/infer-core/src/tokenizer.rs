@@ -8,7 +8,9 @@ use crate::threads::both;
 use crate::wordpiece;
 use fancy_regex::Regex;
 use std::cmp::Reverse;
+use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::BuildHasher;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokKind {
@@ -283,11 +285,22 @@ fn occurrences(words: &[(String, u32)], text: &str) -> Vec<(usize, usize)> {
     if len > text.len() {
         return Vec::new();
     }
-    // The hash of the bytes in a window, which moves along the text. Any odd factor would do.
-    const FACTOR: u64 = 0x9e37_79b9_7f4a_7c15;
-    let add = |hash: u64, byte: u8| hash.wrapping_mul(FACTOR).wrapping_add(byte as u64 + 1);
+    // The hash of the bytes in a window, which moves along the text: a number with a digit per byte, modulo a prime. The base
+    // is another one each time, so a file can't hold many words that share a hash.
+    const PRIME: u64 = (1 << 61) - 1;
+    let modulo = |v: u128| {
+        let v = (v as u64 & PRIME) + (v >> 61) as u64;
+        if v >= PRIME {
+            v - PRIME
+        } else {
+            v
+        }
+    };
+    let base = 256 + RandomState::new().hash_one(0) % (PRIME - 256);
+    let times = |a: u64, b: u64| modulo(a as u128 * b as u128);
+    let add = |hash: u64, byte: u8| modulo(times(hash, base) as u128 + byte as u128 + 1);
     let hash = |bytes: &[u8]| bytes.iter().fold(0, |hash, b| add(hash, *b));
-    let first = (1..len).fold(1u64, |power, _| power.wrapping_mul(FACTOR));
+    let first = (1..len).fold(1, |power, _| times(power, base));
     let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::with_capacity(words.len());
     for (i, (word, _)) in words.iter().enumerate() {
         let same = by_hash.entry(hash(word.as_bytes())).or_default();
@@ -301,7 +314,8 @@ fn occurrences(words: &[(String, u32)], text: &str) -> Vec<(usize, usize)> {
     let mut places = Vec::new();
     for start in 0..=text.len() - len {
         if start > 0 {
-            window = add(window.wrapping_sub((text[start - 1] as u64 + 1).wrapping_mul(first)), text[start + len - 1]);
+            let gone = times(text[start - 1] as u64 + 1, first);
+            window = add(modulo((window + PRIME - gone) as u128), text[start + len - 1]);
         }
         places.extend(by_hash.get(&window).into_iter().flatten().map(|word| (*word, start)));
     }
@@ -1092,6 +1106,17 @@ mod tests {
             let specials = &specials[..3 + next() % 4];
             assert_eq!(find_specials(specials, &text), one_after_the_other(specials, &text), "{text}");
         }
+    }
+
+    #[test]
+    fn special_tokens_that_look_alike_stay_apart() {
+        // These two words of 2048 letters have the same hash modulo 2^64, whatever the base is.
+        let word = |flip: u32| -> String { (0..2048u32).map(|i| if (i.count_ones() + flip) % 2 == 0 { 'a' } else { 'b' }).collect() };
+        // Each of the 10 parts is one word or the other, which makes 1024 of them.
+        let long = |n: u32| -> String { (0..10).map(|part| word(n >> part & 1)).collect() };
+        let specials: Vec<(String, u32)> = (0..1024).map(|n| (long(n), n)).collect();
+        let text = format!("{}c{}", long(1000), long(77));
+        assert_eq!(occurrences(&specials, &text), [(1000, 0), (77, 20481)]);
     }
 
     #[test]
