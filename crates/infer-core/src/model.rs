@@ -875,8 +875,7 @@ impl Meta {
                     None => need("feed_forward_length")?,
                 },
             },
-            // Programs that choose the context by this then don't ask for more than the model reads.
-            n_ctx_train: x.nemochonk.as_ref().map_or(n_ctx_train, |plan| n_ctx_train.min(plan.most_tokens())),
+            n_ctx_train,
             eps: g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
             rope_base: g.get_f64(&k("rope.freq_base")).unwrap_or(10000.0) as f32,
             scaling,
@@ -1633,8 +1632,6 @@ impl Session {
     /// and otherwise falls back to f16.
     pub fn with_kv(model: Arc<Model>, n_ctx: usize, kv: KvType) -> Session {
         let hp = &model.hp;
-        // A longer text needs an index that this version doesn't have.
-        let n_ctx = model.nemochonk.as_ref().map_or(n_ctx, |nemo| n_ctx.min(nemo.most_tokens));
         let kv = if hp.head_dim % 32 == 0 { kv } else { KvType::F16 };
         let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
         let rows = |linear: bool| if linear || graph.is_some() { 0 } else { n_ctx };
@@ -1645,7 +1642,10 @@ impl Session {
                 (_, Some(nemo)) => nemo.caches(kv, rows(false)),
                 _ => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
             },
-            keys: model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
+            keys: match &model.nemochonk {
+                Some(nemo) => nemo.keys(n_ctx),
+                None => model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
+            },
             graph,
             memory: Memory::new(&model.state_sizes()),
             times: Times::default(),
@@ -1776,14 +1776,6 @@ impl Session {
             return Err(Error::new(Code::Invalid, "no tokens to evaluate"));
         }
         let pos0 = self.tokens.len();
-        if let Some(nemo) = m.nemochonk.as_ref().filter(|nemo| pos0 + n > nemo.most_tokens) {
-            let most = nemo.most_tokens;
-            return Err(Error::new(
-                Code::ContextOverflow,
-                format!("this version reads texts of up to {most} tokens with NemoChonk models"),
-            )
-            .with_detail(format!("{pos0} + {n} > {most}, which takes the index of the model")));
-        }
         if pos0 + n > self.n_ctx {
             return Err(Error::new(Code::OutOfMemory, "the conversation no longer fits in the context window")
                 .with_detail(format!("{} + {n} > {}", pos0, self.n_ctx)));
@@ -1857,7 +1849,7 @@ impl Session {
             x = g.forward(&mut w, &batch, x, &mut self.cache, &self.cancel)?;
         }
         if let Some(nemo) = &m.nemochonk {
-            x = nemo.forward(&mut w, &x, d, pos0, hp.eps, &mut self.cache, &mut self.memory, &self.cancel, &mut lines)?;
+            x = nemo.forward(&mut w, &x, d, pos0, hp.eps, &mut self.cache, &mut self.keys, &mut self.memory, &self.cancel, &mut lines)?;
         }
         for (li, l) in m.layers.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {

@@ -76,13 +76,18 @@ pub(crate) struct Index {
 /// block is computed again when its last token is read again.
 #[derive(Default)]
 pub(crate) struct Keys {
-    tokens: Vec<u16>,
+    pub tokens: Vec<u16>,
     blocks: Vec<u16>,
 }
 
 impl Keys {
     pub fn new(index: Option<&Index>, n_ctx: usize) -> Keys {
         index.map_or_else(Keys::default, |i| Keys { tokens: vec![0; n_ctx * i.dim], blocks: vec![0; n_ctx / i.block * i.dim] })
+    }
+
+    /// For an index without blocks, with keys of `dim` values.
+    pub fn of_tokens(dim: usize, n_ctx: usize) -> Keys {
+        Keys { tokens: vec![0; n_ctx * dim], blocks: Vec::new() }
     }
 }
 
@@ -190,11 +195,13 @@ fn store(from: &[f32], to: &mut [u16]) {
     from.iter().zip(to).for_each(|(v, o)| *o = f16::from_f32(*v).to_bits());
 }
 
-/// The places of the `k` highest scores, with 0 < k < scores.len(), in no order. Many blocks can score exactly 0, so
-/// which of them win matters. llama.cpp keeps the best so far in a heap with the lowest on top, which gives way to
-/// each later score that is higher. Which of the equal scores is on top then depends on how the heap is put in order.
-/// The bottom-up way (I. Wegener, 1993), with the right one of two equal children, gives what llama.cpp chooses.
-fn best(scores: &[f32], k: usize) -> Vec<usize> {
+/// The places of the `k` highest scores, with 0 < k < scores.len(), in no order. Many can be exactly 0, so which of
+/// them win matters. This follows llama.cpp as built with GCC's C++ library (libstdc++), because the order of equal
+/// scores comes from `std::partial_sort`. A build with another library may choose others. GCC's keeps the best so far
+/// in a heap with the lowest on top, which gives way to each later score that is higher. Which of the equal scores is
+/// on top then depends on how the heap is put in order. The bottom-up way (I. Wegener, 1993), with the right one of
+/// two equal children, gives what llama.cpp chooses.
+pub(crate) fn best(scores: &[f32], k: usize) -> Vec<usize> {
     let mut heap: Vec<usize> = (0..k).collect();
     // Puts `place` into the part of the heap below `top`, in which everything else is in order.
     let put = |heap: &mut [usize], top: usize, place: usize| {

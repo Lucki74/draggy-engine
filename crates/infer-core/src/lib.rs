@@ -34,6 +34,7 @@ pub mod schema;
 pub mod simd;
 pub mod template;
 pub mod threads;
+mod token_index;
 pub mod tokenizer;
 #[rustfmt::skip]
 mod word_chars;
