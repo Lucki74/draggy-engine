@@ -19,7 +19,7 @@ mod vk;
 use check::Wrong;
 use infer_core::graph::{
     part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, Handles,
-    LinearShape, LoadError, StepTime, Times, Timing, Weight,
+    LinearShape, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
@@ -540,6 +540,7 @@ struct Net {
     /// Inverse of the rotary frequencies, the form the rope kernel divides by.
     rope_factors: Slice,
     rope_mscale: f32,
+    query_growth: Option<QueryGrowth>,
     n_embd: usize,
     /// 0 if every layer has experts.
     n_ff: usize,
@@ -741,6 +742,7 @@ impl Net {
             n_ff: if layers.iter().any(|l| matches!(l.ffn, Ffn::Dense { .. })) { d.n_ff } else { 0 },
             layers,
             rope_mscale: d.rope_mscale,
+            query_growth: d.query_growth,
             n_embd: d.n_embd,
             n_head: d.n_head,
             n_head_kv: d.n_head_kv,
@@ -935,9 +937,9 @@ struct State {
     times: Times,
 }
 
-/// What a run reads of earlier tokens: the cache rows, and which of the two memories of linear attention. The last number
-/// is the memory that it writes.
-type Reach = (usize, usize, usize);
+/// What a run reads of earlier tokens: the cache rows, and which of the two memories of linear attention. The third number
+/// is the memory that it writes, and the last has the bits of the factor on the rotated queries.
+type Reach = (usize, usize, usize, u32);
 
 /// What the recordings of a batch are for: its tokens, what they see, whether all of them get logits and whether the
 /// kernels are the late ones.
@@ -1010,7 +1012,7 @@ impl State {
     }
 
     /// The steps for `n` tokens.
-    fn legs(&self, tiles: &Tiles, n: usize, (n_kv, before, after): Reach, all: bool) -> Vec<Leg> {
+    fn legs(&self, tiles: &Tiles, n: usize, (n_kv, before, after, q_scale): Reach, all: bool) -> Vec<Leg> {
         let net = &*self.net;
         let mut b = Builder { net, tiles, steps: Vec::new(), tile: None };
         let acts = |f: Slice, n: usize| Acts { f, q: self.xq.all(), h: self.xh.all(), n };
@@ -1039,8 +1041,8 @@ impl State {
                     b.mat(wk, &xq, n, Out::Plain(&self.k.all()));
                     let stored = if n == 1 { &last_pos } else { &every_pos };
                     b.mat(wv, &xq, n, Out::Cache(&vc.all(), stored));
-                    b.rope(&self.q.all(), &self.q.all(), pos, net.n_head, m, false);
-                    b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, true);
+                    b.rope(&self.q.all(), &self.q.all(), pos, net.n_head, m, Some(f32::from_bits(q_scale)));
+                    b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, None);
                     b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv);
 
                     let a = acts(self.attn.all(), m);
@@ -1122,7 +1124,9 @@ impl GraphSession for State {
         let net = self.net.clone();
         let tiles = net.tiles();
         let (from, to) = self.linear.as_ref().map_or((0, 0), |(_, m)| (m.from(pos), m.to()));
-        let reach = (rows, from, to);
+        let growth = net.query_growth.map_or(1.0, |q| q.at(pos));
+        debug_assert!(net.query_growth.is_none_or(|q| q.same(pos) >= n), "the queries of a batch have one factor");
+        let reach = (rows, from, to, (net.rope_mscale * growth).to_bits());
         let batch = (n, reach, all, tiles.traits.nv_matrix);
         if n > 1 && self.batch.0 != Some(batch) {
             self.batch.0 = None;
@@ -1365,12 +1369,14 @@ impl Builder<'_> {
         self.steps.last_mut().expect("just pushed").work = (w.rows * w.cols) as u64;
     }
 
-    /// Rotates `n` rows of `heads` heads. With `cache` the rows go to the cache rows given by `pos`.
-    fn rope(&mut self, x: &Slice, out: &Slice, pos: &Slice, heads: usize, n: usize, cache: bool) {
+    /// Rotates `n` rows of `heads` heads. Queries are multiplied by `queries` as well. Without it, the rows are keys and
+    /// go to the cache rows given by `pos`.
+    fn rope(&mut self, x: &Slice, out: &Slice, pos: &Slice, heads: usize, n: usize, queries: Option<f32>) {
+        let (scale, cache) = (queries.unwrap_or(self.net.rope_mscale), queries.is_none());
         let (hd, h, t) = (self.net.head_dim as u32, heads as u32, n as u32);
         let one = 1f32.to_bits();
         let mut p = vec![0, h * t, hd, 0]; // rope_mode nrows n_dims n_offs
-        p.extend([one, one, 0, self.net.rope_mscale.to_bits()]); // freq_scale freq_base ext_factor attn_factor
+        p.extend([one, one, 0, scale.to_bits()]); // freq_scale freq_base ext_factor attn_factor
         p.extend([0, 0, one, 1]); // corr_dims, theta_scale (unused at 1), has_ff
         p.extend([0; 6]); // sections, is_imrope is_back
         p.push(if cache { h * hd } else { 0 }); // set_rows_stride

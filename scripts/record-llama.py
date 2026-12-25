@@ -4,7 +4,7 @@
     DRAGGY_WRITE_MODELS=$PWD/models cargo test --release -p infer-core --test qwen35 -- --ignored
     python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts sparse joined_sparse
 
-For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 gemma2_bare granite numbers`.
+For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 gemma2_bare granite mistral3 numbers`.
 For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5 minicpm5_q8 minicpm5_plain`.
 For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
 For those in tests/common/nemochonk.rs it is `--test nemochonk` and `nemochonk.json nemochonk nemochonk_index nemochonk_plain`.
