@@ -9,6 +9,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod gated;
 pub mod gemma4;
+pub mod nemochonk;
 
 use infer_core::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
 
