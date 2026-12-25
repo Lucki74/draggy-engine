@@ -29,11 +29,18 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   short_conv.rs) follows src/models/lfm3.cpp and src/models/lfm-base.cpp
   there, and the scores in
   crates/infer-core/tests/data/gated.json were computed with llama.cpp.
+  How the server finds out the format of tool calls from a chat template
+  (crates/infer-cli/src/serve/format.rs) follows the idea of
+  common/chat-diff-analyzer.cpp at the same commit.
   The embedding models (crates/infer-core/src/embed.rs) follow
   src/models/bert.cpp and nomic-bert.cpp, and wordpiece.rs there follows
   llama-vocab.cpp, at the same commit. word_chars.rs is generated from
   src/unicode-data.cpp. The vectors in crates/infer-core/tests/data/embed.json
   were computed with llama.cpp.
+  The layers of NemoChonk (nemochonk.rs and delta_product.rs) follow
+  src/models/nemochonk.cpp, src/llama-graph.cpp and
+  ggml/src/ggml-cpu/ops.cpp at the same commit, and the scores in
+  crates/infer-core/tests/data/nemochonk.json were computed with llama.cpp.
   llama.cpp also serves as the comparison oracle in the parity tests; its
   binaries are not distributed with this project.
   The Vulkan shaders in crates/infer-vulkan/shaders/ggml, and the compiled

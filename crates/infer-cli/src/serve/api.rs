@@ -1,7 +1,8 @@
 //! Reads the JSON of requests and writes the JSON of replies, in the shape llama-server uses.
 
+use super::format::Format;
 use super::text::{Split, END_THINK, THINK};
-use super::tools::{schema_grammar, Choice, Format, Reader, Tool};
+use super::tools::{schema_grammar, Choice, Reader, Tool};
 use crate::renderer::Renderer;
 use infer_core::generate::GenStats;
 use infer_core::grammar::{Grammar, Meter};
@@ -268,6 +269,7 @@ pub struct Served<'a> {
     pub n_ctx: usize,
     pub defaults: &'a SamplerParams,
     pub renderer: Option<&'a Renderer>,
+    pub format: Option<&'a Arc<Format>>,
 }
 
 impl Served<'_> {
@@ -342,15 +344,23 @@ impl Served<'_> {
             limits.whole = Some(schema_grammar(schema, split, &limits.meter)?);
         }
         if let Some((tools, choice)) = tools {
-            let format = Format::of(self.renderer.map_or("", |r| r.template().source()))?;
-            let several = flag(body, "parallel_tool_calls")?.unwrap_or_else(|| self.renderer.is_some_and(writes_several_calls));
+            let several = flag(body, "parallel_tool_calls")?;
+            let Some(format) = self.format else {
+                if choice == Choice::Must {
+                    return Err(unsupported("nothing shows how this model writes tool calls, so it can't be made to write one"));
+                }
+                // As in llama-server the model still sees its tools, and what it writes stays text.
+                super::say(format_args!("nothing shows how this model writes tool calls, so they stay in the text"));
+                return Ok(limits);
+            };
+            let several = several.unwrap_or(format.several);
             let grammar = Some(format.grammar(&tools, choice, several, split, &limits.meter)?);
-            let reader = Reader::new(format, &tools);
+            let reader = Reader::new(format.clone(), &tools);
             match choice {
                 Choice::Auto => {
                     limits.calls = Some((reader, grammar));
                     // Under a grammar for the whole reply only `</think>` can end the reasoning.
-                    split.also_ends_at(format.ends_reasoning());
+                    split.also_ends_at(format.ends_reasoning.then(|| format.open.to_string()));
                 }
                 Choice::Must => (limits.whole, limits.calls) = (grammar, Some((reader, None))),
             }
@@ -449,22 +459,6 @@ fn tools(body: &Map<String, Value>) -> Answer<Option<(Vec<Tool<'_>>, Choice)>> {
             Ok(Some((tools, Choice::Must)))
         }
     }
-}
-
-/// Whether a template writes more than the first call of a message. As in llama-server such a model may make several unless
-/// the client says no.
-fn writes_several_calls(renderer: &Renderer) -> bool {
-    let call = |name: &str| json!({ "id": "1", "type": "function", "function": { "name": name, "arguments": { "a": "b" } } });
-    let messages = json!([
-        { "role": "user", "content": "a" },
-        { "role": "assistant", "content": "", "tool_calls": [call("one"), call("another")] },
-        { "role": "tool", "tool_call_id": "1", "content": "b" },
-        { "role": "assistant", "content": "c" },
-        { "role": "user", "content": "d" },
-    ]);
-    let tool = json!({ "type": "function", "function": { "name": "one", "description": "e", "parameters": { "type": "object" } } });
-    let vars = json!({ "messages": messages, "tools": [tool], "enable_thinking": true, "add_generation_prompt": true });
-    renderer.render(vars).is_ok_and(|text| text.contains("another"))
 }
 
 /// Whether a template takes a message in several parts and puts nothing between them. Others only take one text.

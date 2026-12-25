@@ -53,16 +53,16 @@ pub(crate) struct Memory {
 
 impl Memory {
     /// `None` when no layer keeps anything.
-    pub fn new(layers: impl Iterator<Item = Sizes> + Clone) -> Option<Memory> {
-        layers.clone().any(|n| n.sum() > 0).then(|| {
-            let now: Vec<State> = layers.map(State::new).collect();
+    pub fn new(layers: &[Sizes]) -> Option<Memory> {
+        layers.iter().any(|n| n.sum() > 0).then(|| {
+            let now: Vec<State> = layers.iter().copied().map(State::new).collect();
             Memory { next: now.clone(), now, checkpoints: Vec::new() }
         })
     }
 
     /// Bytes that a session needs besides its key/value cache.
-    pub fn bytes(layers: impl Iterator<Item = Sizes>) -> u64 {
-        let values: usize = layers.map(|n| n.sum()).sum();
+    pub fn bytes(layers: &[Sizes]) -> u64 {
+        let values: usize = layers.iter().map(|n| n.sum()).sum();
         (values * size_of::<f32>() * (2 + CHECKPOINTS)) as u64
     }
 
