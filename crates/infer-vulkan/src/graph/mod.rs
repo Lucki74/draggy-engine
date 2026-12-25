@@ -23,8 +23,8 @@ use infer_core::graph::{
     part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, Handles,
     LinearShape, LoadError, StepTime, Times, Timing, Weight,
 };
-use infer_core::quant::GgmlType;
 use infer_core::loading;
+use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
 use late::Late;
 use linear::Linear;
