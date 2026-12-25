@@ -2,7 +2,7 @@
 
 use super::api::Limits;
 use super::format::Format;
-use super::text::{Split, Stops, END_THINK, THINK};
+use super::text::{Marks, Split, Stops};
 use super::tools::{Out, Reader};
 use infer_core::generate::{generate_steered, GenStats, Steer, Stop};
 use infer_core::grammar::{Grammar, Matcher, Meter, Vocab};
@@ -166,6 +166,8 @@ struct Reply<'a> {
     vocab: &'a OnceCell<Vocab>,
     /// How the model writes calls.
     format: Option<&'a Format>,
+    /// How it marks its reasoning.
+    marks: &'static Marks,
     /// What the text has to follow now.
     grammar: Option<Matcher>,
     /// What it has to follow once a tool call begins.
@@ -176,9 +178,9 @@ struct Reply<'a> {
 
 /// Whether a token is part of the text. Control tokens are not, except for the tags that `Split` and `Reader` need. Some
 /// files mark those as control tokens and others as text.
-fn written(tok: &Tokenizer, format: Option<&Format>, id: u32) -> bool {
+fn written(tok: &Tokenizer, format: Option<&Format>, marks: &Marks, id: u32) -> bool {
     let text = tok.tokens[id as usize].as_str();
-    tok.kinds[id as usize] != TokKind::Control || matches!(text, THINK | END_THINK) || format.is_some_and(|f| f.writes(text))
+    tok.kinds[id as usize] != TokKind::Control || marks.writes(text) || format.is_some_and(|f| f.writes(text))
 }
 
 /// Takes what was written into account. A choice among tokens that are all ruled out can break the grammar, and such a
@@ -233,14 +235,14 @@ impl Reply<'_> {
 
     /// Chooses a token that the grammar allows.
     fn pick_within(&mut self, grammar: &mut Matcher, sampler: &mut Sampler, logits: &mut [f32]) -> Result<u32> {
-        let (tok, format) = (&self.model.tok, self.format);
+        let (tok, format, marks) = (&self.model.tok, self.format, self.marks);
         let mut fits = |id: u32| -> Result<bool> {
             match tok.kinds[id as usize] {
                 _ if tok.is_eog(id) => Ok(grammar.may_end()),
                 TokKind::Unknown | TokKind::Unused => Ok(false),
                 _ => {
                     let bytes = tok.token_bytes(id, true);
-                    Ok(!bytes.is_empty() && written(tok, format, id) && grammar.allows(&bytes)?)
+                    Ok(!bytes.is_empty() && written(tok, format, marks, id) && grammar.allows(&bytes)?)
                 }
             }
         };
@@ -257,7 +259,7 @@ impl Reply<'_> {
             return Ok(id);
         }
         logits.copy_from_slice(&before);
-        let vocab = self.vocab.get_or_init(|| Vocab::new(tok, |id| written(tok, format, id)));
+        let vocab = self.vocab.get_or_init(|| Vocab::new(tok, |id| written(tok, format, marks, id)));
         if !grammar.mask(vocab, logits)? {
             return Err(Error::new(Code::Invalid, "the model has no token that the grammar allows here"));
         }
@@ -267,7 +269,7 @@ impl Reply<'_> {
     fn check_budget(&mut self) {
         if self.split.is_reasoning() && self.budget.is_some_and(|b| self.thought >= b) {
             self.budget = None;
-            self.forced = self.model.tok.encode(END_THINK, false, true).into();
+            self.forced = self.model.tok.encode(self.marks.end, false, true).into();
         }
     }
 }
@@ -300,7 +302,7 @@ impl Steer for Reply<'_> {
             return false;
         }
         self.thought += self.split.is_reasoning() as usize;
-        let piece = self.detok.push(tok, id, written(tok, self.format, id));
+        let piece = self.detok.push(tok, id, written(tok, self.format, self.marks, id));
         let (text, stopped) = self.stops.push(&piece);
         self.stopped = stopped;
         let parts = self.split.push(&text);
@@ -318,7 +320,7 @@ pub fn session(model: &Arc<Model>, n_ctx: usize, kv: KvType) -> Result<Session> 
 }
 
 /// Answers jobs until a session fails and no other can be made.
-pub fn run(model: Arc<Model>, mut sess: Session, kv: KvType, format: Option<&Format>, queue: &Queue) -> Result<()> {
+pub fn run(model: Arc<Model>, mut sess: Session, kv: KvType, format: Option<&Format>, marks: &'static Marks, queue: &Queue) -> Result<()> {
     let n_ctx = sess.n_ctx;
     let vocab = OnceCell::new();
     loop {
@@ -328,7 +330,7 @@ pub fn run(model: Arc<Model>, mut sess: Session, kv: KvType, format: Option<&For
         }
         let events = job.events.clone();
         let started = Instant::now();
-        let (error, broken) = match catch_unwind(AssertUnwindSafe(|| answer(&mut sess, &model, &vocab, format, job))) {
+        let (error, broken) = match catch_unwind(AssertUnwindSafe(|| answer(&mut sess, &model, &vocab, format, marks, job))) {
             Ok(Ok(Ok(stats))) => {
                 let what = if stats.stop == Stop::Cancelled { "cancelled after" } else { "generated" };
                 super::say(format_args!(
@@ -360,7 +362,14 @@ pub fn run(model: Arc<Model>, mut sess: Session, kv: KvType, format: Option<&For
 
 /// Writes one reply. The outer error is one of the model, and the inner one of the reply alone, which leaves the session as
 /// good as it was.
-fn answer(sess: &mut Session, model: &Model, vocab: &OnceCell<Vocab>, format: Option<&Format>, job: Job) -> Result<Result<GenStats>> {
+fn answer(
+    sess: &mut Session,
+    model: &Model,
+    vocab: &OnceCell<Vocab>,
+    format: Option<&Format>,
+    marks: &'static Marks,
+    job: Job,
+) -> Result<Result<GenStats>> {
     sess.cancel = job.cancel.clone();
     if !job.reuse {
         let _ = sess.truncate(0);
@@ -386,6 +395,7 @@ fn answer(sess: &mut Session, model: &Model, vocab: &OnceCell<Vocab>, format: Op
         stopped: false,
         vocab,
         format,
+        marks,
         grammar,
         call_grammar: call_grammar.flatten(),
         calls,
