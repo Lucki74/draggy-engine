@@ -70,6 +70,18 @@ pub fn granite() -> Gguf {
     decoder("granite", &options, &Parts { layers: 3, biases: true, ..Parts::default() })
 }
 
+/// Queries that grow with every 16 tokens, and stretched angles without the factor that usually comes with them.
+pub fn mistral3() -> Gguf {
+    let options = [
+        ("attention.temperature_scale", Meta::F32(0.1)),
+        ("rope.scaling.type", Meta::Str("yarn".into())),
+        ("rope.scaling.factor", Meta::F32(4.0)),
+        ("rope.scaling.original_context_length", Meta::U32(16)),
+        ("rope.scaling.yarn_log_multiplier", Meta::F32(1.0)),
+    ];
+    decoder("mistral3", &options, &Parts { layers: 3, ..Parts::default() })
+}
+
 /// A plain Llama with the way of splitting text called `tekken-num3`.
 pub fn numbers() -> Gguf {
     decoder("llama", &[], &Parts { layers: 2, numbers: true, ..Parts::default() })

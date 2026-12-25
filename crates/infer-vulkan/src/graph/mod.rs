@@ -21,7 +21,7 @@ use check::Wrong;
 use few::Few;
 use infer_core::graph::{
     part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats,
-    Handles, LinearShape, LoadError, StepTime, Times, Timing, Weight,
+    Handles, LinearShape, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
@@ -605,6 +605,7 @@ struct Net {
     /// How many values of a head are rotated.
     n_rot: usize,
     rope_mscale: f32,
+    query_growth: Option<QueryGrowth>,
     n_embd: usize,
     /// 0 if every layer has experts.
     n_ff: usize,
@@ -815,6 +816,7 @@ impl Net {
             n_ff: if layers.iter().any(|l| matches!(l.ffn, Ffn::Dense { .. })) { d.n_ff } else { 0 },
             layers,
             rope_mscale: d.rope_mscale,
+            query_growth: d.query_growth,
             n_embd: d.n_embd,
             n_head: d.n_head,
             n_head_kv: d.n_head_kv,
@@ -1013,9 +1015,9 @@ struct State {
     times: Times,
 }
 
-/// What a run reads of earlier tokens: the cache rows, and which of the two memories of linear attention. The last number
-/// is the memory that it writes.
-type Reach = (usize, usize, usize);
+/// What a run reads of earlier tokens: the cache rows, and which of the two memories of linear attention. The third number
+/// is the memory that it writes, and the last has the bits of the factor on the scores of attention.
+type Reach = (usize, usize, usize, u32);
 
 /// What the recordings of a batch are for: its tokens, what they see, whether all of them get logits, whether the kernels
 /// are the late ones and whether it could use those for few tokens.
@@ -1090,7 +1092,7 @@ impl State {
     }
 
     /// The steps for `n` tokens.
-    fn legs(&self, tiles: &Tiles, few: Option<&Few>, n: usize, (n_kv, before, after): Reach, all: bool) -> Vec<Leg> {
+    fn legs(&self, tiles: &Tiles, few: Option<&Few>, n: usize, (n_kv, before, after, scale): Reach, all: bool) -> Vec<Leg> {
         let net = &*self.net;
         let mut b = Builder { net, tiles, few, steps: Vec::new(), tile: None };
         let acts = |f: Slice, n: usize| Acts { f, q: self.xq.all(), h: self.xh.all(), n };
@@ -1123,7 +1125,7 @@ impl State {
                     b.mat(&a.wv, &xq, n, Out::Cache(&vc.all(), stored));
                     b.turned(asked.as_ref(), a.q_norm.as_ref(), &q, &q, pos, net.n_head, m, false);
                     b.turned(None, a.k_norm.as_ref(), &k, &kc.all(), stored, net.n_head_kv, n, true);
-                    b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv);
+                    b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv, f32::from_bits(scale));
                     if let Some(asked) = &asked {
                         b.attention_gate(asked, &heads.out, m);
                     }
@@ -1209,7 +1211,9 @@ impl GraphSession for State {
         let maker = self.few.clone();
         let few = maker.get(&net, tiles, n);
         let (from, to) = self.linear.as_ref().map_or((0, 0), |(_, m)| (m.from(pos), m.to()));
-        let reach = (rows, from, to);
+        let growth = net.query_growth.map_or(1.0, |q| q.at(pos));
+        debug_assert!(net.query_growth.is_none_or(|q| q.same(pos) >= n), "the queries of a batch have one factor");
+        let reach = (rows, from, to, (net.attn_scale * growth).to_bits());
         let batch = (n, reach, all, tiles.traits.nv_matrix, few.is_some());
         if n > 1 && self.batch.0 != Some(batch) {
             self.batch.0 = None;
@@ -1541,8 +1545,8 @@ impl Builder<'_> {
         self.push("rope", if cache { &k.rope_kv } else { &k.rope }, bind, p, groups);
     }
 
-    /// Attention of the queries of `n` tokens over `n_kv` cache rows.
-    fn attention(&mut self, heads: &Heads, (kc, vc): (&Slice, &Slice), pos: &Slice, n: usize, n_kv: usize) {
+    /// Attention of the queries of `n` tokens over `n_kv` cache rows. The kernels multiply the queries by `scale`.
+    fn attention(&mut self, heads: &Heads, (kc, vc): (&Slice, &Slice), pos: &Slice, n: usize, n_kv: usize, scale: f32) {
         let net = self.net;
         let (hd, h, kvh, t, kv) = (net.head_dim as u32, net.n_head as u32, net.n_head_kv as u32, n as u32, n_kv as u32);
         let Heads { q, out: attn, splits } = heads.clone();
@@ -1561,7 +1565,7 @@ impl Builder<'_> {
         p.extend([h * hd, hd * 4, h * hd * t * 4]); // nb01 nb02 nb03
         p.extend([kvh * hd, hd * 2, kvh * hd * 2]); // nb11 nb12 nb13
         p.extend([kvh * hd, hd * 2, kvh * hd * 2]); // nb21 nb22 nb23
-        p.extend([net.attn_scale.to_bits(), 0, 0, h, one, one]); // scale max_bias logit_softcap, ALiBi
+        p.extend([scale.to_bits(), 0, 0, h, one, one]); // scale max_bias logit_softcap, ALiBi
         p.extend([per_wg, split_kv, k_num]); // gqa_ratio split_kv k_num
         let out = if k_num > 1 { &splits } else { &attn };
         let mut bind = vec![(q.clone(), Use::Read), (kc.clone(), Use::Read), (vc.clone(), Use::Read), (pos.clone(), Use::Read)];
