@@ -38,7 +38,7 @@ cargo run --release -p infer-cli -- parity <model.gguf> --llama-dir .local/llama
 
 `crates/infer-core/tests/qwen35.rs`, `options.rs`, `gated.rs` and `gemma4.rs` compare small made-up models with scores recorded from llama.cpp, so they need neither a model nor llama.cpp. After a change to the models in `tests/common`, record the scores again with `scripts/record-llama.py`, which says how.
 
-`crates/infer-core/tests/embed.rs` does the same for `src/embed.rs`, which turns texts into vectors. `src/word_chars.rs` is written by `scripts/make-word-chars.py` from llama.cpp's Unicode tables.
+`crates/infer-core/tests/embed.rs` does the same for `src/embed.rs`, which turns texts into vectors, and `crates/infer-cli/tests/embeddings` for the answers of `serve --embedding`. `src/word_chars.rs` is written by `scripts/make-word-chars.py` from llama.cpp's Unicode tables.
 
 `parity --text` keeps llama.cpp's probabilities in a file in the temporary folder, about 130 MB per piece of text with a vocabulary of 250,000 tokens. llama-perplexity doesn't notice when a write fails, so error E3001 can mean that the folder is full. A user can have less room in `/tmp` than `df` shows, because systemd sets a quota there.
 

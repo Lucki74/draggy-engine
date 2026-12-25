@@ -60,35 +60,57 @@ pub enum Event {
     Failed(Error),
 }
 
-#[derive(Default)]
-struct Waiting {
-    jobs: VecDeque<Job>,
+/// What the queue has to know of a job.
+pub trait Waits {
+    /// Set when nobody waits for the reply any more.
+    fn cancel(&self) -> &Arc<AtomicBool>;
+    /// Tells the client why there is no reply.
+    fn fail(&self, e: Error);
+}
+
+impl Waits for Job {
+    fn cancel(&self) -> &Arc<AtomicBool> {
+        &self.cancel
+    }
+
+    fn fail(&self, e: Error) {
+        let _ = self.events.send(Event::Failed(e));
+    }
+}
+
+struct Waiting<J> {
+    jobs: VecDeque<J>,
     running: Option<Arc<AtomicBool>>,
     stopping: bool,
 }
 
 /// The jobs waiting for the model.
-#[derive(Default)]
-pub struct Queue {
-    state: Mutex<Waiting>,
+pub struct Queue<J = Job> {
+    state: Mutex<Waiting<J>>,
     filled: Condvar,
 }
 
-fn stopping() -> Error {
+impl<J> Default for Queue<J> {
+    fn default() -> Self {
+        Queue { state: Mutex::new(Waiting { jobs: VecDeque::new(), running: None, stopping: false }), filled: Condvar::new() }
+    }
+}
+
+pub fn stopping() -> Error {
     Error::new(Code::Cancelled, "the server is stopping")
 }
 
-impl Queue {
-    fn state(&self) -> MutexGuard<'_, Waiting> {
+impl<J: Waits> Queue<J> {
+    fn state(&self) -> MutexGuard<'_, Waiting<J>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn push(&self, job: Job) -> Result<()> {
+    pub fn push(&self, job: J) -> Result<()> {
         let mut s = self.state();
         if s.stopping {
             return Err(stopping());
         }
-        s.jobs.retain(|j| !j.cancel.load(Ordering::Relaxed));
+        s.jobs.retain(|j| !j.cancel().load(Ordering::Relaxed));
         if s.jobs.len() >= MAX_WAITING {
             return Err(Error::new(Code::Busy, "too many requests are waiting for the model; try again in a moment"));
         }
@@ -97,12 +119,12 @@ impl Queue {
         Ok(())
     }
 
-    fn pop(&self) -> Job {
+    pub fn pop(&self) -> J {
         let mut s = self.state();
         s.running = None;
         loop {
             if let Some(job) = s.jobs.pop_front() {
-                s.running = Some(job.cancel.clone());
+                s.running = Some(job.cancel().clone());
                 return job;
             }
             s = self.filled.wait(s).unwrap_or_else(PoisonError::into_inner);
@@ -117,7 +139,7 @@ impl Queue {
             cancel.store(true, Ordering::Relaxed);
         }
         for job in s.jobs.drain(..) {
-            let _ = job.events.send(Event::Failed(stopping()));
+            job.fail(stopping());
         }
     }
 

@@ -9,7 +9,8 @@ For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5
 For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
 For those in tests/common/nemochonk.rs it is `--test nemochonk` and `nemochonk.json nemochonk nemochonk_index nemochonk_plain`.
 
-For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first`.
+For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first`. The answers of the HTTP
+server for one of them go to `crates/infer-cli/tests/embeddings/llama.json` with `replies:nomic_first`.
 
 Uses llama.cpp's CPU code with unquantized caches. Needs only the Python standard library.
 """
@@ -21,6 +22,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 TEXT = "The cat sat on the mat, then it ran away in the rain. Another one ate 12 of them; the hen (in a tin) sang on!"
@@ -37,6 +39,14 @@ MORE_LENGTHS = {"nemochonk_index": [39, 41]}
 # For models that turn a text into a vector: nothing, a word, accents, other alphabets, special tokens, and 63 tokens and more.
 TEXTS = ["", "cat", "The cat sat on the mat.", "Caf\u00e9 CAFE\u0301 na\u00efve", "\u4f60\u597d \u043c\u0438\u0440 \ud55c\uae00", "a[SEP]b [MASK] [UNK] [sep]"]
 TEXTS += ["if (x != 0) {\n\treturn a+b;\n}", TEXT, "the " * 61, "the " * 62, "the " * 63, TEXT * 4]
+
+# Requests to /v1/embeddings: texts, token ids and both, formats, the longest text and one more token, and mistakes.
+REQUESTS = [{"input": "a cat", "model": "m"}, {"input": ["a cat", "the dog."]}, {"input": ""}, {"input": ["", "a"]}, {"input": [5, 6, 7]}]
+REQUESTS += [{"input": [[5, 6], [7]]}, {"input": ["a", [5, 6]]}, {"input": "a cat", "user": "u", "stream": True}]
+REQUESTS += [{"input": "a cat", "encoding_format": f} for f in ["float", "base64", "int8"]]
+REQUESTS += [{"input": [5] * 2048}, {"input": [5] * 2049}, {"input": ["a", [5] * 2049]}]
+REQUESTS += [{}, {"input": None}, {"input": []}, {"input": [[]]}, {"input": 7}, {"input": {"a": 1}}, {"input": ["a", None]}]
+REQUESTS += [{"input": [1.5]}, {"input": [-1]}, {"input": [999999]}, [1]]
 
 
 def free_port():
@@ -98,14 +108,41 @@ def vector(url, text):
     return [round(v, 7) for v in row["embedding"]]
 
 
+# Like Draggy starts it.
+EMBEDDING = ["--embedding", "-c", "8192", "--parallel", "4", "-b", "2048", "-ub", "2048"]
+
+
 def record_vectors(folder, model):
-    # Like Draggy starts it.
-    with server(folder, model, "--embedding", "-c", "8192", "--parallel", "4", "-b", "2048", "-ub", "2048") as url:
+    with server(folder, model, *EMBEDDING) as url:
         return [[t, tokens(url, t), vector(url, t)] for t in TEXTS]
+
+
+def answer(url, body):
+    try:
+        reply = [200, post(f"{url}/v1/embeddings", body)]
+    except urllib.error.HTTPError as e:
+        reply = [e.code, json.load(e)]
+    for row in reply[1].get("data", []):
+        if isinstance(row["embedding"], list):
+            row["embedding"] = [round(v, 7) for v in row["embedding"]]
+    # Without a name in the request it is the path of the model.
+    if "model" in reply[1] and "model" not in body:
+        reply[1]["model"] = "PATH"
+    return reply
+
+
+def record_replies(folder, model):
+    with server(folder, model, *EMBEDDING) as url:
+        return [[body, *answer(url, body)] for body in REQUESTS]
+
+
+def record_one(folder, models, name):
+    if name.startswith("replies:"):
+        return record_replies(folder, f"{models}/{name.removeprefix('replies:')}.gguf")
+    return (record_vectors if name.startswith("nomic") else record)(folder, f"{models}/{name}.gguf")
 
 
 llama, models, out, *names = sys.argv[1:]
 with open(out, "w", newline="\n") as f:
-    one = lambda name: (record_vectors if name.startswith("nomic") else record)(llama, f"{models}/{name}.gguf")
-    json.dump({name: one(name) for name in names}, f, separators=(",", ":"))
+    json.dump({name: record_one(llama, models, name) for name in names}, f, separators=(",", ":"))
     f.write("\n")

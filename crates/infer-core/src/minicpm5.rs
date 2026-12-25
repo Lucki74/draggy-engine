@@ -33,24 +33,19 @@ const SETTINGS: [&str; 20] = [
     "expert_gating_func",
 ];
 
-const MODEL: [&str; 3] = ["token_embd.weight", "output_norm.weight", "output.weight"];
-const LAYER: [&str; 11] = [
-    "attn_norm.weight",
-    "attn_qkv.weight",
-    "attn_q.weight",
-    "attn_q.bias",
-    "attn_k.weight",
-    "attn_k.bias",
-    "attn_v.weight",
-    "attn_v.bias",
-    "attn_gate.weight",
-    "attn_output.weight",
-    "ffn_norm.weight",
+/// Weights that other types may have. The loader would use them here too, but llama.cpp knows none of them for this type.
+const OTHERS: [&str; 10] = [
+    "attn_q_norm.weight",
+    "attn_k_norm.weight",
+    "attn_sinks.weight",
+    "post_attention_norm.weight",
+    "post_ffw_norm.weight",
+    "ffn_gate_up_exps.weight",
+    "ffn_gate_inp_shexp.weight",
+    "rope_freqs.weight",
+    "rope_factors_long.weight",
+    "rope_factors_short.weight",
 ];
-const DENSE: [&str; 3] = ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"];
-const EXPERTS: [&str; 5] =
-    ["ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
-const SHARED: [&str; 3] = ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"];
 
 pub(crate) struct Plan {
     /// Layers at the start without experts, and the length of their feed-forward networks.
@@ -96,18 +91,16 @@ impl Plan {
             return Err(corrupt("the model has no experts"));
         }
         let shared_ff = count("expert_feed_forward_length")?.checked_mul(shared).ok_or_else(|| bad("expert_shared_count"))?;
-        known::weights(g, |layer, name| match layer {
-            None => MODEL.contains(&name),
-            Some(i) if i >= n_layer => false,
-            Some(i) if i < dense_first => LAYER.contains(&name) || DENSE.contains(&name),
-            Some(_) => LAYER.contains(&name) || EXPERTS.contains(&name) || shared > 0 && SHARED.contains(&name),
-        })?;
+        known::without(g, &OTHERS)?;
+        if shared == 0 {
+            known::without(g, &["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"])?;
+        }
         // Other types run without these.
         let need = |i: usize, s: &str| known::need(g, &format!("blk.{i}.{s}"));
-        (0..dense_first.min(n_layer)).try_for_each(|i| need(i, DENSE[0]).map(|_| ()))?;
+        (0..dense_first.min(n_layer)).try_for_each(|i| need(i, "ffn_gate.weight").map(|_| ()))?;
         for i in dense_first..n_layer {
             need(i, "exp_probs_b.bias")?;
-            if shared > 0 && need(i, SHARED[0])?.dims.get(1) != Some(&(shared_ff as u64)) {
+            if shared > 0 && need(i, "ffn_gate_shexp.weight")?.dims.get(1) != Some(&(shared_ff as u64)) {
                 return Err(corrupt(format!("the shared expert of layer {i} doesn't have {shared_ff} rows")));
             }
         }

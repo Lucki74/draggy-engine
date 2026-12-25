@@ -12,6 +12,7 @@ use crate::quant::dequantize_row;
 use crate::tokenizer::Tokenizer;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ARCH: &str = "nomic-bert";
 /// Tokens computed together, unless one text has more. This only limits the memory: the vectors don't depend on it.
@@ -94,6 +95,7 @@ impl Embedder {
             return Err(Error::new(Code::UnsupportedArch, format!("'{arch}' is not a supported type of embedding model")));
         }
         known::settings(&g, ARCH, &SETTINGS)?;
+        known::plain_weights(&g)?;
         let key = |s: &str| format!("{ARCH}.{s}");
         let need = |s: &str| {
             let missing = || Error::new(Code::GgufCorrupt, format!("missing metadata {}", key(s)));
@@ -135,18 +137,6 @@ impl Embedder {
         let tok = Tokenizer::from_gguf(&g)?;
         let name = g.get_str("general.name").unwrap_or(ARCH).to_string();
         let kinds = g.get_u64("tokenizer.ggml.token_type_count").unwrap_or(0) as usize;
-        // Queries, keys and values are in one matrix or in three.
-        let joined = |i: usize| g.tensor(&format!("blk.{i}.attn_qkv.weight")).is_some();
-        known::weights(&g, |layer, name| match (layer, name) {
-            (None, "token_embd.weight" | "token_types.weight" | "token_embd_norm.weight" | "token_embd_norm.bias") => true,
-            (Some(i), "attn_qkv.weight") => i < blocks,
-            (Some(i), "attn_q.weight" | "attn_k.weight" | "attn_v.weight") => i < blocks && !joined(i),
-            (Some(i), "attn_output.weight" | "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight") => i < blocks,
-            (Some(i), "attn_output_norm.weight" | "attn_output_norm.bias" | "layer_output_norm.weight" | "layer_output_norm.bias") => {
-                i < blocks
-            }
-            _ => false,
-        })?;
         let src = Src::Gguf(g);
         // Now `dim` is known to fit in the file. Before this, a damaged one could ask for any amount of memory.
         let tokens = src.mat("token_embd.weight", dim, tok.n_vocab())?;
@@ -165,6 +155,7 @@ impl Embedder {
         let mut layers = Vec::with_capacity(blocks);
         for i in 0..blocks {
             let name = |s: &str| format!("blk.{i}.{s}");
+            // Queries, keys and values are in one matrix or in three.
             let [q, k, v] = if src.has(&name("attn_qkv.weight")) {
                 let all = src.mat(&name("attn_qkv.weight"), dim, 3 * dim)?;
                 [0, 1, 2].map(|part| all.sub(part * dim, dim))
@@ -185,12 +176,21 @@ impl Embedder {
             });
         }
         let norm = norm(&src, "token_embd_norm", dim)?;
+        known::weights(&src, blocks)?;
         Ok(Embedder { tok, name, dim, heads, max_tokens, eps, pooling, freqs, tokens, kind, norm, layers })
     }
 
     /// Values in a vector.
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// How the vectors of the tokens become one, by llama.cpp's name for it.
+    pub fn pooling(&self) -> &'static str {
+        match self.pooling {
+            Pooling::Mean => "mean",
+            Pooling::First => "cls",
+        }
     }
 
     /// The most tokens a text can have.
@@ -203,8 +203,8 @@ impl Embedder {
         self.tok.encode(text, true, true)
     }
 
-    /// One vector of length 1 for each text, given as tokens. A vector has the same bits whichever texts come with it.
-    pub fn embed(&self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+    /// Whether `embed` can take these texts.
+    pub fn check(&self, texts: &[Vec<u32>]) -> Result<()> {
         for (i, text) in texts.iter().enumerate() {
             if text.is_empty() {
                 return Err(Error::new(Code::Invalid, format!("text {i} has no tokens")));
@@ -217,10 +217,24 @@ impl Embedder {
                 return Err(Error::new(Code::Invalid, format!("token id {id} outside the vocabulary")));
             }
         }
+        Ok(())
+    }
+
+    /// One vector of length 1 for each text, given as tokens. A vector has the same bits whichever texts come with it.
+    pub fn embed(&self, texts: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
+        self.embed_until(texts, &AtomicBool::new(false))
+    }
+
+    /// Like `embed`, but gives up with `Code::Cancelled` once `cancel` is set. It looks after every 2,048 tokens or so.
+    pub fn embed_until(&self, texts: &[Vec<u32>], cancel: &AtomicBool) -> Result<Vec<Vec<f32>>> {
+        self.check(texts)?;
         let mut out = Vec::with_capacity(texts.len());
         let mut w = Worker::new();
         let mut rest = texts;
         while !rest.is_empty() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::new(Code::Cancelled, "cancelled"));
+            }
             let mut size = 0;
             let fits = |text: &&Vec<u32>| {
                 size += text.len();
