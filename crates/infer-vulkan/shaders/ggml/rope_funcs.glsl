@@ -97,9 +97,10 @@ void rope_neox(const uint i0, const uint i1, const uint i2, const uint i3, rope_
 
     // Fusion optimization: ROPE + VIEW + SET_ROWS.
     // The rope output is viewed as a 1D tensor and offset based on a row index in rope_data_i.
+    // draggy-engine: the cache row is the token position, so it comes from rope_data_pos.
     if (p.set_rows_stride != 0) {
         idst = i1*p.nb11 + i0/2;
-        idst += rope_data_i[i2].x * p.set_rows_stride;
+        idst += uint(rope_data_pos[p.pos_offset + i2]) * p.set_rows_stride;
     }
     idst += p.d_offset;
 

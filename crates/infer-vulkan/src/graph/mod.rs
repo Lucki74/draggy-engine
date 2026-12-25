@@ -20,8 +20,8 @@ mod vk;
 use check::Wrong;
 use few::Few;
 use infer_core::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, Handles,
-    LinearShape, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats,
+    Handles, LinearShape, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use infer_core::quant::GgmlType;
 use infer_core::threads::{both, on_threads};
@@ -291,6 +291,19 @@ fn vector_rows(kind: VectorKind) -> usize {
 /// Makes a pipeline from a kernel, its bindings, push constants in words, subgroup size and constants.
 type Make<'a> = dyn Fn((&'static str, &'static [u8]), usize, usize, u32, &[u32]) -> Result<Arc<Pipeline>, String> + 'a;
 
+/// What some models have and a Llama model hasn't.
+#[derive(Clone, Copy)]
+struct Extras {
+    /// The rotated pairs are split halves.
+    halves: bool,
+    /// Some queries or keys are normed.
+    head_norms: bool,
+    /// Some heads have gates.
+    gated: bool,
+    /// Sizes of linear attention, when a layer has it.
+    linear: Option<LinearShape>,
+}
+
 struct Kernels {
     norm: Arc<Pipeline>,
     quantize: Arc<Pipeline>,
@@ -303,6 +316,9 @@ struct Kernels {
     /// Tokens per workgroup of `attention`.
     attention_rows: usize,
     attention_reduce: Arc<Pipeline>,
+    /// The norm of a head.
+    head_norm: Option<Arc<Pipeline>>,
+    attention_gate: Option<Arc<Pipeline>>,
     linear: Option<linear::Kernels>,
     swiglu: Arc<Pipeline>,
     add: Arc<Pipeline>,
@@ -318,7 +334,7 @@ impl Kernels {
         t: &Traits,
         head_dim: u32,
         share: u32,
-        linear: Option<LinearShape>,
+        extras: Extras,
         mats: &[(GgmlType, usize, usize)],
     ) -> Result<Kernels, String> {
         let list = List::new(gpu, t);
@@ -354,13 +370,18 @@ impl Kernels {
             norm: make(spv!("rms_norm"), 3, 29, sub, &[0, 1, 0, 512, 1])?,
             quantize: make(spv!("quantize"), 2, 2, sub, &[sub])?,
             halve: make(spv!("halve"), 2, 30, 0, &[])?,
-            rope: make(spv!("rope"), 5, 32, 0, &[])?,
-            rope_kv: make(spv!("rope_kv"), 5, 32, 0, &[])?,
+            rope: make(if extras.halves { spv!("rope_halves") } else { spv!("rope") }, 5, 32, 0, &[])?,
+            rope_kv: make(if extras.halves { spv!("rope_halves_kv") } else { spv!("rope_kv") }, 5, 32, 0, &[])?,
             attention_one,
             attention,
             attention_rows,
             attention_reduce: make(spv!("attention_reduce"), 3, 6, 0, &[64, 8])?,
-            linear: linear.map(|s| linear::Kernels::new(s, sub, make)).transpose()?,
+            head_norm: match extras.head_norms {
+                true => Some(make(spv!("rms_norm"), 3, 29, sub, &[0, 1, 0, head_dim.next_multiple_of(sub), 1])?),
+                false => None,
+            },
+            attention_gate: if extras.gated { Some(make(spv!("attention_gate"), 2, 1, 0, &[head_dim])?) } else { None },
+            linear: extras.linear.map(|s| linear::Kernels::new(s, sub, make)).transpose()?,
             swiglu: make(spv!("swiglu"), 3, 27, 0, &[])?,
             add: make(spv!("add"), 3, 29, 0, &[1])?,
             tiles: Tiles::listed(&list, &types(mats))?,
@@ -488,8 +509,19 @@ struct Layer {
     ffn: Ffn,
 }
 
+/// See `DecoderAttention`.
+struct Attention {
+    wq: Mat,
+    wk: Mat,
+    wv: Mat,
+    wo: Mat,
+    gated: bool,
+    q_norm: Option<Slice>,
+    k_norm: Option<Slice>,
+}
+
 enum Mixer {
-    Attention { wq: Mat, wk: Mat, wv: Mat, wo: Mat },
+    Attention(Attention),
     Linear(Linear),
 }
 
@@ -506,7 +538,7 @@ enum Ffn {
 impl Layer {
     fn mats(&self) -> impl Iterator<Item = &Mat> {
         let mixer = match &self.mixer {
-            Mixer::Attention { wq, wk, wv, wo } => vec![wq, wk, wv, wo],
+            Mixer::Attention(a) => vec![&a.wq, &a.wk, &a.wv, &a.wo],
             Mixer::Linear(l) => l.mats().into(),
         };
         let ffn = match &self.ffn {
@@ -518,7 +550,7 @@ impl Layer {
 
     fn mats_mut(&mut self) -> impl Iterator<Item = &mut Mat> {
         let mixer = match &mut self.mixer {
-            Mixer::Attention { wq, wk, wv, wo } => vec![wq, wk, wv, wo],
+            Mixer::Attention(a) => vec![&mut a.wq, &mut a.wk, &mut a.wv, &mut a.wo],
             Mixer::Linear(l) => l.mats_mut().into(),
         };
         let ffn = match &mut self.ffn {
@@ -529,10 +561,24 @@ impl Layer {
     }
 }
 
+impl Attention {
+    fn load<'a>(p: &mut Packer<'a>, a: &DecoderAttention<'a>) -> Result<Attention, String> {
+        Ok(Attention {
+            wq: p.mat(&a.wq)?,
+            wk: p.mat(&a.wk)?,
+            wv: p.mat(&a.wv)?,
+            wo: p.mat(&a.wo)?,
+            gated: a.gated,
+            q_norm: a.q_norm.map(|v| p.floats(v)).transpose()?,
+            k_norm: a.k_norm.map(|v| p.floats(v)).transpose()?,
+        })
+    }
+}
+
 /// The matrices of a layer that go to the card.
 fn weights<'a>(l: &DecoderLayer<'a>) -> Vec<Weight<'a>> {
     let mut all = match &l.mixer {
-        DecoderMixer::Attention { wq, wk, wv, wo } => vec![*wq, *wk, *wv, *wo],
+        DecoderMixer::Attention(a) => vec![a.wq, a.wk, a.wv, a.wo],
         DecoderMixer::Linear(l) => vec![l.qkv, l.gate, l.beta, l.alpha, l.out],
     };
     if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
@@ -549,13 +595,15 @@ struct Net {
     kernels: Kernels,
     /// Better kernels for many tokens, which may come later.
     late: Option<late::Slot>,
-    /// Sizes of linear attention, when a layer has it.
-    linear: Option<LinearShape>,
+    extras: Extras,
     layers: Vec<Layer>,
     out_norm: Slice,
     out: Mat,
-    /// Inverse of the rotary frequencies, the form the rope kernel divides by.
+    /// Inverse of the rotary frequencies, the form the rope kernel divides by. A pair that stays as it is has the largest
+    /// number, as kernels need not know infinity.
     rope_factors: Slice,
+    /// How many values of a head are rotated.
+    n_rot: usize,
     rope_mscale: f32,
     query_growth: Option<QueryGrowth>,
     n_embd: usize,
@@ -716,16 +764,26 @@ impl Net {
             return Err(format!("the whole-token graph does not support a matrix of {rows} rows"));
         }
         let share = (d.n_head / d.n_head_kv) as u32;
+        let full = || d.layers.iter().filter_map(|l| if let DecoderMixer::Attention(a) = &l.mixer { Some(a) } else { None });
+        let extras = Extras {
+            halves: d.halves,
+            head_norms: full().any(|a| a.q_norm.is_some() || a.k_norm.is_some()),
+            gated: full().any(|a| a.gated),
+            linear,
+        };
         let start = Instant::now();
         let special =
             (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| has_nv_tiles(m.0))).then(|| Traits { nv_matrix: true, ..t.clone() });
-        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, linear, &mats)?;
+        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, extras, &mats)?;
         log::debug!("kernels: {} ms to compile with {}", start.elapsed().as_millis(), t.matrices());
         let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
 
         let mut p = Packer { gpu, left: 0, buf: None, weights: Vec::new() };
         let sizes = d.layers.iter().flat_map(|l| {
-            let more = if let DecoderMixer::Linear(l) = &l.mixer { linear::vectors(l).to_vec() } else { vec![] };
+            let more = match &l.mixer {
+                DecoderMixer::Linear(l) => linear::vectors(l).to_vec(),
+                DecoderMixer::Attention(a) => [a.q_norm, a.k_norm].into_iter().flatten().map(|v| v.len()).collect(),
+            };
             let floats = more.into_iter().chain([d.n_embd; 2]).map(|n| n * 4);
             weights(l).into_iter().map(|w| w.data.len()).chain(floats)
         });
@@ -735,9 +793,7 @@ impl Net {
             layers.push(Layer {
                 attn_norm: p.floats(l.attn_norm)?,
                 mixer: match &l.mixer {
-                    DecoderMixer::Attention { wq, wk, wv, wo } => {
-                        Mixer::Attention { wq: p.mat(wq)?, wk: p.mat(wk)?, wv: p.mat(wv)?, wo: p.mat(wo)? }
-                    }
+                    DecoderMixer::Attention(a) => Mixer::Attention(Attention::load(&mut p, a)?),
                     DecoderMixer::Linear(l) => Mixer::Linear(Linear::load(&mut p, l)?),
                 },
                 ffn_norm: p.floats(l.ffn_norm)?,
@@ -751,10 +807,11 @@ impl Net {
             traits: t,
             out_norm: p.floats(d.out_norm)?,
             out: p.mat(&d.out)?,
-            rope_factors: p.floats(&d.inv_freq.iter().map(|f| 1.0 / f).collect::<Vec<_>>())?,
+            rope_factors: p.floats(&d.inv_freq.iter().map(|f| (1.0 / f).min(f32::MAX)).collect::<Vec<_>>())?,
+            n_rot: 2 * d.inv_freq.len(),
             gpu: gpu.clone(),
             kernels,
-            linear,
+            extras,
             late: late.as_ref().map(Late::slot),
             n_ff: if layers.iter().any(|l| matches!(l.ffn, Ffn::Dense { .. })) { d.n_ff } else { 0 },
             layers,
@@ -808,7 +865,7 @@ impl Net {
         if !t.float_matrix && n.head_dim % 32 != 0 {
             return Err(format!("{} has no working attention kernel for heads of size {}", t.name, n.head_dim));
         }
-        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, n.linear, mats)?;
+        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, n.extras, mats)?;
         for l in &mut n.layers {
             for m in l.mats_mut() {
                 m.kind = vector_kind(t, m.ty, m.rows, m.cols);
@@ -884,7 +941,7 @@ impl GraphModel for Loaded {
             (!t.wide_vectors && t.subgroup >= 32, "narrow vectors"),
             (t.card_inputs, "inputs in card memory"),
             (t.card_logits, "logits in card memory"),
-            (self.net.linear.is_some(), "linear attention"),
+            (self.net.extras.linear.is_some(), "linear attention"),
             (self.net.layers.iter().any(|l| matches!(l.ffn, Ffn::Experts)), "experts on the CPU"),
         ];
         how.extend(rare.iter().filter(|(on, _)| *on).map(|(_, what)| what.to_string()));
@@ -933,6 +990,8 @@ struct State {
     xn: Arc<Buffer>,
     xq: Arc<Buffer>,
     xh: Arc<Buffer>,
+    /// Queries and gates as the matrix gives them, if there are gates.
+    asked: Option<Arc<Buffer>>,
     q: Arc<Buffer>,
     k: Arc<Buffer>,
     attn: Arc<Buffer>,
@@ -973,7 +1032,7 @@ impl State {
         let n_kv = n_ctx.next_multiple_of(KV_STEP);
         let rows = |n: usize| g.buffer((BATCH * n * 4) as u64, Place::Device);
         let (qd, kvd) = (net.n_head * net.head_dim, net.n_head_kv * net.head_dim);
-        let widest = net.n_embd.max(qd).max(net.n_ff).max(net.linear.map_or(0, |s| s.value_dim()));
+        let widest = net.n_embd.max(qd).max(net.n_ff).max(net.extras.linear.map_or(0, |s| s.value_dim()));
         let kv_bytes = (n_kv * kvd * 2) as u64;
         if kv_bytes > g.max_range() {
             return Err(format!("a context of {n_ctx} tokens is more than {} can bind", g.name()));
@@ -982,7 +1041,7 @@ impl State {
         let cache = net
             .layers
             .iter()
-            .filter(|l| matches!(l.mixer, Mixer::Attention { .. }))
+            .filter(|l| matches!(l.mixer, Mixer::Attention(_)))
             .map(|_| Ok((g.buffer(kv_bytes, Place::Device)?, g.buffer(kv_bytes, Place::Device)?)))
             .collect::<Result<Vec<_>, String>>()?;
         // The mask of attention adds a large negative number to the scores of empty rows, which leaves a NaN there
@@ -998,6 +1057,7 @@ impl State {
             // 144 bytes for every 128 values.
             xq: g.buffer(((BATCH * widest).div_ceil(128) * 144) as u64, Place::Device)?,
             xh: g.buffer(if late.is_some() { (BATCH * widest * 2) as u64 } else { 0 }, Place::Device)?,
+            asked: if net.extras.gated { Some(rows(2 * qd)?) } else { None },
             q: rows(qd)?,
             k: rows(kvd)?,
             attn: rows(qd)?,
@@ -1010,7 +1070,7 @@ impl State {
                 false => None,
             },
             cache,
-            linear: net.linear.map(|s| Ok::<_, String>((linear::Rooms::new(s, rows)?, linear::Memory::new(net, s)?))).transpose()?,
+            linear: net.extras.linear.map(|s| Ok::<_, String>((linear::Rooms::new(s, rows)?, linear::Memory::new(net, s)?))).transpose()?,
             recordings: HashMap::new(),
             batch: (None, (0..=layers.len()).map(|_| Recording::new(g)).collect::<Result<_, _>>()?),
             experts: match layers.is_empty() {
@@ -1054,20 +1114,25 @@ impl State {
             let left = self.row_of(&x, n - m, m);
             let to = self.x.at(0, m as u64 * row);
             match &l.mixer {
-                Mixer::Attention { wq, wk, wv, wo } => {
+                Mixer::Attention(a) => {
                     let (kc, vc) = cache.next().expect("one for each layer with full attention");
-                    b.convert(&xq, &[(wq, m), (wk, n), (wv, n)]);
-                    b.mat(wq, &xq, m, Out::Plain(&self.q.all()));
-                    b.mat(wk, &xq, n, Out::Plain(&self.k.all()));
+                    let (asked, q, k) = (if a.gated { &self.asked } else { &None }, self.q.all(), self.k.all());
+                    let asked = asked.as_ref().map(|b| b.all());
+                    b.convert(&xq, &[(&a.wq, m), (&a.wk, n), (&a.wv, n)]);
+                    b.mat(&a.wq, &xq, m, Out::Plain(asked.as_ref().unwrap_or(&q)));
+                    b.mat(&a.wk, &xq, n, Out::Plain(&k));
                     let stored = if n == 1 { &last_pos } else { &every_pos };
-                    b.mat(wv, &xq, n, Out::Cache(&vc.all(), stored));
-                    b.rope(&self.q.all(), &self.q.all(), pos, net.n_head, m, false);
-                    b.rope(&self.k.all(), &kc.all(), stored, net.n_head_kv, n, true);
+                    b.mat(&a.wv, &xq, n, Out::Cache(&vc.all(), stored));
+                    b.turned(asked.as_ref(), a.q_norm.as_ref(), &q, &q, pos, net.n_head, m, false);
+                    b.turned(None, a.k_norm.as_ref(), &k, &kc.all(), stored, net.n_head_kv, n, true);
                     b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv, f32::from_bits(scale));
+                    if let Some(asked) = &asked {
+                        b.attention_gate(asked, &heads.out, m);
+                    }
 
-                    let a = acts(self.attn.all(), m);
-                    b.convert(&a, &[(wo, m)]);
-                    b.mat(wo, &a, m, Out::Add(&to, &left));
+                    let out = acts(self.attn.all(), m);
+                    b.convert(&out, &[(&a.wo, m)]);
+                    b.mat(&a.wo, &out, m, Out::Add(&to, &left));
                 }
                 Mixer::Linear(l) => {
                     let (rooms, memory) = self.linear.as_ref().expect("made for models with linear attention");
@@ -1410,17 +1475,62 @@ impl Builder<'_> {
         self.steps.last_mut().expect("just pushed").work = (w.rows * w.cols * m) as u64;
     }
 
-    /// Rotates `n` rows of `heads` heads. With `cache` the rows go to the cache rows given by `pos`.
-    fn rope(&mut self, x: &Slice, out: &Slice, pos: &Slice, heads: usize, n: usize, cache: bool) {
-        let (hd, h, t) = (self.net.head_dim as u32, heads as u32, n as u32);
+    /// Norms the `heads` queries or keys of `n` tokens in `x`, if there are scales for that, and rotates them. With gates
+    /// they come from `asked`, where a gate follows each of them, and only pass through `x`.
+    #[allow(clippy::too_many_arguments)]
+    fn turned(
+        &mut self,
+        asked: Option<&Slice>,
+        norm: Option<&Slice>,
+        x: &Slice,
+        out: &Slice,
+        pos: &Slice,
+        heads: usize,
+        n: usize,
+        cache: bool,
+    ) {
+        let hd = self.net.head_dim;
+        let (mut from, mut apart) = asked.map_or((x, hd), |asked| (asked, 2 * hd));
+        if let Some(w) = norm {
+            self.head_norm((from, apart), w, x, heads, n);
+            (from, apart) = (x, hd);
+        }
+        self.rope((from, apart), out, pos, heads, n, cache);
+    }
+
+    /// Norms each of the `heads` heads of `n` tokens, which start `apart` values after each other.
+    fn head_norm(&mut self, (x, apart): (&Slice, usize), w: &Slice, out: &Slice, heads: usize, n: usize) {
+        let (hd, s, h, t) = (self.net.head_dim as u32, apart as u32, heads as u32, n as u32);
+        let mut p = vec![hd * h * t];
+        p.extend([hd, h, t, 1, 1, s, s * h, s * h * t]); // src0: ne00 to ne03, nb00 to nb03
+        p.extend([hd, 1, 1, 1, 1, hd, hd, hd]); // src1, one row for all heads
+        p.extend([hd, h, t, 1, 1, hd, hd * h, hd * h * t]); // dst
+        p.extend([0, self.net.eps.to_bits(), 0, 0]); // misalign_offsets, param1 to param3
+        let bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write)];
+        let pipe = self.net.kernels.head_norm.as_ref().expect("made for models with normed heads");
+        self.push("norm of heads", pipe, bind, p, [h, t, 1]);
+    }
+
+    /// Multiplies what attention gives for `n` tokens by the gates in `asked`.
+    fn attention_gate(&mut self, asked: &Slice, heads: &Slice, n: usize) {
+        let count = n * self.net.n_head * self.net.head_dim;
+        let bind = vec![(asked.clone(), Use::Read), (heads.clone(), Use::Write)];
+        let pipe = self.net.kernels.attention_gate.as_ref().expect("made for models with gated heads");
+        self.push("attention gate", pipe, bind, vec![count as u32], spread(count.div_ceil(256)));
+    }
+
+    /// Rotates the `heads` heads of `n` tokens, which start `apart` values after each other. With `cache` they go to the
+    /// cache rows given by `pos`.
+    fn rope(&mut self, (x, apart): (&Slice, usize), out: &Slice, pos: &Slice, heads: usize, n: usize, cache: bool) {
+        let (hd, s, h, t) = (self.net.head_dim as u32, apart as u32, heads as u32, n as u32);
         let one = 1f32.to_bits();
-        let mut p = vec![0, h * t, hd, 0]; // rope_mode nrows n_dims n_offs
+        let mut p = vec![0, h * t, self.net.n_rot as u32, 0]; // rope_mode nrows n_dims n_offs
         p.extend([one, one, 0, self.net.rope_mscale.to_bits()]); // freq_scale freq_base ext_factor attn_factor
         p.extend([0, 0, one, 1]); // corr_dims, theta_scale (unused at 1), has_ff
         p.extend([0; 6]); // sections, is_imrope is_back
         p.push(if cache { h * hd } else { 0 }); // set_rows_stride
         p.extend([hd, h, t]); // ne00 ne01 ne02
-        p.extend([hd, hd * h, hd * h * t, hd, hd * h, hd * h * t]); // nb01 to nb03, nb11 to nb13
+        p.extend([s, s * h, s * h * t, hd, hd * h, hd * h * t]); // nb01 to nb03, nb11 to nb13
         p.extend([0; 4]); // offsets
         let bind = vec![
             (x.clone(), Use::Read),
