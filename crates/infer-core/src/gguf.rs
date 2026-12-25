@@ -7,6 +7,7 @@ use crate::mmap::Bytes;
 use crate::quant::GgmlType;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const MAX_DEPTH: u32 = 4;
@@ -204,6 +205,8 @@ pub struct Gguf {
     pub meta: HashMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
     index: HashMap<String, usize>,
+    /// Which tensors have been read.
+    read: Vec<AtomicBool>,
 }
 
 /// All files of a split model, from the name of the first. llama.cpp calls them `<name>-00001-of-00003.gguf` and so on.
@@ -265,6 +268,7 @@ impl Gguf {
             }
             self.tensors.push(t);
         }
+        self.read.extend(other.read);
         Ok(())
     }
 
@@ -353,7 +357,8 @@ impl Gguf {
         if let Some(w) = order.windows(2).find(|w| w[1].offset - w[0].offset < w[0].nbytes) {
             return Err(gguf_err(format!("tensors {} and {} overlap", w[0].name, w[1].name)));
         }
-        Ok(Gguf { parts: vec![Part { bytes, data_start }], version, meta, tensors, index })
+        let read = tensors.iter().map(|_| AtomicBool::new(false)).collect();
+        Ok(Gguf { parts: vec![Part { bytes, data_start }], version, meta, tensors, index, read })
     }
 
     /// The file that holds the tensor.
@@ -370,8 +375,21 @@ impl Gguf {
         self.index.get(name).map(|i| &self.tensors[*i])
     }
 
-    /// Byte range of the tensor inside `bytes(t)`.
+    /// Counts the tensor `name` as read, if there is one.
+    pub fn skip(&self, name: &str) {
+        if let Some(i) = self.index.get(name) {
+            self.read[*i].store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The tensors that nobody has read.
+    pub fn unread(&self) -> impl Iterator<Item = &TensorInfo> {
+        self.tensors.iter().zip(&self.read).filter(|(_, read)| !read.load(Ordering::Relaxed)).map(|(t, _)| t)
+    }
+
+    /// Byte range of the tensor inside `bytes(t)`. Asking for it counts as reading the tensor.
     pub fn tensor_range(&self, t: &TensorInfo) -> std::ops::Range<usize> {
+        self.skip(&t.name);
         let s = self.parts[t.part].data_start + t.offset as usize;
         s..s + t.nbytes as usize
     }
