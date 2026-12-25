@@ -56,7 +56,7 @@ GLSL lives in `crates/infer-vulkan/shaders/ggml`. After changing it run `crates/
 
 ## Code rules
 
-- `infer-core` is `#![deny(unsafe_code)]`. `unsafe` is allowed only in `mmap.rs`, `simd.rs` and `cpu/`, in `infer-cuda` for the driver FFI, and in `infer-vulkan/src/graph/vk.rs` for the Vulkan calls.
+- `infer-core` is `#![deny(unsafe_code)]`. `unsafe` is allowed only in `mmap.rs`, `simd.rs` and `cpu/`, in `infer-cuda` for the driver FFI, and in `infer-vulkan/src/graph/vk/` for the Vulkan calls.
 - Parsers (GGUF, safetensors, template) take untrusted input. Bounds-check everything, return `Error`, never panic. Keep the robustness tests and fuzz targets passing.
 - Errors carry a code (`E####`) and a plain message. The CLI prints `E####: msg` to stderr and exits 1.
 - Quant layouts and rounding follow ggml (MIT) so results match llama.cpp. Legacy blocks pair with Q8_0 activations, K-quants and IQ with Q8_K, F16/BF16/F32 with F32.
