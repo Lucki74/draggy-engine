@@ -4,7 +4,7 @@
 use crate::accel::Accel;
 use crate::block_index::{self, Index, Keys};
 pub use crate::cpu::attention::KvType;
-use crate::cpu::attention::{Attention, Cache};
+use crate::cpu::attention::{Attention, Cache, BLOCK};
 use crate::cpu::matmul::{products, Product};
 use crate::cpu::{math, Cpu, Pool};
 use crate::delta_net::{self, DeltaNet, Memory};
@@ -26,6 +26,7 @@ use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
 use crate::safetensors::{Checkpoint, Dtype};
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
+use crate::windows::Windows;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -1402,7 +1403,7 @@ impl Model {
     /// Cache bytes needed per token position across all layers (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
         if let Some(g) = &self.gemma4 {
-            return g.kv_bytes_per_token();
+            return g.cache_bytes(self.hp.n_ctx_train).0;
         }
         if let Some(nemo) = &self.nemochonk {
             return nemo.kv_bytes_per_token();
@@ -1423,9 +1424,10 @@ impl Model {
         ngrams.sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
-    /// Bytes that a session needs whatever the length of its text.
+    /// Bytes that a session needs whatever the length of its text: what linear attention remembers, and the caches of
+    /// the layers of Gemma 4 that see a window, with the copies of them.
     pub fn memory_bytes(&self) -> u64 {
-        Memory::bytes(&self.state_sizes())
+        Memory::bytes(&self.state_sizes()) + self.gemma4.as_ref().map_or(0, |g| g.cache_bytes(self.hp.n_ctx_train).1)
     }
 
     /// Lengths of what the linear attention of each layer remembers, all 0 for other layers.
@@ -1562,6 +1564,13 @@ fn finite(logits: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// Tokens at the end of a prompt that the next prompt of the same chat may have in another form. A template opens the
+/// answer there, for example with an empty block of reasoning, and leaves that out once the answer is known.
+pub(crate) const OPENING: usize = 16;
+
+/// Prompt tokens that the CPU evaluates per `forward` call.
+const SLICE: usize = 256;
+
 pub struct Session {
     pub model: Arc<Model>,
     pub n_ctx: usize,
@@ -1574,6 +1583,8 @@ pub struct Session {
     graph: Option<std::result::Result<Box<dyn GraphSession>, String>>,
     /// What the layers with linear attention remember, when the model has any.
     memory: Option<Memory>,
+    /// Which part of the text the caches of the layers with a window hold, when that isn't all of it.
+    windows: Option<Windows>,
     /// What the CPU does around the graph.
     times: Times,
     /// Gets a line for each token and layer with experts: the position, the layer and the chosen experts.
@@ -1584,8 +1595,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(model: Arc<Model>, n_ctx: usize) -> Session {
-        let kv = std::env::var("DRAGGY_KV").ok().and_then(|s| KvType::parse(&s)).unwrap_or_default();
-        let mut session = Session::with_kv(model, n_ctx, kv);
+        let mut session = Session::with_kv(model, n_ctx, KvType::from_env());
         if let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") {
             match File::options().create(true).append(true).open(&path) {
                 Ok(f) => session.log_experts(f),
@@ -1602,15 +1612,32 @@ impl Session {
 
     /// Like `new` with a chosen cache type, if the model can have it.
     pub fn with_kv(model: Arc<Model>, n_ctx: usize, kv: KvType) -> Session {
+        Session::build(model, n_ctx, kv, false)
+    }
+
+    /// Like `new` for a text that is evaluated in long batches, and that `truncate` can cut anywhere. Other sessions keep
+    /// only the last tokens in the layers of Gemma 4 with a window, and take batches of up to 512 tokens there.
+    pub fn whole(model: Arc<Model>, n_ctx: usize) -> Session {
+        Session::build(model, n_ctx, KvType::from_env(), true)
+    }
+
+    fn build(model: Arc<Model>, n_ctx: usize, kv: KvType, whole: bool) -> Session {
         let hp = &model.hp;
         let kv = model.kv_type(kv);
         let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
         let on_card = graph.is_some();
+        let windows = model.gemma4.as_ref().filter(|_| !on_card && !whole).and_then(|g| g.windows(n_ctx));
         let rows = |linear: bool| if linear || on_card { 0 } else { n_ctx };
         Session {
             n_ctx,
             cache: match (&model.gemma4, &model.nemochonk) {
-                (Some(g), _) => g.caches(kv, rows(false)),
+                (Some(g), _) => {
+                    let caches = g.caches(kv, rows(false), windows.as_ref());
+                    let took = caches.iter().map(|c| c.bytes() as u64).sum::<u64>();
+                    let text = model.kv_bytes_per_token() * n_ctx.next_multiple_of(BLOCK) as u64;
+                    debug_assert!(whole || took <= text + model.memory_bytes(), "the plan knows less than the caches take");
+                    caches
+                }
                 (_, Some(nemo)) => nemo.caches(kv, rows(false)),
                 _ => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
             },
@@ -1620,6 +1647,7 @@ impl Session {
             },
             graph,
             memory: if on_card { None } else { Memory::new(&model.state_sizes()) },
+            windows,
             times: Times::default(),
             expert_log: None,
             tokens: Vec::new(),
@@ -1671,16 +1699,17 @@ impl Session {
 
     /// Prompt tokens to evaluate per `forward` call, small enough that cancelling stays responsive.
     pub fn prefill_slice(&self) -> usize {
-        self.on_graph().map_or(256, |g| g.max_batch(false))
+        self.on_graph().map_or(SLICE, |g| g.max_batch(false))
     }
 
-    /// Whether `truncate` keeps exactly as many tokens as it is asked to.
-    pub fn cuts_anywhere(&self) -> bool {
-        self.model.memory_bytes() == 0
+    /// Whether `truncate` can always drop the tokens of the last `forward` and keep all others.
+    pub fn cuts_ends(&self) -> bool {
+        Memory::bytes(&self.model.state_sizes()) == 0
     }
 
     /// Drops the tokens after the first `n` and returns how many are left. Linear attention can only go back to a
-    /// checkpoint or to the start, so that may be fewer than `n`, and the tokens in between have to be read again.
+    /// checkpoint or to the start, and so can layers of Gemma 4 with a window if `n` is far back. So that may be fewer than
+    /// `n`, and the tokens in between have to be read again.
     #[must_use = "fewer tokens than asked for may be left"]
     pub fn truncate(&mut self, n: usize) -> usize {
         if n < self.len() {
@@ -1692,15 +1721,19 @@ impl Session {
                 }),
                 _ => n,
             };
+            let n = self.windows.as_mut().map_or(n, |w| w.rewind(n, &mut self.cache));
             self.tokens.truncate(n);
         }
         self.len()
     }
 
-    /// Marks the current position as one that `truncate` can go back to. Only the latest few are kept, and models
-    /// that can be cut anywhere need none.
+    /// Marks a position near the end as one that `truncate` can go back to: with linear attention the current one, and
+    /// with windows the one `OPENING` tokens before. Only the latest few are kept, and other models need none.
     pub fn checkpoint(&mut self) {
         let n = self.len();
+        if let Some(w) = &mut self.windows {
+            w.save(n.saturating_sub(OPENING), &self.cache);
+        }
         if let Some(m) = &mut self.memory {
             m.save(n);
         }
@@ -1766,6 +1799,13 @@ impl Session {
         if pos0 + n > self.n_ctx {
             return Err(Error::new(Code::OutOfMemory, "the conversation no longer fits in the context window")
                 .with_detail(format!("{} + {n} > {}", pos0, self.n_ctx)));
+        }
+        if let Some(w) = &mut self.windows {
+            if n > w.most() {
+                return Err(Error::new(Code::OutOfMemory, "more tokens at once than this session has room for")
+                    .with_detail(format!("{n} > {}", w.most())));
+            }
+            w.write(pos0 + n);
         }
         let d = hp.n_embd;
         let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);

@@ -117,7 +117,7 @@ fn pieces_and_cuts_give_the_same_answers() {
             assert!(gap < SAME, "{name} in pieces of {size}: {gap}");
         }
         let mut s = Session::new(m, 128);
-        assert!(!s.cuts_anywhere());
+        assert!(!s.cuts_ends());
         s.forward(&toks[..30], false).unwrap();
         s.checkpoint();
         for (cut, left) in [(35, 30), (29, 0)] {
@@ -132,7 +132,7 @@ fn pieces_and_cuts_give_the_same_answers() {
     // Ordinary attention alone has no memory that could hold it up.
     let mut s = Session::new(load(&nemochonk_of(&[false; 2])), 128);
     s.forward(&prompt(&recorded("nemochonk"))[..30], false).unwrap();
-    assert!(s.cuts_anywhere());
+    assert!(s.cuts_ends());
     assert_eq!(s.truncate(17), 17);
 }
 

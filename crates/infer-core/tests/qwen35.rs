@@ -287,7 +287,7 @@ fn a_cut_never_leaves_the_memory_of_dropped_tokens() {
         let m = load(&model(&s()));
         let toks = ids(&recorded(name)["prompt"]);
         let mut s = Session::new(m.clone(), 128);
-        assert!(!s.cuts_anywhere());
+        assert!(!s.cuts_ends());
         for (upto, n) in [(10, 10), (20, 20), (30, 30)] {
             s.forward(&toks[s.len()..upto], false).unwrap();
             s.checkpoint();
