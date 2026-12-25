@@ -271,6 +271,16 @@ fn no_room(need: u64, free: u64) -> Error {
     Error::new(Code::OutOfMemory, message)
 }
 
+/// Tells the thread that listens to a client to end, even when the reply ends in a panic. Its handle of the socket
+/// would keep the connection open and the client waiting.
+struct Leave<'a>(&'a AtomicBool);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Counts a connection for as long as it lives.
 struct Place<'a>(&'a AtomicUsize);
 
@@ -468,8 +478,9 @@ impl Server {
         let Ok(listener) = listener else {
             return Ok(Err(Error::new(Code::Busy, "too many threads are running").into()));
         };
+        let leave = Leave(&cancel);
         let outcome = answer(sock, &cancel);
-        cancel.store(true, Ordering::Relaxed);
+        drop(leave);
         if matches!(outcome, Ok(Err(_))) {
             // The refusal is still to be written, and the listener leaves when the client does.
             return outcome;
@@ -866,5 +877,19 @@ mod tests {
         assert_eq!((e.code, e.detail.as_str()), (Code::Backend, "no room"));
         let failures = replies.try_iter().filter(|e| matches!(e, Event::Failed(e) if e.detail == "lost")).count();
         assert_eq!(failures, 3, "each job had a session of its own");
+    }
+
+    #[test]
+    fn a_reply_that_panics_closes_its_connection() {
+        let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let answer = std::thread::spawn(move || {
+            let _ = server.while_there(&mut sock, |_, _| panic!("made up"));
+        });
+        assert!(answer.join().is_err());
+        assert_eq!(client.read(&mut [0]).expect("the server closes the connection"), 0);
     }
 }
