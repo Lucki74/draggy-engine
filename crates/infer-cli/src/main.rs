@@ -20,7 +20,7 @@ use infer_core::sampler::{Sampler, SamplerParams};
 use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -433,16 +433,17 @@ fn run() -> Result<()> {
             mark("the session has its memory");
             let mut det = Detok::new();
             let mut out = std::io::stdout();
+            let terminal = out.is_terminal();
             let mut first = true;
             let st = generate(&mut s, &ids, &mut sampler, max_tokens, |id| {
                 if std::mem::take(&mut first) {
                     mark("the first token");
                 }
-                let _ = write!(out, "{}", det.push(&m.tok, id, false));
+                let _ = write!(out, "{}", plain::shown(&det.push(&m.tok, id, false), terminal));
                 let _ = out.flush();
                 true
             })?;
-            println!("{}", det.flush());
+            println!("{}", plain::shown(&det.flush(), terminal));
             eprintln!(
                 "prompt {} tok ({:.1} t/s)  generated {} tok ({:.1} t/s)  stop {:?}",
                 st.prompt_tokens,
@@ -566,7 +567,8 @@ fn run() -> Result<()> {
                 chat.open(id)?;
             }
             if plain {
-                plain::run(&mut chat, std::io::stdin().lock(), std::io::stdout(), std::io::stderr())?;
+                let terminals = [std::io::stdout().is_terminal(), std::io::stderr().is_terminal()];
+                plain::run(&mut chat, std::io::stdin().lock(), std::io::stdout(), std::io::stderr(), terminals)?;
             } else {
                 tui::run(chat)?;
             }
