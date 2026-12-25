@@ -393,7 +393,8 @@ impl<'a> Check<'a> {
                 let row = |c: usize| (c * kvh + head * kvh / h) * hd;
                 let from = if window == 0 { 0 } else { (first + t + 1).saturating_sub(window as usize) };
                 let seen = from..=first + t;
-                let score = |c: usize| q.iter().zip(&k[row(c)..]).map(|(a, b)| a * b).sum::<f32>() * net.attn_scale;
+                let cap = |v: f32| if net.attn_softcap == 0.0 { v } else { (v / net.attn_softcap).tanh() * net.attn_softcap };
+                let score = |c: usize| cap(q.iter().zip(&k[row(c)..]).map(|(a, b)| a * b).sum::<f32>() * net.attn_scale);
                 let scores: Vec<f32> = seen.clone().map(score).collect();
                 let top = scores.iter().copied().fold(f32::MIN, f32::max);
                 let mut sum = 0.0;

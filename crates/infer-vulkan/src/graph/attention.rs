@@ -45,13 +45,34 @@ pub struct Kernels {
 }
 
 impl Kernels {
-    /// Kernels for heads of `head_dim`, of which `share` use the same keys.
-    pub fn new(t: &Traits, head_dim: u32, share: u32, view: &DecoderView, make: &Make) -> Result<Kernels, String> {
+    /// Kernels for heads of `head_dim`, of which `share` use the same keys, with a soft cap on the scores if `capped`.
+    pub fn new(t: &Traits, head_dim: u32, share: u32, capped: bool, view: &DecoderView, make: &Make) -> Result<Kernels, String> {
         // Row block, column block, head sizes, subgroup layout and flags of ggml's flash attention, then whether there is a window.
-        // Flag 2 is the mask, 64 the row-owning variant and 1024 interleaved splits.
-        let (sub, staged) = (t.subgroup, !t.direct_reads as u32);
+        // Flag 2 is the mask, 4 the soft cap, 64 the row-owning variant and 1024 interleaved splits.
+        let (sub, staged, cap) = (t.subgroup, !t.direct_reads as u32, if capped { 4 } else { 0 });
         let heads = |size, rows, cols, split, flags: u32| {
-            [size, rows, cols, head_dim, head_dim, 0, 8, split, sub, staged, flags, 0, 1, 1, 2, 2, 0, 1, 16, view.window.is_some() as u32]
+            [
+                size,
+                rows,
+                cols,
+                head_dim,
+                head_dim,
+                0,
+                8,
+                split,
+                sub,
+                staged,
+                flags | cap,
+                0,
+                1,
+                1,
+                2,
+                2,
+                0,
+                1,
+                16,
+                view.window.is_some() as u32,
+            ]
         };
         if !t.float_matrix {
             let one = make(spv!("attention_plain"), 10, 32, sub, &heads(128, share.next_multiple_of(4), 32, 1, 2))?;
@@ -218,7 +239,9 @@ impl Builder<'_> {
         p.extend([h * hd, hd * 4, h * hd * t * 4]); // nb01 nb02 nb03
         p.extend([kvh * hd, hd * 2, kvh * hd * 2]); // nb11 nb12 nb13
         p.extend([kvh * hd, hd * 2, kvh * hd * 2]); // nb21 nb22 nb23
-        p.extend([scale.to_bits(), 0, 0, h, one, one]); // scale max_bias logit_softcap, ALiBi
+        let cap = net.attn_softcap;
+        let scale = if cap == 0.0 { scale } else { scale / cap };
+        p.extend([scale.to_bits(), 0, cap.to_bits(), h, one, one]); // scale max_bias logit_softcap, ALiBi
         p.extend([per_wg, split_kv, k_num]); // gqa_ratio split_kv k_num
         let out = if k_num > 1 { &splits } else { &attn };
         let mut bind = vec![(q.clone(), Use::Read), (kc.clone(), Use::Read), (vc.clone(), Use::Read), (pos.clone(), Use::Read)];

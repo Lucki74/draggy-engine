@@ -1426,7 +1426,6 @@ impl Model {
             (self.long_rope.is_some(), "LongRoPE"),
             (hp.embd_norm, "a norm after the embeddings"),
             (hp.output_eps != hp.eps, "output norms with an epsilon of their own"),
-            (hp.attn_softcap > 0.0, "a soft cap on the scores of the attention"),
             (hp.residual_scale != 1.0 || hp.logit_scale != 1.0, "residual or logit scales"),
         ];
         let unsupported = |what: &str| format!("the model uses {what}, which the whole-token graph does not support");
@@ -1490,6 +1489,7 @@ impl Model {
             n_vocab: hp.n_vocab,
             eps: hp.eps,
             attn_scale: hp.attn_scale,
+            attn_softcap: hp.attn_softcap,
             views,
             halves: hp.rope_style == RopeStyle::Neox,
             query_growth: self.query_growth,

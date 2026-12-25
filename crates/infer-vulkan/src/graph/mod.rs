@@ -303,6 +303,8 @@ struct Extras {
     /// Some layers norm what they add to the text.
     post_norms: bool,
     gelu: bool,
+    /// There is a soft cap on the scores inside the attention.
+    capped: bool,
 }
 
 struct Kernels {
@@ -362,7 +364,10 @@ impl Kernels {
             halve: make(spv!("halve"), 2, 30, 0, &[])?,
             rope: make(if extras.halves { spv!("rope_halves") } else { spv!("rope") }, 5, 32, 0, &[])?,
             rope_kv: make(if extras.halves { spv!("rope_halves_kv") } else { spv!("rope_kv") }, 5, 32, 0, &[])?,
-            attention: views.iter().map(|v| attention::Kernels::new(t, head_dim, share, v, make)).collect::<Result<_, _>>()?,
+            attention: views
+                .iter()
+                .map(|v| attention::Kernels::new(t, head_dim, share, extras.capped, v, make))
+                .collect::<Result<_, _>>()?,
             attention_reduce: make(spv!("attention_reduce"), 3, 6, 0, &[64, 8])?,
             head_norm: match extras.head_norms {
                 true => Some(make(spv!("rms_norm"), 3, 29, sub, &[0, 1, 0, head_dim.next_multiple_of(sub), 1])?),
@@ -575,6 +580,7 @@ struct Net {
     n_vocab: usize,
     eps: f32,
     attn_scale: f32,
+    attn_softcap: f32,
     /// Memory of the matrices in kernels with `Traits::emulate`, as large as any of them needed so far.
     scratch: Mutex<Option<Slice>>,
 }
@@ -738,6 +744,7 @@ impl Net {
             linear,
             post_norms: d.layers.iter().any(|l| l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()),
             gelu: d.gelu,
+            capped: d.attn_softcap != 0.0,
         };
         let start = Instant::now();
         let special =
@@ -794,6 +801,7 @@ impl Net {
             n_vocab: d.n_vocab,
             eps: d.eps,
             attn_scale: d.attn_scale,
+            attn_softcap: d.attn_softcap,
             scratch: Mutex::new(None),
         });
         // The check brings its own numbers, so it need not wait for the weights.

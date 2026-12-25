@@ -156,6 +156,8 @@ pub struct Decoder<'a> {
     pub n_vocab: usize,
     pub eps: f32,
     pub attn_scale: f32,
+    /// Bends the scores inside the attention towards plus and minus this with a tanh, unless it is 0.
+    pub attn_softcap: f32,
     /// Never empty.
     pub views: Vec<DecoderView<'a>>,
     /// Pair `i` of `n` is made of the values `i` and `i + n`. Otherwise it is made of neighbours.
