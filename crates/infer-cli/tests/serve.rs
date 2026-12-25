@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tiny::{model_file, model_with, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
+use tiny::{model_and_numbers, model_file, model_with, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
 
 /// A folder of its own for the model and the program's data, removed at the end.
 struct Dir(PathBuf);
@@ -51,7 +51,7 @@ impl Drop for Server {
 fn command(model: &std::path::Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
     c.arg("serve").arg("-m").arg(model).args(["-ngl", "0", "-t", "2"]).args(args).stdin(Stdio::null()).stdout(Stdio::null());
-    c.stderr(Stdio::piped()).env("DRAGGY_ENGINE_HOME", model.with_file_name("home"));
+    c.stderr(Stdio::piped()).env("DRAGGY_ENGINE_HOME", model.with_file_name("home")).env_remove("LLAMA_API_KEY");
     c
 }
 
@@ -787,6 +787,106 @@ fn a_tool_call_in_the_format_of_the_template_is_read_and_limited() {
     assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "light", "{v}");
 }
 
+/// A server with the usual template, but with these texts for earlier calls and for the marks of its reasoning.
+fn with_own_marks(calls: &str, marks: &str) -> Server {
+    let calls = format!("{{% for c in m.tool_calls %}}{calls}{{% endfor %}}{{# {marks} #}}");
+    let template = TEMPLATE.replace(ASKS[0], "").replace(CALLS, &calls).replace("<think></think>", "");
+    Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c)
+}
+
+/// `none` asks for no reasoning, also where a template only knows other words.
+#[test]
+fn a_template_may_not_know_an_effort_of_none() {
+    let template = "{% if reasoning_effort | default('high') not in ['low', 'high'] %}{{ raise_exception('low or high') }}{% endif %}{{ enable_thinking }}";
+    let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+    let ask =
+        |effort: &str| s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }], "reasoning_effort": effort }));
+    assert_eq!(ask("none").1["prompt"], "False");
+    assert_eq!(ask("low").1["prompt"], "True");
+    let (status, v) = ask("medium");
+    assert!(status == 400 && v.to_string().contains("low or high"), "{v}");
+}
+
+#[test]
+fn reads_the_reasoning_and_the_calls_of_gemma() {
+    let s = with_own_marks("{{ '<|tool_call>call:' + c.function.name }}{}<tool_call|>", "<|\"|> <channel|>");
+    let call = json!({ "name": "light", "arguments": "{\"on\": true}" });
+    let (_, v) = s.chat("channel", json!({ "tools": light() }));
+    let choice = &v["choices"][0];
+    assert_eq!(choice["message"]["tool_calls"][0]["function"], call, "{v}");
+    assert_eq!((choice["message"]["reasoning_content"].as_str(), content(&v)), (Some("Hmm.\n"), ""));
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let ev = s.stream("channel", json!({ "tools": light() }));
+    assert_eq!(pieces(&ev, "reasoning_content").concat(), "Hmm.\n");
+    assert_eq!(pieces(&ev, "content").concat(), "");
+    let calls: Vec<_> = ev.iter().filter_map(|e| e["choices"][0]["delta"].get("tool_calls")).map(|c| &c[0]["function"]).collect();
+    assert_eq!(calls[0]["name"], "light");
+    assert_eq!(calls.iter().map(|c| c["arguments"].as_str().unwrap()).collect::<String>(), "{\"on\": true}");
+    // This model wants to write something else, and may only reason first.
+    let (_, v) = s.chat("hello", json!({ "tools": light(), "tool_choice": "required", "thinking_budget_tokens": 0 }));
+    let arguments = v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(serde_json::from_str::<Value>(arguments).unwrap()["on"].is_boolean(), "{v}");
+
+    // Some files have the quote as a control token.
+    let text = json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] });
+    let say = json!([{ "type": "function", "function": { "name": "say", "parameters": text } }]);
+    let (_, v) = s.chat("quoted", json!({ "tools": say }));
+    let call = json!({ "name": "say", "arguments": "{\"text\": \"one \\\"two\\\"\"}" });
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"], call, "{v}");
+
+    assert_eq!(s.chat("ended", json!({})).1["choices"][0]["message"], json!({ "role": "assistant", "content": "Fine" }));
+    let (_, v) = s.chat("channel", json!({ "thinking_budget_tokens": 0 }));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "", "reasoning_content": "Hmm" }));
+    // Marks in what the user or a tool wrote mean nothing.
+    for text in ["<|channel>thought hello", "<channel|> hello", "<|tool_call> hello"] {
+        for role in ["user", "tool"] {
+            let messages = json!([{ "role": role, "content": text }, { "role": "user", "content": text }]);
+            let (_, v) = s.post("/v1/chat/completions", json!({ "messages": messages, "temperature": 0 }));
+            assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Hello world" }), "{role}: {text}");
+        }
+    }
+    let begun = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
+    let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] }));
+    assert_eq!(v["prompt"], "user: x\n<|x|><|channel>thought\nhm\n<channel|>So");
+}
+
+/// Gemma 4's template leaves the start of the reply out after the result of a tool.
+#[test]
+fn a_reply_of_gemma_always_has_its_start() {
+    let (s, _) =
+        ask_template("{{ messages[0].content + '<turn|>\n' }}{% if add_generation_prompt and tools %}<|turn>model{{ '\n' }}{% endif %}");
+    let prompt = |more: Value| {
+        let mut body = json!({ "messages": [{ "role": "user", "content": "x" }] });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", body).1["prompt"].clone()
+    };
+    assert_eq!(prompt(json!({})), "x<turn|>\n<|turn>model\n");
+    assert_eq!(prompt(json!({ "tools": light() })), "x<turn|>\n<|turn>model\n");
+    assert_eq!(prompt(json!({ "add_generation_prompt": false })), "x<turn|>\n");
+}
+
+#[test]
+fn reads_the_reasoning_and_the_calls_of_mistral() {
+    let s = with_own_marks(
+        "{% set name = c.function.name %}{{ '[TOOL_CALLS]' + name + '[ARGS]' }}{{ c.function.arguments | tojson }}",
+        "[SYSTEM_PROMPT] [/THINK]",
+    );
+    let (_, v) = s.chat("mistral", json!({}));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Done!!", "reasoning_content": "Well." }));
+    let ev = s.stream("mistral", json!({}));
+    assert_eq!((pieces(&ev, "reasoning_content").concat(), pieces(&ev, "content").concat()), ("Well.".into(), "Done!!".into()));
+    // Marks in what the user wrote mean nothing.
+    for text in ["[THINK] hello", "[/THINK] hello", "[THINK]a[/THINK] [TOOL_CALLS] hello"] {
+        assert_eq!(s.chat(text, json!({})).1["choices"][0]["message"], json!({ "role": "assistant", "content": "Hello world" }));
+    }
+    let (_, v) = s.chat("marked", json!({ "tools": light() }));
+    let message = &v["choices"][0]["message"];
+    assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": false}" }), "{v}");
+    let begun = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
+    let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] }));
+    assert_eq!(v["prompt"], "user: x\n<|x|>[THINK]hm[/THINK]So");
+}
+
 #[test]
 fn a_model_that_shows_no_format_for_calls_answers_in_text() {
     let template = TEMPLATE.replace(ASKS[0], "").replace(CALLS, "");
@@ -890,6 +990,43 @@ fn a_large_tool_call_is_not_kept_twice() {
     let (code, _) = s.post("/apply-template", body);
     let took = (status(&s, "VmHWM") - before) >> 10;
     assert!(code == 200 && took < 1000, "{code} {took} MB");
+}
+
+#[test]
+fn a_key_keeps_others_out() {
+    let s = Server::start_with(256, "127.0.0.1", |mut c| {
+        c.env("LLAMA_API_KEY", "marzipan");
+        c
+    });
+    let ask = |method: &str, path: &str, line: &str| {
+        let body = if method == "POST" { chat_body("hello", json!({})).to_string() } else { String::new() };
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n{line}\r\n", s.port, body.len());
+        read_all(s.send((head + &body).as_bytes()))
+    };
+    for (method, path) in
+        [("GET", "/props"), ("GET", "/v1/models"), ("GET", "/models/sse"), ("GET", "/x"), ("POST", "/v1/chat/completions")]
+    {
+        for line in ["", "Authorization: Bearer marzipam\r\n"] {
+            let (status, _, body) = ask(method, path, line);
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!((status, &body["error"]["type"]), (401, &json!("authentication_error")), "{path}");
+        }
+        let (status, ..) = ask(method, path, "Authorization: Bearer marzipan\r\n");
+        assert_eq!(status, if path == "/x" { 404 } else { 200 }, "{path}");
+    }
+    assert_eq!(s.get("/health"), (200, json!({ "status": "ok" })));
+    assert!(!s.log().contains("marzipan"));
+}
+
+#[test]
+fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
+    let file = |penalty| model_and_numbers(TEMPLATE, &[("general.sampling.penalty_repeat", penalty)]);
+    for (penalty, used) in [(1000.0, false), (0.0, false), (f32::NAN, false), (1.5, true)] {
+        let s = Server::start_model(256, &file(penalty), "127.0.0.1", |c| c);
+        let (status, v) = s.chat("hello", json!({}));
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(s.log().contains("'penalty_repeat', which is out of range"), !used, "{}", s.log());
+    }
 }
 
 #[test]

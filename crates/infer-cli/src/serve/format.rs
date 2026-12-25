@@ -1,8 +1,8 @@
 //! How a model writes tool calls. Common formats are listed here. Any other one is read from the chat template, which gets
 //! calls with known names and values to write down.
 
-use super::text::END_THINK;
-use infer_core::schema::literal;
+use super::text::MARKS;
+use infer_core::schema::{literal, Notation};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
 
@@ -49,8 +49,10 @@ pub struct Exact {
     pub before: Text,
     /// Between the name and the arguments.
     pub after: Text,
-    /// How each argument is written. Without this they are one JSON object.
+    /// How each argument is written. Without this they are one object.
     pub tags: Option<Tags>,
+    /// How that object is written.
+    pub notation: Notation,
     /// From the arguments of the last call on.
     pub end: Text,
     /// From the arguments of a call to the name of the next one. Without this each call opens anew.
@@ -131,6 +133,7 @@ const FORMATS: &[(&[&str], Option<&str>, Format)] = &[
                     python: false,
                     wrap: None,
                 }),
+                notation: Notation::Json,
                 end: text("</function>\n</tool_call>"),
                 again: None,
             }),
@@ -158,6 +161,7 @@ const FORMATS: &[(&[&str], Option<&str>, Format)] = &[
                     python: true,
                     wrap: None,
                 }),
+                notation: Notation::Json,
                 end: text(")]<|tool_call_end|>"),
                 again: Some(text("), ")),
             }),
@@ -173,6 +177,44 @@ const FORMATS: &[(&[&str], Option<&str>, Format)] = &[
             ends_reasoning: false,
             several: false,
             body: Body::Json { before_name: &[], arguments: "\"parameters\"", close: "" },
+        },
+    ),
+    // Gemma 4 and models made from it. It sometimes begins a call without ending its reasoning, as llama.cpp says too.
+    (
+        &["<|tool_call>call:", Notation::GEMMA_QUOTE],
+        None,
+        Format {
+            open: text("<|tool_call>"),
+            alone: false,
+            ends_reasoning: true,
+            several: true,
+            body: Body::Exact(Exact {
+                before: text("call:"),
+                after: text(""),
+                tags: None,
+                notation: Notation::Gemma,
+                end: text("<tool_call|>"),
+                again: None,
+            }),
+        },
+    ),
+    // NemoChonk, Ministral 3. A call can end the reasoning here too. Older Mistral models write an id before `[ARGS]`.
+    (
+        &["[SYSTEM_PROMPT]", "[TOOL_CALLS]", "name + '[ARGS]'"],
+        None,
+        Format {
+            open: text("[TOOL_CALLS]"),
+            alone: false,
+            ends_reasoning: true,
+            several: true,
+            body: Body::Exact(Exact {
+                before: text(""),
+                after: text("[ARGS]"),
+                tags: None,
+                notation: Notation::Json,
+                end: text(""),
+                again: None,
+            }),
         },
     ),
 ];
@@ -204,6 +246,7 @@ impl Format {
                 Body::Json { close, .. } => within(&[close]),
                 Body::Exact(e) => {
                     within(&[&e.before, &e.after, &e.end, e.again.as_deref().unwrap_or("")])
+                        || e.notation == Notation::Gemma && within(&[Notation::GEMMA_QUOTE])
                         || e.tags.as_ref().is_some_and(|t| within(&t.texts()))
                 }
             }
@@ -323,7 +366,7 @@ fn derived(render: Render, ends: &[&str]) -> Option<Format> {
             start = mark;
         }
         let head = full.get(start..name)?;
-        let start = start + head.rfind(END_THINK).map_or(0, |i| i + END_THINK.len());
+        let start = start + MARKS.iter().filter_map(|m| Some(head.rfind(m.end)? + m.end.len())).max().unwrap_or(0);
         let mut text = &full[start..];
         for end in ends.iter().filter(|e| !e.is_empty()) {
             text = text.find(end).map_or(text, |i| &text[..i]);
@@ -369,7 +412,7 @@ fn derived(render: Render, ends: &[&str]) -> Option<Format> {
         return None;
     }
     let before = before[open.len()..].to_string().into();
-    let body = Body::Exact(Exact { before, after: after.into(), tags, end: end.into(), again: again.clone() });
+    let body = Body::Exact(Exact { before, after: after.into(), tags, notation: Notation::Json, end: end.into(), again: again.clone() });
     Some(Format { open: open.into(), alone, ends_reasoning: false, several: again.is_some(), body })
 }
 
@@ -647,6 +690,22 @@ pub mod tests {
             assert_eq!(format.alone, name == "bare JSON", "{name}");
             let wrapped = matches!(&format.body, Body::Exact(Exact { tags: Some(Tags { wrap: Some(_), .. }), .. }));
             assert_eq!(wrapped, name == "tags with a wrapper for some texts", "{name}");
+        }
+    }
+
+    /// Templates with the parts of the real ones that write a call.
+    #[test]
+    fn the_calls_of_gemma_and_mistral_are_read_back() {
+        let value = "{%- macro value(v) %}{%- if v is string %}{{ '<|\"|>' + v + '<|\"|>' }}{%- elif v is boolean %}{{ 'true' if v else 'false' }}\
+            {%- elif v is mapping %}{{ '{' }}{%- for k, w in v | dictsort %}{{ k }}:{{ value(w) }}{%- if not loop.last %},{%- endif %}{%- endfor %}{{ '}' }}\
+            {%- elif v is sequence %}[{%- for w in v %}{{ value(w) }}{%- if not loop.last %},{%- endif %}{%- endfor %}]\
+            {%- else %}{{ v }}{%- endif %}{%- endmacro %}";
+        let gemma = value.to_string() + &template("", "{{ '<|tool_call>call:' + f.name }}{{ value(f.arguments) }}<tool_call|>", "", "");
+        let call = "{%- set name = f.name %}{{ '[TOOL_CALLS]' + name + '[ARGS]' }}{{ f.arguments | tojson }}";
+        let mistral = "{# [SYSTEM_PROMPT] #}".to_string() + &template("", call, "", "");
+        for (template, open) in [(gemma, "<|tool_call>"), (mistral, "[TOOL_CALLS]")] {
+            let format = round_trip(&template, "<s>", &["<|end|>"]).unwrap();
+            assert!(format.open == open && format.ends_reasoning && format.several, "{format:?}");
         }
     }
 

@@ -2,8 +2,37 @@
 
 use infer_core::reasoning::Part;
 
-pub const THINK: &str = "<think>";
-pub const END_THINK: &str = "</think>";
+/// The texts around a model's reasoning.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Marks {
+    pub open: &'static str,
+    pub end: &'static str,
+    /// The white space that templates put after `open`, before `end` and after it.
+    pub space: [&'static str; 3],
+    /// More reasoning can follow the answer, and `end` can turn up without `open`.
+    again: bool,
+}
+
+/// Those of most models come first, so that a template that knows several keeps them.
+pub const MARKS: &[Marks] = &[
+    Marks { open: "<think>", end: "</think>", space: ["\n", "\n", "\n\n"], again: false },
+    // NemoChonk and other models of Mistral
+    Marks { open: "[THINK]", end: "[/THINK]", space: ["", "", ""], again: false },
+    // Gemma 4. It can write an empty block or a single end mark after its answer, which llama.cpp drops as well.
+    Marks { open: "<|channel>thought", end: "<channel|>", space: ["\n", "\n", ""], again: true },
+];
+
+impl Marks {
+    /// The marks that a chat template knows.
+    pub fn of(template: &str) -> Option<&'static Marks> {
+        MARKS.iter().find(|m| template.contains(m.end))
+    }
+
+    /// Whether a token with this text is a mark or begins one.
+    pub fn writes(&self, token: &str) -> bool {
+        token == self.end || token.len() > 1 && self.open.starts_with(token)
+    }
+}
 
 /// Length of the longest end of `text` that could still grow into `word`.
 pub fn partial(text: &str, word: &str) -> usize {
@@ -57,29 +86,50 @@ enum At {
 pub struct Split {
     at: At,
     held: String,
-    /// Words of the answer that end the reasoning without `</think>`.
+    marks: &'static Marks,
+    /// Reasoning can still follow the answer.
+    again: bool,
+    /// Words of the answer that end the reasoning without its end mark. After them comes no more reasoning.
     or: Option<String>,
 }
 
 impl Split {
+    fn new(at: At, marks: &'static Marks) -> Split {
+        Split { at, held: String::new(), marks, again: marks.again, or: None }
+    }
+
     /// For a prompt that ends inside a reasoning block.
-    pub fn inside() -> Split {
-        Split { at: At::Reasoning, held: String::new(), or: None }
+    pub fn inside(marks: &'static Marks) -> Split {
+        Split::new(At::Reasoning, marks)
     }
 
     /// For a model that opens the block itself.
-    pub fn maybe() -> Split {
-        Split { at: At::Start, held: String::new(), or: None }
+    pub fn maybe(marks: &'static Marks) -> Split {
+        Split::new(At::Start, marks)
     }
 
     /// For a prompt that ends right after a reasoning block.
-    pub fn after() -> Split {
-        Split { at: At::Closed, held: String::new(), or: None }
+    pub fn after(marks: &'static Marks) -> Split {
+        Split::new(At::Closed, marks)
+    }
+
+    /// For a prompt that ends inside the answer.
+    pub fn answer(marks: &'static Marks) -> Split {
+        Split::new(At::Answer, marks)
     }
 
     /// Everything is the answer.
     pub fn off() -> Split {
-        Split { at: At::Answer, held: String::new(), or: None }
+        Split { again: false, ..Split::new(At::Answer, &MARKS[0]) }
+    }
+
+    pub fn marks(&self) -> &'static Marks {
+        self.marks
+    }
+
+    /// For a reply of a fixed form, whose answer may hold any text.
+    pub fn only_once(&mut self) {
+        self.again = false;
     }
 
     /// Lets `words` end the reasoning too. They belong to the answer.
@@ -117,10 +167,10 @@ impl Split {
             match self.at {
                 At::Start => {
                     let text = self.held.trim_start();
-                    if let Some(rest) = text.strip_prefix(THINK) {
+                    if let Some(rest) = text.strip_prefix(self.marks.open) {
                         self.held = rest.to_string();
                         self.at = At::Opened;
-                    } else if THINK.starts_with(text) && !last {
+                    } else if self.marks.open.starts_with(text) && !last {
                         break;
                     } else {
                         self.at = At::Answer;
@@ -134,25 +184,47 @@ impl Split {
                     self.at = if self.at == At::Opened { At::Reasoning } else { At::Answer };
                 }
                 At::Reasoning => {
-                    let (end, or) = (self.held.find(END_THINK), self.or.as_ref().and_then(|or| self.held.find(or)));
+                    let (end, or) = (self.held.find(self.marks.end), self.or.as_ref().and_then(|or| self.held.find(or)));
                     if let Some(i) = or.filter(|i| end.is_none_or(|end| *i < end)) {
                         let rest = self.held.split_off(i);
                         emit(Part::Reasoning, std::mem::replace(&mut self.held, rest));
                         self.at = At::Answer;
+                        self.again = false;
                         continue;
                     }
                     if let Some(i) = end {
-                        let rest = self.held.split_off(i + END_THINK.len());
+                        let rest = self.held.split_off(i + self.marks.end.len());
                         self.held.truncate(i);
                         emit(Part::Reasoning, std::mem::replace(&mut self.held, rest));
                         self.at = At::Closed;
                         continue;
                     }
                     let held = |word| partial(&self.held, word);
-                    let keep = if last { 0 } else { held(END_THINK).max(self.or.as_deref().map_or(0, held)) };
+                    let keep = if last { 0 } else { held(self.marks.end).max(self.or.as_deref().map_or(0, held)) };
                     let tail = self.held.split_off(self.held.len() - keep);
                     emit(Part::Reasoning, std::mem::replace(&mut self.held, tail));
                     break;
+                }
+                At::Answer if self.again => {
+                    let find = |word: &str| self.held.find(word).map(|i| (i, word.len()));
+                    let (open, end, or) = (find(self.marks.open), find(self.marks.end), self.or.as_deref().and_then(find));
+                    let Some((i, len)) = [open, end, or].into_iter().flatten().min() else {
+                        let held = |word| partial(&self.held, word);
+                        let keep = held(self.marks.open).max(held(self.marks.end)).max(self.or.as_deref().map_or(0, held));
+                        let tail = self.held.split_off(self.held.len() - if last { 0 } else { keep });
+                        emit(Part::Answer, std::mem::replace(&mut self.held, tail));
+                        break;
+                    };
+                    let rest = self.held.split_off(i);
+                    emit(Part::Answer, std::mem::replace(&mut self.held, rest));
+                    if or == Some((i, len)) {
+                        self.again = false;
+                        continue;
+                    }
+                    self.held.drain(..len);
+                    if open == Some((i, len)) {
+                        self.at = At::Opened;
+                    }
                 }
                 At::Answer => {
                     emit(Part::Answer, std::mem::take(&mut self.held));
@@ -169,7 +241,7 @@ mod tests {
     use super::*;
 
     /// Every way to cut `text` in two has to give the same split.
-    fn split(new: fn() -> Split, text: &str) -> (String, String) {
+    fn split(new: impl Fn() -> Split, text: &str) -> (String, String) {
         let run = |pieces: &[&str]| {
             let mut s = new();
             let mut out = (String::new(), String::new());
@@ -191,15 +263,16 @@ mod tests {
 
     #[test]
     fn splits_as_llama_server_does() {
-        assert_eq!(split(Split::maybe, "<think>\nabc\n</think>\n\nhi"), pair("abc\n", "hi"));
-        assert_eq!(split(Split::maybe, "<think> abc </think> hi "), pair(" abc ", " hi "));
-        assert_eq!(split(Split::maybe, "\n<think>abc</think>hi"), pair("abc", "hi"));
-        assert_eq!(split(Split::maybe, "x <think>abc</think> hi"), pair("", "x <think>abc</think> hi"));
-        assert_eq!(split(Split::maybe, "<think>abc"), pair("abc", ""));
-        assert_eq!(split(Split::inside, "\nabc</think>é</think>"), pair("\nabc", "é</think>"));
-        assert_eq!(split(Split::inside, "a < b </thi"), pair("a < b </thi", ""));
-        assert_eq!(split(Split::after, "\n\nhi\n"), pair("", "hi\n"));
-        assert_eq!(split(Split::after, "\n"), pair("", ""));
+        let (maybe, inside, after) = (|| Split::maybe(&MARKS[0]), || Split::inside(&MARKS[0]), || Split::after(&MARKS[0]));
+        assert_eq!(split(maybe, "<think>\nabc\n</think>\n\nhi"), pair("abc\n", "hi"));
+        assert_eq!(split(maybe, "<think> abc </think> hi "), pair(" abc ", " hi "));
+        assert_eq!(split(maybe, "\n<think>abc</think>hi"), pair("abc", "hi"));
+        assert_eq!(split(maybe, "x <think>abc</think> hi"), pair("", "x <think>abc</think> hi"));
+        assert_eq!(split(maybe, "<think>abc"), pair("abc", ""));
+        assert_eq!(split(inside, "\nabc</think>é</think>"), pair("\nabc", "é</think>"));
+        assert_eq!(split(inside, "a < b </thi"), pair("a < b </thi", ""));
+        assert_eq!(split(after, "\n\nhi\n"), pair("", "hi\n"));
+        assert_eq!(split(after, "\n"), pair("", ""));
         assert_eq!(split(Split::off, "\nhi"), pair("", "\nhi"));
         assert_eq!(split(Split::off, "<think>abc</think>\n\nhi"), pair("", "<think>abc</think>\n\nhi"));
     }
@@ -207,20 +280,65 @@ mod tests {
     #[test]
     fn a_call_can_end_the_reasoning() {
         let new = || {
-            let mut s = Split::inside();
+            let mut s = Split::inside(&MARKS[0]);
             s.also_ends_at(Some("<tool_call>".into()));
             s
         };
         assert_eq!(split(new, "a <tool\n<tool_call>\n</think>"), pair("a <tool\n", "<tool_call>\n</think>"));
         assert_eq!(split(new, "a</think>\n<tool_call>"), pair("a", "<tool_call>"));
         assert_eq!(split(new, "a <tool"), pair("a <tool", ""));
-        assert_eq!(split(Split::inside, "a <tool_call>"), pair("a <tool_call>", ""));
+        assert_eq!(split(|| Split::inside(&MARKS[0]), "a <tool_call>"), pair("a <tool_call>", ""));
     }
 
     #[test]
     fn a_reply_that_only_looks_like_a_tag_is_kept() {
-        assert_eq!(split(Split::maybe, "\n <thin"), pair("", "\n <thin"));
-        assert_eq!(split(Split::maybe, "\nhello"), pair("", "\nhello"));
+        let maybe = || Split::maybe(&MARKS[0]);
+        assert_eq!(split(maybe, "\n <thin"), pair("", "\n <thin"));
+        assert_eq!(split(maybe, "\nhello"), pair("", "\nhello"));
+    }
+
+    #[test]
+    fn a_template_shows_the_marks() {
+        assert_eq!(Marks::of("{{ '[THINK]' + r + '[/THINK]' }}").unwrap().open, "[THINK]");
+        assert_eq!(Marks::of("{% for part in text.split('<channel|>') %}").unwrap().open, "<|channel>thought");
+        assert_eq!(Marks::of("<think></think> <channel|> [/THINK]").unwrap().open, "<think>");
+        assert_eq!(Marks::of("{{ m.content }} <|channel|>"), None);
+        let [_, _, gemma] = MARKS else { panic!() };
+        assert!(gemma.writes("<|channel>") && gemma.writes("<channel|>") && !gemma.writes("<") && !gemma.writes("thought"));
+    }
+
+    #[test]
+    fn mistral_and_gemma_mark_their_reasoning_too() {
+        let mistral = || Split::maybe(&MARKS[1]);
+        assert_eq!(split(mistral, "[THINK]a [x] </think>[/THINK]hi [THINK]"), pair("a [x] </think>", "hi [THINK]"));
+        assert_eq!(split(mistral, "[THINK]never closed [/THIN"), pair("never closed [/THIN", ""));
+        assert_eq!(split(mistral, "[THIN air]"), pair("", "[THIN air]"));
+        let gemma = || Split::maybe(&MARKS[2]);
+        assert_eq!(split(gemma, "<|channel>thought\na < b\n<channel|>hi"), pair("a < b\n", "hi"));
+        assert_eq!(split(gemma, "<|channel>thought\nnever closed"), pair("never closed", ""));
+        // An empty block, one after the answer, and an end without a start.
+        assert_eq!(split(gemma, "<|channel>thought\n<channel|>hi<|channel>thought\n<channel|>"), pair("", "hi"));
+        assert_eq!(split(gemma, "hi<channel|> you <|chan"), pair("", "hi you <|chan"));
+        assert_eq!(split(|| Split::inside(&MARKS[2]), "a<channel|>b"), pair("a", "b"));
+    }
+
+    /// The text of a call can hold the marks, for example when it writes a file about them.
+    #[test]
+    fn what_follows_a_call_is_no_reasoning() {
+        let new = || {
+            let mut s = Split::maybe(&MARKS[2]);
+            s.also_ends_at(Some("<|tool_call>".into()));
+            s
+        };
+        let call = "<|tool_call>x<channel|><|channel>thought y";
+        assert_eq!(split(new, &format!("hi {call}")), pair("", &format!("hi {call}")));
+        assert_eq!(split(new, &format!("<|channel>thought\na {call}")), pair("a ", call));
+        let fixed = || {
+            let mut s = Split::maybe(&MARKS[2]);
+            s.only_once();
+            s
+        };
+        assert_eq!(split(fixed, "<|channel>thought\na<channel|>b<channel|>"), pair("a", "b<channel|>"));
     }
 
     #[test]
