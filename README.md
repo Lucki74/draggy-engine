@@ -83,6 +83,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
 | Nomic Embed Text, for `embed` and `serve --embedding` only | `nomic-bert` | GGUF |
+| ModernBERT models such as Bekko Embedding, for the same two only | `modern-bert` | GGUF |
 
 A large model may come in several files, such as `name-00001-of-00002.gguf`. Download all of them into one folder and open the first. `models rm` on the first deletes them all.
 

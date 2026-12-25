@@ -9,7 +9,7 @@ For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5
 For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
 For those in tests/common/nemochonk.rs it is `--test nemochonk` and `nemochonk.json nemochonk nemochonk_index nemochonk_plain`.
 
-For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first`. The answers of the HTTP
+For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first modern modern_first`. The answers of the HTTP
 server for one of them go to `crates/infer-cli/tests/embeddings/llama.json` with `replies:nomic_first`.
 
 Uses llama.cpp's CPU code with unquantized caches. Needs only the Python standard library.
@@ -139,7 +139,7 @@ def record_replies(folder, model):
 def record_one(folder, models, name):
     if name.startswith("replies:"):
         return record_replies(folder, f"{models}/{name.removeprefix('replies:')}.gguf")
-    return (record_vectors if name.startswith("nomic") else record)(folder, f"{models}/{name}.gguf")
+    return (record_vectors if name.startswith(("nomic", "modern")) else record)(folder, f"{models}/{name}.gguf")
 
 
 llama, models, out, *names = sys.argv[1:]
