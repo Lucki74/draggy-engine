@@ -932,15 +932,25 @@ impl Model {
 
     /// Like `load`, but moves the weight matrices the accelerator accepts into its memory.
     pub fn load_with(path: &Path, acc: Option<Arc<dyn Accel>>) -> Result<Model> {
+        Self::load_from(path, acc, false)
+    }
+
+    /// Like `load`, for a model that the CPU is going to compute. The weights of a GGUF file are read from the disk
+    /// while the rest loads, instead of a page at a time on the first token.
+    pub fn load_for_cpu(path: &Path) -> Result<Model> {
+        Self::load_from(path, None, true)
+    }
+
+    fn load_from(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
         if path.is_dir() || matches!(ext.as_deref(), Some("safetensors") | Some("json")) {
             Self::load_hf(path, acc)
         } else {
-            Self::load_gguf(path, acc)
+            Self::load_gguf(path, acc, read_ahead)
         }
     }
 
-    fn load_gguf(path: &Path, acc: Option<Arc<dyn Accel>>) -> Result<Model> {
+    fn load_gguf(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let start = Instant::now();
         let g = Gguf::open(path)?;
         log::debug!("load: {} ms for the file's header", start.elapsed().as_millis());
@@ -948,6 +958,10 @@ impl Model {
         let arch =
             g.get_str("general.architecture").ok_or_else(|| Error::new(Code::GgufCorrupt, "general.architecture missing"))?.to_string();
         let meta = Meta::from_gguf(&g, &arch)?;
+        // The experts of a mixture are read as they are chosen, and a file that does not fit would push itself out.
+        if read_ahead && meta.x.n_expert == 0 && file_bytes < crate::hardware::ram_available() {
+            g.read_ahead();
+        }
         let start = Instant::now();
         let tok = Tokenizer::from_gguf(&g)?;
         log::debug!("load: {} ms for the tokenizer", start.elapsed().as_millis());
