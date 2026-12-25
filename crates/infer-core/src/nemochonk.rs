@@ -2,13 +2,13 @@
 //! layers have linear attention, a few ordinary attention without any positions, and only some have a feed-forward
 //! block, which can hold experts that work on a shorter vector.
 //!
-//! In a long text, an index picks the tokens that ordinary attention looks at. This version has no such index, so it
-//! reads no more tokens than the index would let through anyway.
+//! In a long text, an index picks the tokens that ordinary attention looks at (token_index.rs).
 //!
 //! Follows llama.cpp at commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f (src/models/nemochonk.cpp, `build_moe_ffn` and
 //! `build_relu_clamp` in src/llama-graph.cpp).
 //! MIT License, Copyright (c) 2023-2026 The ggml authors. The license text is in NOTICE.
 
+use crate::block_index::Keys;
 use crate::cpu::attention::{Attention, Cache, KvType};
 use crate::cpu::math;
 use crate::delta_net::{corrupt, sigmoid, Memory};
@@ -17,10 +17,11 @@ use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
 use crate::known;
 use crate::model::{checked, note_experts, Job, Mat, Src, Worker, MAX_SIZE};
+use crate::token_index::{self, Picks, TokenIndex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Every setting that is read here or in `Meta::from_gguf`, and at the end two that change nothing: no layer has rotary
-/// positions, and the index has no part in what is computed.
+/// Every setting that is read here or in `Meta::from_gguf`, and at the end two that change nothing, as no layer has
+/// rotary positions.
 const SETTINGS: [&str; 33] = [
     "vocab_size",
     "context_length",
@@ -50,22 +51,11 @@ const SETTINGS: [&str; 33] = [
     "ssm.time_step_rank",
     "ssm.inner_size",
     "ssm.decay_min",
-    "rope.freq_base",
-    "rope.dimension_count",
     "attention.layer_norm_epsilon",
     "attention.indexer.head_count",
     "attention.indexer.key_length",
-];
-
-/// The index of a layer with ordinary attention. It has no part in what is computed.
-const INDEX: [&str; 7] = [
-    "indexer.q_norm.weight",
-    "indexer.q_norm.bias",
-    "indexer.k_norm.weight",
-    "indexer.k_norm.bias",
-    "indexer.attn_q_b.weight",
-    "indexer.attn_k.weight",
-    "indexer.proj.weight",
+    "rope.freq_base",
+    "rope.dimension_count",
 ];
 
 const STREAMS: usize = 3;
@@ -104,8 +94,7 @@ pub(crate) struct Plan {
     decay_min: Option<f32>,
     head_dim: usize,
     routing: Routing,
-    /// Tokens that the index picks. Ordinary attention sees all of a text that is no longer.
-    most_tokens: usize,
+    index: token_index::Shape,
 }
 
 impl Plan {
@@ -152,6 +141,12 @@ impl Plan {
         }
         let number = |s: &str| g.get_f64(&key(s)).filter(|v| v.is_finite()).ok_or_else(|| bad(s)).map(|v| v as f32);
         number("attention.layer_norm_rms_epsilon")?;
+        let index = token_index::Shape {
+            heads: need("attention.indexer.head_count")?,
+            dim: need("attention.indexer.key_length")?,
+            keep: need("attention.indexer.top_k")?,
+            eps: number("attention.layer_norm_epsilon")?,
+        };
         let decay_min = if g.get(&key("ssm.decay_min")).is_some() { Some(number("ssm.decay_min")?) } else { None };
         // Only a value below 0 is a limit.
         let decay_min = decay_min.filter(|v| *v < 0.0);
@@ -197,7 +192,7 @@ impl Plan {
         if g.tensor("output.weight").is_none() {
             return Err(Error::new(Code::MissingTensor, "model is missing tensor output.weight"));
         }
-        Ok(Plan { layers, linear_heads, decay_min, head_dim, routing, most_tokens: need("attention.indexer.top_k")? })
+        Ok(Plan { layers, linear_heads, decay_min, head_dim, routing, index })
     }
 
     pub fn n_layer(&self) -> usize {
@@ -218,11 +213,6 @@ impl Plan {
     pub fn experts_used(&self) -> usize {
         let used = |l: &Shape| if let Some(FfnShape::Experts(_, used)) = l.ffn { used } else { 0 };
         self.layers.iter().map(used).max().unwrap_or(0)
-    }
-
-    /// The longest text that this version reads.
-    pub fn most_tokens(&self) -> usize {
-        self.most_tokens
     }
 }
 
@@ -282,7 +272,7 @@ impl Write {
 #[allow(clippy::large_enum_variant)]
 enum Mixer {
     Linear(DeltaProduct),
-    Attention { q: Mat, k: Mat, v: Mat, out: Mat },
+    Attention([Mat; 4], TokenIndex),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -417,7 +407,8 @@ pub(crate) struct NemoChonk {
     /// Weights of the streams at the end.
     last: Vec<f32>,
     head_dim: usize,
-    pub most_tokens: usize,
+    /// Length of a key of the index.
+    index_dim: usize,
 }
 
 impl NemoChonk {
@@ -429,13 +420,13 @@ impl NemoChonk {
             let mixer = if shape.linear {
                 Mixer::Linear(DeltaProduct::load(src, i, plan.linear_heads, plan.decay_min, n_embd, &place)?)
             } else {
-                INDEX.iter().for_each(|s| src.skip(&b(s)));
-                Mixer::Attention {
-                    q: mat("attn_q.weight", n_embd, n_head * plan.head_dim)?,
-                    k: mat("attn_k.weight", n_embd, plan.head_dim)?,
-                    v: mat("attn_v.weight", n_embd, plan.head_dim)?,
-                    out: mat("attn_output.weight", n_head * plan.head_dim, n_embd)?,
-                }
+                let mats = [
+                    mat("attn_q.weight", n_embd, n_head * plan.head_dim)?,
+                    mat("attn_k.weight", n_embd, plan.head_dim)?,
+                    mat("attn_v.weight", n_embd, plan.head_dim)?,
+                    mat("attn_output.weight", n_head * plan.head_dim, n_embd)?,
+                ];
+                Mixer::Attention(mats, TokenIndex::load(src, i, plan.index, n_embd, &place)?)
             };
             let ffn = match shape.ffn {
                 None => None,
@@ -457,7 +448,7 @@ impl NemoChonk {
             layers: plan.layers.iter().enumerate().map(layer).collect::<Result<_>>()?,
             last: src.f32_tensor("hc_head_read.weight", STREAMS)?,
             head_dim: plan.head_dim,
-            most_tokens: plan.most_tokens,
+            index_dim: plan.index.dim,
         })
     }
 
@@ -467,10 +458,16 @@ impl NemoChonk {
         self.layers.iter().map(|l| Cache::new(kind, rows(l), 1, self.head_dim)).collect()
     }
 
+    /// Room for the keys of the index for `n_ctx` tokens in the same layers.
+    pub fn keys(&self, n_ctx: usize) -> Vec<Keys> {
+        let dim = |l: &Layer| if matches!(l.mixer, Mixer::Linear(_)) { 0 } else { self.index_dim };
+        self.layers.iter().map(|l| Keys::of_tokens(dim(l), n_ctx)).collect()
+    }
+
     /// Cache bytes for each token (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
         let cached = self.layers.iter().filter(|l| !matches!(l.mixer, Mixer::Linear(_))).count();
-        (cached * 2 * self.head_dim * 2) as u64
+        (cached * (2 * self.head_dim + self.index_dim) * 2) as u64
     }
 
     /// Lengths of what each layer remembers.
@@ -489,6 +486,7 @@ impl NemoChonk {
         pos: usize,
         eps: f32,
         caches: &mut [Cache],
+        keys: &mut [Keys],
         memory: &mut Option<Memory>,
         cancel: &AtomicBool,
         lines: &mut String,
@@ -508,7 +506,10 @@ impl NemoChonk {
                     let (before, after) = memory.as_mut().expect("a model with linear attention has a memory").layer(i);
                     net.forward(w, &xn, eps, before, after)
                 }
-                Mixer::Attention { q, k, v, out } => self.attend(w, [q, k, v, out], &xn, pos, &mut caches[i]),
+                Mixer::Attention(mats, index) => {
+                    let picks = index.pick(w, &xn, pos, &mut keys[i].tokens);
+                    self.attend(w, mats, &xn, pos, &mut caches[i], &picks)
+                }
             };
             l.write.run(w, &mut x, &y, d);
             if let Some((read, ffn, write)) = &l.ffn {
@@ -531,11 +532,13 @@ impl NemoChonk {
         Ok(sum_streams(w, &x, &self.last, d))
     }
 
-    fn attend(&self, w: &mut Worker, [wq, wk, wv, out]: [&Mat; 4], x: &[f32], pos: usize, cache: &mut Cache) -> Vec<f32> {
+    /// Ordinary attention to the tokens in `picks`.
+    fn attend(&self, w: &mut Worker, [wq, wk, wv, out]: &[Mat; 4], x: &[f32], pos: usize, cache: &mut Cache, picks: &Picks) -> Vec<f32> {
         let n = x.len() / wq.cols;
         let (mut q, mut k, mut v) = (vec![0f32; n * wq.rows], vec![0f32; n * wk.rows], vec![0f32; n * wv.rows]);
         w.mul(vec![Job { mat: wq, x, out: &mut q }, Job { mat: wk, x, out: &mut k }, Job { mat: wv, x, out: &mut v }]);
         cache.store(w.cpu(), w.pool, pos, &k, &v);
+        let sees = |t: usize, position: usize| picks.has(t, position);
         let how = Attention {
             cache,
             heads: wq.rows / self.head_dim,
@@ -543,7 +546,7 @@ impl NemoChonk {
             softcap: 0.0,
             window: usize::MAX,
             sinks: None,
-            sees: None,
+            sees: Some(&sees),
         };
         let mut seen = vec![0f32; q.len()];
         how.run(w.cpu(), w.pool, &q, pos, &mut seen);

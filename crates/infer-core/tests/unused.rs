@@ -77,6 +77,34 @@ fn every_weight_is_used_or_refused() {
     }
 }
 
+/// Short texts don't need the index of NemoChonk, but a file without a part of it would fail in a long one.
+#[test]
+fn the_index_of_nemochonk_is_whole() {
+    for g in [nemochonk(), nemochonk_plain()] {
+        // Layer 6 guesses ahead and doesn't run.
+        let runs = |n: &String| n.contains(".indexer.") && !n.starts_with("blk.6.");
+        let index: Vec<String> = g.tensors.iter().map(|t| t.name.clone()).filter(runs).collect();
+        assert!(!index.is_empty() && index.len() % 7 == 0, "{index:?}");
+        for name in &index {
+            let (mut without, mut short) = (g.clone(), g.clone());
+            without.remove(name);
+            let e = load(&without).err().unwrap();
+            assert!(e.code == Code::MissingTensor && e.message.contains(name), "{e}");
+            let t = short.tensor(name);
+            *t.dims.last_mut().unwrap() /= 2;
+            t.data.truncate(t.data.len() / 2);
+            let e = load(&short).err().unwrap();
+            assert!(e.code == Code::GgufCorrupt && e.message.contains(name), "{e}");
+        }
+        let layer = index[0].split(".indexer.").next().unwrap();
+        // Layer 0 has linear attention and so no use for an index.
+        for name in [format!("{layer}.indexer.new.weight"), format!("{layer}.indexer.proj.bias"), "blk.0.indexer.proj.weight".into()] {
+            let e = load(&with(g.clone(), &name)).err().unwrap();
+            assert!(e.code == Code::UnsupportedArch && e.message.ends_with(&format!(": {name}")), "{e}");
+        }
+    }
+}
+
 #[test]
 fn weights_for_other_tasks_are_left_out() {
     for g in all() {
