@@ -233,6 +233,7 @@ pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>
 
 pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     let start = Instant::now();
+    infer_core::loading::reset();
     let m = load_on_backend(p)?;
     log::debug!("load: {} ms for the whole model", start.elapsed().as_millis());
     mark("the model is loaded");

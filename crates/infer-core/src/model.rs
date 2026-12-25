@@ -18,6 +18,7 @@ use crate::graph::{
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known;
+use crate::loading;
 use crate::minicpm5;
 use crate::mmap::Bytes;
 use crate::nemochonk::{self, NemoChonk};
@@ -135,6 +136,7 @@ impl Mat {
             if let Some(id) = a.upload(self.ty, self.rows, self.cols, self.data()) {
                 self.gpu = Some(GpuRef { acc: a.clone(), id, row0: 0 });
             }
+            loading::add(self.bytes());
         }
         self
     }
@@ -1042,6 +1044,14 @@ impl Model {
         file_bytes: u64,
         acc: Option<Arc<dyn Accel>>,
     ) -> Result<Model> {
+        if acc.is_some() {
+            // The table with vectors for each token stays in the file, so no card ever gets it.
+            let table = match &src {
+                Src::Gguf(g) => g.tensor("per_layer_token_embd.weight").map_or(0, |t| t.nbytes),
+                Src::St(_) => 0,
+            };
+            loading::expect(file_bytes - table);
+        }
         let off = |m: Mat| m.offload(acc.as_ref());
         let Meta {
             arch,
