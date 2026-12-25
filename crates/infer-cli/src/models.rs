@@ -38,6 +38,8 @@ pub fn library(dir: &Path) -> Vec<LocalModel> {
             match ext.as_str() {
                 "gguf" => {
                     let (quant, arch, size) = match Gguf::open(&p) {
+                        // Only a vocabulary, which can't run.
+                        Ok(g) if g.tensors.is_empty() => continue,
                         Ok(g) => {
                             let mut counts = std::collections::HashMap::new();
                             for t in &g.tensors {
@@ -571,6 +573,8 @@ mod tests {
         let dir = tmp("lib");
         std::fs::write(dir.join("a.safetensors"), b"x").unwrap();
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        // Version 3 with neither tensors nor settings.
+        std::fs::write(dir.join("vocabulary.gguf"), [&b"GGUF\x03\0\0\0"[..], &[0; 16]].concat()).unwrap();
         let l = library(&dir);
         assert_eq!(l.len(), 1);
         let outside = tmp("outside").join("o.gguf");
