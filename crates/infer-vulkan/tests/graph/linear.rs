@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[path = "../../../infer-core/tests/common/mod.rs"]
-mod common;
+pub mod common;
 
 const VOCAB: u32 = 250;
 const N_CTX: usize = 1536;
@@ -27,7 +27,7 @@ fn bytes() -> Sizes {
 }
 
 /// The model on the CPU and on the graph.
-fn both(sizes: &Sizes, without: Without) -> [Arc<Model>; 2] {
+pub fn both(sizes: &Sizes, without: Without) -> [Arc<Model>; 2] {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let name = format!("draggy-graph-linear-{}-{}.gguf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
     let path = std::env::temp_dir().join(name);
@@ -41,11 +41,11 @@ fn both(sizes: &Sizes, without: Without) -> [Arc<Model>; 2] {
     [Arc::new(cpu), Arc::new(gpu)]
 }
 
-fn tokens(seed: u32, n: usize) -> Vec<u32> {
+pub fn tokens(seed: u32, n: usize) -> Vec<u32> {
     (0..n as u32).map(|i| (i * i * 7 + i * 31 + seed * 97) % VOCAB).collect()
 }
 
-fn session(m: &Arc<Model>) -> Session {
+pub fn session(m: &Arc<Model>) -> Session {
     Session::new(m.clone(), N_CTX)
 }
 
