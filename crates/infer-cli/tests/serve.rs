@@ -232,6 +232,8 @@ fn describes_the_model_and_counts_tokens() {
     assert_eq!(count(json!({ "model": "x", "content": "abc" })), 3);
     assert_eq!(count(json!({ "content": "" })), 0);
     assert_eq!(count(json!({ "content": "abc", "add_special": true })), 4);
+    assert_eq!(count(json!({ "content": "", "add_special": true })), 1, "the start token");
+    assert_eq!(count(json!({ "add_special": true })), 0);
     let (_, prompt) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "say hello" }] }));
     assert_eq!(prompt, json!({ "prompt": "user: say hello\n<|hello|>" }));
     // Draggy follows the load over HTTP/1.0, where the end of the connection ends the feed.
