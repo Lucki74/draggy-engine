@@ -92,7 +92,7 @@ mod tests {
     #[test]
     fn gelu_is_the_exact_one() {
         // From Python: x * (1 + math.erf(x / math.sqrt(2))) / 2.
-        let (x, want) = ([-3.0, -1.0, -0.5, 0.5, 1.0, 3.0], [-0.0040496941, -0.15865525, -0.15426877, 0.34573123, 0.84134475, 2.9959503]);
+        let (x, want) = ([-3.0, -1.0, -0.5, 0.5, 1.0, 3.0], [-0.0040497, -0.15865525, -0.15426877, 0.34573123, 0.8413447, 2.9959503]);
         for name in [None, Some("gelu"), Some("gelu_python")] {
             let mut got = x;
             gated_act(Cpu::get(), &mut got, &[1.0; 6], activation(name).unwrap());
