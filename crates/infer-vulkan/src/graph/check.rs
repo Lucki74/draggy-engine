@@ -1,9 +1,10 @@
 //! Runs the kernels that depend on how a driver handles matrices and subgroups on small random data, and compares
 //! them with the CPU. Every model load does this, as nobody has tested most cards and drivers.
 
+use super::few::Few;
 use super::linear::{Past, Rest, Rooms};
 use super::vk::{Buffer, Place, Slice, Traits};
-use super::{has_nv_tiles, vector_kind, Acts, Builder, Heads, Mat, Net, Out, Reads, Tiles};
+use super::{has_nv_tiles, vector_kind, Acts, Builder, Heads, Mat, Net, Out, Reads, Tiles, VectorKind};
 use infer_core::graph::{LinearShape, Timing};
 use infer_core::quant::{dequantize_row, GgmlType};
 use infer_core::threads::on_threads;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub enum Wrong {
     Batch(GgmlType),
     Vector(GgmlType),
+    Few(GgmlType),
     Attention,
     Linear,
 }
@@ -23,6 +25,7 @@ impl Wrong {
         match self {
             Wrong::Batch(ty) => format!("products of {} matrices", ty.name()),
             Wrong::Vector(ty) => format!("products of {} matrices with one token", ty.name()),
+            Wrong::Few(ty) => format!("products of {} matrices with few tokens", ty.name()),
             Wrong::Attention => "attention".into(),
             Wrong::Linear => "linear attention".into(),
         }
@@ -36,6 +39,7 @@ impl Wrong {
             Wrong::Batch(_) => &mut t.int_matrix,
             Wrong::Vector(_) if t.wide_vectors => &mut t.wide_vectors,
             Wrong::Vector(_) => &mut t.float_vectors,
+            Wrong::Few(_) => &mut t.few_tokens,
             Wrong::Attention if t.float_matrix && t.wide_attention => &mut t.wide_attention,
             Wrong::Attention => &mut t.float_matrix,
             // There is only one kernel for each part.
@@ -123,17 +127,29 @@ type Part<'a> = Box<dyn FnOnce(&mut Check) -> Result<(), String> + Send + 'a>;
 /// Checks the kernels for many tokens. Returns the first that computes something else than the CPU, or `None` when all
 /// are right. The log gets every one.
 pub fn batches(net: &Net, tiles: &Tiles) -> Result<Option<Wrong>, String> {
-    run(net, tiles, batch_parts(tiles))
+    run(net, tiles, None, batch_parts(tiles))
 }
 
-/// The same for attention and the kernels for one token, and with `batches` for those of `net` for many tokens.
-pub fn usual(net: &Net, batches: bool) -> Result<Option<Wrong>, String> {
+/// The same for the kernels for a pass of few tokens.
+pub fn few(net: &Net, few: &Few) -> Result<Option<Wrong>, String> {
+    let part = |(kind, cols)| Box::new(move |c: &mut Check| c.few(kind, cols, few.tokens)) as Part;
+    run(net, net.tiles(), Some(few), kinds(net).into_iter().map(part).collect())
+}
+
+/// The kinds of kernels for one token in use, and the columns of a matrix of each.
+fn kinds(net: &Net) -> Vec<(VectorKind, usize)> {
     let mut kinds: Vec<(_, usize)> = Vec::new();
     for m in net.mats() {
         if !kinds.iter().any(|(k, _)| *k == m.kind) {
             kinds.push((m.kind, m.cols));
         }
     }
+    kinds
+}
+
+/// The same for attention and the kernels for one token, and with `batches` for those of `net` for many tokens.
+pub fn usual(net: &Net, batches: bool) -> Result<Option<Wrong>, String> {
+    let kinds = kinds(net);
     let mut parts: Vec<Part> = vec![Box::new(|c| kinds.into_iter().try_for_each(|(kind, cols)| c.vector(kind, cols)))];
     parts.extend([1, 70].map(|n| Box::new(move |c: &mut Check| c.attention(n)) as Part));
     if let Some(s) = net.linear {
@@ -145,7 +161,7 @@ pub fn usual(net: &Net, batches: bool) -> Result<Option<Wrong>, String> {
     if batches {
         parts.extend(batch_parts(&net.kernels.tiles));
     }
-    run(net, &net.kernels.tiles, parts)
+    run(net, &net.kernels.tiles, None, parts)
 }
 
 fn batch_parts(tiles: &Tiles) -> Vec<Part<'static>> {
@@ -157,21 +173,21 @@ fn batch_parts(tiles: &Tiles) -> Vec<Part<'static>> {
 
 /// Prepares the parts on a thread each, as the CPU takes far longer for the right values than the GPU for its own. The
 /// GPU then runs all of them at once.
-fn run(net: &Net, tiles: &Tiles, parts: Vec<Part>) -> Result<Option<Wrong>, String> {
+fn run(net: &Net, tiles: &Tiles, few: Option<&Few>, parts: Vec<Part>) -> Result<Option<Wrong>, String> {
     let n = parts.len();
     let left = Mutex::new(parts.into_iter().enumerate());
     let prepare = || {
         let mut made = Vec::new();
         loop {
             let Some((i, part)) = left.lock().unwrap_or_else(PoisonError::into_inner).next() else { return made };
-            let mut c = Check::new(net, tiles);
+            let mut c = Check::new(net, tiles, few);
             made.push((i, part(&mut c).map(|()| (c.b.steps, c.results))));
         }
     };
     let mut made: Vec<_> = on_threads(n, "check", prepare).into_iter().flatten().collect();
     // In the order of the parts, as the first wrong kernel is the one that gives way.
     made.sort_by_key(|(i, _)| *i);
-    let mut all = Check::new(net, tiles);
+    let mut all = Check::new(net, tiles, few);
     for (_, part) in made {
         let (steps, results) = part?;
         all.b.steps.extend(steps);
@@ -202,8 +218,8 @@ fn half_to_float(h: u16) -> f32 {
 }
 
 impl<'a> Check<'a> {
-    fn new(net: &'a Net, tiles: &'a Tiles) -> Check<'a> {
-        Check { b: Builder { net, tiles, steps: Vec::new(), tile: None }, rng: Rng(0x9e3779b9), results: Vec::new() }
+    fn new(net: &'a Net, tiles: &'a Tiles, few: Option<&'a Few>) -> Check<'a> {
+        Check { b: Builder { net, tiles, few, steps: Vec::new(), tile: None }, rng: Rng(0x9e3779b9), results: Vec::new() }
     }
 
     fn run(self) -> Result<Option<Wrong>, String> {
@@ -294,13 +310,23 @@ impl<'a> Check<'a> {
     }
 
     /// Products with the last of three tokens.
-    fn vector(&mut self, kind: super::VectorKind, cols: usize) -> Result<(), String> {
+    fn vector(&mut self, kind: VectorKind, cols: usize) -> Result<(), String> {
         let (w, at) = self.matrix(kind.0, ROWS, cols)?;
         let mat = Mat { ty: kind.0, rows: ROWS, cols, kind, at };
         let x = self.rng.acts(3 * cols);
         let a = self.of_acts(&x, 3)?;
         self.b.convert(&a, &[(&mat, 1)]);
         self.products((Wrong::Vector(kind.0), format!("{} for one token", kind.0.name())), &mat, &w, &a, &x[2 * cols..], 1)
+    }
+
+    /// Products with all of `n` tokens by the kernels for few.
+    fn few(&mut self, kind: VectorKind, cols: usize, n: usize) -> Result<(), String> {
+        let (w, at) = self.matrix(kind.0, ROWS, cols)?;
+        let mat = Mat { ty: kind.0, rows: ROWS, cols, kind, at };
+        let x = self.rng.acts(n * cols);
+        let a = self.of_acts(&x, n)?;
+        self.b.convert(&a, &[(&mat, n)]);
+        self.products((Wrong::Few(kind.0), format!("{} for {n} tokens as vectors", kind.0.name())), &mat, &w, &a, &x, n)
     }
 
     fn products(&mut self, (what, name): (Wrong, String), mat: &Mat, w: &[f32], a: &Acts, x: &[f32], m: usize) -> Result<(), String> {
@@ -323,10 +349,12 @@ impl<'a> Check<'a> {
         self.b.mat(mat, a, m, Out::Add(&add, &from));
         let sum = want.iter().zip(&other).map(|(a, b)| a + b).collect();
 
-        // Row `t` goes to cache row `m - 1 - t`.
-        let (cache, pos) = (self.buffer(want.len() * 2)?, self.of_numbers((0..m as u32).rev())?);
+        // Row `t` goes to cache row `m - 1 - t`, or to `t` with kernels that take only the first position.
+        let in_order = m > 1 && self.b.as_vectors(m);
+        let row = |t: u32| if in_order { t } else { m as u32 - 1 - t };
+        let (cache, pos) = (self.buffer(want.len() * 2)?, self.of_numbers((0..m as u32).map(row))?);
         self.b.mat(mat, a, m, Out::Cache(&cache, &pos));
-        let turned = want.chunks(mat.rows).rev().flatten().copied().collect();
+        let turned = (0..m as u32).flat_map(|t| &want[row(t) as usize * mat.rows..][..mat.rows]).copied().collect();
 
         self.results.push((what, format!("{name} to the cache"), cache.buffer(), Want::Halves(turned)));
         self.results.push((what, format!("{name} plus residual"), add.buffer(), Want::Floats(sum)));
@@ -351,7 +379,7 @@ impl<'a> Check<'a> {
         let out = self.buffer(n * h * hd * 4)?;
         let splits = self.buffer((h * hd + h * 2) * net.split(KV).0 * 4)?;
         let heads = Heads { q: self.of_floats(&q)?, out: out.clone(), splits };
-        self.b.attention(&heads, (&kc, &vc), &pos, n, KV);
+        self.b.attention(&heads, (&kc, &vc), &pos, n, KV, self.b.net.attn_scale);
 
         let mut want = Vec::with_capacity(n * h * hd);
         for t in 0..n {
