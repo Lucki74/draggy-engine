@@ -24,6 +24,7 @@ use infer_core::graph::{
     LinearShape, LoadError, StepTime, Times, Timing, Weight,
 };
 use infer_core::quant::GgmlType;
+use infer_core::loading;
 use infer_core::threads::{both, on_threads};
 use late::Late;
 use linear::Linear;
@@ -659,6 +660,7 @@ fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)], stop: &AtomicBool) 
     let start = Instant::now();
     let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..w.data.len()).step_by(PIECE).map(move |at| (to, w, at))).collect();
     let (copied, reading) = (AtomicUsize::new(0), AtomicU64::new(0));
+    loading::expect(weights.iter().map(|(_, w)| w.data.len() as u64).sum());
     let copy = |(up, handles): &mut (Uploader, Handles), i: usize| {
         let (to, w, at) = &pieces[i];
         let len = PIECE.min(w.data.len() - at);
@@ -670,6 +672,7 @@ fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)], stop: &AtomicBool) 
             read
         })?;
         copied.fetch_add(1, Ordering::Relaxed);
+        loading::add(len as u64);
         Ok(())
     };
     let done = share_out(pieces.len(), stop, || (Uploader::new(gpu), Handles::default()), copy);

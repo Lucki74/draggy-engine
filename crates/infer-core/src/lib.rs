@@ -20,6 +20,7 @@ mod hyper;
 #[rustfmt::skip]
 mod iq_tables;
 mod known;
+pub mod loading;
 mod minicpm5;
 pub mod mmap;
 pub mod model;
