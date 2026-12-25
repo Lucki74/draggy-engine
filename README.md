@@ -78,7 +78,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | NemoChonk | `nemochonk` | GGUF |
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
-| Nomic Embed Text, for `embed` only | `nomic-bert` | GGUF |
+| Nomic Embed Text, for `embed` and `serve --embedding` only | `nomic-bert` | GGUF |
 
 A large model may come in several files, such as `name-00001-of-00002.gguf`. Download all of them into one folder and open the first. `models rm` on the first deletes them all.
 
@@ -201,6 +201,15 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 | `POST /tokenize`, `POST /apply-template` | The tokens of a text, and the prompt made from a list of messages |
 
 It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
+
+For search by meaning, start a server of its own with an embedding model:
+
+```bash
+draggy-engine serve -m nomic-embed-text-v1.5.Q4_K_M.gguf --embedding --port 8081
+curl http://127.0.0.1:8081/v1/embeddings -d '{"input": ["a cat", "a dog"]}'
+```
+
+It answers only `GET /health` and `POST /v1/embeddings`, and runs on the CPU. `input` is a text, a list of token ids, or a list of up to 2,048 of these. `encoding_format` can be `float` or `base64`. Vectors from the engine and from llama.cpp differ slightly, so don't mix them in one index.
 
 A request can limit what the model writes with a GBNF `grammar`, a JSON schema or `tools`. The engine then only picks tokens that fit, so a tool call always names a tool you sent and its arguments are valid JSON. As in `llama-server`, a model whose template can write several calls may make several, unless `parallel_tool_calls` is `false`. The formats of Qwen 2.5 to Qwen 4, LFM2 and LFM2.5, and Llama 3.1 and later are built in. For other models the server reads the format from the chat template, by letting it write a call. If that shows none, the model still sees the tools, but its calls stay in the text, and a request that demands a call gets `E7003`.
 
