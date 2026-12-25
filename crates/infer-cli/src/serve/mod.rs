@@ -1,6 +1,7 @@
 //! `serve`: a local HTTP server with the part of llama-server's API that Draggy uses.
 
 mod api;
+mod embeddings;
 mod format;
 mod http;
 mod room;
@@ -12,6 +13,7 @@ mod worker;
 use crate::renderer::Renderer;
 use api::{Form, Labels, Refusal, Served};
 use clap::Args;
+use embeddings::Embeddings;
 use format::Format;
 use infer_core::gguf::Gguf;
 use infer_core::hardware;
@@ -72,8 +74,14 @@ pub struct ServeArgs {
     /// Default min-p for requests that name none
     #[arg(long)]
     min_p: Option<f32>,
-    /// Replies written at once. Only 1: more requests wait their turn [also -np]
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=1))]
+    /// Serve an embedding model, which only answers /v1/embeddings. It runs on the CPU
+    #[arg(long, visible_alias = "embeddings")]
+    embedding: bool,
+    /// How the vectors of the tokens become one: mean or cls. Only what the model has [needs --embedding]
+    #[arg(long, requires = "embedding")]
+    pooling: Option<String>,
+    /// Always 1, as more requests wait their turn. With --embedding, a text gets this part of the context [also -np]
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..))]
     parallel: u8,
     /// Accepted for llama-server's sake and always on
     #[arg(long)]
@@ -133,6 +141,8 @@ struct Server {
     keys: Vec<String>,
     loaded: OnceLock<Loaded>,
     queue: Queue,
+    /// In place of `loaded` and `queue` when the server has an embedding model.
+    embeddings: Option<Embeddings>,
     connections: AtomicUsize,
     room: Room,
     stopping: AtomicBool,
@@ -149,6 +159,9 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
             ))
         }
     };
+    if args.parallel > 1 && !args.embedding {
+        return Err(Error::new(Code::Unsupported, "one reply is written at a time: use --parallel 1"));
+    }
     if !args.host.is_loopback() {
         return Err(Error::new(Code::Refused, "the server only listens on this computer: use --host 127.0.0.1"));
     }
@@ -157,7 +170,9 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
         let message = format!("couldn't bind HTTP server socket to {}:{}: {e}", args.host, args.port);
         Error::new(Code::Io, message)
     })?;
-    let server = Arc::new(Server::new(listener.local_addr()?, &args.model, keys));
+    let mut server = Server::new(listener.local_addr()?, &args.model, keys);
+    server.embeddings = args.embedding.then(Embeddings::default);
+    let server = Arc::new(server);
     // A panic message can quote the text it failed on.
     std::panic::set_hook(Box::new(|info| {
         let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
@@ -169,7 +184,10 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
     let s = server.clone();
     std::thread::Builder::new().name("accept".into()).spawn(move || s.accept(listener))?;
     say(format_args!("listening on http://{}", server.address));
-    let end = server.work(&args, kv, on_cpu, load);
+    let end = match &server.embeddings {
+        Some(embeddings) => embeddings.work(&args),
+        None => server.work(&args, kv, on_cpu, load),
+    };
     server.close();
     end
 }
@@ -268,6 +286,7 @@ impl Server {
             keys,
             loaded: OnceLock::new(),
             queue: Queue::default(),
+            embeddings: None,
             connections: AtomicUsize::new(0),
             // Room for one of the largest, or for many of the usual ones.
             room: Room::new(http::MAX_BODY),
@@ -299,6 +318,7 @@ impl Server {
     fn close(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.queue.stop();
+        self.embeddings.iter().for_each(|e| e.queue.stop());
         let start = Instant::now();
         while self.connections.load(Ordering::SeqCst) > 0 && start.elapsed() < STOP_TIME {
             std::thread::sleep(Duration::from_millis(5));
@@ -358,7 +378,13 @@ impl Server {
     fn route(&self, sock: &mut TcpStream, r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
         const POSTS: [&str; 2] = ["/tokenize", "/apply-template"];
         const REPLIES: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
+        if let Some(embeddings) = &self.embeddings {
+            return embeddings.route(self, sock, r);
+        }
         let is = |method: &str, path: &str| r.method == method && r.path == path;
+        if is("POST", embeddings::PATH) {
+            return Ok(Err(embeddings::not_here("this server has a model that writes text. Start one with --embedding for vectors")));
+        }
         if is("GET", "/models/sse") {
             return self.follow_load(sock, r.chunked).map(Ok);
         }
@@ -376,7 +402,7 @@ impl Server {
             format: loaded.format.as_ref(),
         };
         if REPLIES.contains(&r.path.as_str()) {
-            return self.generate(sock, &served, r);
+            return self.while_there(sock, |sock, cancel| self.write(sock, &served, r, cancel));
         }
         // What a body turns into can take 90 times its size.
         let room = self.room.take(r.body.len());
@@ -413,8 +439,12 @@ impl Server {
         events.finish()
     }
 
-    /// Writes a reply for as long as the client is there.
-    fn generate(&self, sock: &mut TcpStream, served: &Served, r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
+    /// Writes a reply for as long as the client is there. `answer` gets a flag that is set once the client is gone.
+    fn while_there(
+        &self,
+        sock: &mut TcpStream,
+        answer: impl FnOnce(&mut TcpStream, &Arc<AtomicBool>) -> io::Result<std::result::Result<(), Refusal>>,
+    ) -> io::Result<std::result::Result<(), Refusal>> {
         let cancel = Arc::new(AtomicBool::new(false));
         // A client that leaves closes its end, which the read below notices at once. The timeout is for Windows, where the
         // shutdown at the end does not wake a read.
@@ -435,7 +465,7 @@ impl Server {
         let Ok(listener) = listener else {
             return Ok(Err(Error::new(Code::Busy, "too many threads are running").into()));
         };
-        let outcome = self.write(sock, served, r, &cancel);
+        let outcome = answer(sock, &cancel);
         cancel.store(true, Ordering::Relaxed);
         if matches!(outcome, Ok(Err(_))) {
             // The refusal is still to be written, and the listener leaves when the client does.
@@ -497,13 +527,13 @@ impl Server {
 }
 
 /// The events of one reply, for as long as the client is there.
-struct Incoming<'a> {
-    events: Receiver<Event>,
+struct Incoming<'a, E = Event> {
+    events: Receiver<E>,
     cancel: &'a AtomicBool,
 }
 
-impl Incoming<'_> {
-    fn next(&self) -> io::Result<Event> {
+impl<E> Incoming<'_, E> {
+    fn next(&self) -> io::Result<E> {
         loop {
             match self.events.recv_timeout(Duration::from_millis(100)) {
                 Ok(event) => return Ok(event),
