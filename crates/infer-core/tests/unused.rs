@@ -5,6 +5,7 @@ mod common;
 use common::decoder::{gemma2, gemma3, granite};
 use common::encoder::{nomic, nomic_first};
 use common::gemma4::{gemma4, gemma4_plain};
+use common::nemochonk::{nemochonk, nemochonk_plain};
 use common::*;
 use infer_core::embed::Embedder;
 use infer_core::model::{Model, Session};
@@ -40,7 +41,19 @@ fn with(mut g: Gguf, name: &str) -> Gguf {
 }
 
 fn all() -> Vec<Gguf> {
-    vec![gemma4(), gemma4_plain(), gemma3(), gemma2(), granite(), model(&split()), model(&joined()), model(&experts()), model(&sparse())]
+    vec![
+        nemochonk(),
+        nemochonk_plain(),
+        gemma4(),
+        gemma4_plain(),
+        gemma3(),
+        gemma2(),
+        granite(),
+        model(&split()),
+        model(&joined()),
+        model(&experts()),
+        model(&sparse()),
+    ]
 }
 
 #[test]
@@ -49,7 +62,15 @@ fn every_weight_is_used_or_refused() {
         load(&g).unwrap();
         let layers = g.tensors.iter().filter(|t| t.name.ends_with(".attn_output.weight") || t.name.ends_with(".ssm_out.weight")).count();
         let behind = format!("blk.{layers}.attn_norm.weight");
-        for name in ["output.bias", "blk.0.attn_output.bias", "blk.0.ffn_down.bias", "blk.1.new.weight", "new.weight", &behind] {
+        for name in [
+            "output.bias",
+            "rope_factors_long.weight",
+            "blk.0.attn_output.bias",
+            "blk.0.ffn_down.bias",
+            "blk.1.new.weight",
+            "new.weight",
+            &behind,
+        ] {
             let e = load(&with(g.clone(), name)).err().unwrap();
             assert!(e.code == Code::UnsupportedArch && e.message.ends_with(&format!(": {name}")), "{e}");
         }
