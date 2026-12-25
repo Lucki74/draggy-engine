@@ -281,11 +281,11 @@ impl Loaded {
 
     pub fn completion(&self, body: &Map<String, Value>, cancel: &Arc<AtomicBool>) -> Answer<Generation> {
         refuse_what_we_cannot(body)?;
-        let prompt = text(body, "prompt")?.ok_or_else(|| invalid("field 'prompt' is required"))?;
+        let prompt = field(body, "prompt").ok_or_else(|| invalid("field 'prompt' is required"))?;
         if field(body, "tools").is_some() {
             return Err(unsupported("field 'tools' is only supported in chats"));
         }
-        let tokens = self.encode(prompt)?;
+        let tokens = self.raw_tokens(prompt)?;
         let limits = self.limits(body, &mut Split::off(), cancel)?;
         let mut generation = self.generation(body, tokens, Split::off(), true, false)?;
         generation.task.limits = limits;
@@ -383,7 +383,33 @@ impl Loaded {
 
     /// The tokens of a prompt that leaves room for a reply.
     fn encode(&self, prompt: &str) -> Answer<Vec<u32>> {
-        let tokens = self.model.tok.encode(prompt, true, true);
+        self.fits(self.model.tok.encode(prompt, true, true))
+    }
+
+    /// The tokens of the `prompt` of `/v1/completions`, which takes the same forms as llama-server's.
+    fn raw_tokens(&self, prompt: &Value) -> Answer<Vec<u32>> {
+        // Every text is searched for all special tokens, so a long list of short ones would be slow.
+        const MOST_TEXTS: usize = 64;
+        let pieces = pieces(prompt)?;
+        if pieces.iter().filter(|p| p.is_string()).count() > MOST_TEXTS {
+            return Err(invalid(format!("field 'prompt' holds more than {MOST_TEXTS} texts")));
+        }
+        let known = self.model.tok.n_vocab().min(self.model.hp.n_vocab) as u64;
+        let mut tokens = Vec::new();
+        for (at, piece) in pieces.iter().enumerate() {
+            match piece {
+                // As in llama-server only a text at the start gets the token that begins one.
+                Value::String(text) => tokens.extend(self.model.tok.encode(text, at == 0, true)),
+                _ => {
+                    let token = piece.as_u64().filter(|t| *t < known);
+                    tokens.push(token.ok_or_else(|| invalid(NOT_A_PROMPT))? as u32);
+                }
+            }
+        }
+        self.fits(tokens)
+    }
+
+    fn fits(&self, tokens: Vec<u32>) -> Answer<Vec<u32>> {
         let (n, ctx) = (tokens.len(), self.n_ctx);
         if n == 0 {
             return Err(invalid("the prompt is empty"));
@@ -407,6 +433,24 @@ impl Loaded {
             }
         }
         Ok(prompt)
+    }
+}
+
+const NOT_A_PROMPT: &str = "field 'prompt' must be text or a list of texts and tokens of this model";
+
+/// The texts and tokens of the one prompt in `prompt`. Clients of OpenAI also send a list that holds one prompt.
+fn pieces(prompt: &Value) -> Answer<&[Value]> {
+    match prompt {
+        Value::String(_) => Ok(std::slice::from_ref(prompt)),
+        // Texts without a token among them are a prompt each, as in llama-server.
+        Value::Array(list) if list.iter().any(Value::is_number) => Ok(list),
+        Value::Array(list) => match list.as_slice() {
+            [] | [Value::String(_)] => Ok(list),
+            [Value::Array(one)] => Ok(one),
+            [_] => Err(invalid(NOT_A_PROMPT)),
+            _ => Err(unsupported("field 'prompt' holds several prompts, and only one is answered per request")),
+        },
+        _ => Err(invalid(NOT_A_PROMPT)),
     }
 }
 
@@ -576,9 +620,8 @@ fn message(m: &Value, between: &str) -> Answer<Map<String, Value>> {
     let reasoning = text(m, "reasoning_content")?.or(text(m, "thinking")?);
     let content = match m.get("content") {
         None if role != "assistant" => return Err(invalid("a message has no 'content'")),
-        None | Some(Value::Null) if role == "assistant" && calls.is_none() && reasoning.is_none() => {
-            return Err(invalid("an assistant message needs 'content' or 'tool_calls'"))
-        }
+        // As in llama-server `null` is enough, which clients send for a turn that said nothing.
+        None if calls.is_none() && reasoning.is_none() => return Err(invalid("an assistant message needs 'content' or 'tool_calls'")),
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(parts)) => parts.iter().map(part).collect::<Answer<Vec<_>>>()?.join(between),
