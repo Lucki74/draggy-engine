@@ -1,7 +1,7 @@
 //! Reads the JSON of requests and writes the JSON of replies, in the shape llama-server uses.
 
 use super::format::Format;
-use super::text::{Split, END_THINK, THINK};
+use super::text::{Marks, Split, MARKS};
 use super::tools::{schema_grammar, Choice, Reader, Tool};
 use crate::renderer::Renderer;
 use infer_core::generate::GenStats;
@@ -366,6 +366,9 @@ impl Served<'_> {
                 Choice::Must => (limits.whole, limits.calls) = (grammar, Some((reader, None))),
             }
         }
+        if limits.whole.is_some() {
+            split.only_once();
+        }
         Ok(limits)
     }
 
@@ -529,31 +532,44 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     }
     let ask = continues || flag(body, "add_generation_prompt")?.unwrap_or(true);
     vars.insert("add_generation_prompt".into(), json!(ask));
-    let mut text = renderer.render(Value::Object(vars)).map_err(|e| {
+    // Some templates only know the efforts of a model that always thinks.
+    let without = (field(&vars, "reasoning_effort").is_some_and(|e| e == "none")).then(|| {
+        let mut vars = vars.clone();
+        vars.retain(|name, _| !matches!(&**name, "reasoning_effort" | "reasoning_strength"));
+        vars
+    });
+    let rendered = renderer.render(Value::Object(vars)).or_else(|e| without.map_or(Err(e), |v| renderer.render(Value::Object(v))));
+    let mut text = rendered.map_err(|e| {
         // The detail can quote the conversation, so it goes to the client and never to the log.
         let message = format!("{}: {}", e.message, e.detail);
         Refusal::from(Error::new(e.code, message))
     })?;
 
-    let thinks = renderer.template().source().contains(END_THINK);
+    // After a text and the result of its call, Gemma 4's template forgets to begin the reply. llama.cpp adds this too.
+    if ask && text.ends_with("<turn|>\n") {
+        text.push_str("<|turn>model\n");
+    }
+    let marks = Marks::of(renderer.template().source());
     let end = text.trim_end();
-    let mut split = match () {
-        _ if !thinks => Split::off(),
-        _ if end.ends_with(END_THINK) => Split::after(),
-        _ if end.ends_with(THINK) => Split::inside(),
-        _ => Split::maybe(),
+    let mut split = match marks {
+        None => Split::off(),
+        Some(marks) if end.ends_with(marks.end) => Split::after(marks),
+        Some(marks) if end.ends_with(marks.open) => Split::inside(marks),
+        Some(marks) => Split::maybe(marks),
     };
     if continues {
-        split = Split::off();
+        let marks = marks.unwrap_or(&MARKS[0]);
+        split = Split::answer(marks);
         if !begun.0.is_empty() {
-            if !end.ends_with(THINK) {
-                text.push_str("<think>\n");
+            let [opened, ending, closed] = marks.space;
+            if !end.ends_with(marks.open) {
+                text.push_str(&[marks.open, opened].concat());
             }
             text.push_str(&begun.0);
             if begun.1.is_empty() {
-                split = Split::inside();
+                split = Split::inside(marks);
             } else {
-                text.push_str("\n</think>\n\n");
+                text.push_str(&[ending, marks.end, closed].concat());
             }
         }
         text.push_str(&begun.1);

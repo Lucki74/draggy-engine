@@ -1,10 +1,11 @@
 //! Tool calls: the grammar that keeps a call readable, and the reader that takes it out of the reply.
 
 use super::format::{self, next, Body, Exact, Format, Next, Tags};
+use super::gemma;
 use super::tagged::{self, until};
-use super::text::{partial, Split, END_THINK};
+use super::text::{partial, Split};
 use infer_core::grammar::{Grammar, Meter};
-use infer_core::schema::{literal, Allowance, Rules, Types, BASE};
+use infer_core::schema::{literal, Allowance, Notation, Rules, Types, BASE};
 use infer_core::Result;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -108,7 +109,7 @@ impl Format {
                     }
                     _ => String::new(),
                 };
-                writeln!(out, "body ::= {} ({calls}) {more} {}\n{}", format::rule(&e.before), format::rule(&e.end), self.base())
+                writeln!(out, "body ::= {} ({calls}) {more} {}", format::rule(&e.before), format::rule(&e.end))
             }
         };
         let more = if anew { format!("(space {open} body)*") } else { String::new() };
@@ -116,7 +117,7 @@ impl Format {
             Choice::Auto => String::new(),
             Choice::Must => format!("thinking {open} "),
         };
-        Grammar::parse_within(&format!("root ::= {start}body {more}\n{out}{BASE}{}", thinking(split)), meter)
+        Grammar::parse_within(&format!("root ::= {start}body {more}\n{out}{}{}", self.base(), thinking(split)), meter)
     }
 
     fn exact(&self) -> Option<&Exact> {
@@ -130,9 +131,13 @@ impl Format {
         self.exact()?.tags.as_ref()
     }
 
+    fn notation(&self) -> Notation {
+        self.exact().map_or(Notation::Json, |e| e.notation)
+    }
+
     /// The rules that the arguments of every tool can use.
     fn base(&self) -> String {
-        self.tags().map_or(String::new(), tagged::base)
+        self.notation().base() + &self.tags().map_or(String::new(), tagged::base)
     }
 
     /// A tool's name as it stands in a call.
@@ -153,7 +158,7 @@ impl Format {
             let (start, rules) = tagged::arguments(schema, &prefix, tags, left).ok()?;
             return Some(Arguments { start, rules });
         }
-        let mut rules = Rules::new(schema, false, prefix, left);
+        let mut rules = Rules::new(schema, false, prefix, left).written_in(self.notation());
         let start = rules.value(schema).ok()?;
         Some(Arguments { start, rules: rules.finish() })
     }
@@ -167,7 +172,7 @@ struct Arguments {
 
 impl Arguments {
     fn grammar(&self, base: &str, meter: &Meter) -> Result<Grammar> {
-        Grammar::parse_within(&format!("root ::= {}\n{}{BASE}{base}", self.start, self.rules), meter)
+        Grammar::parse_within(&format!("root ::= {}\n{}{base}", self.start, self.rules), meter)
     }
 }
 
@@ -180,12 +185,13 @@ fn is_object(schema: &Value) -> bool {
 
 /// The rule `thinking`: the reasoning that may come before a reply of a fixed format.
 fn thinking(split: &Split) -> String {
+    let marks = split.marks();
     let block = match split {
-        s if s.is_reasoning() => "in blank",
-        s if s.may_open() => "(\"<think>\" in blank)?",
-        _ => "\"\"",
+        s if s.is_reasoning() => "in blank".to_string(),
+        s if s.may_open() => format!("({} in blank)?", literal(marks.open)),
+        _ => "\"\"".to_string(),
     };
-    format!("thinking ::= {block}\nblank ::= [ \\n]{{0,4}}\n{}", until("in", END_THINK))
+    format!("thinking ::= {block}\nblank ::= [ \\n]{{0,4}}\n{}", until("in", marks.end))
 }
 
 /// The grammar of a reply that has to fit a JSON schema.
@@ -222,6 +228,8 @@ enum At {
         quoted: bool,
         escaped: bool,
     },
+    /// Inside arguments that Gemma writes.
+    Gemma(gemma::Arguments),
     /// Between tagged arguments.
     Parameters {
         first: bool,
@@ -315,7 +323,10 @@ impl Reader {
                     self.held.drain(..end);
                     self.tool.clone_from(&name);
                     out.push(Out::Call(name));
-                    self.at = At::Arguments { depth: 0, quoted: false, escaped: false };
+                    self.at = match self.format.notation() {
+                        Notation::Json => At::Arguments { depth: 0, quoted: false, escaped: false },
+                        Notation::Gemma => At::Gemma(gemma::Arguments::default()),
+                    };
                     if self.format.tags().is_some() {
                         out.push(Out::Arguments("{".into()));
                         self.at = At::Parameters { first: true };
@@ -390,6 +401,16 @@ impl Reader {
                         out.push(Out::Arguments(text));
                     }
                     if end.is_none() {
+                        return out;
+                    }
+                    self.at = At::Between;
+                }
+                At::Gemma(arguments) => {
+                    let (json, ended) = arguments.read(&mut self.held);
+                    if !json.is_empty() {
+                        out.push(Out::Arguments(json));
+                    }
+                    if !ended {
                         return out;
                     }
                     self.at = At::Between;
@@ -478,6 +499,10 @@ impl Reader {
                 let held = if kind.is_text() || matches!(kind, Kind::Any(_)) { inside(&held) } else { held };
                 return (!held.is_empty()).then_some(Out::Arguments(held));
             }
+            At::Gemma(ref arguments) => {
+                let held = arguments.rest(&std::mem::take(&mut self.held));
+                return (!held.is_empty()).then_some(Out::Arguments(held));
+            }
             At::Name | At::Arguments { .. } | At::Parameters { .. } | At::Named(_) | At::Between => String::new(),
         };
         (!text.is_empty()).then_some(Out::Text(text))
@@ -522,6 +547,8 @@ impl Reader {
                 let before = if self.at == At::Name { "" } else { &*e.before };
                 let Next::Found(rest) = next(&self.held, before) else { return None };
                 return self.names.iter().find_map(|name| match next(rest.strip_prefix(&*self.format.written(name))?, &e.after) {
+                    // Without words after it, only the arguments show that the name has ended.
+                    Next::Found(rest) if e.after.is_empty() && !rest.starts_with('{') => None,
                     Next::Found(rest) => Some((name.clone(), self.held.len() - rest.len())),
                     _ => None,
                 });
@@ -544,13 +571,14 @@ impl Reader {
 }
 
 /// The JSON of a text without its quotes, which can be made piece by piece.
-fn inside(text: &str) -> String {
+pub fn inside(text: &str) -> String {
     let json = Value::from(text).to_string();
     json[1..json.len() - 1].to_string()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::text::MARKS;
     use super::*;
     use infer_core::grammar::Matcher;
     use serde_json::json;
@@ -704,6 +732,68 @@ mod tests {
         }
     }
 
+    fn gemma() -> Arc<Format> {
+        listed("'<|tool_call>call:' + name ... '<|\"|>'")
+    }
+
+    #[test]
+    fn calls_of_gemma_keep_to_the_tools() {
+        let schema = json!({ "type": "object", "properties": {
+            "zone": { "type": "string", "minLength": 2 },
+            "Area": { "type": "object", "properties": { "b": { "type": "integer" }, "a": { "enum": ["x", 1, { "k": "v" }] } }, "required": ["b"] },
+            "list": { "type": "array", "items": { "type": ["string", "null"] }, "maxItems": 2 },
+            "odd: key": { "type": "boolean" },
+            "day": { "type": "string", "format": "date" },
+        }, "required": ["zone"] });
+        let tools = [Tool { name: "set", parameters: Some(&schema) }, Tool { name: "set_all", parameters: None }];
+        let takes = |reply: &str| {
+            let reply = reply.replace('`', "<|\"|>");
+            let mut m = Matcher::new(gemma().grammar(&tools, Choice::Auto, true, &Split::off(), &Meter::default()).unwrap()).unwrap();
+            m.advance(reply.as_bytes()).unwrap() && m.may_end()
+        };
+        for good in [
+            "call:set{zone:`a \"b\"\n<|x`}<tool_call|>",
+            "call:set{Area:{a:`x`,b:-3},day:`2026-01-31`,list:[`a`,null],`odd: key`:true,zone:``}<tool_call|>",
+            "call:set{Area:{a:{k:`v`},b:3},zone:`<`}<tool_call|>\n<|tool_call>call:set_all{}<tool_call|>",
+            "call:set_all{any-thing:[1,{x:`y`}],`a b`:null}<tool_call|>",
+        ] {
+            assert!(takes(good), "{good}");
+        }
+        for bad in [
+            "call:set{}<tool_call|>",
+            "call:set{zone:\"a\"}<tool_call|>",
+            "call:set{zone:1}<tool_call|>",
+            // Its template sorts the names, so the model does as well.
+            "call:set{zone:`a`,list:[]}<tool_call|>",
+            "call:set{Area:{a:`x`},zone:`a`}<tool_call|>",
+            "call:set{Area:{a:`y`,b:1},zone:`a`}<tool_call|>",
+            "call:set{list:[``,``,``],zone:`a`}<tool_call|>",
+            "call:set{other:1,zone:`a`}<tool_call|>",
+            "call:unset{zone:`a`}<tool_call|>",
+            "call:set{zone:`a}<tool_call|>",
+        ] {
+            assert!(!takes(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn calls_of_gemma_and_mistral_become_json() {
+        let tools = [Tool { name: "set", parameters: None }, Tool { name: "set_all", parameters: None }];
+        let mistral = listed("'[SYSTEM_PROMPT]' '[TOOL_CALLS]' + name + '[ARGS]'");
+        let marked = "Ok [TOOL_CALLS]set_all[ARGS]{\"a\": \"[TOOL_CALLS] }\"}[TOOL_CALLS]set[ARGS]{}";
+        let own = "Ok <|tool_call>call:set_all{a:<|\"|>[TOOL_CALLS] }<|\"|>}<tool_call|><|tool_call>call:set{}<tool_call|>";
+        let (text, call, args) = (|s: &str| Out::Text(s.into()), |s: &str| Out::Call(s.into()), |s: &str| Out::Arguments(s.into()));
+        for size in 1..40 {
+            for (format, reply) in [(&mistral, marked), (&gemma(), own)] {
+                let expected = [text("Ok "), call("set_all"), args("{\"a\": \"[TOOL_CALLS] }\"}"), call("set"), args("{}")];
+                assert_eq!(read_calls(format.clone(), &tools, reply, size), expected, "{size}");
+            }
+            let cut = "<|tool_call>call:set{a:<|\"|>x\ny<|";
+            assert_eq!(read_calls(gemma(), &tools, cut, size), [call("set"), args("{\"a\": \"x\\ny<|")]);
+            assert_eq!(read_calls(gemma(), &tools, "<|tool_call>call:se", size), [text("<|tool_call>call:se")]);
+        }
+    }
+
     #[test]
     fn a_tagged_number_can_be_larger_than_rust_holds() {
         let schema =
@@ -777,7 +867,7 @@ mod tests {
         };
         let call = |name: &str, args: &str| format!("<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>");
         let good = call("read", "{\"path\": \"a\"}");
-        let (off, maybe, inside) = (Split::off(), Split::maybe(), Split::inside());
+        let (off, maybe, inside) = (Split::off(), Split::maybe(&MARKS[0]), Split::inside(&MARKS[0]));
         assert!(fits(tags(), Choice::Must, false, &off, &good));
         assert!(!fits(tags(), Choice::Must, false, &off, ""));
         assert!(!fits(tags(), Choice::Must, false, &off, &call("write", "{}")));
@@ -858,7 +948,7 @@ mod tests {
             m.advance(reply.as_bytes()).unwrap() && m.may_end()
         };
         assert!(fits(&Split::off(), "12") && !fits(&Split::off(), "<think>a</think>12"));
-        assert!(fits(&Split::maybe(), "12") && fits(&Split::maybe(), "<think>a</think>\n\n12"));
-        assert!(fits(&Split::inside(), "a</think>12") && !fits(&Split::inside(), "12"));
+        assert!(fits(&Split::maybe(&MARKS[0]), "12") && fits(&Split::maybe(&MARKS[0]), "<think>a</think>\n\n12"));
+        assert!(fits(&Split::inside(&MARKS[0]), "a</think>12") && !fits(&Split::inside(&MARKS[0]), "12"));
     }
 }

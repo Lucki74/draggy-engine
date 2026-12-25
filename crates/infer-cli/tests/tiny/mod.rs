@@ -40,6 +40,11 @@ pub const SCRIPTS: &[(&str, &[&str])] = &[
             "</tool_call>",
         ],
     ),
+    // Gemma 4, with a call that begins while the model still reasons, and with an end mark that belongs to nothing.
+    ("channel", &["<|channel>", "thou", "ght\nHmm", ".\n", "<|tool_call>", "call:li", "ght{on:", "true}", "<tool_call|>"]),
+    ("ended", &["Fine", "<channel|>"]),
+    ("quoted", &["<|tool_call>", "call:say{text:", "<|\"|>", "one", " \"two\"", "<|\"|>}", "<tool_call|>"]),
+    ("mistral", &["[THINK]", "Well", ".", "[/THINK]", "Done", "!!"]),
     // Calls in a format that only the template shows.
     ("marked", &["Sure. ", "[TOOL_CALLS]", "light[ARGS]", "{\"on\": false}"]),
     ("sign", &["<s>", "!"]),
@@ -92,7 +97,8 @@ pub fn model_with(template: &str) -> Vec<u8> {
             let id = tokens.iter().position(|(t, _)| t == piece).unwrap_or_else(|| {
                 let text = if *piece == "#" { "#".repeat(WIDE) } else { piece.to_string() };
                 // Qwen 4 marks the tags of a call as control tokens too, and Qwen 3 as text.
-                let tag = ["<think>", "</think>", "<tool_call>", "</tool_call>", "[TOOL_CALLS]"].contains(piece);
+                let tag = ["<think>", "</think>", "<tool_call>", "</tool_call>", "[TOOL_CALLS]"].contains(piece)
+                    || ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|\"|>", "[THINK]", "[/THINK]"].contains(piece);
                 tokens.push((text, if tag { CONTROL } else { NORMAL }));
                 tokens.len() - 1
             });
