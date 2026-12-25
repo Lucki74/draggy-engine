@@ -733,6 +733,24 @@ impl Gpu {
         })
     }
 
+    /// Copies the whole of `from`, which is as large as `to`, once every run before is over.
+    pub fn copy(self: &Arc<Self>, from: &Arc<Buffer>, to: &Arc<Buffer>) -> Result<(), String> {
+        assert!(from.size == to.size && !Arc::ptr_eq(from, to), "bad copy");
+        self.transfer(|d, cmd| {
+            let written = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+            let next = vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+            let b = [vk::MemoryBarrier::default().src_access_mask(written).dst_access_mask(next)];
+            let before = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+            let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size: from.size }];
+            // SAFETY: both buffers belong to this device, have transfer usage like every buffer and outlive the run, which
+            // waits for the GPU. The region is all of both, and they are not the same.
+            unsafe {
+                d.cmd_pipeline_barrier(cmd, before, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &b, &[], &[]);
+                d.cmd_copy_buffer(cmd, from.buf, to.buf, &region);
+            }
+        })
+    }
+
     /// Runs the transfers `write` records and waits for them.
     fn transfer(self: &Arc<Self>, write: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
         let mut once = Recording::new(self)?;

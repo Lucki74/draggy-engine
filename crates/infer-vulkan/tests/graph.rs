@@ -12,6 +12,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "graph/linear.rs"]
+mod linear;
+
 const N_EMBD: usize = 512;
 const N_FF: usize = 1024;
 const N_LAYER: usize = 2;

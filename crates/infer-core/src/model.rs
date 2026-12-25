@@ -111,7 +111,7 @@ impl Mat {
         &self.bytes.as_slice()[self.start..self.start + self.rows * self.rb]
     }
 
-    fn weight(&self) -> Weight<'_> {
+    pub(crate) fn weight(&self) -> Weight<'_> {
         Weight { ty: self.ty, rows: self.rows, cols: self.cols, data: self.data(), file: &self.bytes, start: self.start }
     }
 
@@ -1303,12 +1303,12 @@ impl Model {
     /// The model as a plain Llama decoder, or what it has that such a decoder lacks.
     fn decoder(&self) -> std::result::Result<Decoder<'_>, String> {
         let hp = &self.hp;
+        let rotary = self.linear_layers().any(|l| l.is_none());
         let extras = [
             (self.gemma4.is_some(), "layers that share keys and values"),
             (self.nemochonk.is_some(), "the layers of NemoChonk"),
-            (self.linear_layers().any(|l| l.is_some()), "linear attention"),
-            (hp.rope_style != RopeStyle::Norm, "rotary positions on split halves"),
-            (hp.n_rot != hp.head_dim, "partial rotary positions"),
+            (rotary && hp.rope_style != RopeStyle::Norm, "rotary positions on split halves"),
+            (rotary && hp.n_rot != hp.head_dim, "partial rotary positions"),
             (self.long_rope.is_some(), "LongRoPE"),
             (hp.gelu, "a GELU gate"),
             (hp.sliding_window > 0, "a sliding attention window"),
@@ -1319,9 +1319,9 @@ impl Model {
         if let Some((_, what)) = extras.iter().find(|(has, _)| *has) {
             return Err(unsupported(what));
         }
-        let layer = |l: &'_ Layer, a: &'_ FullAttention| -> std::result::Result<(), String> {
+        let attention = |a: &FullAttention| -> std::result::Result<(), String> {
             let biased = a.bq.is_some() || a.bk.is_some() || a.bv.is_some();
-            let normed = a.q_norm.is_some() || a.k_norm.is_some() || l.attn_post_norm.is_some() || l.ffn_post_norm.is_some();
+            let normed = a.q_norm.is_some() || a.k_norm.is_some();
             match (biased, normed, a.sinks.is_some()) {
                 (true, _, _) => Err(unsupported("attention biases")),
                 (_, true, _) => Err(unsupported("extra norms")),
@@ -1334,10 +1334,17 @@ impl Model {
         let hyper = || unsupported("hyper-connections");
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
-            let Mixer::Attention(a) = &l.mixer else {
-                return Err(unsupported("linear attention"));
+            if l.attn_post_norm.is_some() || l.ffn_post_norm.is_some() {
+                return Err(unsupported("extra norms"));
+            }
+            let mixer = match &l.mixer {
+                Mixer::Attention(a) => {
+                    attention(a)?;
+                    DecoderMixer::Attention { wq: a.wq.weight(), wk: a.wk.weight(), wv: a.wv.weight(), wo: a.wo.weight() }
+                }
+                Mixer::Linear(net) if net.ngrams.is_some() => return Err(unsupported("an n-gram table")),
+                Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
             };
-            layer(l, a)?;
             let ffn = match &l.ffn {
                 Ffn::Dense { gate, up, down } => DecoderFfn::Dense { gate: gate.weight(), up: up.weight(), down: down.weight() },
                 Ffn::Moe(moe) if moe.shared.is_some() => return Err(unsupported("shared experts")),
@@ -1345,7 +1352,7 @@ impl Model {
             };
             layers.push(DecoderLayer {
                 attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
-                mixer: DecoderMixer::Attention { wq: a.wq.weight(), wk: a.wk.weight(), wv: a.wv.weight(), wo: a.wo.weight() },
+                mixer,
                 ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
                 ffn,
             });
@@ -1381,6 +1388,15 @@ impl Model {
             Mixer::Attention(a) => a.index.as_ref(),
             Mixer::Linear(_) => None,
         })
+    }
+
+    /// The cache type that a session gets when it asks for `kv`. Q8_0 needs heads whose size is a multiple of 32.
+    pub fn kv_type(&self, kv: KvType) -> KvType {
+        if self.hp.head_dim % 32 == 0 {
+            kv
+        } else {
+            KvType::F16
+        }
     }
 
     /// Cache bytes needed per token position across all layers (f16).
@@ -1584,13 +1600,13 @@ impl Session {
         self.expert_log = Some(to);
     }
 
-    /// Like `new` with a chosen cache type. Q8_0 needs the head size to be a multiple of 32
-    /// and otherwise falls back to f16.
+    /// Like `new` with a chosen cache type, if the model can have it.
     pub fn with_kv(model: Arc<Model>, n_ctx: usize, kv: KvType) -> Session {
         let hp = &model.hp;
-        let kv = if hp.head_dim % 32 == 0 { kv } else { KvType::F16 };
+        let kv = model.kv_type(kv);
         let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
-        let rows = |linear: bool| if linear || graph.is_some() { 0 } else { n_ctx };
+        let on_card = graph.is_some();
+        let rows = |linear: bool| if linear || on_card { 0 } else { n_ctx };
         Session {
             n_ctx,
             cache: match (&model.gemma4, &model.nemochonk) {
@@ -1603,7 +1619,7 @@ impl Session {
                 None => model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
             },
             graph,
-            memory: Memory::new(&model.state_sizes()),
+            memory: if on_card { None } else { Memory::new(&model.state_sizes()) },
             times: Times::default(),
             expert_log: None,
             tokens: Vec::new(),
@@ -1660,7 +1676,7 @@ impl Session {
 
     /// Whether `truncate` keeps exactly as many tokens as it is asked to.
     pub fn cuts_anywhere(&self) -> bool {
-        self.memory.is_none()
+        self.model.memory_bytes() == 0
     }
 
     /// Drops the tokens after the first `n` and returns how many are left. Linear attention can only go back to a
@@ -1668,7 +1684,14 @@ impl Session {
     #[must_use = "fewer tokens than asked for may be left"]
     pub fn truncate(&mut self, n: usize) -> usize {
         if n < self.len() {
-            let n = self.memory.as_mut().map_or(n, |m| m.rewind(n));
+            let n = match (&mut self.memory, &mut self.graph) {
+                (Some(m), _) => m.rewind(n),
+                (_, Some(Ok(g))) => g.rewind(n).unwrap_or_else(|e| {
+                    self.graph = Some(Err(e));
+                    0
+                }),
+                _ => n,
+            };
             self.tokens.truncate(n);
         }
         self.len()
@@ -1680,6 +1703,11 @@ impl Session {
         let n = self.len();
         if let Some(m) = &mut self.memory {
             m.save(n);
+        }
+        if let Some(Ok(g)) = &mut self.graph {
+            if let Err(e) = g.checkpoint() {
+                log::warn!("cannot keep a copy of the memory: {e}");
+            }
         }
     }
 
@@ -1714,6 +1742,9 @@ impl Session {
             m.commit();
         }
         self.tokens.extend_from_slice(toks);
+        if let Some(Ok(g)) = &mut self.graph {
+            g.commit(self.tokens.len());
+        }
         Ok(())
     }
 
