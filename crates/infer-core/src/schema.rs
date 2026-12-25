@@ -21,6 +21,82 @@ json-array ::= "[" space (json-value ("," space json-value)*)? space "]"
 json-value ::= json-object | json-array | json-string | json-number | json-boolean | json-null
 "#;
 
+/// The rules of [`BASE`] for the way Gemma 4 writes values: texts stand between two `<|"|>` as they are, and keys mostly
+/// without quotes.
+const GEMMA: &str = r#"json-string ::= "<|\"|>" text-0
+text-0 ::= [^<] text-0 | "<" text-1
+text-1 ::= [^<|] text-0 | "<" text-1 | "|" text-2
+text-2 ::= [^<"] text-0 | "<" text-1 | "\"" text-3
+text-3 ::= [^<|] text-0 | "<" text-1 | "|" text-4
+text-4 ::= [^<>] text-0 | "<" text-1 | ">"
+json-key ::= [^\x00-\x20\x7F"'<:,{}\[\]] [^\x00-\x1F\x7F"'<:,{}\[\]]{0,63} | json-string
+"#;
+
+/// How the values under a schema are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notation {
+    Json,
+    /// As in the tool calls of Gemma 4.
+    Gemma,
+}
+
+impl Notation {
+    /// What stands before and after a text of Gemma.
+    pub const GEMMA_QUOTE: &'static str = "<|\"|>";
+
+    /// The rules that those of a schema build on.
+    pub fn base(self) -> String {
+        let lines = |keep: &dyn Fn(&str) -> bool| BASE.lines().filter(|l| keep(l)).flat_map(|l| [l, "\n"]).collect::<String>();
+        match self {
+            Notation::Json => BASE.into(),
+            Notation::Gemma => {
+                let own = lines(&|l| !l.starts_with("json-char ") && !l.starts_with("json-string "));
+                own.replace("json-string \":\"", "json-key \":\"") + GEMMA
+            }
+        }
+    }
+
+    fn quote(self) -> &'static str {
+        match self {
+            Notation::Json => "\"",
+            Notation::Gemma => Notation::GEMMA_QUOTE,
+        }
+    }
+
+    /// The rule for any key of an object.
+    fn any_key(self) -> &'static str {
+        match self {
+            Notation::Json => "json-string",
+            Notation::Gemma => "json-key",
+        }
+    }
+
+    /// The key of an object. Gemma's template writes all of them without quotes, which some would not survive.
+    pub fn key(self, name: &str) -> String {
+        let plain = !name.is_empty() && !name.contains([':', ',', '{', '}', '[', ']', '<', '"', '\'']) && name.trim() == name;
+        match self {
+            Notation::Json => Value::from(name).to_string(),
+            Notation::Gemma if plain => name.into(),
+            Notation::Gemma => format!("{0}{name}{0}", self.quote()),
+        }
+    }
+
+    /// A value without any white space.
+    fn write(self, value: &Value) -> String {
+        match (self, value) {
+            (Notation::Gemma, Value::String(text)) => format!("{0}{text}{0}", self.quote()),
+            (Notation::Gemma, Value::Array(items)) => {
+                format!("[{}]", items.iter().map(|v| self.write(v)).collect::<Vec<_>>().join(","))
+            }
+            (Notation::Gemma, Value::Object(members)) => {
+                let members = members.iter().map(|(name, v)| format!("{}:{}", self.key(name), self.write(v)));
+                format!("{{{}}}", members.collect::<Vec<_>>().join(","))
+            }
+            _ => value.to_string(),
+        }
+    }
+}
+
 /// Words that narrow a value down in a way the grammar does not follow, as in llama.cpp. Any other word is a note.
 const SKIPPED: &[&str] = &[
     "$ref",
@@ -250,6 +326,7 @@ pub struct Rules<'a> {
     refs: HashMap<String, String>,
     /// Refuse what llama.cpp follows and this does not. Otherwise such a part is left open.
     strict: bool,
+    notation: Notation,
     depth: usize,
     skipped: BTreeSet<&'static str>,
 }
@@ -285,7 +362,11 @@ fn invalid(message: &str) -> Error {
 impl<'a> Rules<'a> {
     pub fn new(root: &'a Value, strict: bool, prefix: String, left: &'a mut Allowance) -> Rules<'a> {
         let (out, refs, skipped) = (String::new(), HashMap::new(), BTreeSet::new());
-        Rules { out, paid: 0, left, count: 0, prefix, root, refs, strict, depth: 0, skipped }
+        Rules { out, paid: 0, left, count: 0, prefix, root, refs, strict, notation: Notation::Json, depth: 0, skipped }
+    }
+
+    pub fn written_in(self, notation: Notation) -> Rules<'a> {
+        Rules { notation, ..self }
     }
 
     /// What is left for more rules, and for what the caller writes itself.
@@ -312,7 +393,7 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The rules made so far. They need [`BASE`].
+    /// The rules made so far. They need those of [`Notation::base`].
     pub fn finish(self) -> String {
         self.out
     }
@@ -361,12 +442,12 @@ impl<'a> Rules<'a> {
         }
         if let Some(value) = schema.get("const") {
             follow(&[]);
-            return Ok(self.rule(&literal(&value.to_string())));
+            return Ok(self.rule(&literal(&self.notation.write(value))));
         }
         if let Some(values) = schema.get("enum") {
             follow(&[]);
             let values = values.as_array().filter(|v| !v.is_empty()).ok_or_else(|| invalid("'enum' must be a list of values"))?;
-            let values: Vec<String> = values.iter().map(|v| literal(&v.to_string())).collect();
+            let values: Vec<String> = values.iter().map(|v| literal(&self.notation.write(v))).collect();
             return Ok(self.rule(&values.join(" | ")));
         }
         if schema.contains_key("allOf") {
@@ -533,11 +614,17 @@ impl<'a> Rules<'a> {
                 other.into_iter().for_each(|_| self.skip("format"));
                 match self.bounds(schema, "minLength", "maxLength")? {
                     None => return Ok("json-string".into()),
+                    // Its texts have no characters of their own that could be counted.
+                    Some(_) if self.notation == Notation::Gemma => {
+                        self.skip("minLength");
+                        return Ok("json-string".into());
+                    }
                     Some(bounds) => format!("json-char{}", times(bounds)),
                 }
             }
         };
-        Ok(self.rule(&format!(r#""\"" {form} "\"""#)))
+        let quote = literal(self.notation.quote());
+        Ok(self.rule(&format!("{quote} {form} {quote}")))
     }
 
     fn object(&mut self, schema: &Map<String, Value>) -> Result<String> {
@@ -566,18 +653,22 @@ impl<'a> Rules<'a> {
         let unknown = names.iter().filter(|name| !properties.contains_key(**name)).map(|name| (*name, &any, true));
         for (name, value, needed) in known.chain(unknown) {
             let value = self.value(value)?;
-            members.push((format!("{} space \":\" space {value}", literal(&Value::from(name).to_string())), needed));
+            members.push((name, format!("{} space \":\" space {value}", literal(&self.notation.key(name))), needed));
         }
-        members.sort_by_key(|(_, needed)| !needed);
+        match self.notation {
+            Notation::Json => members.sort_by_key(|(.., needed)| !needed),
+            // The order in which its template writes them.
+            Notation::Gemma => members.sort_by_cached_key(|(name, ..)| name.to_lowercase()),
+        }
         // From the last member to the first: what can follow once a member is written, and what can come if none is yet.
         let (mut after, mut start) = match others {
             None => ("\"\"".into(), "\"\"".into()),
             Some(value) => {
-                let one = format!("json-string \":\" space {value}");
+                let one = format!("{} \":\" space {value}", self.notation.any_key());
                 (self.rule(&format!("(\",\" space {one})*")), self.rule(&format!("({one} (\",\" space {one})*)?")))
             }
         };
-        for (member, needed) in members.into_iter().rev() {
+        for (_, member, needed) in members.into_iter().rev() {
             let skip = |rest: &str| if needed { String::new() } else { format!(" | {rest}") };
             let first = format!("{member} {after}{}", skip(&start));
             let next = format!("\",\" space {member} {after}{}", skip(&after));

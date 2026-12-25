@@ -40,6 +40,11 @@ pub const SCRIPTS: &[(&str, &[&str])] = &[
             "</tool_call>",
         ],
     ),
+    // Gemma 4, with a call that begins while the model still reasons, and with an end mark that belongs to nothing.
+    ("channel", &["<|channel>", "thou", "ght\nHmm", ".\n", "<|tool_call>", "call:li", "ght{on:", "true}", "<tool_call|>"]),
+    ("ended", &["Fine", "<channel|>"]),
+    ("quoted", &["<|tool_call>", "call:say{text:", "<|\"|>", "one", " \"two\"", "<|\"|>}", "<tool_call|>"]),
+    ("mistral", &["[THINK]", "Well", ".", "[/THINK]", "Done", "!!"]),
     // Calls in a format that only the template shows.
     ("marked", &["Sure. ", "[TOOL_CALLS]", "light[ARGS]", "{\"on\": false}"]),
     ("sign", &["<s>", "!"]),
@@ -73,6 +78,11 @@ pub fn model_file() -> Vec<u8> {
 }
 
 pub fn model_with(template: &str) -> Vec<u8> {
+    model_and_numbers(template, &[])
+}
+
+/// A model whose file also holds these numbers.
+pub fn model_and_numbers(template: &str, numbers: &[(&str, f32)]) -> Vec<u8> {
     const NORMAL: i32 = 1;
     const CONTROL: i32 = 3;
     let mut tokens: Vec<(String, i32)> = vec![("<unk>".into(), 2), ("<s>".into(), CONTROL), ("</s>".into(), CONTROL)];
@@ -92,7 +102,8 @@ pub fn model_with(template: &str) -> Vec<u8> {
             let id = tokens.iter().position(|(t, _)| t == piece).unwrap_or_else(|| {
                 let text = if *piece == "#" { "#".repeat(WIDE) } else { piece.to_string() };
                 // Qwen 4 marks the tags of a call as control tokens too, and Qwen 3 as text.
-                let tag = ["<think>", "</think>", "<tool_call>", "</tool_call>", "[TOOL_CALLS]"].contains(piece);
+                let tag = ["<think>", "</think>", "<tool_call>", "</tool_call>", "[TOOL_CALLS]"].contains(piece)
+                    || ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|\"|>", "[THINK]", "[/THINK]"].contains(piece);
                 tokens.push((text, if tag { CONTROL } else { NORMAL }));
                 tokens.len() - 1
             });
@@ -155,6 +166,9 @@ pub fn model_with(template: &str) -> Vec<u8> {
     key("tokenizer.ggml.model", 8, &word("llama"));
     key("tokenizer.chat_template", 8, &word(template));
     key("tokenizer.ggml.add_space_prefix", 7, &[0]);
+    for (name, value) in numbers {
+        key(name, 6, &value.to_le_bytes());
+    }
     for (name, value) in [
         ("llama.block_count", 1),
         ("llama.embedding_length", n),

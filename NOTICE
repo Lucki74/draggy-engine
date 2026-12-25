@@ -31,7 +31,9 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   crates/infer-core/tests/data/gated.json were computed with llama.cpp.
   How the server finds out the format of tool calls from a chat template
   (crates/infer-cli/src/serve/format.rs) follows the idea of
-  common/chat-diff-analyzer.cpp at the same commit.
+  common/chat-diff-analyzer.cpp at the same commit. How it reads the calls and
+  the reasoning of Gemma 4 and NemoChonk (format.rs, gemma.rs and text.rs
+  there) follows common/parsers/gemma4.cpp and ministral3.cpp.
   The embedding models (crates/infer-core/src/embed.rs) follow
   src/models/bert.cpp and nomic-bert.cpp, and wordpiece.rs there follows
   llama-vocab.cpp, at the same commit. word_chars.rs is generated from
