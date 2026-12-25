@@ -2,6 +2,7 @@
 //! calls with known names and values to write down.
 
 use super::text::MARKS;
+use super::tools::inside;
 use infer_core::schema::{literal, Notation};
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
@@ -233,6 +234,31 @@ impl Format {
         let Some(mut format) = Format::listed(template, tokens) else { return derived(render, ends) };
         format.several |= writes_several(render);
         Some(format)
+    }
+
+    pub fn exact(&self) -> Option<&Exact> {
+        match &self.body {
+            Body::Exact(e) => Some(e),
+            Body::Json { .. } => None,
+        }
+    }
+
+    pub fn tags(&self) -> Option<&Tags> {
+        self.exact()?.tags.as_ref()
+    }
+
+    pub fn notation(&self) -> Notation {
+        self.exact().map_or(Notation::Json, |e| e.notation)
+    }
+
+    /// A tool's name as it stands in a call.
+    pub fn written(&self, name: &str) -> String {
+        let quoted = self.exact().is_some_and(|e| if e.before.is_empty() { &self.open } else { &e.before }.ends_with("\": \""));
+        if quoted {
+            inside(name)
+        } else {
+            name.to_string()
+        }
     }
 
     /// Whether a token with this text is part of how a call is written.
