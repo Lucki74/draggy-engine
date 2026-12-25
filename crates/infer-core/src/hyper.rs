@@ -9,6 +9,7 @@ use crate::cpu::math;
 use crate::delta_net::{corrupt, sigmoid, silu};
 use crate::error::Result;
 use crate::gguf::Gguf;
+use crate::graph::DecoderHyper;
 use crate::model::{Job, Mat, Src, Worker};
 
 /// Sizes that all hyper-connections of a model share.
@@ -61,6 +62,10 @@ impl HyperConnection {
 
     pub fn streams(&self) -> usize {
         self.streams
+    }
+
+    pub fn weights(&self) -> DecoderHyper<'_> {
+        DecoderHyper { norm: &self.norm, down: self.down.weight(), up: self.up.weight(), inject: self.inject.as_ref().map(|m| m.weight()) }
     }
 
     /// Writes the mix of the streams in `x` to `out`, and returns the weights for `add`, one per token and stream.
