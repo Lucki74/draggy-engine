@@ -384,8 +384,7 @@ fn run() -> Result<()> {
                 let mut keys: Vec<_> = g.meta.iter().filter(|(k, _)| !k.starts_with("tokenizer.ggml.") || k.ends_with("_id")).collect();
                 keys.sort_by(|a, b| a.0.cmp(b.0));
                 for (k, v) in keys {
-                    let s = format!("{v:?}");
-                    println!("{k} = {}", if s.len() > 120 { format!("{}…", &s[..120]) } else { s });
+                    println!("{k} = {}", shortened(&format!("{v:?}")));
                 }
                 let mut counts = std::collections::BTreeMap::new();
                 for t in &g.tensors {
@@ -647,9 +646,23 @@ fn main() {
     }
 }
 
+/// The start of `s`, for a list with one value on each line.
+fn shortened(s: &str) -> String {
+    match s.char_indices().nth(120) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_values_are_cut_between_two_characters() {
+        assert_eq!(shortened(&"é".repeat(120)), "é".repeat(120));
+        assert_eq!(shortened(&format!("a{}", "é".repeat(120))), format!("a{}…", "é".repeat(119)));
+    }
 
     #[test]
     fn no_thread_count_and_zero_mean_the_default() {

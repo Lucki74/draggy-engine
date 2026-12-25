@@ -214,7 +214,9 @@ pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut pro
         file = std::fs::File::create(&part)?;
     }
     let total = if size > 0 { size } else { start + resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) };
-    let mut r = resp.into_reader();
+    // One byte more than expected is enough to see that it is the wrong file.
+    let most = if size > 0 { (size - start.min(size)).saturating_add(1) } else { u64::MAX };
+    let mut r = resp.into_reader().take(most);
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = start;
     loop {
@@ -233,6 +235,11 @@ pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut pro
 
 fn finish(part: &Path, dest: &Path, size: u64, sha256: Option<&str>, done: u64, progress: &mut impl FnMut(u64, u64)) -> Result<()> {
     let len = std::fs::metadata(part)?.len();
+    if size > 0 && len > size {
+        std::fs::remove_file(part)?;
+        return Err(Error::new(Code::Download, "the server sent more than the file should have, so it was deleted")
+            .with_detail(format!("expected {size} bytes")));
+    }
     if size > 0 && len != size {
         return Err(Error::new(Code::Download, "download ended early, run the same command again to resume")
             .with_detail(format!("{len} of {size} bytes")));
@@ -384,6 +391,25 @@ mod tests {
         h.join().unwrap();
         assert_eq!(e.code, Code::Checksum);
         assert!(!dir.join("m.gguf").exists() && !dir.join("m.gguf.part").exists());
+    }
+
+    #[test]
+    fn stops_when_the_server_sends_too_much() {
+        let d = payload();
+        let dir = tmp("more");
+        let mut most = 0;
+        // The second time the server goes on from a partial file.
+        for have in [0, 1000] {
+            if have > 0 {
+                std::fs::write(dir.join("m.gguf.part"), &d[..have]).unwrap();
+            }
+            let (url, h) = serve(d.clone(), true, None);
+            let e = download(&url, &dir.join("m.gguf"), 5000, None, |done, _| most = most.max(done)).unwrap_err();
+            h.join().unwrap();
+            assert!(e.code == Code::Download && e.message.contains("more than"), "{e}");
+            assert_eq!(most, 5001);
+            assert!(!dir.join("m.gguf").exists() && !dir.join("m.gguf.part").exists());
+        }
     }
 
     #[test]

@@ -238,7 +238,7 @@ fn defaults(args: &ServeArgs) -> Result<SamplerParams> {
 
 /// The context window to run with, or why there is no memory for it.
 fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available: u64) -> Result<usize> {
-    let per_token = match kv {
+    let per_token = match model.kv_type(kv) {
         KvType::F16 => model.kv_bytes_per_token(),
         KvType::Q8_0 => model.kv_bytes_per_token() * 34 / 64,
     };
@@ -703,6 +703,21 @@ mod tests {
         assert_eq!(most(model.file_bytes, least), 0);
         assert!(context(&args, &model, KvType::F16, true, least).unwrap() > 0);
         assert_eq!(context(&args, &model, KvType::F16, true, least - 5000).unwrap_err().code, Code::OutOfMemory);
+    }
+
+    #[test]
+    fn a_cache_that_the_model_can_not_have_is_not_counted() {
+        for (sizes, smaller) in [(made_up::split(), true), (made_up::Sizes { head_dim: 48, ..made_up::split() }, false)] {
+            let path = std::env::temp_dir().join(format!("draggy-serve-cache-{}-{}.gguf", std::process::id(), sizes.head_dim));
+            std::fs::write(&path, made_up::model(&sizes).bytes()).unwrap();
+            let model = Model::load(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let args = Line::parse_from(["serve", "-m", "x", "-c", "64"]).args;
+            // Room for the cache of 64 tokens in f16 and not a byte more.
+            let room = model.memory_bytes() + model.kv_bytes_per_token() * 64;
+            assert_eq!(context(&args, &model, KvType::F16, true, room).unwrap(), 64);
+            assert_eq!(context(&args, &model, KvType::Q8_0, true, room - 1).is_ok(), smaller, "{}", sizes.head_dim);
+        }
     }
 
     #[test]
