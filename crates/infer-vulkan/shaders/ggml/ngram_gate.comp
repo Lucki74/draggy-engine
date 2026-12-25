@@ -1,0 +1,45 @@
+// How much of an n-gram value each stream of a token takes: more when the stream is like the key. The arithmetic is that
+// of `build_ple` in llama.cpp's src/models/qwen4exp.cpp at commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f.
+// MIT License, Copyright (c) 2023-2026 The ggml authors. Full text in LICENSE in this folder.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// A workgroup computes one stream of one token.
+const uint SIZE = 256;
+layout(local_size_x = SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint embd;
+    uint streams;
+};
+
+layout(binding = 0) readonly  buffer KeyBuf   { float data_key[];   };
+layout(binding = 1) readonly  buffer QueryBuf { float data_query[]; };
+layout(binding = 2) readonly  buffer ValueBuf { float data_value[]; };
+layout(binding = 3) writeonly buffer DstBuf   { float data_dst[];   };
+
+shared float parts[SIZE];
+
+void main() {
+    const uint first = (gl_WorkGroupID.y * streams + gl_WorkGroupID.x) * embd;
+    float part = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < embd; i += SIZE) {
+        part += data_key[first + i] * data_query[first + i];
+    }
+    part = subgroupAdd(part);
+    if (subgroupElect()) {
+        parts[gl_SubgroupID] = part;
+    }
+    barrier();
+    float like = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) {
+        like += parts[i];
+    }
+    like /= sqrt(float(embd));
+    const float gate = 1.0 / (1.0 + exp(-sign(like) * sqrt(max(abs(like), 1e-6))));
+    for (uint i = gl_LocalInvocationID.x; i < embd; i += SIZE) {
+        data_dst[first + i] = data_value[gl_WorkGroupID.y * embd + i] * gate;
+    }
+}

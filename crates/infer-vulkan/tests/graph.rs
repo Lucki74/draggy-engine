@@ -25,6 +25,8 @@ mod hyper;
 mod linear;
 #[path = "graph/measure.rs"]
 mod measure;
+#[path = "graph/ngrams.rs"]
+mod ngrams;
 #[path = "graph/random.rs"]
 mod random;
 

@@ -468,18 +468,15 @@ fn whole_token_backends_never_get_what_they_lack() {
     for (name, s, says) in [
         ("experts", experts(), "shared experts"),
         ("sparse", sparse(), "shared experts"),
-        ("joined_sparse", joined_sparse(), "an n-gram table"),
+        ("joined_sparse", joined_sparse(), "sparse attention"),
     ] {
         let m = refused(&s, says);
         // It still runs on the CPU.
         let most = if s.q8 { LIMIT_Q8 } else { LIMIT_F32 };
         assert!(divergence(&Arc::new(m), &recorded(name)).abs() < most, "{name}");
     }
-    // The other parts of Qwen4.
-    let mut s = Sizes { list_layers: true, ..joined_sparse() };
-    s.qwen4.as_mut().unwrap().table = None;
-    refused(&s, "sparse attention");
     // Only the first layer would have an index, and it has linear attention.
+    let mut s = joined_sparse();
     s.qwen4.as_mut().unwrap().ratios = vec![2, 0, 0, 0];
     refused(&s, "full attention with hyper-connections");
 }
