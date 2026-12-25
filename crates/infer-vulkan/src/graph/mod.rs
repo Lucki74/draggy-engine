@@ -10,6 +10,7 @@ macro_rules! spv {
 
 mod check;
 mod emulate;
+mod few;
 mod late;
 mod linear;
 mod measure;
@@ -17,6 +18,7 @@ mod spirv;
 mod vk;
 
 use check::Wrong;
+use few::Few;
 use infer_core::graph::{
     part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats,
     Handles, LinearShape, LoadError, StepTime, Times, Timing, Weight,
@@ -80,6 +82,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "float-vectors" => without.float_vectors = true,
             "wide-vectors" => without.wide_vectors = true,
             "large-groups" => without.large_groups = true,
+            "few-tokens" => without.few_tokens = true,
             "host-inputs" => without.host_inputs = true,
             "host-logits" => without.host_logits = true,
             _ => return Err(format!("DRAGGY_VULKAN_WITHOUT has no feature '{f}'")),
@@ -253,6 +256,38 @@ fn has_nv_tiles(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
 }
 
+/// The kernels of a kind for `n` tokens: a product, and one that goes to the cache.
+fn vector_kernels(list: &List, kind: VectorKind, n: u32) -> Result<(Arc<Pipeline>, Arc<Pipeline>), String> {
+    let (mul, mul_kv) = match kind {
+        (GgmlType::Q4K, false, false) => (spv!("mat_vec_q4_k"), spv!("mat_vec_q4_k_kv")),
+        (GgmlType::Q4K, false, true) => (spv!("mat_vec_q4_k_wide"), spv!("mat_vec_q4_k_wide_kv")),
+        (GgmlType::Q4K, true, false) => (spv!("mat_vec_q4_k_float"), spv!("mat_vec_q4_k_float_kv")),
+        (GgmlType::Q4K, true, true) => (spv!("mat_vec_q4_k_float_wide"), spv!("mat_vec_q4_k_float_wide_kv")),
+        (GgmlType::Q6K, _, false) => (spv!("mat_vec_q6_k"), spv!("mat_vec_q6_k_kv")),
+        (GgmlType::Q6K, _, true) => (spv!("mat_vec_q6_k_wide"), spv!("mat_vec_q6_k_wide_kv")),
+        (GgmlType::Q5K, _, false) => (spv!("mat_vec_q5_k"), spv!("mat_vec_q5_k_kv")),
+        (GgmlType::Q5K, _, true) => (spv!("mat_vec_q5_k_wide"), spv!("mat_vec_q5_k_wide_kv")),
+        (GgmlType::Q8_0, _, false) => (spv!("mat_vec_q8_0"), spv!("mat_vec_q8_0_kv")),
+        (GgmlType::Q8_0, _, true) => (spv!("mat_vec_q8_0_wide"), spv!("mat_vec_q8_0_wide_kv")),
+        (GgmlType::Bf16, _, false) => (spv!("mat_vec_bf16"), spv!("mat_vec_bf16_kv")),
+        (GgmlType::Bf16, _, true) => (spv!("mat_vec_bf16_wide"), spv!("mat_vec_bf16_wide_kv")),
+        (GgmlType::F32, _, false) => (spv!("mat_vec_f32"), spv!("mat_vec_f32_kv")),
+        (GgmlType::F32, _, true) => (spv!("mat_vec_f32_wide"), spv!("mat_vec_f32_wide_kv")),
+        (o, ..) => return Err(format!("the whole-token graph has no kernels for {} weights", o.name())),
+    };
+    let sub = list.t.subgroup;
+    let c = [if kind.2 { sub * 4 } else { sub }, vector_rows(kind) as u32, n];
+    Ok((list.add(mul, 5, 13, sub, &c)?, list.add(mul_kv, 5, 13, sub, &c)?))
+}
+
+/// Rows one workgroup of those kernels computes.
+fn vector_rows(kind: VectorKind) -> usize {
+    match kind {
+        (GgmlType::Q4K, true, _) | (GgmlType::Q6K | GgmlType::Bf16, ..) => 2,
+        _ => 1,
+    }
+}
+
 /// Makes a pipeline from a kernel, its bindings, push constants in words, subgroup size and constants.
 type Make<'a> = dyn Fn((&'static str, &'static [u8]), usize, usize, u32, &[u32]) -> Result<Arc<Pipeline>, String> + 'a;
 
@@ -326,26 +361,8 @@ impl Kernels {
         for &(ty, rows, cols) in mats {
             let kind = vector_kind(t, ty, rows, cols);
             if let Entry::Vacant(e) = vectors.entry(kind) {
-                let (mul, mul_kv, rows) = match kind {
-                    (GgmlType::Q4K, false, false) => (spv!("mat_vec_q4_k"), spv!("mat_vec_q4_k_kv"), 1),
-                    (GgmlType::Q4K, false, true) => (spv!("mat_vec_q4_k_wide"), spv!("mat_vec_q4_k_wide_kv"), 1),
-                    (GgmlType::Q4K, true, false) => (spv!("mat_vec_q4_k_float"), spv!("mat_vec_q4_k_float_kv"), 2),
-                    (GgmlType::Q4K, true, true) => (spv!("mat_vec_q4_k_float_wide"), spv!("mat_vec_q4_k_float_wide_kv"), 2),
-                    (GgmlType::Q6K, _, false) => (spv!("mat_vec_q6_k"), spv!("mat_vec_q6_k_kv"), 2),
-                    (GgmlType::Q6K, _, true) => (spv!("mat_vec_q6_k_wide"), spv!("mat_vec_q6_k_wide_kv"), 2),
-                    (GgmlType::Q5K, _, false) => (spv!("mat_vec_q5_k"), spv!("mat_vec_q5_k_kv"), 1),
-                    (GgmlType::Q5K, _, true) => (spv!("mat_vec_q5_k_wide"), spv!("mat_vec_q5_k_wide_kv"), 1),
-                    (GgmlType::Q8_0, _, false) => (spv!("mat_vec_q8_0"), spv!("mat_vec_q8_0_kv"), 1),
-                    (GgmlType::Q8_0, _, true) => (spv!("mat_vec_q8_0_wide"), spv!("mat_vec_q8_0_wide_kv"), 1),
-                    (GgmlType::Bf16, _, false) => (spv!("mat_vec_bf16"), spv!("mat_vec_bf16_kv"), 2),
-                    (GgmlType::Bf16, _, true) => (spv!("mat_vec_bf16_wide"), spv!("mat_vec_bf16_wide_kv"), 2),
-                    (GgmlType::F32, _, false) => (spv!("mat_vec_f32"), spv!("mat_vec_f32_kv"), 1),
-                    (GgmlType::F32, _, true) => (spv!("mat_vec_f32_wide"), spv!("mat_vec_f32_wide_kv"), 1),
-                    (o, ..) => return Err(format!("the whole-token graph has no kernels for {} weights", o.name())),
-                };
-                let c = [if kind.2 { sub * 4 } else { sub }, rows as u32, 1];
-                let (mul, mul_kv) = (make(mul, 5, 13, sub, &c)?, make(mul_kv, 5, 13, sub, &c)?);
-                let rows = if t.half_wide && kind.2 { rows * 2 } else { rows };
+                let (mul, mul_kv) = vector_kernels(&list, kind, 1)?;
+                let rows = vector_rows(kind) * if t.half_wide && kind.2 { 2 } else { 1 };
                 e.insert(Vector { mul, mul_kv, rows, reads: if kind.1 { Reads::Floats } else { Reads::Bytes } });
             }
         }
@@ -809,7 +826,7 @@ impl Net {
         });
         // The check brings its own numbers, so it need not wait for the weights.
         copy_beside_check(|stop| copy_weights(gpu, &p.weights, stop), || net.check(late.as_ref(), share, &mats))?;
-        Ok(Loaded { net, late: late.map(Arc::new) })
+        Ok(Loaded { net, late: late.map(Arc::new), few: Arc::default() })
     }
 
     /// Checks the kernels and replaces those that compute something wrongly.
@@ -900,6 +917,7 @@ impl Net {
 struct Loaded {
     net: Arc<Net>,
     late: Option<Arc<Late>>,
+    few: Arc<few::Maker>,
 }
 
 impl GraphModel for Loaded {
@@ -960,6 +978,7 @@ struct State {
     net: Arc<Net>,
     /// Keeps the kernels coming.
     _late: Option<Arc<Late>>,
+    few: Arc<few::Maker>,
     n_kv: usize,
     /// Position of the last token, then the position of every token from `POSITIONS` on.
     pos: Arc<Buffer>,
@@ -998,15 +1017,15 @@ struct State {
 /// is the memory that it writes.
 type Reach = (usize, usize, usize);
 
-/// What the recordings of a batch are for: its tokens, what they see, whether all of them get logits and whether the
-/// kernels are the late ones.
-type Batch = (usize, Reach, bool, bool);
+/// What the recordings of a batch are for: its tokens, what they see, whether all of them get logits, whether the kernels
+/// are the late ones and whether it could use those for few tokens.
+type Batch = (usize, Reach, bool, bool, bool);
 
 /// Byte offset of the per-token positions, past any binding alignment Vulkan allows.
 const POSITIONS: u64 = 256;
 
 impl State {
-    fn new(Loaded { net, late }: &Loaded, n_ctx: usize) -> Result<State, String> {
+    fn new(Loaded { net, late, few }: &Loaded, n_ctx: usize) -> Result<State, String> {
         let g = &net.gpu;
         let n_kv = n_ctx.next_multiple_of(KV_STEP);
         let rows = |n: usize| g.buffer((BATCH * n * 4) as u64, Place::Device);
@@ -1066,13 +1085,14 @@ impl State {
             times: Times::default(),
             net: net.clone(),
             _late: late.clone(),
+            few: few.clone(),
         })
     }
 
     /// The steps for `n` tokens.
-    fn legs(&self, tiles: &Tiles, n: usize, (n_kv, before, after): Reach, all: bool) -> Vec<Leg> {
+    fn legs(&self, tiles: &Tiles, few: Option<&Few>, n: usize, (n_kv, before, after): Reach, all: bool) -> Vec<Leg> {
         let net = &*self.net;
-        let mut b = Builder { net, tiles, steps: Vec::new(), tile: None };
+        let mut b = Builder { net, tiles, few, steps: Vec::new(), tile: None };
         let acts = |f: Slice, n: usize| Acts { f, q: self.xq.all(), h: self.xh.all(), n };
         let row = (net.n_embd * 4) as u64;
         let mut x = self.input.all().part(0, n as u64 * row);
@@ -1186,17 +1206,19 @@ impl GraphSession for State {
         let mut new = Vec::new();
         let net = self.net.clone();
         let tiles = net.tiles();
+        let maker = self.few.clone();
+        let few = maker.get(&net, tiles, n);
         let (from, to) = self.linear.as_ref().map_or((0, 0), |(_, m)| (m.from(pos), m.to()));
         let reach = (rows, from, to);
-        let batch = (n, reach, all, tiles.traits.nv_matrix);
+        let batch = (n, reach, all, tiles.traits.nv_matrix, few.is_some());
         if n > 1 && self.batch.0 != Some(batch) {
             self.batch.0 = None;
-            new = self.legs(tiles, n, reach, all);
+            new = self.legs(tiles, few, n, reach, all);
         } else if n == 1 && !self.recordings.contains_key(&reach) {
             if self.recordings.len() >= RECORDINGS {
                 self.recordings.clear();
             }
-            let legs = self.legs(tiles, n, reach, all).into_iter();
+            let legs = self.legs(tiles, few, n, reach, all).into_iter();
             let made = legs.map(|l| self.net.gpu.record(l.steps, l.copy, timing)).collect::<Result<_, _>>()?;
             self.recordings.insert(reach, made);
             if timing == Timing::Whole {
@@ -1307,6 +1329,8 @@ struct Builder<'a> {
     net: &'a Net,
     /// For products with many tokens.
     tiles: &'a Tiles,
+    /// For products with as many tokens as these take.
+    few: Option<&'a Few>,
     steps: Vec<Step>,
     /// The tile to use instead of the best one, for the check of all kernels.
     tile: Option<usize>,
@@ -1341,11 +1365,16 @@ impl Builder<'_> {
         self.push("norm", pipe, bind, p, [t, 1, 1]);
     }
 
+    /// Whether products with `m` tokens use the kernels for vectors.
+    fn as_vectors(&self, m: usize) -> bool {
+        m == 1 || self.few.is_some_and(|f| f.tokens == m)
+    }
+
     /// Converts `a` to what the products of `mats` with that many tokens read.
     fn convert(&mut self, a: &Acts, mats: &[(&Mat, usize)]) {
         let k = &self.net.kernels;
         let ne = a.n * mats[0].0.cols;
-        let form = |w: &Mat, m: usize| if m > 1 { self.tiles.by_type[&w.ty][0].reads } else { k.vectors[&w.kind].reads };
+        let form = |w: &Mat, m: usize| if self.as_vectors(m) { k.vectors[&w.kind].reads } else { self.tiles.by_type[&w.ty][0].reads };
         let read = |r| mats.iter().any(|(w, m)| form(w, *m) == r);
         let (bytes, halves) = (read(Reads::Bytes), read(Reads::Halves));
         if bytes {
@@ -1369,8 +1398,8 @@ impl Builder<'_> {
             Out::Add(..) => " plus residual",
             Out::Cache(..) => " to the cache",
         };
-        let label = format!("{} {rows}x{cols} x{m}{to}", w.ty.name());
-        if m > 1 {
+        let mut label = format!("{} {rows}x{cols} x{m}{to}", w.ty.name());
+        if !self.as_vectors(m) {
             debug_assert_eq!(m, a.n);
             let t = m as u32;
             let traits = &self.tiles.traits;
@@ -1409,10 +1438,19 @@ impl Builder<'_> {
         }
         let net = self.net;
         let k = &net.kernels.vectors[&w.kind];
+        let (mul, mul_kv) = match self.few.filter(|_| m > 1) {
+            Some(few) => {
+                label += " as vectors";
+                let (mul, mul_kv) = few.get(w.kind);
+                (mul, mul_kv)
+            }
+            None => (&k.mul, &k.mul_kv),
+        };
         let (pipe, d, extra, flags) = match out {
-            Out::Plain(d) => (&k.mul, d, d, 0),
-            Out::Add(d, r) => (&k.mul, d, r, 1), // MAT_VEC_FUSION_FLAGS_BIAS0
-            Out::Cache(d, pos) => (&k.mul_kv, d, pos, 0),
+            Out::Plain(d) => (mul, d, d, 0),
+            Out::Add(d, r) => (mul, d, r, 1), // MAT_VEC_FUSION_FLAGS_BIAS0
+            // The first position is the row for the first token, and the others follow it.
+            Out::Cache(d, pos) => (mul_kv, d, pos, 0),
         };
         let bind = vec![
             (w.at.clone(), Use::Read),
@@ -1421,13 +1459,16 @@ impl Builder<'_> {
             (extra.clone(), Use::Read),
             (extra.clone(), Use::Read),
         ];
-        // The row to read is picked as batch `t` of `t + 1`, which all share the one matrix.
-        let t = a.n as u32 - 1;
+        // The first row to read is picked as batch `t` of `t + 1`, which all share the one matrix. The result starts at the
+        // first row all the same, so its stride is 0 unless there are more rows, which then are all rows of `a`.
+        let t = (a.n - m) as u32;
+        debug_assert!(m == 1 || t == 0);
+        let stride = if m > 1 { rows } else { 0 };
         // ncols stride_a stride_b stride_d, batch strides, fusion_flags, base_work_group_y ne02 ne12
         // broadcast2 broadcast3
-        let p = vec![cols, cols, cols, rows, rows * cols, cols, 0, flags, t, 1, t + 1, t + 1, 1];
+        let p = vec![cols, cols, cols, rows, rows * cols, cols, stride, flags, t, 1, t + 1, t + 1, 1];
         self.push(label, pipe, bind, p, spread(w.rows.div_ceil(k.rows)));
-        self.steps.last_mut().expect("just pushed").work = (w.rows * w.cols) as u64;
+        self.steps.last_mut().expect("just pushed").work = (w.rows * w.cols * m) as u64;
     }
 
     /// Norms the `heads` queries or keys of `n` tokens in `x`, if there are scales for that, and rotates them. With gates
