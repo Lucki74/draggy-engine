@@ -41,6 +41,7 @@ impl Refusal {
             (_, Some(_)) => "exceed_context_size_error",
             (403, _) => "permission_error",
             (404, _) => "not_found_error",
+            (501, _) => "not_supported_error",
             (503, _) => "unavailable_error",
             (400..=499, _) => "invalid_request_error",
             _ => "server_error",
@@ -70,13 +71,13 @@ impl From<Error> for Refusal {
     }
 }
 
-type Answer<T> = Result<T, Refusal>;
+pub type Answer<T> = Result<T, Refusal>;
 
-fn invalid(message: impl Into<String>) -> Refusal {
+pub fn invalid(message: impl Into<String>) -> Refusal {
     Error::new(Code::Invalid, message).into()
 }
 
-fn unsupported(message: impl Into<String>) -> Refusal {
+pub fn unsupported(message: impl Into<String>) -> Refusal {
     Error::new(Code::Unsupported, message).into()
 }
 
@@ -90,7 +91,7 @@ pub fn parse_body(body: &[u8]) -> Answer<Map<String, Value>> {
 }
 
 /// A field that is present and not null.
-fn field<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+pub fn field<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
     body.get(name).filter(|v| !v.is_null())
 }
 
@@ -106,12 +107,12 @@ fn number(body: &Map<String, Value>, name: &str) -> Answer<Option<f32>> {
     typed(body, name, "a number", |v| v.as_f64().map(|n| n as f32).filter(|n| n.is_finite()))
 }
 
-fn whole(body: &Map<String, Value>, name: &str) -> Answer<Option<i64>> {
+pub fn whole(body: &Map<String, Value>, name: &str) -> Answer<Option<i64>> {
     // JavaScript writes large whole numbers as 1e21 and some clients write 40.0.
     typed(body, name, "a whole number", |v| v.as_i64().or_else(|| v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64)))
 }
 
-fn text<'a>(body: &'a Map<String, Value>, name: &str) -> Answer<Option<&'a str>> {
+pub fn text<'a>(body: &'a Map<String, Value>, name: &str) -> Answer<Option<&'a str>> {
     typed(body, name, "text", Value::as_str)
 }
 
