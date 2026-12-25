@@ -13,8 +13,8 @@ use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
 use crate::gguf::Gguf;
 use crate::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times,
-    Timing, Weight,
+    part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
+    StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known;
@@ -1303,12 +1303,9 @@ impl Model {
     /// The model as a plain Llama decoder, or what it has that such a decoder lacks.
     fn decoder(&self) -> std::result::Result<Decoder<'_>, String> {
         let hp = &self.hp;
-        let rotary = self.linear_layers().any(|l| l.is_none());
         let extras = [
             (self.gemma4.is_some(), "layers that share keys and values"),
             (self.nemochonk.is_some(), "the layers of NemoChonk"),
-            (rotary && hp.rope_style != RopeStyle::Norm, "rotary positions on split halves"),
-            (rotary && hp.n_rot != hp.head_dim, "partial rotary positions"),
             (self.long_rope.is_some(), "LongRoPE"),
             (hp.gelu, "a GELU gate"),
             (hp.sliding_window > 0, "a sliding attention window"),
@@ -1319,17 +1316,14 @@ impl Model {
         if let Some((_, what)) = extras.iter().find(|(has, _)| *has) {
             return Err(unsupported(what));
         }
-        let attention = |a: &FullAttention| -> std::result::Result<(), String> {
-            let biased = a.bq.is_some() || a.bk.is_some() || a.bv.is_some();
-            let normed = a.q_norm.is_some() || a.k_norm.is_some();
-            match (biased, normed, a.sinks.is_some()) {
-                (true, _, _) => Err(unsupported("attention biases")),
-                (_, true, _) => Err(unsupported("extra norms")),
-                (_, _, true) => Err(unsupported("attention sinks")),
-                _ if a.gate.is_some() => Err(unsupported("a gate on the attention output")),
-                _ if a.index.is_some() => Err(unsupported("sparse attention")),
-                _ => Ok(()),
-            }
+        let attention = |a: &'_ FullAttention| -> std::result::Result<(), String> {
+            let extras = [
+                (a.bq.is_some() || a.bk.is_some() || a.bv.is_some(), "attention biases"),
+                (a.sinks.is_some(), "attention sinks"),
+                (matches!(a.gate, Some(Gate::Own(_))), "a matrix for the gate on the attention output"),
+                (a.index.is_some(), "sparse attention"),
+            ];
+            extras.iter().find(|(has, _)| *has).map_or(Ok(()), |(_, what)| Err(unsupported(what)))
         };
         let hyper = || unsupported("hyper-connections");
         let mut layers = Vec::with_capacity(self.layers.len());
@@ -1340,7 +1334,15 @@ impl Model {
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     attention(a)?;
-                    DecoderMixer::Attention { wq: a.wq.weight(), wk: a.wk.weight(), wv: a.wv.weight(), wo: a.wo.weight() }
+                    DecoderMixer::Attention(DecoderAttention {
+                        wq: a.wq.weight(),
+                        wk: a.wk.weight(),
+                        wv: a.wv.weight(),
+                        wo: a.wo.weight(),
+                        gated: a.gate.is_some(),
+                        q_norm: a.q_norm.as_deref(),
+                        k_norm: a.k_norm.as_deref(),
+                    })
                 }
                 Mixer::Linear(net) if net.ngrams.is_some() => return Err(unsupported("an n-gram table")),
                 Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
@@ -1367,6 +1369,7 @@ impl Model {
             eps: hp.eps,
             attn_scale: hp.attn_scale,
             inv_freq: &self.inv_freq,
+            halves: hp.rope_style == RopeStyle::Neox,
             rope_mscale: self.rope_mscale,
             layers,
             out_norm: self.out_norm.scales().ok_or_else(hyper)?,
