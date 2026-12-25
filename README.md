@@ -90,9 +90,11 @@ Llama 3.2, SmolLM2, Gemma 3, Gemma 4, Qwen 3, Qwen 3.5, Qwen4 and LFM3 have reco
 
 The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Qwen4 (`qwen4exp`) has been run with Qwen4-35B-A3B. All three types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
 
-MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of MiniCPM5 15B-A2.5B match too. Nobody has run the 9 GB model itself yet. The engine doesn't read its tool calls.
+MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of MiniCPM5 15B-A2.5B match too. Nobody has run the 9 GB model itself yet. The engine reads its tool calls.
 
 LFM3 (`lfm3`) runs on the CPU, and LFM3 1.7B matches llama.cpp there. Most of its layers remember only the last few tokens in place of a cache, so cutting a chat back can mean that some of it is read again. The engine reads its tool calls. `vulkan-graph` doesn't support it, and no other backend has been tried.
+
+Muse Glimmer (`muse-glimmer`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of Muse Glimmer 1.5 30B match too. Nobody has run the real model, whose smallest file is over 10 GB. The engine doesn't read its tool calls, so they stay in the text, and it can't look at pictures.
 
 NemoChonk (`nemochonk`) has only run small made-up models on the CPU, which match llama.cpp, and its tokenizer matches with the real vocabulary. Nobody has run the real model, whose smallest file is 21.5 GB. In texts of more than 2,048 tokens, an index picks the tokens that some of its layers look at. When several tokens fit equally well, the engine picks the same ones as llama.cpp built with GCC. Another build of llama.cpp may pick others. Its chat template and tool calls are untested.
 
