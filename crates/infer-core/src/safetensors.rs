@@ -184,8 +184,9 @@ impl Checkpoint {
         let mut weight_map = HashMap::new();
         for (name, f) in wm {
             let f = f.as_str().ok_or_else(|| st_err("weight_map value is not a string"))?;
-            if f.contains("..") || f.contains('/') || f.contains('\\') {
-                return Err(st_err(format!("shard path {f} escapes the model directory")));
+            // `file_name` differs from the text for "." and, on Windows, for a name that starts with a drive like "C:model".
+            if f.contains("..") || f.contains('\\') || Path::new(f).file_name() != Some(f.as_ref()) {
+                return Err(st_err(format!("shard name {f:?} is not a plain file name")));
             }
             let i = match files.iter().position(|x| x == f) {
                 Some(i) => i,
@@ -255,5 +256,25 @@ mod tests {
     fn rejects_overlap() {
         let h = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#;
         assert!(SafeTensorsFile::parse(Bytes::from_vec(build(h, &[0; 12]))).is_err());
+    }
+
+    #[test]
+    fn takes_only_plain_shard_names() {
+        let dir = std::env::temp_dir().join(format!("draggy-shards-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("model.safetensors.index.json");
+        let open = |name: &str| {
+            std::fs::write(&index, serde_json::json!({ "weight_map": { "a": name } }).to_string()).unwrap();
+            Checkpoint::open(&index)
+        };
+        let h = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+        std::fs::write(dir.join("model.safetensors"), build(h, &[0; 8])).unwrap();
+        assert!(open("model.safetensors").is_ok());
+        let drive: &[&str] = if cfg!(windows) { &["C:", "C:model.safetensors"] } else { &[] };
+        for name in ["", ".", "..", "a/model.safetensors", "a\\model.safetensors", "model.safetensors/"].iter().chain(drive) {
+            let message = open(name).err().map(|e| e.detail).unwrap_or_default();
+            assert!(message.contains("plain file name"), "{name:?}: {message}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
