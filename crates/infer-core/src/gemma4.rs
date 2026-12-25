@@ -53,27 +53,6 @@ const SETTINGS: [&str; 26] = [
     "nextn_predict_layers",
 ];
 
-const MODEL: [&str; 4] = ["token_embd.weight", "output.weight", "output_norm.weight", "rope_freqs.weight"];
-const LAYER: [&str; 14] = [
-    "attn_norm.weight",
-    "attn_q.weight",
-    "attn_k.weight",
-    "attn_v.weight",
-    "attn_output.weight",
-    "attn_q_norm.weight",
-    "attn_k_norm.weight",
-    "post_attention_norm.weight",
-    "ffn_norm.weight",
-    "ffn_gate.weight",
-    "ffn_up.weight",
-    "ffn_down.weight",
-    "post_ffw_norm.weight",
-    "layer_output_scale.weight",
-];
-/// Weights that only models with per-layer embeddings have.
-const MODEL_EXTRA: [&str; 3] = ["per_layer_token_embd.weight", "per_layer_model_proj.weight", "per_layer_proj_norm.weight"];
-const LAYER_EXTRA: [&str; 3] = ["inp_gate.weight", "proj.weight", "post_norm.weight"];
-
 /// Sizes of one layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shape {
@@ -169,10 +148,8 @@ impl Plan {
             final_softcap: g.get_f64(&key("final_logit_softcapping")).unwrap_or(30.0) as f32,
         };
         known::settings(g, "gemma4", &SETTINGS)?;
-        known::weights(g, |layer, name| {
-            let (all, extra) = if layer.is_some() { (&LAYER[..], &LAYER_EXTRA) } else { (&MODEL[..], &MODEL_EXTRA) };
-            layer.is_none_or(|i| i < n_layer) && (all.contains(&name) || per_layer > 0 && extra.contains(&name))
-        })?;
+        // These are for other types, and the loader would read them here too.
+        known::without(g, &["rope_factors_long.weight", "rope_factors_short.weight"])?;
         Ok(plan)
     }
 
@@ -300,11 +277,14 @@ impl Gemma4 {
                     norm: norm("post_norm")?,
                 })
             };
+            if source != i {
+                // A file can still hold keys and values for the layers that share others.
+                ["attn_k", "attn_v", "attn_k_norm"].iter().for_each(|s| src.skip(&b(s)));
+            }
             Ok(Layer {
                 attn_norm: norm("attn_norm")?,
                 q: mat("attn_q", n_embd, n_head * head_dim)?,
                 q_norm: src.f32_tensor(&b("attn_q_norm"), head_dim)?,
-                // A file can still hold keys and values for the layers that share others.
                 own: (source == i).then(own).transpose()?,
                 out: mat("attn_output", n_head * head_dim, n_embd)?,
                 attn_post_norm: norm("post_attention_norm")?,
