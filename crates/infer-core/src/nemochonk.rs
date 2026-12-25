@@ -58,44 +58,6 @@ const SETTINGS: [&str; 33] = [
     "rope.dimension_count",
 ];
 
-const MODEL: [&str; 4] = ["token_embd.weight", "output.weight", "output_norm.weight", "hc_head_read.weight"];
-const LAYER: [&str; 8] = [
-    "attn_norm.weight",
-    "hc_attn_read.weight",
-    "hc_attn_write.weight",
-    "hc_attn_mix.weight",
-    "attn_q.weight",
-    "attn_k.weight",
-    "attn_v.weight",
-    "attn_output.weight",
-];
-const LINEAR: [&str; 7] =
-    ["attn_gate.weight", "ssm_conv1d.weight", "ssm_alpha.weight", "ssm_beta.weight", "ssm_a.weight", "ssm_dt.bias", "ssm_norm.weight"];
-const INDEX: [&str; 7] = [
-    "indexer.q_norm.weight",
-    "indexer.q_norm.bias",
-    "indexer.k_norm.weight",
-    "indexer.k_norm.bias",
-    "indexer.attn_q_b.weight",
-    "indexer.attn_k.weight",
-    "indexer.proj.weight",
-];
-const FFN: [&str; 4] = ["ffn_norm.weight", "hc_ffn_read.weight", "hc_ffn_write.weight", "hc_ffn_mix.weight"];
-const DENSE: [&str; 2] = ["ffn_up.weight", "ffn_down.weight"];
-const EXPERTS: [&str; 11] = [
-    "hc_moe_read.weight",
-    "ffn_pre_exp_norm.weight",
-    "ffn_gate_inp.weight",
-    "exp_probs_b.bias",
-    "ffn_latent_down.weight",
-    "ffn_latent_up.weight",
-    "ffn_routed_norm.weight",
-    "ffn_up_exps.weight",
-    "ffn_down_exps.weight",
-    "ffn_up_shexp.weight",
-    "ffn_down_shexp.weight",
-];
-
 const STREAMS: usize = 3;
 
 /// Sizes of one layer.
@@ -224,19 +186,8 @@ impl Plan {
             Ok(Shape { linear: kv_heads[i] == 0, ffn })
         };
         let layers = (0..n_layer).map(layer).collect::<Result<Vec<_>>>()?;
-        known::weights(g, |i, name| match i {
-            None => MODEL.contains(&name),
-            Some(i) if i >= n_layer => i < blocks,
-            Some(i) => {
-                let mixer = if layers[i].linear { LINEAR } else { INDEX };
-                let ffn: &[&str] = match layers[i].ffn {
-                    None => &[],
-                    Some(FfnShape::Dense(_)) => &DENSE,
-                    Some(FfnShape::Experts(..)) => &EXPERTS,
-                };
-                LAYER.contains(&name) || mixer.contains(&name) || ffn.contains(&name) || !ffn.is_empty() && FFN.contains(&name)
-            }
-        })?;
+        // These are for other types, and the loader would read them here too.
+        known::without(g, &["rope_freqs.weight", "rope_factors_long.weight", "rope_factors_short.weight"])?;
         // Other types use the embeddings in its place.
         if g.tensor("output.weight").is_none() {
             return Err(Error::new(Code::MissingTensor, "model is missing tensor output.weight"));
