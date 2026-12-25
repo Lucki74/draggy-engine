@@ -1,5 +1,6 @@
 //! Starts the real `serve` command on a free port with a tiny model and talks to it over plain sockets.
 
+mod embeddings;
 mod tiny;
 
 use serde_json::{json, Value};
