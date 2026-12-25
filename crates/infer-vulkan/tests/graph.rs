@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "graph/gated.rs"]
 mod gated;
+#[path = "graph/growth.rs"]
+mod growth;
 #[path = "graph/linear.rs"]
 mod linear;
 
