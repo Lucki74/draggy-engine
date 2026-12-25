@@ -18,7 +18,7 @@ use crate::graph::{
     Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
-use crate::known::all_but_each;
+use crate::known::{self, all_but_each};
 use crate::lfm3;
 use crate::memory::{Memory, Sizes};
 use crate::minicpm5;
@@ -349,6 +349,15 @@ fn yarn_corr_dim(n_dims: usize, orig_ctx: usize, n_rot: f32, base: f32) -> f32 {
     n_dims as f32 * (orig_ctx as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln() / (2.0 * base.ln())
 }
 
+/// The factor of YaRN on cos and sin.
+fn yarn_scale(factor: f32, multiplier: f32) -> f32 {
+    if factor > 1.0 {
+        1.0 + 0.1 * multiplier * factor.ln()
+    } else {
+        1.0
+    }
+}
+
 /// Per-pair inverse frequencies and the cos/sin scale, as ggml's rope computes them.
 pub fn rope_frequencies(base: f32, n_rot: usize, factors: Option<&[f32]>, scaling: RopeScaling) -> (Vec<f32>, f32) {
     let extrap = |i: usize| {
@@ -373,7 +382,7 @@ pub fn rope_frequencies(base: f32, n_rot: usize, factors: Option<&[f32]>, scalin
                     e * scale * (1.0 - mix) + e * mix
                 })
                 .collect();
-            (freqs, attn_factor * (1.0 + 0.1 * (1.0 / scale).ln()))
+            (freqs, attn_factor * yarn_scale(factor, 1.0))
         }
     }
 }
@@ -439,6 +448,13 @@ impl Src {
         match self {
             Src::Gguf(g) => g.tensor(name).is_some(),
             Src::St(c) => hf_name(name).is_some_and(|n| c.tensor(&n).is_some()),
+        }
+    }
+
+    /// Says that nothing needs the weight `name`, though a file may have it.
+    pub(crate) fn skip(&self, name: &str) {
+        if let Src::Gguf(g) = self {
+            g.skip(name);
         }
     }
 
@@ -679,80 +695,6 @@ fn still_pairs(g: &Gguf, key: &str, n_rot: usize, head_dim: usize) -> Result<Opt
     Ok((!pairs.clone().all(turns)).then(|| pairs.map(|i| if turns(i) { 1.0 } else { f32::INFINITY }).collect()))
 }
 
-/// Refuses a file with weights that its type gives no meaning here, as leaving them out would change the answers.
-fn known_tensors(g: &Gguf, n_layer: usize, x: &Extra) -> Result<()> {
-    const MODEL: [&str; 2] = ["token_embd.weight", "output.weight"];
-    const LAYER: [&str; 20] = [
-        "attn_q.weight",
-        "attn_q.bias",
-        "attn_k.weight",
-        "attn_k.bias",
-        "attn_v.weight",
-        "attn_v.bias",
-        "attn_output.weight",
-        "attn_q_norm.weight",
-        "attn_k_norm.weight",
-        "attn_qkv.weight",
-        "attn_gate.weight",
-        "attn_qkv_gate.weight",
-        "ssm_conv1d.weight",
-        "ssm_dt.bias",
-        "ssm_a",
-        "ssm_beta.weight",
-        "ssm_alpha.weight",
-        "ssm_beta_alpha.weight",
-        "ssm_norm.weight",
-        "ssm_out.weight",
-    ];
-    const DENSE: [&str; 3] = ["ffn_gate.weight", "ffn_down.weight", "ffn_up.weight"];
-    const EXPERTS: [&str; 9] = [
-        "ffn_gate_inp.weight",
-        "ffn_gate_exps.weight",
-        "ffn_up_exps.weight",
-        "ffn_gate_up_exps.weight",
-        "ffn_down_exps.weight",
-        "ffn_gate_inp_shexp.weight",
-        "ffn_gate_shexp.weight",
-        "ffn_up_shexp.weight",
-        "ffn_down_shexp.weight",
-    ];
-    const NORMS: [&str; 2] = ["attn_norm.weight", "post_attention_norm.weight"];
-    const OUT_NORM: [&str; 3] = ["output_norm.weight", "cls_out.weight", "cls_out.bias"];
-    const HYPER: [&str; 14] = [
-        "hc_attn_norm.weight",
-        "hc_attn_down.weight",
-        "hc_attn_inject.weight",
-        "hc_attn_down_inject.weight",
-        "hc_attn_up.weight",
-        "hc_ffn_norm.weight",
-        "hc_ffn_down.weight",
-        "hc_ffn_inject.weight",
-        "hc_ffn_down_inject.weight",
-        "hc_ffn_up.weight",
-        "indexer.q_proj.weight",
-        "indexer.k_proj.weight",
-        "indexer.q_norm.weight",
-        "indexer.k_norm.weight",
-    ];
-    const OUT_HYPER: [&str; 3] = ["output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"];
-    const TABLE: [&str; 2] = ["per_layer_token_embd.weight", "per_layer_token_embd.scale"];
-    let ffn: &[&str] = if x.n_expert > 0 { &EXPERTS } else { &DENSE };
-    let (norms, out_norm): (&[&str], _) = if x.hyper.is_some() { (&HYPER, OUT_HYPER) } else { (&NORMS, OUT_NORM) };
-    let known = |name: &str| {
-        let layer = name.strip_prefix("blk.").and_then(|s| s.split_once('.')).and_then(|(i, s)| Some((i.parse::<usize>().ok()?, s)));
-        match (layer, &x.ngrams) {
-            (Some((i, _)), _) if i >= n_layer => true,
-            (Some((i, s)), Some(plan)) if s.starts_with("ple_") => i == plan.layer,
-            (Some((_, s)), _) => [&LAYER[..], ffn, norms].iter().any(|l| l.contains(&s)),
-            (None, table) => MODEL.contains(&name) || out_norm.contains(&name) || table.is_some() && TABLE.contains(&name),
-        }
-    };
-    match g.tensors.iter().find(|t| !known(&t.name)) {
-        Some(t) => Err(Error::new(Code::UnsupportedArch, format!("the model has weights that this version can't use: {}", t.name))),
-        None => Ok(()),
-    }
-}
-
 impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
@@ -761,6 +703,7 @@ impl Meta {
             | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
+        known::plain_weights(g)?;
         let k = |s: &str| format!("{arch}.{s}");
         // Everything below computes with these numbers, so each has to be a possible size.
         let size = |s: &str, most: u64| g.get_u64(&k(s)).map(|v| checked(&k(s), v, most, Code::GgufCorrupt)).transpose();
@@ -774,16 +717,24 @@ impl Meta {
         let n_rot = size("rope.dimension_count", MAX_SIZE)?.unwrap_or(head_dim);
         let factor = g.get_f64(&k("rope.scaling.factor")).unwrap_or(1.0) as f32;
         let n_ctx_train = size("context_length", MAX_TRAINED)?.unwrap_or(4096);
-        let scaling = match g.get_str(&k("rope.scaling.type")) {
+        let f = |s: &str| g.get_f64(&k(s)).map(|v| v as f32);
+        let kind = g.get_str(&k("rope.scaling.type"));
+        // Less than 0 says that it isn't set.
+        if let Some(v) = f("rope.scaling.yarn_ext_factor").filter(|v| !(*v < 0.0 || *v == if kind == Some("yarn") { 1.0 } else { 0.0 })) {
+            return Err(Error::new(Code::UnsupportedArch, format!("{} is {v}, which is not supported", k("rope.scaling.yarn_ext_factor"))));
+        }
+        // llama.cpp reads it for this type only.
+        let log_multiplier = f("rope.scaling.yarn_log_multiplier").filter(|_| arch == "mistral3").unwrap_or(0.0);
+        let scaling = match kind {
             None | Some("none") => RopeScaling::None,
             // llama3 scaling is stored in the rope_freqs tensor
             Some("linear") => RopeScaling::Linear { factor },
             Some("yarn") => RopeScaling::Yarn {
                 factor,
                 orig_ctx: g.get_u64(&k("rope.scaling.original_context_length")).map(|v| v as usize).unwrap_or(n_ctx_train),
-                attn_factor: g.get_f64(&k("rope.scaling.attn_factor")).unwrap_or(1.0) as f32,
-                beta_fast: 32.0,
-                beta_slow: 1.0,
+                attn_factor: g.get_f64(&k("rope.scaling.attn_factor")).unwrap_or(1.0) as f32 / yarn_scale(factor, log_multiplier),
+                beta_fast: f("rope.scaling.yarn_beta_fast").unwrap_or(32.0),
+                beta_slow: f("rope.scaling.yarn_beta_slow").unwrap_or(1.0),
             },
             // LongRoPE keeps its factors in rope_factors_{short,long}.weight
             Some("longrope") => RopeScaling::None,
@@ -792,7 +743,6 @@ impl Meta {
             }
         };
         let scaling = rope_override().unwrap_or(scaling);
-        let f = |s: &str| g.get_f64(&k(s)).map(|v| v as f32);
         // Dense models may say 0.
         let experts = |s: &str| if g.get_u64(&k(s)) == Some(0) { Ok(0) } else { size(s, MAX_SIZE).map(|v| v.unwrap_or(0)) };
         let mut x = Extra { n_expert: experts("expert_count")?, n_expert_used: experts("expert_used_count")?, ..Extra::default() };
@@ -834,7 +784,6 @@ impl Meta {
                     return Err(Error::new(Code::GgufCorrupt, format!("{} experts in a model of the type {arch}", x.n_expert)));
                 }
                 x.linear = Some(linear);
-                known_tensors(g, n_layer, &x)?;
             }
             "gemma2" | "gemma3" => {
                 x.embd_scale = (n_embd as f32).sqrt();
@@ -1250,7 +1199,11 @@ impl Model {
                                 let turns = rope_frequencies(rope_base, n_rot, None, scaling).0;
                                 Some(Index::load(&src, i, plan, n_embd, turns, off)?)
                             }
-                            _ => None,
+                            Some(_) => {
+                                Index::skip(&src, i);
+                                None
+                            }
+                            None => None,
                         },
                     })
                 }
@@ -1340,6 +1293,8 @@ impl Model {
             let long = rope_frequencies(rope_base, n_rot, Some(&long), RopeScaling::None).0;
             long_rope = Some((x.orig_ctx.unwrap_or(n_ctx_train), long));
         }
+        known::OTHER_TASKS.iter().for_each(|name| src.skip(name));
+        known::weights(&src, n_layer)?;
         let local_base = x.local_base.unwrap_or(rope_base);
         let inv_freq_local = rope_frequencies(local_base, n_rot, None, RopeScaling::None).0;
         let template = match template {

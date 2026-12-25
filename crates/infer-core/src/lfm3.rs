@@ -29,25 +29,11 @@ const SETTINGS: [&str; 16] = [
     "shortconv.l_cache",
 ];
 
-const MODEL: [&str; 3] = ["token_embd.weight", "output_norm.weight", "output.weight"];
 /// Frequency divisors for the layers that see the whole text.
 const TURNS: &str = "rope_freqs.weight";
-const LAYER: [&str; 5] = ["attn_norm.weight", "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"];
 const OUTPUT_NORMS: [&str; 2] = ["post_attention_norm.weight", "post_ffw_norm.weight"];
-const CONVOLUTION: [&str; 3] = ["shortconv.conv.weight", "shortconv.in_proj.weight", "shortconv.out_proj.weight"];
-const ATTENTION: [&str; 11] = [
-    "attn_qkv.weight",
-    "attn_q.weight",
-    "attn_q.bias",
-    "attn_k.weight",
-    "attn_k.bias",
-    "attn_v.weight",
-    "attn_v.bias",
-    "attn_q_norm.weight",
-    "attn_k_norm.weight",
-    "attn_gate.weight",
-    "attn_output.weight",
-];
+/// Weights that other types may have. The loader would use them here too, but llama.cpp knows none of them for this type.
+const OTHERS: [&str; 3] = ["attn_sinks.weight", "rope_factors_long.weight", "rope_factors_short.weight"];
 
 pub(crate) struct Plan {
     /// Whether each layer has a short convolution, and how many tokens that looks at, the current one included.
@@ -90,18 +76,12 @@ impl Plan {
             return Err(s.bad("shortconv.l_cache"));
         }
 
-        let sees_all = (0..n_layer).any(|i| !convolves[i] && !windowed[i]);
-        known::weights(g, |layer, name| match layer {
-            None => MODEL.contains(&name) || sees_all && name == TURNS,
-            Some(i) if i >= n_layer => false,
-            Some(i) => {
-                let mixer: &[&str] = if convolves[i] { &CONVOLUTION } else { &ATTENTION };
-                [&LAYER[..], &OUTPUT_NORMS, mixer].iter().any(|l| l.contains(&name))
-            }
-        })?;
-        // Other types run without these.
-        if sees_all {
+        known::without(g, &OTHERS)?;
+        // Other types run without the weights below.
+        if (0..n_layer).any(|i| !convolves[i] && !windowed[i]) {
             known::need(g, TURNS)?;
+        } else {
+            known::without(g, &[TURNS])?;
         }
         for (i, convolves) in convolves.iter().enumerate() {
             let need = |s: &str| known::need(g, &format!("blk.{i}.{s}"));

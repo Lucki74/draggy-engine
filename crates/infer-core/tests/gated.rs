@@ -403,11 +403,13 @@ fn unknown_settings_and_weights_are_refused() {
         (minicpm5, "blk.0.exp_probs_b.bias"),
         (minicpm5, "blk.4.attn_norm.weight"),
         (lfm3, "rope_factors_long.weight"),
+        (lfm3, "blk.2.attn_sinks.weight"),
         (lfm3, "blk.0.attn_gate.weight"),
         (lfm3, "blk.2.shortconv.conv.weight"),
         (lfm3, "blk.2.attn_output.bias"),
         (lfm3, "blk.5.attn_norm.weight"),
         (muse, "rope_freqs.weight"),
+        (muse, "blk.1.attn_sinks.weight"),
         (muse, "blk.1.attn_output.bias"),
         (muse, "blk.4.attn_norm.weight"),
     ] {
@@ -416,6 +418,13 @@ fn unknown_settings_and_weights_are_refused() {
         let e = refusal(&g, name);
         assert!(e.code == Code::UnsupportedArch && e.message.contains(name), "{name}: {e}");
     }
+    // Nothing would use the frequencies when every layer with attention has a window. llama.cpp refuses such a file too.
+    let mut g = lfm3();
+    g.set("lfm3.attention.sliding_window_pattern", Meta::Bools(vec![true; 5]));
+    let e = refusal(&g, "rope_freqs");
+    assert!(e.code == Code::UnsupportedArch && e.message.contains("rope_freqs.weight"), "{e}");
+    g.remove("rope_freqs.weight");
+    load(&g);
 }
 
 #[test]

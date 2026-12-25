@@ -30,7 +30,6 @@ const SETTINGS: [&str; 17] = [
     "final_logit_softcapping",
 ];
 
-const MODEL: [&str; 3] = ["token_embd.weight", "output_norm.weight", "output.weight"];
 /// Other types run without these.
 const NEEDED: [&str; 6] = [
     "attn_q_norm.weight",
@@ -40,20 +39,8 @@ const NEEDED: [&str; 6] = [
     "post_ffw_norm.weight",
     "ffn_gate.weight",
 ];
-const LAYER: [&str; 12] = [
-    "attn_norm.weight",
-    "attn_qkv.weight",
-    "attn_q.weight",
-    "attn_q.bias",
-    "attn_k.weight",
-    "attn_k.bias",
-    "attn_v.weight",
-    "attn_v.bias",
-    "attn_output.weight",
-    "ffn_norm.weight",
-    "ffn_up.weight",
-    "ffn_down.weight",
-];
+/// Weights that other types may have. The loader would use them here too, but llama.cpp knows none of them for this type.
+const OTHERS: [&str; 3] = ["attn_sinks.weight", "rope_factors_long.weight", "rope_factors_short.weight"];
 
 /// Epsilon of the norms on the outputs of the blocks.
 pub(crate) const OUTPUT_EPS: f32 = 1e-8;
@@ -89,10 +76,7 @@ impl Plan {
             None => known::all_but_each(s.or(pattern, 4, Settings::count)?, n_layer),
         };
 
-        known::weights(g, |layer, name| match layer {
-            None => MODEL.contains(&name),
-            Some(i) => i < n_layer && (LAYER.contains(&name) || NEEDED.contains(&name)),
-        })?;
+        known::without(g, &OTHERS)?;
         known::need(g, "output.weight")?;
         for i in 0..n_layer {
             NEEDED.iter().try_for_each(|w| known::need(g, &format!("blk.{i}.{w}")).map(|_| ()))?;
