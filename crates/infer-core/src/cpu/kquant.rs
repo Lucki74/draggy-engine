@@ -1,5 +1,6 @@
 //! Q4_K, Q5_K, Q6_K and IQ4_XS weights times Q8_K activations. All four are blocks of 256 weights with a
-//! scale and an offset per 16 or 32 of them, so one unpacked form serves them all.
+//! scale and an offset per 16 or 32 of them, so one unpacked form serves them all on x86-64. 64-bit ARM has a kernel for
+//! Q4_K alone, which reads the blocks as they are.
 
 use super::{Cpu, Level};
 use crate::quant::GgmlType;
@@ -57,7 +58,7 @@ impl Panel {
 /// One of those types and the processor level its kernels run on.
 #[derive(Clone, Copy)]
 pub struct Kernel {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     cpu: Cpu,
     ty: GgmlType,
 }
@@ -65,9 +66,10 @@ pub struct Kernel {
 impl Kernel {
     /// None when there is no kernel for the type at this level.
     pub fn new(cpu: Cpu, ty: GgmlType) -> Option<Kernel> {
-        let known = matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs);
+        let x86_only = matches!(ty, GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs);
+        let known = ty == GgmlType::Q4K || (cfg!(target_arch = "x86_64") && x86_only);
         (known && cpu.level() != Level::Plain).then_some(Kernel {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             cpu,
             ty,
         })
@@ -189,15 +191,33 @@ impl Kernel {
 
 #[cfg(not(target_arch = "x86_64"))]
 impl Kernel {
+    /// Dot product of a weight row with an activation row.
+    #[cfg(target_arch = "aarch64")]
+    pub fn dot(self, w: &[u8], act: &[u8]) -> f32 {
+        use super::neon::{base, dotprod};
+        let blocks = act.len() / 292;
+        assert!(self.ty == GgmlType::Q4K && w.len() >= blocks * self.ty.type_size());
+        let (w, a) = (w.as_ptr(), act.as_ptr());
+        // SAFETY: `cpu` proves the instructions, and both slices hold `blocks` blocks.
+        unsafe {
+            match self.cpu.level() {
+                Level::Dotprod => dotprod::dot_q4k(w, a, blocks),
+                _ => base::dot_q4k(w, a, blocks),
+            }
+        }
+    }
+
+    /// Other processors have no level with a kernel.
+    #[cfg(not(target_arch = "aarch64"))]
     pub fn dot(self, w: &[u8], act: &[u8]) -> f32 {
         crate::quant::vec_dot(self.ty, w, act, act.len() / 292 * 256)
     }
 
     pub fn pack(self, _: &[u8], _: usize, _: &mut [Panel]) {
-        unreachable!("only x86-64 has levels with kernels")
+        unreachable!("only the kernels for x86-64 pack")
     }
 
     pub fn strip(self, _: &[Panel], _: &[u8], _: &mut [[f32; PANEL]]) {
-        unreachable!("only x86-64 has levels with kernels")
+        unreachable!("only the kernels for x86-64 pack")
     }
 }

@@ -7,6 +7,8 @@ pub mod attention;
 mod kquant;
 pub mod math;
 pub mod matmul;
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod neon;
 pub mod pool;
 #[cfg(target_arch = "x86_64")]
 mod x86;
@@ -25,6 +27,10 @@ pub enum Level {
     AvxVnni,
     /// AVX-512 F, BW, VL and VNNI.
     Avx512,
+    /// NEON on 64-bit ARM.
+    Neon,
+    /// NEON and SDOT.
+    Dotprod,
 }
 
 /// A level this processor has. Only `Cpu::all` makes one, so a kernel that takes a `Cpu` can rely on
@@ -51,10 +57,17 @@ impl Cpu {
                 all.push(Cpu(Level::Avx512));
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            all.push(Cpu(Level::Neon));
+            if neon::has_dotprod() {
+                all.push(Cpu(Level::Dotprod));
+            }
+        }
         all
     }
 
-    /// The level in use: the best one, or the one `DRAGGY_CPU` names (plain, avx2, avx-vnni, avx512).
+    /// The level in use: the best one, or the one `DRAGGY_CPU` names (plain, avx2, avx-vnni, avx512, neon, dotprod).
     pub fn get() -> Cpu {
         static CPU: OnceLock<Cpu> = OnceLock::new();
         *CPU.get_or_init(|| {
@@ -78,6 +91,8 @@ impl Cpu {
             Level::Avx2 => "avx2",
             Level::AvxVnni => "avx-vnni",
             Level::Avx512 => "avx512",
+            Level::Neon => "neon",
+            Level::Dotprod => "dotprod",
         }
     }
 }
