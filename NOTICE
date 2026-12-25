@@ -35,8 +35,8 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   llama-vocab.cpp, at the same commit. word_chars.rs is generated from
   src/unicode-data.cpp. The vectors in crates/infer-core/tests/data/embed.json
   were computed with llama.cpp.
-  The layers of NemoChonk (nemochonk.rs and delta_product.rs) follow
-  src/models/nemochonk.cpp, src/llama-graph.cpp and
+  The layers of NemoChonk (nemochonk.rs, delta_product.rs and token_index.rs)
+  follow src/models/nemochonk.cpp, src/llama-graph.cpp and
   ggml/src/ggml-cpu/ops.cpp at the same commit, and the scores in
   crates/infer-core/tests/data/nemochonk.json were computed with llama.cpp.
   llama.cpp also serves as the comparison oracle in the parity tests; its
