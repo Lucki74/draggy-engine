@@ -461,7 +461,7 @@ fn run() -> Result<()> {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let ids = m.tok.encode(&prompt, true, true);
-            let mut s = Session::new(m.clone(), ids.len() + 1);
+            let mut s = Session::whole(m.clone(), ids.len() + 1);
             let l = s.forward(&ids, false)?;
             let mut idx: Vec<usize> = (0..l.len()).collect();
             idx.sort_by(|a, b| l[*b].partial_cmp(&l[*a]).unwrap());
@@ -496,7 +496,7 @@ fn run() -> Result<()> {
             let m = load_model(&c.model)?;
             let n_vocab = m.hp.n_vocab as u32;
             let ids: Vec<u32> = (0..prompt_len as u32).map(|i| 1000 + (i * 7919) % (n_vocab - 1000).max(1)).collect();
-            let mut s = Session::new(m.clone(), prompt_len + gen + 1);
+            let mut s = Session::whole(m.clone(), prompt_len + gen + 1);
             mark("the session has its memory");
             let mut sampler = Sampler::new(SamplerParams::greedy());
             println!("model {} ({:.2} GiB)", m.name, m.file_bytes as f64 / 1073741824.0);
