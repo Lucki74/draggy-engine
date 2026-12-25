@@ -1,10 +1,11 @@
 //! Tokenizers. `Tokenizer::from_gguf` reads the vocabulary embedded in a GGUF
-//! (byte-level BPE, SentencePiece-style, and the mix of both in Gemma 4). Pre-tokenizer patterns follow
+//! (byte-level BPE, SentencePiece-style, the mix of both in Gemma 4, and WordPiece). Pre-tokenizer patterns follow
 //! llama.cpp's `llama-vocab.cpp` (MIT).
 
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
 use crate::threads::both;
+use crate::wordpiece;
 use fancy_regex::Regex;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -25,6 +26,8 @@ enum Model {
     Spm,
     /// Merges like `Bpe`, over plain characters with spaces written like those of `Spm`.
     Gemma4,
+    /// Holds the length of the longest token in bytes.
+    WordPiece(usize),
 }
 
 pub struct Tokenizer {
@@ -51,6 +54,8 @@ pub struct Tokenizer {
     pub add_eos: bool,
     add_space_prefix: bool,
     ignore_merges: bool,
+    /// Cuts numbers into groups of three digits, counted from their end.
+    numbers_in_threes: bool,
     byte_enc: [char; 256],
     byte_dec: HashMap<char, u8>,
 }
@@ -60,6 +65,8 @@ const QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|
 const QWEN35: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// The same, but it keeps a number whole, which `in_threes` cuts afterwards.
+const TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DEEPSEEK3: [&str; 3] = [
     r"\p{N}{1,3}",
     "[一-龥぀-ゟ゠-ヿ]+",
@@ -80,6 +87,7 @@ fn pre_patterns(pre: &str) -> Result<Vec<String>> {
             vec![r"\p{N}", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"]
         }
         "tekken" | "pixtral" => vec![TEKKEN],
+        "tekken-num3" => vec![TEKKEN_NUM3],
         "deepseek-v3" => DEEPSEEK3.to_vec(),
         "falcon" => {
             vec![r"[\p{P}\$\+<=>\^~\|`]+", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)", r"[0-9][0-9][0-9]"]
@@ -382,6 +390,7 @@ impl Tokenizer {
             add_eos: false,
             add_space_prefix: false,
             ignore_merges: false,
+            numbers_in_threes: false,
             byte_enc,
             byte_dec,
         };
@@ -396,9 +405,23 @@ impl Tokenizer {
                 tk.ranks = ranks.ok_or_else(|| missing("tokenizer.ggml.merges"))?;
                 tk.ignore_merges = matches!(
                     pre,
-                    "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "glm4" | "lfm2" | "falcon3" | "qwen4" | "minicpm5"
+                    "llama3"
+                        | "llama-v3"
+                        | "llama-bpe"
+                        | "tekken"
+                        | "tekken-num3"
+                        | "pixtral"
+                        | "glm4"
+                        | "lfm2"
+                        | "falcon3"
+                        | "qwen4"
+                        | "minicpm5"
                 );
-                tk.add_bos = matches!(pre, "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "pixtral" | "lfm2" | "falcon3" | "falcon-h1");
+                tk.add_bos = matches!(
+                    pre,
+                    "llama3" | "llama-v3" | "llama-bpe" | "tekken" | "tekken-num3" | "pixtral" | "lfm2" | "falcon3" | "falcon-h1"
+                );
+                tk.numbers_in_threes = pre == "tekken-num3";
             }
             "llama" => {
                 tk.model = Model::Spm;
@@ -410,6 +433,10 @@ impl Tokenizer {
                 tk.ranks = ranks.ok_or_else(|| missing("tokenizer.ggml.merges"))?;
                 // What has no token at all is left out.
                 tk.unknown = None;
+            }
+            "bert" => {
+                tk.set_word_piece(g)?;
+                return Ok(tk);
             }
             other => {
                 return Err(Error::new(Code::MissingTokenizer, format!("tokenizer type '{other}' is not supported")));
@@ -427,6 +454,36 @@ impl Tokenizer {
             tk.add_space_prefix = b;
         }
         Ok(tk)
+    }
+
+    /// Makes this the tokenizer of a BERT model, with the defaults of llama.cpp. Such a model always gets a text between two
+    /// special tokens, whatever the file says about adding them.
+    fn set_word_piece(&mut self, g: &Gguf) -> Result<()> {
+        for key in ["lowercase", "strip_accents"] {
+            if g.get(&format!("tokenizer.ggml.normalizer.{key}")).and_then(Value::as_bool) == Some(false) {
+                return Err(Error::new(Code::MissingTokenizer, "WordPiece vocabularies that keep case or accents are not supported"));
+            }
+        }
+        let id = |name: &str, default: u64| {
+            let id = g.get_u64(&format!("tokenizer.ggml.{name}_token_id")).filter(|id| *id < self.tokens.len() as u64).unwrap_or(default);
+            let missing = || Error::new(Code::MissingTokenizer, "the vocabulary lacks a special token").with_detail(name.to_string());
+            self.tokens.get(id as usize).filter(|text| !text.is_empty()).map(|_| id as u32).ok_or_else(missing)
+        };
+        // The files spell it like this.
+        let (start, end, unknown) = (id("bos", 101)?, id("seperator", 102)?, id("unknown", 100)?);
+        let longest = self.tokens.iter().map(String::len).max().unwrap_or(0);
+        // Every piece of a word is looked up in all lengths up to this one.
+        if longest > 1024 {
+            return Err(Error::new(Code::MissingTokenizer, format!("a token of {longest} bytes is too long")));
+        }
+        self.model = Model::WordPiece(longest);
+        (self.bos, self.eos, self.unknown) = (Some(start), Some(end), Some(unknown));
+        (self.add_bos, self.add_eos) = (true, true);
+        if !self.specials.iter().any(|(_, id)| *id == unknown) {
+            self.specials.push((self.tokens[unknown as usize].clone(), unknown));
+            self.specials.sort_by_key(|(word, _)| Reverse(word.len()));
+        }
+        Ok(())
     }
 
     /// Opens the tokenizer of a GGUF file or a Hugging Face model directory.
@@ -460,15 +517,16 @@ impl Tokenizer {
         }
         let vocab = m.get("vocab").and_then(|v| v.as_object()).ok_or_else(|| bad("no vocab"))?;
         let added = tj.get("added_tokens").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let mut size = n_vocab;
-        for (_, id) in vocab.iter() {
-            size = size.max(id.as_u64().ok_or_else(|| bad("bad id"))? as usize + 1);
-        }
-        for a in &added {
-            size = size.max(a.get("id").and_then(|v| v.as_u64()).ok_or_else(|| bad("bad added id"))? as usize + 1);
-        }
-        if size > 4_000_000 {
+        const MOST: usize = 4_000_000;
+        if n_vocab > MOST {
             return Err(bad("vocabulary too large"));
+        }
+        // Without the weights of a model, nothing says how many tokens there are.
+        let ids = if n_vocab > 0 { n_vocab } else { MOST } as u64;
+        let mut size = n_vocab;
+        for id in vocab.values().map(Some).chain(added.iter().map(|a| a.get("id"))) {
+            let id = id.and_then(|v| v.as_u64()).filter(|id| *id < ids).ok_or_else(|| bad("a token has no possible id"))?;
+            size = size.max(id as usize + 1);
         }
         let mut tokens: Vec<String> = (0..size).map(|i| format!("<unused_{i}>")).collect();
         let mut kinds = vec![TokKind::Unused; size];
@@ -579,6 +637,7 @@ impl Tokenizer {
             add_eos: cfg.get("add_eos_token").and_then(|b| b.as_bool()).unwrap_or(false),
             add_space_prefix: false,
             ignore_merges: m.get("ignore_merges").and_then(|b| b.as_bool()).unwrap_or(false),
+            numbers_in_threes: false,
             ids,
             byte_enc,
             byte_dec,
@@ -623,6 +682,9 @@ impl Tokenizer {
                     Model::Spm if first_text && self.add_space_prefix => self.encode_spm(&format!(" {part}"), &mut out),
                     Model::Spm => self.encode_spm(part, &mut out),
                     Model::Gemma4 => self.encode_gemma4(part, &mut out),
+                    Model::WordPiece(longest) => {
+                        wordpiece::encode(part, &self.ids, longest, self.unknown.expect("set with the model"), &mut out)
+                    }
                 }
                 first_text = false;
             }
@@ -671,7 +733,11 @@ impl Tokenizer {
     }
 
     fn encode_bpe(&self, text: &str, out: &mut Vec<u32>) {
-        for piece in Self::pre_split(&self.pre, text) {
+        let mut pieces = Self::pre_split(&self.pre, text);
+        if self.numbers_in_threes {
+            pieces = pieces.into_iter().flat_map(in_threes).collect();
+        }
+        for piece in pieces {
             let mapped: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
             if self.ignore_merges {
                 if let Some(id) = self.ids.get(&mapped) {
@@ -758,7 +824,7 @@ impl Tokenizer {
             TokKind::Byte => parse_byte_token(t).map(|b| vec![b]).unwrap_or_default(),
             _ => match self.model {
                 Model::Bpe => t.chars().filter_map(|c| self.byte_dec.get(&c).copied()).collect(),
-                Model::Spm | Model::Gemma4 => t.replace('\u{2581}', " ").into_bytes(),
+                Model::Spm | Model::Gemma4 | Model::WordPiece(_) => t.replace('\u{2581}', " ").into_bytes(),
             },
         }
     }
@@ -776,6 +842,18 @@ impl Tokenizer {
         }
         s
     }
+}
+
+/// Cuts a number into groups of three digits, counted from its end, and leaves other text whole. llama.cpp does this with
+/// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`, which looks at the rest of the number again for each group.
+fn in_threes(piece: &str) -> Vec<&str> {
+    if !piece.starts_with(char::is_numeric) {
+        return vec![piece];
+    }
+    let starts: Vec<usize> = piece.char_indices().map(|(at, _)| at).chain([piece.len()]).collect();
+    let digits = starts.len() - 1;
+    let cuts: Vec<usize> = [0].into_iter().chain((1..=digits).filter(|i| (digits - i) % 3 == 0)).collect();
+    cuts.windows(2).map(|c| &piece[starts[c[0]]..starts[c[1]]]).collect()
 }
 
 fn parse_byte_token(t: &str) -> Option<u8> {
@@ -856,17 +934,33 @@ mod tests {
     fn a_run_of_one_character_never_blocks_the_split() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "deepseek-v3", "default"] {
+            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "tekken-num3", "deepseek-v3", "default"] {
                 let pre: Vec<Regex> = pre_patterns(name).unwrap().iter().map(|p| Regex::new(p).unwrap()).collect();
                 for c in [" ", "a", "!", "\n", "1", "é"] {
                     let text = format!("Hi {} there", c.repeat(1_200_000));
                     let pieces = Tokenizer::pre_split(&pre, &text);
                     assert!(pieces.concat() == text && pieces[0] == "Hi", "{name} {c:?}");
+                    assert!(pieces.into_iter().flat_map(in_threes).collect::<String>() == text, "{name} {c:?}");
                 }
             }
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(60)).expect("it ends and loses no text");
+    }
+
+    #[test]
+    fn numbers_are_cut_from_their_end() {
+        for (number, groups) in [
+            ("1", vec!["1"]),
+            ("123", vec!["123"]),
+            ("1234", vec!["1", "234"]),
+            ("12345678", vec!["12", "345", "678"]),
+            ("٣٤٥٦½", vec!["٣٤", "٥٦½"]),
+            (" 1234", vec![" 1234"]),
+            ("abcd", vec!["abcd"]),
+        ] {
+            assert_eq!(in_threes(number), groups);
+        }
     }
 
     #[test]
@@ -1068,6 +1162,7 @@ mod tests {
             add_eos: false,
             add_space_prefix: false,
             ignore_merges: false,
+            numbers_in_threes: false,
             byte_enc: enc,
             byte_dec: dec,
         }
