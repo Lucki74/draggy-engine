@@ -9,6 +9,7 @@
 use crate::cpu::math;
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
+use crate::graph::DecoderLinear;
 use crate::memory::{Sizes, State};
 use crate::model::{Job, Mat, Src, Worker};
 use crate::ngram::Ngrams;
@@ -23,14 +24,14 @@ pub(crate) fn corrupt(what: impl Into<String>) -> Error {
 
 /// Sizes of the linear attention layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Shape {
+pub struct Shape {
     /// Tokens that the convolution looks at, the current one included.
-    kernel: usize,
+    pub kernel: usize,
     /// Length of a query, key or value of one head.
-    head_dim: usize,
+    pub head_dim: usize,
     /// Heads of the queries and keys. Value head `h` uses query and key head `h % key_heads`.
-    key_heads: usize,
-    value_heads: usize,
+    pub key_heads: usize,
+    pub value_heads: usize,
 }
 
 impl Shape {
@@ -57,17 +58,23 @@ impl Shape {
         }
     }
 
-    fn key_dim(&self) -> usize {
+    pub fn key_dim(&self) -> usize {
         self.head_dim * self.key_heads
     }
 
-    fn value_dim(&self) -> usize {
+    pub fn value_dim(&self) -> usize {
         self.head_dim * self.value_heads
     }
 
     /// Queries, keys and values of one token.
-    fn channels(&self) -> usize {
+    pub fn channels(&self) -> usize {
         2 * self.key_dim() + self.value_dim()
+    }
+
+    /// Values that a layer remembers: the inputs of the convolution for the last `kernel - 1` tokens, the oldest first,
+    /// and a square matrix for each value head.
+    pub fn memory(&self) -> [usize; 2] {
+        [(self.kernel - 1) * self.channels(), self.head_dim * self.head_dim * self.value_heads]
     }
 }
 
@@ -75,8 +82,8 @@ impl Shape {
 pub(crate) struct Plan {
     pub shape: Shape,
     pub layers: Vec<bool>,
-    /// What turns the output gate into a factor.
-    opens: fn(f32) -> f32,
+    /// The output gate becomes a factor through a sigmoid. Otherwise it is SiLU.
+    sigmoid_gate: bool,
 }
 
 impl Plan {
@@ -94,7 +101,7 @@ impl Plan {
             },
         };
         layers.truncate(n_layer);
-        Ok(Plan { shape: Shape::from_gguf(g, arch)?, layers, opens: if arch == "qwen4exp" { sigmoid } else { silu } })
+        Ok(Plan { shape: Shape::from_gguf(g, arch)?, layers, sigmoid_gate: arch == "qwen4exp" })
     }
 }
 
@@ -114,7 +121,7 @@ pub(crate) struct DeltaNet {
     conv: Vec<f32>,
     norm: Vec<f32>,
     out: Mat,
-    opens: fn(f32) -> f32,
+    sigmoid_gate: bool,
     /// A table that adds to the text at the start of this layer. It needs a memory too, so it lives here.
     pub ngrams: Option<Ngrams>,
 }
@@ -147,9 +154,26 @@ impl DeltaNet {
             conv: values("ssm_conv1d.weight", shape.kernel * shape.channels())?,
             norm: values("ssm_norm.weight", shape.head_dim)?,
             out: mat("ssm_out.weight", shape.value_dim(), n_embd)?,
-            opens: plan.opens,
+            sigmoid_gate: plan.sigmoid_gate,
             ngrams,
         })
+    }
+
+    /// The weights for a device. It has no n-gram table.
+    pub fn weights(&self) -> DecoderLinear<'_> {
+        DecoderLinear {
+            shape: self.shape,
+            qkv: self.qkv.weight(),
+            gate: self.gate.weight(),
+            beta: self.beta.weight(),
+            alpha: self.alpha.weight(),
+            decay_bias: &self.decay_bias,
+            decay: &self.decay,
+            conv: &self.conv,
+            norm: &self.norm,
+            out: self.out.weight(),
+            sigmoid_gate: self.sigmoid_gate,
+        }
     }
 
     /// What this layer keeps: the inputs of the convolution, a square matrix per value head, and the n-grams.
@@ -212,13 +236,14 @@ impl DeltaNet {
             }
         });
 
+        let opens = if self.sigmoid_gate { sigmoid } else { silu };
         let mut gated = gate;
         w.tokens(&mut gated, heads * d, |cpu, t, row| {
             let mut normed = vec![0f32; d];
             for (h, row) in row.chunks_exact_mut(d).enumerate() {
                 normed.copy_from_slice(&read[(h * n + t) * d..(h * n + t + 1) * d]);
                 math::rmsnorm(cpu, &mut normed, &self.norm, eps);
-                row.iter_mut().zip(&normed).for_each(|(g, v)| *g = (self.opens)(*g) * v);
+                row.iter_mut().zip(&normed).for_each(|(g, v)| *g = opens(*g) * v);
             }
         });
         w.mul(vec![Job { mat: &self.out, x: &gated, out }]);

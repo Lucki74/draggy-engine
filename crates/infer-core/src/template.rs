@@ -29,6 +29,11 @@ const MAX_STEPS: u64 = 500_000_000;
 const MAX_TIME: Duration = Duration::from_secs(20);
 /// Bytes of a prompt. The largest request has 16 MiB.
 const MAX_TEXT: usize = 64 << 20;
+/// Bytes of a template. The longest of 19 model files has 18,569.
+const MAX_SOURCE: usize = 128 << 10;
+/// Stack for each byte of a template while it is parsed. The parser goes one step deeper with each part of a long
+/// expression, and the most that a byte was seen to take is 411 bytes.
+const STACK_PER_BYTE: usize = 2 << 10;
 const TOO_MUCH: &str = "the chat template writes too much text";
 const TOO_LONG: &str = "the chat template takes too long, or the chat has too many messages for it";
 
@@ -193,8 +198,16 @@ impl ChatTemplate {
                 filter.call(state, &args)
             });
         }
-        env.add_template_owned("chat".to_string(), self.src.clone())
-            .map_err(|e| Error::new(Code::Template, "chat template does not parse").with_detail(e.to_string()))?;
+        let fail = |why: String| Error::new(Code::Template, "chat template does not parse").with_detail(why);
+        if self.src.len() > MAX_SOURCE {
+            return Err(fail(format!("it has {} bytes", self.src.len())));
+        }
+        let parsed = std::thread::scope(|s| {
+            let thread = std::thread::Builder::new().stack_size((1 << 20) + self.src.len() * STACK_PER_BYTE);
+            let parser = thread.spawn_scoped(s, || env.add_template_owned("chat".to_string(), self.src.clone()))?;
+            parser.join().map_err(|_| std::io::Error::other("the parser failed"))
+        });
+        parsed.map_err(|e| fail(e.to_string()))?.map_err(|e| fail(e.to_string()))?;
         Ok(env)
     }
 
@@ -323,6 +336,29 @@ pub const CHATML: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each of these takes the parser deeper with every part, and none may exhaust its stack.
+    #[test]
+    fn long_expressions_end_in_a_result() {
+        for (start, part, end) in [
+            ("{{ 1", "+1", " }}"),
+            ("{{ 1", "~1", " }}"),
+            ("{{ ", "-", "1 }}"),
+            ("{{ ", "not ", "1 }}"),
+            ("{{ ", "(", "1 }}"),
+            ("{{ 1", "|e", " }}"),
+            ("{{ a", ".a", " }}"),
+            ("{{ a", "()", " }}"),
+            ("{{ a", "[0]", " }}"),
+            ("{{ 1", " if 1 else 1", " }}"),
+            ("{% if 0 %}", "{%elif 0%}", "{% endif %}"),
+            ("", "{%if 1%}", ""),
+        ] {
+            let long = |bytes: usize| [start, &part.repeat((bytes - start.len() - end.len()) / part.len()), end].concat();
+            let _ = ChatTemplate::new(&long(MAX_SOURCE), "", "");
+            assert!(ChatTemplate::new(&long(MAX_SOURCE + 100), "", "").is_err(), "{part}");
+        }
+    }
 
     #[test]
     fn renders_chatml() {

@@ -1,9 +1,10 @@
 //! Runs the kernels that depend on how a driver handles matrices and subgroups on small random data, and compares
 //! them with the CPU. Every model load does this, as nobody has tested most cards and drivers.
 
+use super::linear::{Past, Rest, Rooms};
 use super::vk::{Buffer, Place, Slice, Traits};
 use super::{has_nv_tiles, vector_kind, Acts, Builder, Heads, Mat, Net, Out, Reads, Tiles};
-use infer_core::graph::Timing;
+use infer_core::graph::{LinearShape, Timing};
 use infer_core::quant::{dequantize_row, GgmlType};
 use infer_core::threads::on_threads;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,6 +15,7 @@ pub enum Wrong {
     Batch(GgmlType),
     Vector(GgmlType),
     Attention,
+    Linear,
 }
 
 impl Wrong {
@@ -22,6 +24,7 @@ impl Wrong {
             Wrong::Batch(ty) => format!("products of {} matrices", ty.name()),
             Wrong::Vector(ty) => format!("products of {} matrices with one token", ty.name()),
             Wrong::Attention => "attention".into(),
+            Wrong::Linear => "linear attention".into(),
         }
     }
 
@@ -35,6 +38,8 @@ impl Wrong {
             Wrong::Vector(_) => &mut t.float_vectors,
             Wrong::Attention if t.float_matrix && t.wide_attention => &mut t.wide_attention,
             Wrong::Attention => &mut t.float_matrix,
+            // There is only one kernel for each part.
+            Wrong::Linear => return false,
         };
         std::mem::take(on)
     }
@@ -131,6 +136,12 @@ pub fn usual(net: &Net, batches: bool) -> Result<Option<Wrong>, String> {
     }
     let mut parts: Vec<Part> = vec![Box::new(|c| kinds.into_iter().try_for_each(|(kind, cols)| c.vector(kind, cols)))];
     parts.extend([1, 70].map(|n| Box::new(move |c: &mut Check| c.attention(n)) as Part));
+    if let Some(s) = net.linear {
+        parts.extend(
+            [(1, 1, false), (5, 5, true), (9, 1, false)]
+                .map(|(n, m, sigmoid)| Box::new(move |c: &mut Check| c.linear(s, n, m, sigmoid)) as Part),
+        );
+    }
     if batches {
         parts.extend(batch_parts(&net.kernels.tiles));
     }
@@ -361,6 +372,77 @@ impl<'a> Check<'a> {
             }
         }
         self.results.push((Wrong::Attention, "attention".into(), out.buffer(), Want::Floats(want)));
+        Ok(())
+    }
+
+    /// Linear attention without its matrices, for `n` tokens of which the last `m` get an answer.
+    fn linear(&mut self, s: LinearShape, n: usize, m: usize, sigmoid_gate: bool) -> Result<(), String> {
+        let (d, heads, channels) = (s.head_dim, s.value_heads, s.channels());
+        let ([keeps, values], eps) = (s.memory(), self.b.net.eps);
+        let mut random =
+            |len: usize, scale: f32, more: f32| -> Vec<f32> { self.rng.floats(len).iter().map(|v| v * scale + more).collect() };
+        let (mixed, alpha, beta) = (random(n * channels, 2.0, 0.0), random(n * heads, 2.0, 0.0), random(n * heads, 2.0, 0.0));
+        let (gate, conv, norm) = (random(m * s.value_dim(), 2.0, 0.0), random(channels * s.kernel, 1.0, 0.0), random(d, 0.5, 1.0));
+        let (bias, decay) = (random(heads, 1.0, 0.0), random(heads, 0.1, -0.15));
+        let (rows, mut memory) = ([random(keeps, 2.0, 0.0), mixed.clone()].concat(), random(values, 0.5, 0.0));
+
+        let past = Past { conv: self.of_floats(&rows[..keeps])?, heads: self.of_floats(&memory)? };
+        let next = Past { conv: self.buffer(keeps * 4)?, heads: self.buffer(values * 4)? };
+        let rest = Rest {
+            shape: s,
+            decay: self.of_floats(&[&bias[..], &decay].concat())?,
+            conv: self.of_floats(&conv)?,
+            norm: self.of_floats(&norm)?,
+            sigmoid_gate,
+        };
+        let rooms = Rooms {
+            mixed: self.of_floats(&mixed)?.buffer(),
+            qkv: self.buffer(n * channels * 4)?.buffer(),
+            alpha: self.of_floats(&alpha)?.buffer(),
+            beta: self.of_floats(&beta)?.buffer(),
+            read: self.buffer(n * s.value_dim() * 4)?.buffer(),
+            gate: self.of_floats(&gate)?.buffer(),
+        };
+        self.b.delta_net(&rest, &rooms, &[past, next.clone()], n, m);
+
+        let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let mut want = Vec::with_capacity(gate.len());
+        for t in 0..n {
+            let mix = |c: usize| (0..s.kernel).map(|i| rows[(t + i) * channels + c] * conv[c * s.kernel + i]).sum::<f32>();
+            let mut row: Vec<f32> = (0..channels).map(mix).map(|v| v * sigmoid(v)).collect();
+            for head in row[..2 * s.key_dim()].chunks_mut(d) {
+                let length = (dot(head, head) + eps).sqrt();
+                head.iter_mut().for_each(|v| *v /= length);
+            }
+            for (h, memory) in memory.chunks_mut(d * d).enumerate() {
+                let (q, k, v) = (h % s.key_heads, s.key_heads + h % s.key_heads, 2 * s.key_heads + h);
+                let [q, k, v] = [q, k, v].map(|at| &row[at * d..][..d]);
+                let keep = ((alpha[t * heads + h] + bias[h]).exp().ln_1p() * decay[h]).exp();
+                let mut read = Vec::with_capacity(d);
+                for (memory, v) in memory.chunks_mut(d).zip(v) {
+                    memory.iter_mut().for_each(|m| *m *= keep);
+                    let delta = (v - dot(memory, k)) * sigmoid(beta[t * heads + h]);
+                    memory.iter_mut().zip(k).for_each(|(m, k)| *m += k * delta);
+                    read.push(dot(memory, q) / (d as f32).sqrt());
+                }
+                if t >= n - m {
+                    let length = (dot(&read, &read) / d as f32 + eps).sqrt();
+                    let gate = &gate[((t + m - n) * heads + h) * d..];
+                    let open = |g: f32| sigmoid(g) * if sigmoid_gate { 1.0 } else { g };
+                    want.extend(read.iter().zip(&norm).zip(gate).map(|((v, w), g)| v / length * w * open(*g)));
+                }
+            }
+        }
+        let name = |what: &str| format!("linear attention, {what} after {n} tokens");
+        self.results.push((
+            Wrong::Linear,
+            name("rows of the convolution"),
+            next.conv.buffer(),
+            Want::Floats(rows[n * channels..].to_vec()),
+        ));
+        self.results.push((Wrong::Linear, name("memory"), next.heads.buffer(), Want::Floats(memory)));
+        self.results.push((Wrong::Linear, name("answer"), rooms.gate, Want::Floats(want)));
         Ok(())
     }
 }
