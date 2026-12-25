@@ -10,6 +10,7 @@ use infer_core::model::Model;
 use infer_core::sampler::SamplerParams;
 use infer_core::{Code, Error};
 use serde_json::{json, Map, Value};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -39,6 +40,7 @@ impl Refusal {
     pub fn body(&self) -> Value {
         let kind = match (self.status, self.overflow) {
             (_, Some(_)) => "exceed_context_size_error",
+            (401, _) => "authentication_error",
             (403, _) => "permission_error",
             (404, _) => "not_found_error",
             (503, _) => "unavailable_error",
@@ -164,6 +166,9 @@ fn refuse_what_we_cannot(body: &Map<String, Value>) -> Answer<()> {
     Ok(())
 }
 
+/// Beyond these a penalty no longer weighs tokens against each other, and larger ones leave the range of numbers.
+pub const REPEAT_PENALTIES: RangeInclusive<f32> = 0.01..=100.0;
+
 fn sampling(body: &Map<String, Value>, defaults: &SamplerParams) -> Answer<SamplerParams> {
     let mut p = defaults.clone();
     for (name, slot) in [
@@ -182,8 +187,7 @@ fn sampling(body: &Map<String, Value>, defaults: &SamplerParams) -> Answer<Sampl
             *slot = n;
         }
     }
-    // Beyond these a penalty no longer weighs tokens against each other, and larger ones leave the range of numbers.
-    if !(0.01..=100.0).contains(&p.repeat_penalty) {
+    if !REPEAT_PENALTIES.contains(&p.repeat_penalty) {
         return Err(invalid("field 'repeat_penalty' must be between 0.01 and 100"));
     }
     for (name, penalty) in [("presence_penalty", p.presence_penalty), ("frequency_penalty", p.frequency_penalty)] {

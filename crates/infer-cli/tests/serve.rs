@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tiny::{model_file, model_with, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
+use tiny::{model_and_numbers, model_file, model_with, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
 
 /// A folder of its own for the model and the program's data, removed at the end.
 struct Dir(PathBuf);
@@ -50,7 +50,7 @@ impl Drop for Server {
 fn command(model: &std::path::Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
     c.arg("serve").arg("-m").arg(model).args(["-ngl", "0", "-t", "2"]).args(args).stdin(Stdio::null()).stdout(Stdio::null());
-    c.stderr(Stdio::piped()).env("DRAGGY_ENGINE_HOME", model.with_file_name("home"));
+    c.stderr(Stdio::piped()).env("DRAGGY_ENGINE_HOME", model.with_file_name("home")).env_remove("LLAMA_API_KEY");
     c
 }
 
@@ -889,6 +889,43 @@ fn a_large_tool_call_is_not_kept_twice() {
     let (code, _) = s.post("/apply-template", body);
     let took = (status(&s, "VmHWM") - before) >> 10;
     assert!(code == 200 && took < 1000, "{code} {took} MB");
+}
+
+#[test]
+fn a_key_keeps_others_out() {
+    let s = Server::start_with(256, "127.0.0.1", |mut c| {
+        c.env("LLAMA_API_KEY", "marzipan");
+        c
+    });
+    let ask = |method: &str, path: &str, line: &str| {
+        let body = if method == "POST" { chat_body("hello", json!({})).to_string() } else { String::new() };
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n{line}\r\n", s.port, body.len());
+        read_all(s.send((head + &body).as_bytes()))
+    };
+    for (method, path) in
+        [("GET", "/props"), ("GET", "/v1/models"), ("GET", "/models/sse"), ("GET", "/x"), ("POST", "/v1/chat/completions")]
+    {
+        for line in ["", "Authorization: Bearer marzipam\r\n"] {
+            let (status, _, body) = ask(method, path, line);
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!((status, &body["error"]["type"]), (401, &json!("authentication_error")), "{path}");
+        }
+        let (status, ..) = ask(method, path, "Authorization: Bearer marzipan\r\n");
+        assert_eq!(status, if path == "/x" { 404 } else { 200 }, "{path}");
+    }
+    assert_eq!(s.get("/health"), (200, json!({ "status": "ok" })));
+    assert!(!s.log().contains("marzipan"));
+}
+
+#[test]
+fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
+    let file = |penalty| model_and_numbers(TEMPLATE, &[("general.sampling.penalty_repeat", penalty)]);
+    for (penalty, used) in [(1000.0, false), (0.0, false), (f32::NAN, false), (1.5, true)] {
+        let s = Server::start_model(256, &file(penalty), "127.0.0.1", |c| c);
+        let (status, v) = s.chat("hello", json!({}));
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(s.log().contains("'penalty_repeat', which is out of range"), !used, "{}", s.log());
+    }
 }
 
 #[test]

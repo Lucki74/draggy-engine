@@ -206,7 +206,7 @@ A request can limit what the model writes with a GBNF `grammar`, a JSON schema o
 
 A schema is followed as far as `llama-server` follows it: types, properties, `required`, `enum`, `const`, `anyOf`, `allOf`, `$ref`, lengths, the limits of whole numbers, and the formats `date`, `time`, `date-time` and `uuid`. Other keywords, such as `multipleOf` and `pattern`, are left out, and the log names them. If the schemas of many tools are too large together, the largest ones aren't checked, and the log says how many.
 
-The server only listens on this computer. It refuses requests from web pages and never writes their text to the log. Images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
+The server only listens on this computer. It refuses requests from web pages and never writes the text of a request to the log. Any program on this computer can use it, unless you set a key with `--api-key` or, better, in the variable `LLAMA_API_KEY`, which other users can't read. Clients then send it as `Authorization: Bearer KEY`. Only `/health` answers without it. Images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
 
 ## How correctness is checked
 
