@@ -73,6 +73,11 @@ pub fn model_file() -> Vec<u8> {
 }
 
 pub fn model_with(template: &str) -> Vec<u8> {
+    model_and_numbers(template, &[])
+}
+
+/// A model whose file also holds these numbers.
+pub fn model_and_numbers(template: &str, numbers: &[(&str, f32)]) -> Vec<u8> {
     const NORMAL: i32 = 1;
     const CONTROL: i32 = 3;
     let mut tokens: Vec<(String, i32)> = vec![("<unk>".into(), 2), ("<s>".into(), CONTROL), ("</s>".into(), CONTROL)];
@@ -155,6 +160,9 @@ pub fn model_with(template: &str) -> Vec<u8> {
     key("tokenizer.ggml.model", 8, &word("llama"));
     key("tokenizer.chat_template", 8, &word(template));
     key("tokenizer.ggml.add_space_prefix", 7, &[0]);
+    for (name, value) in numbers {
+        key(name, 6, &value.to_le_bytes());
+    }
     for (name, value) in [
         ("llama.block_count", 1),
         ("llama.embedding_length", n),
