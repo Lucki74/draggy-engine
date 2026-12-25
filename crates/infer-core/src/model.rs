@@ -1,4 +1,4 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, nemochonk, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
@@ -13,11 +13,13 @@ use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
 use crate::gguf::Gguf;
 use crate::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times,
+    Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::minicpm5;
 use crate::mmap::Bytes;
+use crate::nemochonk::{self, NemoChonk};
 use crate::ngram::{self, Ngrams};
 use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
 use crate::safetensors::{Checkpoint, Dtype};
@@ -141,7 +143,7 @@ impl Mat {
     }
 
     /// Asks the OS to read this matrix into memory ahead of use.
-    fn prefetch(&self) {
+    pub(crate) fn prefetch(&self) {
         self.bytes.prefetch(self.start, self.rows * self.rb);
     }
 }
@@ -299,6 +301,8 @@ pub struct Model {
     layers: Vec<Layer>,
     /// The layers of Gemma 4, which then stand in for `layers`.
     gemma4: Option<Gemma4>,
+    /// The layers of NemoChonk, which also stand in for `layers`.
+    nemochonk: Option<NemoChonk>,
     inv_freq: Vec<f32>,
     /// Frequencies for sliding-window layers when they use a different base.
     inv_freq_local: Vec<f32>,
@@ -461,7 +465,7 @@ impl Src {
     }
 
     /// Stacked per-expert matrices `[cols, rows, n]`, returned as `n * rows` rows.
-    fn mat3(&self, name: &str, cols: usize, rows: usize, n: usize) -> Result<Mat> {
+    pub(crate) fn mat3(&self, name: &str, cols: usize, rows: usize, n: usize) -> Result<Mat> {
         match self {
             Src::Gguf(g) => {
                 let t = g.tensor(name).ok_or_else(|| missing(name))?;
@@ -504,6 +508,20 @@ impl Src {
                 Ok(Mat { bytes: f.bytes().clone(), start: t.start, ty, rows, cols, rb: ty.row_bytes(cols), gpu: None })
             }
         }
+    }
+}
+
+/// The largest size that a model may give for a layer. The largest in a file is 24,576, for a feed-forward network. With
+/// this limit the product of three sizes fits into 64 bits, and a table for one fits into a few MiB.
+pub(crate) const MAX_SIZE: u64 = 1 << 20;
+/// The longest text that a model may say it was trained on. The longest known is 10,485,760 tokens.
+const MAX_TRAINED: u64 = 1 << 24;
+
+/// A number from the metadata or the config of a model, when it is between 1 and `most`.
+pub(crate) fn checked(name: &str, v: u64, most: u64, code: Code) -> Result<usize> {
+    match (1..=most).contains(&v) {
+        true => Ok(v as usize),
+        false => Err(Error::new(code, format!("{name} is {v}, which has to be between 1 and {most}"))),
     }
 }
 
@@ -559,6 +577,7 @@ struct Extra {
     ngrams: Option<ngram::Plan>,
     index: Option<block_index::Plan>,
     gemma4: Option<gemma4::Plan>,
+    nemochonk: Option<nemochonk::Plan>,
 }
 
 impl Default for Extra {
@@ -591,6 +610,7 @@ impl Default for Extra {
             ngrams: None,
             index: None,
             gemma4: None,
+            nemochonk: None,
         }
     }
 }
@@ -706,20 +726,22 @@ impl Meta {
         let style = match arch {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
-            | "minicpm5_moe" => RopeStyle::Neox,
+            | "minicpm5_moe" | "nemochonk" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         let k = |s: &str| format!("{arch}.{s}");
-        let need = |s: &str| -> Result<u64> {
-            g.get_u64(&k(s)).ok_or_else(|| Error::new(Code::GgufCorrupt, format!("missing metadata {}", k(s))))
+        // Everything below computes with these numbers, so each has to be a possible size.
+        let size = |s: &str, most: u64| g.get_u64(&k(s)).map(|v| checked(&k(s), v, most, Code::GgufCorrupt)).transpose();
+        let need = |s: &str| -> Result<usize> {
+            size(s, MAX_SIZE)?.ok_or_else(|| Error::new(Code::GgufCorrupt, format!("missing metadata {}", k(s))))
         };
-        let n_embd = need("embedding_length")? as usize;
-        let n_head = need("attention.head_count")? as usize;
-        let n_head_kv = g.get_u64(&k("attention.head_count_kv")).unwrap_or(n_head as u64) as usize;
-        let head_dim = g.get_u64(&k("attention.key_length")).map(|v| v as usize).unwrap_or(n_embd / n_head.max(1));
-        let n_rot = g.get_u64(&k("rope.dimension_count")).map(|v| v as usize).unwrap_or(head_dim);
+        let n_embd = need("embedding_length")?;
+        let n_head = need("attention.head_count")?;
+        let n_head_kv = size("attention.head_count_kv", MAX_SIZE)?.unwrap_or(n_head);
+        let head_dim = size("attention.key_length", MAX_SIZE)?.unwrap_or(n_embd / n_head);
+        let n_rot = size("rope.dimension_count", MAX_SIZE)?.unwrap_or(head_dim);
         let factor = g.get_f64(&k("rope.scaling.factor")).unwrap_or(1.0) as f32;
-        let n_ctx_train = g.get_u64(&k("context_length")).unwrap_or(4096) as usize;
+        let n_ctx_train = size("context_length", MAX_TRAINED)?.unwrap_or(4096);
         let scaling = match g.get_str(&k("rope.scaling.type")) {
             None | Some("none") => RopeScaling::None,
             // llama3 scaling is stored in the rope_freqs tensor
@@ -739,8 +761,9 @@ impl Meta {
         };
         let scaling = rope_override().unwrap_or(scaling);
         let f = |s: &str| g.get_f64(&k(s)).map(|v| v as f32);
-        let mut x = Extra { n_expert: g.get_u64(&k("expert_count")).unwrap_or(0) as usize, ..Extra::default() };
-        x.n_expert_used = g.get_u64(&k("expert_used_count")).unwrap_or(0) as usize;
+        // Dense models may say 0.
+        let experts = |s: &str| if g.get_u64(&k(s)) == Some(0) { Ok(0) } else { size(s, MAX_SIZE).map(|v| v.unwrap_or(0)) };
+        let mut x = Extra { n_expert: experts("expert_count")?, n_expert_used: experts("expert_used_count")?, ..Extra::default() };
         x.moe_sigmoid = g.get_u64(&k("expert_gating_func")) == Some(2);
         x.moe_norm = g.get(&k("expert_weights_norm")).and_then(|v| v.as_bool()).unwrap_or(true);
         x.moe_scale = f("expert_weights_scale").filter(|v| *v > 0.0).unwrap_or(1.0);
@@ -750,7 +773,7 @@ impl Meta {
             x.attn_factor = f("rope.scaling.attn_factor").unwrap_or(1.0);
         }
         x.orig_ctx = g.get_u64(&k("rope.scaling.original_context_length")).map(|v| v as usize);
-        let blocks = need("block_count")? as usize;
+        let blocks = need("block_count")?;
         if blocks > g.tensors.len() {
             return Err(Error::new(Code::GgufCorrupt, format!("{blocks} layers but only {} tensors", g.tensors.len())));
         }
@@ -787,8 +810,8 @@ impl Meta {
                 x.sliding_window = g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize;
                 if arch == "gemma2" {
                     x.swa_period = 2;
-                    x.attn_softcap = f("attn_logit_softcapping").unwrap_or(0.0);
-                    x.final_softcap = f("final_logit_softcapping").unwrap_or(0.0);
+                    x.attn_softcap = f("attn_logit_softcapping").unwrap_or(50.0);
+                    x.final_softcap = f("final_logit_softcapping").unwrap_or(30.0);
                     if n_layer == 46 {
                         x.attn_scale = Some(1.0 / ((n_embd / n_head) as f32).sqrt());
                     }
@@ -810,6 +833,14 @@ impl Meta {
                 x.gelu = true;
                 x.final_softcap = plan.final_softcap;
                 x.gemma4 = Some(plan);
+            }
+            "nemochonk" => {
+                let plan = nemochonk::Plan::from_gguf(g, blocks)?;
+                n_layer = plan.n_layer();
+                x.n_expert_used = plan.experts_used();
+                // A file without experts may still name their number.
+                x.n_expert = if x.n_expert_used == 0 { 0 } else { x.n_expert };
+                x.nemochonk = Some(plan);
             }
             "granite" | "granitemoe" => {
                 x.embd_scale = f("embedding_scale").unwrap_or(1.0);
@@ -834,16 +865,18 @@ impl Meta {
             head_dim,
             n_rot,
             n_layer,
-            n_ff: match g.get_u64(&k("expert_feed_forward_length")) {
-                Some(v) if x.n_expert > 0 => v as usize,
+            n_ff: match if x.n_expert > 0 && x.nemochonk.is_none() { size("expert_feed_forward_length", MAX_SIZE)? } else { None } {
+                Some(v) => v,
+                _ if x.nemochonk.is_some() => x.nemochonk.as_ref().map_or(0, |plan| plan.n_ff()),
                 // As in llama.cpp, the length is then that of all the experts that a token uses.
-                _ if x.linear.is_some() && x.n_expert > 0 => need("feed_forward_length")? as usize / x.n_expert_used.max(1),
+                _ if x.linear.is_some() && x.n_expert > 0 => need("feed_forward_length")? / x.n_expert_used.max(1),
                 _ => match &x.gemma4 {
                     Some(plan) => plan.n_ff(),
-                    None => need("feed_forward_length")? as usize,
+                    None => need("feed_forward_length")?,
                 },
             },
-            n_ctx_train,
+            // Programs that choose the context by this then don't ask for more than the model reads.
+            n_ctx_train: x.nemochonk.as_ref().map_or(n_ctx_train, |plan| n_ctx_train.min(plan.most_tokens())),
             eps: g.get_f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
             rope_base: g.get_f64(&k("rope.freq_base")).unwrap_or(10000.0) as f32,
             scaling,
@@ -856,19 +889,25 @@ impl Meta {
     /// adjacent-pair rope, so every architecture here uses split-half (neox) rotation.
     fn from_hf(cfg: &serde_json::Value) -> Result<Meta> {
         let bad = |what: &str| Error::new(Code::SafetensorsCorrupt, format!("config.json: {what}"));
-        let u = |k: &str| cfg.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+        let size = |k: &str, most: u64| {
+            cfg.get(k)
+                .and_then(|v| v.as_u64())
+                .map(|v| checked(&format!("config.json: {k}"), v, most, Code::SafetensorsCorrupt))
+                .transpose()
+        };
+        let u = |k: &str| size(k, MAX_SIZE);
         let f = |k: &str| cfg.get(k).and_then(|v| v.as_f64());
         let model_type = cfg.get("model_type").and_then(|v| v.as_str()).ok_or_else(|| bad("model_type missing"))?;
         let arch = match model_type {
             "llama" | "mistral" | "qwen2" | "qwen3" => model_type,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported for safetensors"))),
         };
-        let n_embd = u("hidden_size").ok_or_else(|| bad("hidden_size missing"))?;
-        let n_head = u("num_attention_heads").ok_or_else(|| bad("num_attention_heads missing"))?;
-        let head_dim = u("head_dim").unwrap_or(n_embd / n_head.max(1));
+        let n_embd = u("hidden_size")?.ok_or_else(|| bad("hidden_size missing"))?;
+        let n_head = u("num_attention_heads")?.ok_or_else(|| bad("num_attention_heads missing"))?;
+        let head_dim = u("head_dim")?.unwrap_or(n_embd / n_head);
         let partial = f("partial_rotary_factor").unwrap_or(1.0);
-        let n_rot = ((head_dim as f64 * partial) as usize) & !1;
-        let n_ctx_train = u("max_position_embeddings").unwrap_or(4096);
+        let n_rot = ((head_dim as f64 * partial) as usize).min(head_dim) & !1;
+        let n_ctx_train = size("max_position_embeddings", MAX_TRAINED)?.unwrap_or(4096);
         let rope_base = f("rope_theta").unwrap_or(10000.0) as f32;
         let mut scaling = RopeScaling::None;
         let mut freq_factors = None;
@@ -921,11 +960,11 @@ impl Meta {
             style: RopeStyle::Neox,
             n_embd,
             n_head,
-            n_head_kv: u("num_key_value_heads").unwrap_or(n_head),
+            n_head_kv: u("num_key_value_heads")?.unwrap_or(n_head),
             head_dim,
             n_rot,
-            n_layer: u("num_hidden_layers").ok_or_else(|| bad("num_hidden_layers missing"))?,
-            n_ff: u("intermediate_size").ok_or_else(|| bad("intermediate_size missing"))?,
+            n_layer: u("num_hidden_layers")?.ok_or_else(|| bad("num_hidden_layers missing"))?,
+            n_ff: u("intermediate_size")?.ok_or_else(|| bad("intermediate_size missing"))?,
             n_ctx_train,
             eps: f("rms_norm_eps").unwrap_or(1e-5) as f32,
             rope_base,
@@ -996,7 +1035,10 @@ impl Model {
         let meta = Meta::from_hf(&cfg)?;
         let emb_rows = {
             let (_, t) = ck.tensor("model.embed_tokens.weight").ok_or_else(|| missing("token_embd.weight"))?;
-            t.shape.first().copied().unwrap_or(0) as usize
+            match t.shape[..] {
+                [rows, cols] if cols == meta.n_embd as u64 => rows as usize,
+                _ => return Err(Error::new(Code::SafetensorsCorrupt, format!("the embeddings have shape {:?}", t.shape))),
+            }
         };
         let tok = Tokenizer::from_hf_dir(&dir, emb_rows)?;
         let tmpl = std::fs::read(dir.join("tokenizer_config.json"))
@@ -1105,8 +1147,10 @@ impl Model {
             Gemma4::load(&src, plan, [n_embd, n_head, n_vocab], freqs, off)
         });
         let gemma4 = gemma4.transpose()?;
-        let n_plain = if gemma4.is_some() { 0 } else { n_layer };
-        let mut layers = Vec::with_capacity(n_plain);
+        let nemochonk = x.nemochonk.as_ref().map(|plan| NemoChonk::load(&src, plan, n_embd, n_head, off)).transpose()?;
+        let n_plain = if gemma4.is_some() || nemochonk.is_some() { 0 } else { n_layer };
+        // Grows with the layers that the file really has.
+        let mut layers = Vec::new();
         for i in 0..n_plain {
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
@@ -1262,6 +1306,7 @@ impl Model {
             out,
             layers,
             gemma4,
+            nemochonk,
             inv_freq,
             inv_freq_local,
             rope_mscale,
@@ -1305,6 +1350,7 @@ impl Model {
         let hp = &self.hp;
         let extras = [
             (self.gemma4.is_some(), "layers that share keys and values"),
+            (self.nemochonk.is_some(), "the layers of NemoChonk"),
             (self.linear_layers().any(|l| l.is_some()), "linear attention"),
             (hp.rope_style != RopeStyle::Norm, "rotary positions on split halves"),
             (hp.n_rot != hp.head_dim, "partial rotary positions"),
@@ -1344,10 +1390,7 @@ impl Model {
             };
             layers.push(DecoderLayer {
                 attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
-                wq: a.wq.weight(),
-                wk: a.wk.weight(),
-                wv: a.wv.weight(),
-                wo: a.wo.weight(),
+                mixer: DecoderMixer::Attention { wq: a.wq.weight(), wk: a.wk.weight(), wv: a.wv.weight(), wo: a.wo.weight() },
                 ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
                 ffn,
             });
@@ -1390,6 +1433,9 @@ impl Model {
         if let Some(g) = &self.gemma4 {
             return g.kv_bytes_per_token();
         }
+        if let Some(nemo) = &self.nemochonk {
+            return nemo.kv_bytes_per_token();
+        }
         let cached = self.linear_layers().filter(|l| l.is_none()).count();
         (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
     }
@@ -1408,7 +1454,15 @@ impl Model {
 
     /// Bytes that a session needs whatever the length of its text.
     pub fn memory_bytes(&self) -> u64 {
-        Memory::bytes(self.linear_layers())
+        Memory::bytes(&self.state_sizes())
+    }
+
+    /// Lengths of what the linear attention of each layer remembers, all 0 for other layers.
+    fn state_sizes(&self) -> Vec<[usize; 3]> {
+        match &self.nemochonk {
+            Some(nemo) => nemo.state_sizes(),
+            None => self.linear_layers().map(|l| l.map_or([0; 3], |net| net.state_sizes())).collect(),
+        }
     }
 }
 
@@ -1425,7 +1479,7 @@ pub(crate) struct Worker {
     pub pool: &'static Pool,
     encoded: Vec<u8>,
     /// The experts chosen in this layer, when someone wants to know: `n_expert_used` for each token.
-    chosen: Option<Vec<usize>>,
+    pub chosen: Option<Vec<usize>>,
 }
 
 /// Tokens that a task of an element-wise step takes.
@@ -1579,18 +1633,21 @@ impl Session {
     /// and otherwise falls back to f16.
     pub fn with_kv(model: Arc<Model>, n_ctx: usize, kv: KvType) -> Session {
         let hp = &model.hp;
+        // A longer text needs an index that this version doesn't have.
+        let n_ctx = model.nemochonk.as_ref().map_or(n_ctx, |nemo| n_ctx.min(nemo.most_tokens));
         let kv = if hp.head_dim % 32 == 0 { kv } else { KvType::F16 };
         let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
         let rows = |linear: bool| if linear || graph.is_some() { 0 } else { n_ctx };
         Session {
             n_ctx,
-            cache: match &model.gemma4 {
-                Some(g) => g.caches(kv, rows(false)),
-                None => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+            cache: match (&model.gemma4, &model.nemochonk) {
+                (Some(g), _) => g.caches(kv, rows(false)),
+                (_, Some(nemo)) => nemo.caches(kv, rows(false)),
+                _ => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
             },
             keys: model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
             graph,
-            memory: Memory::new(model.linear_layers()),
+            memory: Memory::new(&model.state_sizes()),
             times: Times::default(),
             expert_log: None,
             tokens: Vec::new(),
@@ -1719,6 +1776,14 @@ impl Session {
             return Err(Error::new(Code::Invalid, "no tokens to evaluate"));
         }
         let pos0 = self.tokens.len();
+        if let Some(nemo) = m.nemochonk.as_ref().filter(|nemo| pos0 + n > nemo.most_tokens) {
+            let most = nemo.most_tokens;
+            return Err(Error::new(
+                Code::ContextOverflow,
+                format!("this version reads texts of up to {most} tokens with NemoChonk models"),
+            )
+            .with_detail(format!("{pos0} + {n} > {most}, which takes the index of the model")));
+        }
         if pos0 + n > self.n_ctx {
             return Err(Error::new(Code::OutOfMemory, "the conversation no longer fits in the context window")
                 .with_detail(format!("{} + {n} > {}", pos0, self.n_ctx)));
@@ -1754,7 +1819,7 @@ impl Session {
                     }
                     moe_ffn(&mut w, moe, hp, xn, out);
                     // The last layer may compute only the last token.
-                    note_experts(&mut lines, &mut w, layer, pos + some.len() - xn.len() / d, hp);
+                    note_experts(&mut lines, &mut w, layer, pos + some.len() - xn.len() / d, hp.n_expert_used);
                     Ok(())
                 };
                 let done = g.forward(some.len(), pos, all, logits, &mut experts);
@@ -1791,6 +1856,9 @@ impl Session {
             let batch = gemma4::Batch { toks, pos: pos0, all, eps: hp.eps };
             x = g.forward(&mut w, &batch, x, &mut self.cache, &self.cancel)?;
         }
+        if let Some(nemo) = &m.nemochonk {
+            x = nemo.forward(&mut w, &x, d, pos0, hp.eps, &mut self.cache, &mut self.memory, &self.cancel, &mut lines)?;
+        }
         for (li, l) in m.layers.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(Code::Cancelled, "cancelled"));
@@ -1805,7 +1873,7 @@ impl Session {
                     let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
                     net.forward(&mut w, &xn, hp.eps, before, after, &mut proj);
                     finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
-                    note_experts(&mut lines, &mut w, li, pos0, hp);
+                    note_experts(&mut lines, &mut w, li, pos0, hp.n_expert_used);
                     continue;
                 }
             };
@@ -1867,7 +1935,7 @@ impl Session {
             }
             w.mul(vec![Job { mat: &a.wo, x: &attn, out: &mut proj }]);
             finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
-            note_experts(&mut lines, &mut w, li, pos0, hp);
+            note_experts(&mut lines, &mut w, li, pos0, hp.n_expert_used);
         }
         self.write_experts(&lines);
 
@@ -1977,10 +2045,11 @@ fn moe_ffn(w: &mut Worker, moe: &Moe, hp: &Hparams, xn: &[f32], out: &mut [f32])
     }
 }
 
-/// Moves the experts chosen in a layer from the worker to `lines`, for tokens at the positions from `pos` on.
-fn note_experts(lines: &mut String, w: &mut Worker, layer: usize, pos: usize, hp: &Hparams) {
+/// Moves the experts chosen in a layer, `used` for each token, from the worker to `lines`, for tokens at the positions
+/// from `pos` on.
+pub(crate) fn note_experts(lines: &mut String, w: &mut Worker, layer: usize, pos: usize, used: usize) {
     let Some(chosen) = &mut w.chosen else { return };
-    for (i, experts) in chosen.chunks_exact(hp.n_expert_used.max(1)).enumerate() {
+    for (i, experts) in chosen.chunks_exact(used.max(1)).enumerate() {
         *lines += &format!("{} {layer}", pos + i);
         experts.iter().for_each(|e| *lines += &format!(" {e}"));
         lines.push('\n');

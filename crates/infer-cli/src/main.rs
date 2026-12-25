@@ -11,6 +11,7 @@ mod tui;
 
 use clap::{Args, Parser, Subcommand};
 use infer_core::config;
+use infer_core::embed::Embedder;
 use infer_core::generate::generate;
 use infer_core::graph::{part, GraphDevice, LoadError, StepTime, Timing};
 use infer_core::hardware;
@@ -91,6 +92,13 @@ enum Cmd {
         prompt: String,
         #[arg(long, default_value_t = 10)]
         top: usize,
+    },
+    /// Print a vector for each text, as JSON with one vector per line
+    Embed {
+        #[command(flatten)]
+        c: Common,
+        /// The texts. Without any, a JSON array of strings is read from stdin
+        texts: Vec<String>,
     },
     /// Measure prompt processing and generation speed
     Bench {
@@ -187,12 +195,25 @@ enum DataCmd {
 }
 
 fn setup_threads(n: Option<usize>) {
-    infer_core::cpu::set_threads(thread_count(n, || hardware::default_threads(&hardware::probe())));
+    infer_core::cpu::set_threads(thread_count(n, hardware::default_threads));
+    mark("the threads run");
 }
 
 /// The threads asked for, or `default` without a wish or with 0.
 fn thread_count(asked: Option<usize>, default: impl FnOnce() -> usize) -> usize {
     asked.filter(|n| *n > 0).unwrap_or_else(default)
+}
+
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Milliseconds since the program started.
+fn since_start() -> u128 {
+    STARTED.get_or_init(Instant::now).elapsed().as_millis()
+}
+
+/// Logs how long after its start the program got to a point on the way to the first token.
+fn mark(what: &str) {
+    log::debug!("start: {} ms until {what}", since_start());
 }
 
 static BACKEND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -214,6 +235,7 @@ pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     let start = Instant::now();
     let m = load_on_backend(p)?;
     log::debug!("load: {} ms for the whole model", start.elapsed().as_millis());
+    mark("the model is loaded");
     Ok(m)
 }
 
@@ -320,12 +342,14 @@ fn gpu_times(s: &mut Session, ids: &[u32], gen: usize) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let mut words = std::env::args().skip(1);
+    // Neither the arguments nor the path of the program need to be Unicode.
+    let mut words = std::env::args_os().skip(1);
     if words.next().is_some_and(|w| w == renderer::COMMAND) {
-        return Ok(renderer::serve(words.next().and_then(|w| w.parse().ok()))?);
+        return Ok(renderer::serve(words.next().and_then(|w| w.to_str()?.parse().ok()))?);
     }
-    let started = Instant::now();
+    since_start();
     config::init_logging();
+    mark("the log is open");
     let cli = Cli::parse_from(serve::long_names(std::env::args_os()));
     let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(cli.backend.as_str(), "" | "cpu");
     let _ = BACKEND.set(if on_cpu { "cpu".into() } else { cli.backend.clone() });
@@ -370,13 +394,12 @@ fn run() -> Result<()> {
                 println!("tensors: {} {:?}", g.tensors.len(), counts);
             }
             let m = load_model(&model)?;
-            let hw = infer_core::hardware::probe();
             let p = infer_core::plan::plan(
                 m.bytes_to_load(),
                 m.kv_bytes_per_token(),
                 m.hp.n_ctx_train,
                 0,
-                hw.ram_available.saturating_sub(m.memory_bytes()),
+                hardware::ram_available().saturating_sub(m.memory_bytes()),
             );
             println!(
                 "memory plan: weights {} MiB, kv {} KiB/token, max context {} tokens, fits: {}",
@@ -408,9 +431,14 @@ fn run() -> Result<()> {
             let ids = m.tok.encode(&text, true, chat);
             let mut s = Session::new(m.clone(), ctx.max(ids.len() + max_tokens).min(m.hp.n_ctx_train.max(ids.len() + max_tokens)));
             let mut sampler = Sampler::new(SamplerParams { temperature: temp, seed, ..Default::default() });
+            mark("the session has its memory");
             let mut det = Detok::new();
             let mut out = std::io::stdout();
+            let mut first = true;
             let st = generate(&mut s, &ids, &mut sampler, max_tokens, |id| {
+                if std::mem::take(&mut first) {
+                    mark("the first token");
+                }
                 let _ = write!(out, "{}", det.push(&m.tok, id, false));
                 let _ = out.flush();
                 true
@@ -438,12 +466,34 @@ fn run() -> Result<()> {
                 println!("{:>8} {:>10.4} {:?}", i, l[i], m.tok.decode(&[i as u32], true));
             }
         }
+        Cmd::Embed { c, mut texts } => {
+            setup_threads(c.threads);
+            if !on_cpu {
+                eprintln!("embeddings run on the CPU only");
+            }
+            if texts.is_empty() {
+                texts = serde_json::from_reader(std::io::stdin().lock())
+                    .map_err(|e| Error::new(Code::Invalid, format!("stdin holds no JSON array of strings: {e}")))?;
+            }
+            let m = Embedder::load(&c.model)?;
+            let t = Instant::now();
+            let tokens: Vec<Vec<u32>> = texts.iter().map(|text| m.encode(text)).collect();
+            let vectors = m.embed(&tokens)?;
+            let (seconds, count) = (t.elapsed().as_secs_f64(), tokens.iter().map(Vec::len).sum::<usize>());
+            let mut out = std::io::stdout().lock();
+            for v in &vectors {
+                writeln!(out, "{}", serde_json::to_string(v)?)?;
+            }
+            let n = texts.len();
+            eprintln!("{n} texts, {count} tokens in {seconds:.3} s ({:.1} texts/s, {:.0} t/s)", n as f64 / seconds, count as f64 / seconds);
+        }
         Cmd::Bench { c, prompt_len, gen, repeat, times, kernels } => {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let n_vocab = m.hp.n_vocab as u32;
             let ids: Vec<u32> = (0..prompt_len as u32).map(|i| 1000 + (i * 7919) % (n_vocab - 1000).max(1)).collect();
             let mut s = Session::new(m.clone(), prompt_len + gen + 1);
+            mark("the session has its memory");
             let mut sampler = Sampler::new(SamplerParams::greedy());
             println!("model {} ({:.2} GiB)", m.name, m.file_bytes as f64 / 1073741824.0);
             for i in 0..repeat.max(1) {
@@ -453,7 +503,8 @@ fn run() -> Result<()> {
                 let mut logits = s.forward(&ids, false)?;
                 let pre = t.elapsed();
                 if i == 0 {
-                    println!("first token {:.0} ms after the program started", started.elapsed().as_secs_f64() * 1e3);
+                    println!("first token {} ms after the program started", since_start());
+                    mark("the first token");
                 }
                 let before = s.graph_stats();
                 let t = Instant::now();

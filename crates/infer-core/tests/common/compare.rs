@@ -3,20 +3,25 @@
 use super::Gguf;
 use infer_core::model::{Model, Session};
 use infer_core::Result;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-/// Loads a model through a file, as `Model` takes nothing else.
 pub fn load(g: &Gguf) -> Arc<Model> {
     Arc::new(try_load(g).expect("the model loads"))
 }
 
 pub fn try_load(g: &Gguf) -> Result<Model> {
+    through_file(g, Model::load)
+}
+
+/// Loads a model through a file, as the models take nothing else.
+pub fn through_file<T>(g: &Gguf, load: impl Fn(&Path) -> Result<T>) -> Result<T> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let name = format!("draggy-options-{}-{}.gguf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
     let path = std::env::temp_dir().join(name);
     std::fs::write(&path, g.bytes()).unwrap();
-    let m = Model::load(&path);
+    let m = load(&path);
     // Windows can't remove a file that is mapped, so there it stays until the system cleans up.
     let _ = std::fs::remove_file(&path);
     m

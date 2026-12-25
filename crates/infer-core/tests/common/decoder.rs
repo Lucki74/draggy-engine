@@ -13,6 +13,8 @@ struct Parts {
     biases: bool,
     /// Uses the embeddings as the output matrix.
     tied: bool,
+    /// Splits text like NemoChonk, with tokens for groups of digits.
+    numbers: bool,
 }
 
 const EMBD: usize = 64;
@@ -38,6 +40,17 @@ pub fn gemma2() -> Gguf {
     decoder("gemma2", &options, &Parts { layers: 4, post_norms: true, tied: true, ..Parts::default() })
 }
 
+/// The same type without its soft caps in the file, which are the usual ones then. The attention has scores and
+/// a share in the result that are large enough to notice that.
+pub fn gemma2_bare() -> Gguf {
+    let window = ("attention.sliding_window", Meta::U32(20));
+    let mut g = decoder("gemma2", &[window], &Parts { layers: 4, post_norms: true, tied: true, ..Parts::default() });
+    for (end, by) in [("attn_q.weight", 32.0), ("post_attention_norm.weight", 4.0)] {
+        g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).flat_map(|t| &mut t.data).for_each(|v| *v *= by);
+    }
+    g
+}
+
 /// Factors on the embeddings, the attention, the residual branches and the logits, biases, and stretched angles (YaRN).
 pub fn granite() -> Gguf {
     let options = [
@@ -52,10 +65,43 @@ pub fn granite() -> Gguf {
     decoder("granite", &options, &Parts { layers: 3, biases: true, ..Parts::default() })
 }
 
+/// A plain Llama with the way of splitting text called `tekken-num3`.
+pub fn numbers() -> Gguf {
+    decoder("llama", &[], &Parts { layers: 2, numbers: true, ..Parts::default() })
+}
+
+/// Turns 12345678 into other tokens when it is cut from its start, or not at all, than when it is cut from its end.
+const DIGITS: [&str; 9] = ["1 2", "12 3", "3 4", "34 5", "6 7", "67 8", "4 5", "45 6", "7 8"];
+
+/// A token that no merges lead to. It is only found when a whole piece of text is looked up first.
+const WHOLE: &str = "901";
+
+/// Makes the tokenizer split text like NemoChonk, which also puts a token at the start.
+pub fn cut_numbers(g: &mut Gguf) {
+    g.set("tokenizer.ggml.pre", Meta::Str("tekken-num3".into()));
+    g.remove("tokenizer.ggml.add_bos_token");
+    for (k, v) in &mut g.meta {
+        match (k.as_str(), v) {
+            ("tokenizer.ggml.tokens", Meta::Strs(tokens)) => {
+                tokens.extend(DIGITS.map(|d| d.replace(' ', "")).into_iter().chain([WHOLE.into()]))
+            }
+            ("tokenizer.ggml.merges", Meta::Strs(merges)) => merges.extend(DIGITS.map(String::from)),
+            ("tokenizer.ggml.token_type", Meta::I32s(kinds)) => kinds.extend([1; DIGITS.len() + 1]),
+            _ => {}
+        }
+    }
+    let start = |tokens: &[String]| tokens.iter().position(|t| t == "<|endoftext|>");
+    let start = g.meta.iter().find_map(|(_, v)| if let Meta::Strs(t) = v { start(t) } else { None }).unwrap();
+    g.set("tokenizer.ggml.bos_token_id", Meta::U32(start as u32));
+}
+
 fn decoder(arch: &str, options: &[(&str, Meta)], parts: &Parts) -> Gguf {
     // The tokenizer is that of the other small models.
     let mut g = Gguf { meta: model(&split()).meta, ..Gguf::default() };
     g.meta.retain(|(k, _)| k.starts_with("tokenizer."));
+    if parts.numbers {
+        cut_numbers(&mut g);
+    }
     let vocab = g.meta.iter().find_map(|(_, v)| if let Meta::Strs(t) = v { Some(t.len()) } else { None }).unwrap();
     g.set("general.architecture", Meta::Str(arch.into()));
     g.set("general.name", Meta::Str("tiny".into()));

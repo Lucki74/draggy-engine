@@ -7,6 +7,7 @@ use minijinja::value::Value as Var;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
@@ -26,6 +27,15 @@ const TOO_LARGE: i32 = 4;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// The program that runs now. An update can replace its file while the server runs, and the new one may speak another
+/// protocol. Linux keeps a way to the old one.
+fn this_program() -> io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        return Ok("/proc/self/exe".into());
+    }
+    std::env::current_exe()
+}
+
 struct Program {
     child: Child,
     to: BufWriter<ChildStdin>,
@@ -34,7 +44,7 @@ struct Program {
 
 impl Program {
     fn start(template: &ChatTemplate) -> io::Result<Program> {
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = Command::new(this_program()?);
         // It never writes to the log, because its messages could quote a conversation.
         command.args([COMMAND, &MAX_SECONDS.to_string()]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]

@@ -94,6 +94,36 @@ fn rmsnorm_body<const F: bool>(x: &mut [f32], w: &[f32], eps: f32) {
 }
 
 per_level! {
+    /// `x = (x - mean(x)) / deviation(x) * w + b`.
+    pub fn layernorm = layernorm_body(x: &mut [f32], w: &[f32], b: &[f32], eps: f32)
+}
+
+#[inline(always)]
+fn layernorm_body<const F: bool>(x: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
+    let n = x.len() as f32;
+    let mut sums = [0f32; 16];
+    let (parts, rest) = x.as_chunks::<16>();
+    for p in parts {
+        for i in 0..16 {
+            sums[i] += p[i];
+        }
+    }
+    let mean = (sums.iter().sum::<f32>() + rest.iter().sum::<f32>()) / n;
+    let mut squares = [0f32; 16];
+    for p in parts {
+        for i in 0..16 {
+            let v = p[i] - mean;
+            squares[i] = fma::<F>(v, v, squares[i]);
+        }
+    }
+    let rest: f32 = rest.iter().map(|v| (v - mean) * (v - mean)).sum();
+    let s = 1.0 / ((squares.iter().sum::<f32>() + rest) / n + eps).sqrt();
+    for ((x, w), b) in x.iter_mut().zip(w).zip(b) {
+        *x = fma::<F>((*x - mean) * s, *w, *b);
+    }
+}
+
+per_level! {
     /// `g = silu(g) * u`, or with the tanh form of GELU.
     pub fn gated_act = gated_act_body(g: &mut [f32], u: &[f32], gelu: bool)
 }
@@ -244,6 +274,13 @@ mod tests {
                 }
                 assert_eq!(a.1, b.1);
                 assert_eq!(a.2, b.2);
+                let (mut got, mean) = (x.clone(), x.iter().sum::<f32>() / n as f32);
+                layernorm(cpu, &mut got, &w, &x, 1e-5);
+                let square = x.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n as f32;
+                for i in 0..n {
+                    let want = (x[i] - mean) / (square + 1e-5).sqrt() * w[i] + x[i];
+                    assert!((got[i] - want).abs() < 2e-5, "layer norm {i} of {n}: {} {want}", got[i]);
+                }
             }
             let mut x = wave(1024, 3);
             x[256..512].fill(0.0);

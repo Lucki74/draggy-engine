@@ -1,6 +1,6 @@
 //! GGUF v2/v3 reader. Every length is checked against the remaining bytes
-//! before any allocation, so a hostile file cannot force a large allocation
-//! or an out-of-bounds read.
+//! and a limit before any allocation, and no two tensors share bytes, so
+//! memory for a model stays in proportion to its file.
 
 use crate::error::{gguf_err, Code, Error, Result};
 use crate::mmap::Bytes;
@@ -11,6 +11,12 @@ use std::sync::Arc;
 
 const MAX_DEPTH: u32 = 4;
 const MAX_DIMS: u32 = 8;
+/// Of 78 files of 30 types, none has more than 961 tensors and 130 metadata keys.
+const MAX_TENSORS: u64 = 1 << 16;
+const MAX_KEYS: u64 = 1 << 16;
+/// Items of all metadata arrays together, each of which takes 32 bytes in memory. A vocabulary of 262,144 tokens has
+/// 1.3 million with its merges, and the most in any of those files is 8.2 million.
+const MAX_ITEMS: usize = 1 << 24;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -114,6 +120,8 @@ impl TensorInfo {
 struct Cur<'a> {
     b: &'a [u8],
     p: usize,
+    /// Array items that may still come.
+    items: usize,
 }
 
 impl<'a> Cur<'a> {
@@ -164,10 +172,11 @@ impl<'a> Cur<'a> {
                 }
                 let et = self.u32()?;
                 let n = self.u64()?;
-                // every element takes at least one byte except empty nested arrays
+                // every element takes at least one byte
                 if n > self.remaining() as u64 {
                     return Err(gguf_err(format!("array length {n} exceeds file")));
                 }
+                self.items = self.items.checked_sub(n as usize).ok_or_else(|| gguf_err("the metadata arrays are too long"))?;
                 let mut v = Vec::with_capacity(n as usize);
                 for _ in 0..n {
                     v.push(self.value(et, depth + 1)?);
@@ -262,7 +271,7 @@ impl Gguf {
     /// Reads one file, also when it is only a part of a model.
     pub fn parse(bytes: Arc<Bytes>) -> Result<Gguf> {
         let b = bytes.as_slice();
-        let mut c = Cur { b, p: 0 };
+        let mut c = Cur { b, p: 0, items: MAX_ITEMS };
         if c.take(4).map(|m| m != b"GGUF").unwrap_or(true) {
             return Err(gguf_err("bad magic"));
         }
@@ -275,6 +284,9 @@ impl Gguf {
         // each tensor record is at least 24 bytes, each kv at least 13
         if n_tensors > (c.remaining() / 24) as u64 || n_kv > (c.remaining() / 13) as u64 {
             return Err(gguf_err("tensor or metadata count exceeds file size"));
+        }
+        if n_tensors > MAX_TENSORS || n_kv > MAX_KEYS {
+            return Err(gguf_err(format!("{n_tensors} tensors and {n_kv} metadata keys are too many")));
         }
         let mut meta = HashMap::with_capacity(n_kv as usize);
         for _ in 0..n_kv {
@@ -301,6 +313,9 @@ impl Gguf {
             let mut n_el: u64 = 1;
             for _ in 0..nd {
                 let d = c.u64()?;
+                if d == 0 {
+                    return Err(gguf_err(format!("tensor {name} is empty")));
+                }
                 n_el = n_el.checked_mul(d).ok_or_else(|| gguf_err(format!("tensor {name}: element count overflow")))?;
                 dims.push(d);
             }
@@ -331,6 +346,12 @@ impl Gguf {
             if end > data_len {
                 return Err(gguf_err(format!("tensor {} extends past end of file", t.name)));
             }
+        }
+        // Each byte belongs to one tensor at most. llama.cpp even wants each tensor right behind the one before it.
+        let mut order: Vec<&TensorInfo> = tensors.iter().collect();
+        order.sort_by_key(|t| t.offset);
+        if let Some(w) = order.windows(2).find(|w| w[1].offset - w[0].offset < w[0].nbytes) {
+            return Err(gguf_err(format!("tensors {} and {} overlap", w[0].name, w[1].name)));
         }
         Ok(Gguf { parts: vec![Part { bytes, data_start }], version, meta, tensors, index })
     }
