@@ -7,6 +7,7 @@ use crate::loading;
 use crate::mmap::Bytes;
 use crate::quant::GgmlType;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -207,6 +208,32 @@ pub struct ReadAhead {
 }
 
 impl ReadAhead {
+    /// Reads the ranges into memory on a thread of its own, in their order, and counts them for [`loading::share`].
+    pub(crate) fn start(ranges: Vec<(Arc<Bytes>, Range<usize>)>) -> Self {
+        loading::expect(ranges.iter().map(|(_, r)| r.len() as u64).sum());
+        // In pieces, because the OS can make the rest of the load wait for as long as one request takes.
+        const PIECE: usize = 64 << 20;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let read = move || {
+            let start = std::time::Instant::now();
+            for (bytes, range) in &ranges {
+                for at in range.clone().step_by(PIECE) {
+                    if stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let len = PIECE.min(range.end - at);
+                    bytes.read_ahead(at, len);
+                    bytes.wait_for(at, len);
+                    loading::add(len as u64);
+                }
+            }
+            log::debug!("load: {} ms to read the weights ahead", start.elapsed().as_millis());
+        };
+        // Without the thread the weights are read when they are first used.
+        ReadAhead { stop, thread: std::thread::Builder::new().name("read-ahead".into()).spawn(read).ok() }
+    }
+
     /// Returns once all of them are in memory.
     pub fn finish(mut self) {
         if let Some(t) = self.thread.take() {
@@ -406,31 +433,20 @@ impl Gguf {
         self.parts.iter().map(|p| p.bytes.len() as u64).sum()
     }
 
-    /// Reads the weights of all files into memory on a thread of its own, in the order they are stored.
-    pub fn read_ahead(&self) -> ReadAhead {
-        let parts: Vec<_> = self.parts.iter().map(|p| (p.bytes.clone(), p.data_start)).collect();
-        loading::expect(parts.iter().map(|(bytes, from)| bytes.as_slice().len().saturating_sub(*from) as u64).sum());
-        // In pieces, because the OS can make the rest of the load wait for as long as one request takes.
-        const PIECE: usize = 64 << 20;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let read = move || {
-            let start = std::time::Instant::now();
-            for (bytes, from) in &parts {
-                let len = bytes.as_slice().len();
-                for at in (*from..len).step_by(PIECE) {
-                    if stopped.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    bytes.read_ahead(at, PIECE);
-                    bytes.wait_for(at, PIECE);
-                    loading::add(PIECE.min(len - at) as u64);
-                }
-            }
-            log::debug!("load: {} ms to read the weights ahead", start.elapsed().as_millis());
-        };
-        // Without the thread the weights are read when they are first used.
-        ReadAhead { stop, thread: std::thread::Builder::new().name("read-ahead".into()).spawn(read).ok() }
+    /// Reads the tensors that `wanted` picks into memory, in the order they are stored. `None` when they take `room` or
+    /// more, because they would push each other out.
+    pub fn read_ahead(&self, wanted: impl Fn(&TensorInfo) -> bool, room: u64) -> Option<ReadAhead> {
+        let mut tensors: Vec<_> = self.tensors.iter().filter(|t| wanted(t)).collect();
+        if tensors.iter().map(|t| t.nbytes).sum::<u64>() >= room {
+            return None;
+        }
+        tensors.sort_by_key(|t| (t.part, t.offset));
+        let ranges = tensors.into_iter().map(|t| {
+            let part = &self.parts[t.part];
+            let from = part.data_start + t.offset as usize;
+            (part.bytes.clone(), from..from + t.nbytes as usize)
+        });
+        Some(ReadAhead::start(ranges.collect()))
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
