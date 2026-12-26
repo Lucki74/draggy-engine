@@ -751,6 +751,10 @@ impl Net {
                 d.n_head, d.head_dim, d.n_head_kv
             ));
         }
+        // The last layer binds its one remaining row where it lies among the rows of the batch.
+        if !rows_bind(d.n_embd, gpu.offset_align()) {
+            return Err(format!("the whole-token graph does not support embeddings of {} values", d.n_embd));
+        }
         // Every layer has the same.
         let linear = d.layers.iter().find_map(|l| if let DecoderMixer::Linear(l) = &l.mixer { Some(l.shape) } else { None });
         if let Some(s) = linear.filter(|s| !linear::supports(*s, t.subgroup)) {
@@ -917,6 +921,11 @@ impl Net {
         let rows = (n_kv / splits).max(1).next_multiple_of(64);
         (n_kv.div_ceil(rows), rows)
     }
+}
+
+/// Whether every row of `n_embd` floats starts at a multiple of `align` bytes, as the card needs to bind it.
+fn rows_bind(n_embd: usize, align: u64) -> bool {
+    (n_embd as u64 * 4).is_multiple_of(align)
 }
 
 struct Loaded {
@@ -1619,6 +1628,12 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::time::Duration;
+
+    #[test]
+    fn rows_must_start_where_the_card_can_bind() {
+        assert!(rows_bind(576, 256) && rows_bind(100, 16));
+        assert!(!rows_bind(100, 64) && !rows_bind(258, 16));
+    }
 
     #[test]
     fn a_failed_check_stops_the_copying() {
