@@ -478,9 +478,10 @@ fn whole_token_backends_never_get_what_they_lack() {
     // The other parts of Qwen4.
     let mut s = Sizes { list_layers: true, ..joined_sparse() };
     s.qwen4.as_mut().unwrap().table = None;
-    refused(&s, "hyper-connections");
-    s.layers.fill(false);
     refused(&s, "sparse attention");
+    // Only the first layer would have an index, and it has linear attention.
+    s.qwen4.as_mut().unwrap().ratios = vec![2, 0, 0, 0];
+    refused(&s, "full attention with hyper-connections");
 }
 
 #[test]

@@ -66,10 +66,30 @@ pub struct DecoderLinear<'a> {
 }
 
 pub struct DecoderLayer<'a> {
-    pub attn_norm: &'a [f32],
+    pub mixer_entry: DecoderEntry<'a>,
     pub mixer: DecoderMixer<'a>,
-    pub ffn_norm: &'a [f32],
+    pub ffn_entry: DecoderEntry<'a>,
     pub ffn: DecoderFfn<'a>,
+}
+
+/// How a block of a layer reads the text and adds its output to it.
+pub enum DecoderEntry<'a> {
+    /// Scales of an RMS norm. The output is added as it is.
+    Norm(&'a [f32]),
+    Hyper(DecoderHyper<'a>),
+}
+
+/// The weights of a hyper-connection. A token has `Decoder::streams` vectors, which it mixes for the block: it norms each,
+/// multiplies them by the sigmoid of the gates that `up` gives, and takes the mean.
+pub struct DecoderHyper<'a> {
+    /// Scales of the norms, one stream after the other.
+    pub norm: &'a [f32],
+    /// From all normed streams to a few values. `up` gets the SiLU of them, divided by the number of streams.
+    pub down: Weight<'a>,
+    pub up: Weight<'a>,
+    /// From all normed streams to a weight for each: twice the sigmoid of it, divided by their number, multiplies the
+    /// output of the block that the stream gets. The entry before the output matrix has none.
+    pub inject: Option<Weight<'a>>,
 }
 
 /// The weights of a layer with full attention.
@@ -87,13 +107,13 @@ pub struct DecoderAttention<'a> {
     pub k_norm: Option<&'a [f32]>,
 }
 
-/// What follows the first norm of a layer.
+/// What follows the first entry of a layer.
 pub enum DecoderMixer<'a> {
     Attention(DecoderAttention<'a>),
     Linear(DecoderLinear<'a>),
 }
 
-/// What follows the second norm of a layer.
+/// What follows the second entry of a layer.
 pub enum DecoderFfn<'a> {
     Dense {
         gate: Weight<'a>,
@@ -146,8 +166,11 @@ pub struct Decoder<'a> {
     pub halves: bool,
     pub rope_mscale: f32,
     pub query_growth: Option<QueryGrowth>,
+    /// Vectors that a token has between the layers. More than one take hyper-connections in all layers and at the output,
+    /// and all of them begin as the token's embedding.
+    pub streams: usize,
     pub layers: Vec<DecoderLayer<'a>>,
-    pub out_norm: &'a [f32],
+    pub out_entry: DecoderEntry<'a>,
     pub out: Weight<'a>,
 }
 
