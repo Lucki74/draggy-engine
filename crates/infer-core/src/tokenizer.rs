@@ -897,27 +897,21 @@ impl Detok {
             }
         }
         self.pending.extend(b);
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let r = s.to_string();
-                self.pending.clear();
-                r
-            }
-            Err(e) => {
-                let good = e.valid_up_to();
-                let r = String::from_utf8_lossy(&self.pending[..good]).into_owned();
-                if e.error_len().is_some() {
-                    // invalid bytes in the middle: emit replacement and drop them
-                    let bad = e.error_len().unwrap();
-                    let mut s = r;
-                    s.push('\u{FFFD}');
-                    self.pending.drain(..good + bad);
-                    return s;
-                }
+        let mut text = String::new();
+        // What is left after it is at most the start of a character.
+        while let Err(e) = std::str::from_utf8(&self.pending) {
+            let (good, bad) = (e.valid_up_to(), e.error_len());
+            text.push_str(&String::from_utf8_lossy(&self.pending[..good]));
+            let Some(bad) = bad else {
                 self.pending.drain(..good);
-                r
-            }
+                return text;
+            };
+            text.push('\u{FFFD}');
+            self.pending.drain(..good + bad);
         }
+        text.push_str(&String::from_utf8_lossy(&self.pending));
+        self.pending.clear();
+        text
     }
 
     pub fn flush(&mut self) -> String {
@@ -1157,6 +1151,19 @@ mod tests {
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it ends soon");
+    }
+
+    #[test]
+    fn detok_writes_what_follows_bad_bytes_at_once() {
+        let mut tk = tokenizer(["<0xFF>", "<0xC3>", "ab"].map(String::from).to_vec());
+        tk.kinds = vec![TokKind::Byte, TokKind::Byte, TokKind::Normal];
+        tk.byte_dec = [('a', b'a'), ('b', b'b')].into();
+        let mut det = Detok::new();
+        assert_eq!(det.push(&tk, 1, false), "");
+        assert_eq!(det.push(&tk, 0, false), "\u{FFFD}\u{FFFD}");
+        assert_eq!(det.push(&tk, 1, false), "");
+        assert_eq!(det.push(&tk, 2, false), "\u{FFFD}ab");
+        assert_eq!(det.flush(), "");
     }
 
     #[test]
