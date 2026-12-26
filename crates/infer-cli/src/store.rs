@@ -101,6 +101,11 @@ impl Store {
         Self::from_connection(Connection::open_in_memory().map_err(db_err)?)
     }
 
+    #[cfg(test)]
+    pub fn refuse_writes(&self) {
+        self.db.execute_batch("PRAGMA query_only = ON").unwrap();
+    }
+
     fn from_connection(db: Connection) -> Result<Store> {
         db.busy_timeout(PATIENCE).map_err(db_err)?;
         switch_to_wal(&db).map_err(db_err)?;

@@ -55,11 +55,37 @@ pub enum Ev {
     Info(String),
 }
 
-fn worker(mut chat: Chat, rx: Receiver<Cmd>, tx: Sender<Ev>) {
+/// `path` is the file of the model that `chat` has.
+fn worker(mut chat: Chat, mut path: PathBuf, rx: Receiver<Cmd>, tx: Sender<Ev>) {
     loaded(&chat, &tx);
     while let Ok(cmd) = rx.recv() {
         if matches!(cmd, Cmd::Quit) {
             break;
+        }
+        // It takes the chat apart, which `obey` can't.
+        if let Cmd::Model(next) = cmd {
+            match chat.switch_model(&path, &next, crate::load_model) {
+                Ok((back, switched)) => {
+                    chat = back;
+                    match switched {
+                        Ok(new_chat) => {
+                            path = next;
+                            loaded(&chat, &tx);
+                            if let Err(e) = new_chat {
+                                let _ = tx.send(Ev::Error(e.to_string()));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Ev::Error(e.to_string()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Ev::Error(format!("{e}. The old model did not load again, so restart the chat")));
+                    break;
+                }
+            }
+            continue;
         }
         if let Err(e) = obey(&mut chat, cmd, &tx) {
             let _ = tx.send(Ev::Error(e.to_string()));
@@ -79,7 +105,8 @@ fn obey(chat: &mut Chat, cmd: Cmd, tx: &Sender<Ev>) -> Result<()> {
         let _ = tx.send(ev);
     };
     match cmd {
-        Cmd::Quit => {}
+        // The worker sees to these two.
+        Cmd::Quit | Cmd::Model(_) => {}
         Cmd::Send(text) => {
             let r = chat.send(&text, |p, s| {
                 tell(match p {
@@ -130,10 +157,6 @@ fn obey(chat: &mut Chat, cmd: Cmd, tx: &Sender<Ev>) -> Result<()> {
             let p = path.unwrap_or_else(|| infer_core::config::data_dir().join(format!("chat-{}.md", chat.conv)));
             std::fs::write(&p, md).map_err(Error::from)?;
             tell(Ev::Info(format!("saved {}", p.display())));
-        }
-        Cmd::Model(p) => {
-            chat.use_model(crate::load_model(&p)?)?;
-            loaded(chat, tx);
         }
     }
     Ok(())
@@ -848,12 +871,12 @@ impl Drop for Restore {
     }
 }
 
-pub fn run(chat: Chat) -> Result<()> {
+pub fn run(chat: Chat, path: PathBuf) -> Result<()> {
     let cfg = chat.cfg.clone();
     let cancel = chat.cancel_flag();
     let (ctx, crx) = channel();
     let (etx, erx) = channel();
-    let handle = std::thread::spawn(move || worker(chat, crx, etx));
+    let handle = std::thread::spawn(move || worker(chat, path, crx, etx));
     let mut app = App::new(ctx, cancel, &cfg);
     enable_raw_mode()?;
     std::io::stdout().execute(EnterAlternateScreen)?;
@@ -945,7 +968,7 @@ mod tests {
         app.input = "more".chars().collect();
         app.cursor = 2;
         app.tx.send(Cmd::Quit).unwrap();
-        worker(chat, commands, events);
+        worker(chat, PathBuf::new(), commands, events);
         seen.iter().for_each(|ev| app.on_event(ev));
         assert_eq!((app.input.iter().collect::<String>(), app.cursor), ("hello\nmore".to_string(), 8));
         assert!(!app.busy && app.history.is_empty() && app.status.contains("no chat template"), "{}", app.status);
