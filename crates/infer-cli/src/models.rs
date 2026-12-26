@@ -333,8 +333,7 @@ mod tests {
                     break (s, rd, start, first);
                 }
             };
-            let _ = s.set_nodelay(true);
-            // one write: head and body together
+            // Small pieces: on Windows one large write over loopback sometimes never arrives and the connection resets.
             let mut out = Vec::new();
             if start >= data.len() && honour_range {
                 out.extend_from_slice(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -355,7 +354,9 @@ mod tests {
                 out.extend_from_slice(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).as_bytes());
                 out.extend_from_slice(&data[..cut.unwrap_or(data.len())]);
             }
-            let _ = s.write_all(&out);
+            for c in out.chunks(1024) {
+                let _ = s.write_all(c);
+            }
             // hang up, then wait until the client has read everything and does the same
             let _ = s.shutdown(std::net::Shutdown::Write);
             // set on the handle that reads: Windows doesn't share it between clones
