@@ -23,10 +23,14 @@ impl Drop for Dir {
 
 /// Chats in a folder of its own, with room for 256 tokens. Each string is what goes to the input in one run.
 fn chat(name: &str, runs: &[&str]) -> Vec<Output> {
+    chat_with(STRICT, name, runs)
+}
+
+fn chat_with(template: &str, name: &str, runs: &[&str]) -> Vec<Output> {
     let dir = Dir(std::env::temp_dir().join(format!("draggy-engine-chat-{name}-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let model = dir.0.join("tiny.gguf");
-    std::fs::write(&model, tiny::model_with(STRICT)).unwrap();
+    std::fs::write(&model, tiny::model_with(template)).unwrap();
     std::fs::write(dir.0.join("config.json"), r#"{"context": 256, "temperature": 0.0}"#).unwrap();
     let run = |input: &&str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
@@ -59,4 +63,48 @@ fn a_chat_that_gets_too_long_keeps_whole_turns() {
     let long = format!("{} hello\n", "x".repeat(30)).repeat(12);
     let runs = chat("long", &[&format!("/system be kind\n{long}")]);
     assert_eq!(text(&runs[0].stdout), "Hello world\n".repeat(12), "{}", text(&runs[0].stderr));
+}
+
+/// The tags are control tokens in these replies, as in some files.
+#[test]
+fn reasoning_stays_out_of_the_answer() {
+    for (end, word, answer) in [("</think>", "think", "Yes sir"), ("[/THINK]", "mistral", "Done!!"), ("<channel|>", "channel", "")] {
+        let template = format!("{{# {end} #}}<|{{{{ messages[-1].content }}}}|>");
+        let run = &chat_with(&template, word, &[&format!("{word}\n")])[0];
+        assert_eq!(text(&run.stdout).trim(), answer, "{}", text(&run.stderr));
+    }
+}
+
+/// A template without marks. A reply that writes about a tag keeps it.
+#[test]
+fn a_tag_in_an_answer_stays() {
+    let run = &chat_with("<|{{ messages[-1].content }}|>", "about", &["about\n"])[0];
+    assert_eq!(text(&run.stdout).trim(), "Type <|message|> now", "{}", text(&run.stderr));
+}
+
+#[test]
+fn a_system_line_with_nothing_after_it_is_no_message() {
+    let runs = chat("system", &["/system Be brief\n/system\n"]);
+    let (out, err) = (text(&runs[0].stdout), text(&runs[0].stderr));
+    assert_eq!(out, "", "{err}");
+    assert!(err.contains("system prompt cleared"), "{err}");
+}
+
+#[test]
+fn takes_the_backend_of_the_settings() {
+    let dir = Dir(std::env::temp_dir().join(format!("draggy-engine-chat-backend-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, tiny::model_with(STRICT)).unwrap();
+    std::fs::write(dir.0.join("config.json"), r#"{"default_backend": "no-such"}"#).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+        command.args(["chat", "--plain"]).args(args).arg(&model).env("DRAGGY_ENGINE_HOME", &dir.0).env_remove("DRAGGY_BACKEND");
+        command.stdin(Stdio::null()).output().unwrap()
+    };
+    let out = run(&[]);
+    assert!(!out.status.success() && text(&out.stderr).contains("no-such"), "{}", text(&out.stderr));
+    // The option wins.
+    let out = run(&["--backend", "cpu"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
 }

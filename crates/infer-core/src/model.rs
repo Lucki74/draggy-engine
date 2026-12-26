@@ -1,4 +1,5 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, nemochonk, mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, lfm3,
+//! muse-glimmer, nemochonk, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
@@ -7,24 +8,28 @@ pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache, BLOCK};
 use crate::cpu::matmul::{products, Product};
 use crate::cpu::{math, Cpu, Pool};
-use crate::delta_net::{self, DeltaNet, Memory};
+use crate::delta_net::{self, DeltaNet};
 use crate::error::{Code, Error, Result};
 use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, ReadAhead};
 use crate::graph::{
     part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
     QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
-use crate::known;
+use crate::known::{self, all_but_each};
+use crate::lfm3;
 use crate::loading;
+use crate::memory::{Memory, Sizes};
 use crate::minicpm5;
 use crate::mmap::Bytes;
+use crate::muse_glimmer;
 use crate::nemochonk::{self, NemoChonk};
 use crate::ngram::{self, Ngrams};
 use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
 use crate::safetensors::{Checkpoint, Dtype};
+use crate::short_conv::ShortConv;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
 use crate::windows::Windows;
@@ -56,21 +61,25 @@ pub struct Hparams {
     pub n_ctx_train: usize,
     pub n_vocab: usize,
     pub eps: f32,
+    /// Epsilon of the norms on the outputs of the blocks, where a type has those.
+    pub output_eps: f32,
     pub rope_base: f32,
     pub rope_scale: f32,
     pub rope_style: RopeStyle,
     /// Multiplier applied to token embeddings (sqrt(n_embd) for Gemma).
     pub embd_scale: f32,
+    /// A norm without weights follows the embeddings.
+    pub embd_norm: bool,
     /// GELU (tanh) gate instead of SiLU.
     pub gelu: bool,
-    /// Sliding window length and the layer period: every `swa_period`-th layer is global. 0 disables.
+    /// Sliding window length, 0 without one, and whether each layer stays within it.
     pub sliding_window: usize,
-    pub swa_period: usize,
+    pub windowed: Vec<bool>,
     pub attn_scale: f32,
     /// tanh soft cap on attention scores and on final logits (0 disables).
     pub attn_softcap: f32,
     pub final_softcap: f32,
-    /// Granite: scale on each residual branch and divisor on the logits.
+    /// Factors on the output of each block and on the logits, before their soft cap.
     pub residual_scale: f32,
     pub logit_scale: f32,
     /// Mixture of experts: 0 for dense models.
@@ -81,7 +90,7 @@ pub struct Hparams {
 impl Hparams {
     /// True when layer `i` only attends within the sliding window.
     pub fn layer_is_local(&self, i: usize) -> bool {
-        self.sliding_window > 0 && self.swa_period > 0 && (i + 1) % self.swa_period != 0
+        self.sliding_window > 0 && self.windowed.get(i) == Some(&true)
     }
 }
 
@@ -216,6 +225,18 @@ enum Ffn {
 enum Mixer {
     Attention(FullAttention),
     Linear(DeltaNet),
+    Convolution(ShortConv),
+}
+
+impl Mixer {
+    /// What the layer remembers besides a key/value cache.
+    fn keeps(&self) -> Sizes {
+        match self {
+            Mixer::Attention(_) => Sizes::default(),
+            Mixer::Linear(net) => net.keeps(),
+            Mixer::Convolution(conv) => conv.keeps(),
+        }
+    }
 }
 
 struct FullAttention {
@@ -570,9 +591,12 @@ struct Meta {
 struct Extra {
     attn_factor: f32,
     embd_scale: f32,
+    embd_norm: bool,
+    /// Epsilon of the norms on the outputs of the blocks, if it isn't that of the other norms.
+    output_eps: Option<f32>,
     gelu: bool,
     sliding_window: usize,
-    swa_period: usize,
+    windowed: Vec<bool>,
     local_base: Option<f32>,
     /// Original training context (LongRoPE switches to the long factors beyond it).
     orig_ctx: Option<usize>,
@@ -592,8 +616,11 @@ struct Extra {
     /// Layers at the start that have no experts though the others do, and the length of their feed-forward networks.
     dense_first: usize,
     dense_ff: usize,
-    /// A matrix in each layer computes a gate on the output of the attention.
-    own_gate: bool,
+    /// Rows of the matrix in each layer that computes a gate on the output of the attention.
+    own_gate: Option<usize>,
+    /// Which layers have a short convolution, and how many tokens it looks at.
+    convolves: Vec<bool>,
+    reach: usize,
     linear: Option<delta_net::Plan>,
     hyper: Option<hyper::Shape>,
     ngrams: Option<ngram::Plan>,
@@ -607,9 +634,11 @@ impl Default for Extra {
         Extra {
             attn_factor: 1.0,
             embd_scale: 1.0,
+            embd_norm: false,
+            output_eps: None,
             gelu: false,
             sliding_window: 0,
-            swa_period: 0,
+            windowed: Vec::new(),
             local_base: None,
             orig_ctx: None,
             attn_scale: None,
@@ -627,7 +656,9 @@ impl Default for Extra {
             moe_groups_used: 1,
             dense_first: 0,
             dense_ff: 0,
-            own_gate: false,
+            own_gate: None,
+            convolves: Vec::new(),
+            reach: 0,
             linear: None,
             hyper: None,
             ngrams: None,
@@ -673,9 +704,9 @@ fn still_pairs(g: &Gguf, key: &str, n_rot: usize, head_dim: usize) -> Result<Opt
 impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
-            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
+            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "muse-glimmer" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
-            | "minicpm5_moe" | "nemochonk" => RopeStyle::Neox,
+            | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         known::plain_weights(g)?;
@@ -687,7 +718,7 @@ impl Meta {
         };
         let n_embd = need("embedding_length")?;
         let n_head = need("attention.head_count")?;
-        let n_head_kv = size("attention.head_count_kv", MAX_SIZE)?.unwrap_or(n_head);
+        let mut n_head_kv = size("attention.head_count_kv", MAX_SIZE)?.unwrap_or(n_head);
         let head_dim = size("attention.key_length", MAX_SIZE)?.unwrap_or(n_embd / n_head);
         let n_rot = size("rope.dimension_count", MAX_SIZE)?.unwrap_or(head_dim);
         let factor = g.get_f64(&k("rope.scaling.factor")).unwrap_or(1.0) as f32;
@@ -765,14 +796,14 @@ impl Meta {
                 x.gelu = true;
                 x.sliding_window = g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize;
                 if arch == "gemma2" {
-                    x.swa_period = 2;
+                    x.windowed = all_but_each(2, n_layer);
                     x.attn_softcap = f("attn_logit_softcapping").unwrap_or(50.0);
                     x.final_softcap = f("final_logit_softcapping").unwrap_or(30.0);
                     if n_layer == 46 {
                         x.attn_scale = Some(1.0 / ((n_embd / n_head) as f32).sqrt());
                     }
                 } else {
-                    x.swa_period = 6;
+                    x.windowed = all_but_each(6, n_layer);
                     x.local_base = Some(10000.0);
                     // the 27B model scales queries by n_embd / n_head instead of the head size
                     if n_layer == 62 {
@@ -802,7 +833,8 @@ impl Meta {
                 x.embd_scale = f("embedding_scale").unwrap_or(1.0);
                 x.attn_scale = f("attention.scale");
                 x.residual_scale = f("residual_scale").unwrap_or(1.0);
-                x.logit_scale = f("logit_scale").unwrap_or(1.0);
+                // Granite divides by it.
+                x.logit_scale = 1.0 / f("logit_scale").unwrap_or(1.0);
             }
             "mistral3" => {
                 let length = x.orig_ctx.unwrap_or(n_ctx_train);
@@ -815,9 +847,28 @@ impl Meta {
             }
             "minicpm5_moe" => {
                 let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
-                x.own_gate = true;
+                x.own_gate = Some(n_head * head_dim);
                 x.moe_sigmoid = plan.sigmoid;
                 (x.dense_first, x.dense_ff) = (plan.dense_first, plan.dense_ff);
+            }
+            "lfm3" => {
+                let plan = lfm3::Plan::from_gguf(g, arch, n_layer)?;
+                n_head_kv = plan.n_head_kv;
+                x.own_gate = Some(n_head);
+                (x.convolves, x.reach) = (plan.convolves, plan.reach);
+                (x.windowed, x.sliding_window) = (plan.windowed, plan.window);
+                x.local_base = Some(plan.window_base);
+            }
+            "muse-glimmer" => {
+                let plan = muse_glimmer::Plan::from_gguf(g, arch, n_layer)?;
+                x.embd_norm = true;
+                x.output_eps = Some(muse_glimmer::OUTPUT_EPS);
+                x.own_gate = Some(n_head * head_dim);
+                (x.windowed, x.sliding_window) = (plan.windowed, plan.window);
+                x.local_base = Some(plan.window_base);
+                // The position turns nothing in the layers that see the whole text.
+                freq_factors = Some(vec![f32::INFINITY; n_rot / 2]);
+                (x.logit_scale, x.final_softcap) = (plan.logit_scale, plan.softcap);
             }
             _ => {}
         }
@@ -869,13 +920,17 @@ impl Meta {
         let n_embd = u("hidden_size")?.ok_or_else(|| bad("hidden_size missing"))?;
         let n_head = u("num_attention_heads")?.ok_or_else(|| bad("num_attention_heads missing"))?;
         let head_dim = u("head_dim")?.unwrap_or(n_embd / n_head);
-        let partial = f("partial_rotary_factor").unwrap_or(1.0);
+        // transformers 5 keeps every setting of the positions in `rope_parameters`, and earlier versions keep the
+        // base next to `rope_scaling`.
+        let rope = cfg.get("rope_parameters").or_else(|| cfg.get("rope_scaling")).filter(|v| !v.is_null());
+        let in_rope = |k: &str| rope.and_then(|r| r.get(k)).and_then(|v| v.as_f64());
+        let partial = f("partial_rotary_factor").or_else(|| in_rope("partial_rotary_factor")).unwrap_or(1.0);
         let n_rot = ((head_dim as f64 * partial) as usize).min(head_dim) & !1;
         let n_ctx_train = size("max_position_embeddings", MAX_TRAINED)?.unwrap_or(4096);
-        let rope_base = f("rope_theta").unwrap_or(10000.0) as f32;
+        let rope_base = in_rope("rope_theta").or_else(|| f("rope_theta")).unwrap_or(10000.0) as f32;
         let mut scaling = RopeScaling::None;
         let mut freq_factors = None;
-        if let Some(rs) = cfg.get("rope_scaling").filter(|v| !v.is_null()) {
+        if let Some(rs) = rope {
             let ty = rs.get("rope_type").or_else(|| rs.get("type")).and_then(|v| v.as_str()).unwrap_or("default");
             let g = |k: &str| rs.get(k).and_then(|v| v.as_f64());
             let factor = g("factor").unwrap_or(1.0) as f32;
@@ -890,7 +945,9 @@ impl Meta {
                             .and_then(|v| v.as_u64())
                             .map(|v| v as usize)
                             .unwrap_or(n_ctx_train),
-                        attn_factor: g("attention_factor").unwrap_or(1.0) as f32,
+                        // The config gives the whole factor on cos and sin, which `rope_frequencies` multiplies by the one
+                        // of YaRN.
+                        attn_factor: g("attention_factor").map_or(1.0, |a| a as f32 / yarn_scale(factor, 1.0)),
                         beta_fast: g("beta_fast").unwrap_or(32.0) as f32,
                         beta_slow: g("beta_slow").unwrap_or(1.0) as f32,
                     }
@@ -951,7 +1008,8 @@ impl Model {
     }
 
     /// Like `load`, for a model that the CPU is going to compute. The weights of a GGUF file are read from the disk
-    /// while the rest loads, instead of a page at a time on the first token.
+    /// while the rest loads, instead of a page at a time on the first token. The load ends when they are in memory,
+    /// and `loading::share` says how far they are.
     pub fn load_for_cpu(path: &Path) -> Result<Model> {
         Self::load_from(path, None, true)
     }
@@ -959,7 +1017,7 @@ impl Model {
     fn load_from(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
         if path.is_dir() || matches!(ext.as_deref(), Some("safetensors") | Some("json")) {
-            Self::load_hf(path, acc)
+            Self::load_hf(path, acc, read_ahead)
         } else {
             Self::load_gguf(path, acc, read_ahead)
         }
@@ -973,10 +1031,8 @@ impl Model {
         let arch =
             g.get_str("general.architecture").ok_or_else(|| Error::new(Code::GgufCorrupt, "general.architecture missing"))?.to_string();
         let meta = Meta::from_gguf(&g, &arch)?;
-        // The experts of a mixture are read as they are chosen, and a file that does not fit would push itself out.
-        if read_ahead && meta.x.n_expert == 0 && file_bytes < crate::hardware::ram_available() {
-            g.read_ahead();
-        }
+        // The experts of a mixture are left out: they are read as they are chosen.
+        let reading = read_ahead.then(|| g.read_ahead(|t| !t.name.contains("_exps."), crate::hardware::ram_available())).flatten();
         let start = Instant::now();
         let tok = Tokenizer::from_gguf(&g)?;
         log::debug!("load: {} ms for the tokenizer", start.elapsed().as_millis());
@@ -985,10 +1041,14 @@ impl Model {
             .get_str("general.name")
             .map(String::from)
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)
+        let model = Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)?;
+        if let Some(reading) = reading {
+            reading.finish();
+        }
+        Ok(model)
     }
 
-    fn load_hf(path: &Path, acc: Option<Arc<dyn Accel>>) -> Result<Model> {
+    fn load_hf(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let dir = if path.is_dir() { path.to_path_buf() } else { path.parent().unwrap_or(Path::new(".")).to_path_buf() };
         let cfg_bytes = std::fs::read(dir.join("config.json")).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::new(Code::NotFound, "config.json not found next to the weights"),
@@ -1011,6 +1071,9 @@ impl Model {
         let ck = Checkpoint::open(&weights)?;
         let file_bytes = ck.shards.iter().map(|s| s.bytes().len() as u64).sum();
         let meta = Meta::from_hf(&cfg)?;
+        // A file that does not fit would push itself out.
+        let reading = (read_ahead && file_bytes < crate::hardware::ram_available())
+            .then(|| ReadAhead::start(ck.shards.iter().map(|s| (s.bytes().clone(), 0..s.bytes().len())).collect()));
         let emb_rows = {
             let (_, t) = ck.tensor("model.embed_tokens.weight").ok_or_else(|| missing("token_embd.weight"))?;
             match t.shape[..] {
@@ -1032,7 +1095,11 @@ impl Model {
                 _ => None,
             });
         let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        Self::build(Src::St(ck), meta, tok, tmpl, name, file_bytes, acc)
+        let model = Self::build(Src::St(ck), meta, tok, tmpl, name, file_bytes, acc)?;
+        if let Some(reading) = reading {
+            reading.finish();
+        }
+        Ok(model)
     }
 
     fn build(
@@ -1090,13 +1157,15 @@ impl Model {
             n_ctx_train,
             n_vocab,
             eps,
+            output_eps: x.output_eps.unwrap_or(eps),
             rope_base,
             rope_scale,
             rope_style: style,
             embd_scale: x.embd_scale,
+            embd_norm: x.embd_norm,
             gelu: x.gelu,
             sliding_window: x.sliding_window,
-            swa_period: x.swa_period,
+            windowed: x.windowed,
             attn_scale: x.attn_scale.unwrap_or(1.0 / (head_dim as f32).sqrt()),
             attn_softcap: x.attn_softcap,
             final_softcap: x.final_softcap,
@@ -1145,10 +1214,11 @@ impl Model {
                     let ngrams = ngrams.map(|p| Ngrams::load(&src, p, out_norm.streams(), n_embd, off)).transpose()?;
                     Mixer::Linear(DeltaNet::load(&src, i, plan, ngrams, n_embd, off)?)
                 }
+                _ if x.convolves.get(i) == Some(&true) => Mixer::Convolution(ShortConv::load(&src, i, x.reach, n_embd, off)?),
                 _ => {
                     let gate = match x.own_gate {
-                        true => Some(Gate::Own(off(src.mat(&b("attn_gate.weight"), n_embd, qd)?))),
-                        false => x.linear.is_some().then_some(Gate::InQuery),
+                        Some(rows) => Some(Gate::Own(off(src.mat(&b("attn_gate.weight"), n_embd, rows)?))),
+                        None => x.linear.is_some().then_some(Gate::InQuery),
                     };
                     let q_rows = if matches!(gate, Some(Gate::InQuery)) { 2 * qd } else { qd };
                     let (wq, wk, wv) = if src.has(&b("attn_qkv.weight")) {
@@ -1345,6 +1415,7 @@ impl Model {
             (self.gemma4.is_some(), "layers that share keys and values"),
             (self.nemochonk.is_some(), "the layers of NemoChonk"),
             (self.long_rope.is_some(), "LongRoPE"),
+            (hp.embd_norm, "a norm after the embeddings"),
             (hp.gelu, "a GELU gate"),
             (hp.sliding_window > 0, "a sliding attention window"),
             (hp.attn_softcap > 0.0 || hp.final_softcap > 0.0, "soft caps"),
@@ -1384,6 +1455,7 @@ impl Model {
                 }
                 Mixer::Linear(net) if net.ngrams.is_some() => return Err(unsupported("an n-gram table")),
                 Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
+                Mixer::Convolution(_) => return Err(unsupported("short convolutions")),
             };
             let ffn = match &l.ffn {
                 Ffn::Dense { gate, up, down } => DecoderFfn::Dense { gate: gate.weight(), up: up.weight(), down: down.weight() },
@@ -1416,19 +1488,24 @@ impl Model {
         })
     }
 
-    /// The linear attention of each layer, `None` for full attention.
-    fn linear_layers(&self) -> impl Iterator<Item = Option<&DeltaNet>> + Clone {
-        self.layers.iter().map(|l| match &l.mixer {
-            Mixer::Linear(net) => Some(net),
-            Mixer::Attention(_) => None,
-        })
+    /// What each layer remembers besides a key/value cache.
+    fn keeps(&self) -> Vec<Sizes> {
+        match &self.nemochonk {
+            Some(nemo) => nemo.keeps(),
+            None => self.layers.iter().map(|l| l.mixer.keeps()).collect(),
+        }
+    }
+
+    /// Whether each layer has a key/value cache.
+    fn cached(&self) -> impl Iterator<Item = bool> + '_ {
+        self.layers.iter().map(|l| matches!(l.mixer, Mixer::Attention(_)))
     }
 
     /// The index of each layer, `None` where there is none.
     fn indexes(&self) -> impl Iterator<Item = Option<&Index>> {
         self.layers.iter().map(|l| match &l.mixer {
             Mixer::Attention(a) => a.index.as_ref(),
-            Mixer::Linear(_) => None,
+            Mixer::Linear(_) | Mixer::Convolution(_) => None,
         })
     }
 
@@ -1449,8 +1526,22 @@ impl Model {
         if let Some(nemo) = &self.nemochonk {
             return nemo.kv_bytes_per_token();
         }
-        let cached = self.linear_layers().filter(|l| l.is_none()).count();
+        let cached = self.cached().filter(|c| *c).count();
         (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
+    }
+
+    /// Cache bytes needed per token position when the cache is of type `kv`. Q8_0 makes the keys and values smaller,
+    /// but not the keys of a block index.
+    pub fn cache_bytes_per_token(&self, kv: KvType) -> u64 {
+        let all = self.kv_bytes_per_token();
+        if self.kv_type(kv) == KvType::F16 {
+            return all;
+        }
+        let index = match &self.nemochonk {
+            Some(nemo) => nemo.index_bytes_per_token(),
+            None => self.indexes().flatten().map(|i| i.bytes_per_token()).sum(),
+        };
+        (all - index) * 34 / 64 + index
     }
 
     /// Bytes of the file that have to be in memory while the model runs.
@@ -1461,22 +1552,17 @@ impl Model {
     /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the
     /// n-gram table and the per-layer embeddings.
     pub fn bytes_read_as_needed(&self) -> u64 {
-        let ngrams = self.linear_layers().flatten().filter_map(|l| l.ngrams.as_ref()).map(|n| n.table_bytes());
-        ngrams.sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
+        let ngrams = self.layers.iter().filter_map(|l| match &l.mixer {
+            Mixer::Linear(net) => net.ngrams.as_ref(),
+            _ => None,
+        });
+        ngrams.map(|n| n.table_bytes()).sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
     /// Bytes that a session needs whatever the length of its text: what linear attention remembers, and the caches of
     /// the layers of Gemma 4 that see a window, with the copies of them.
     pub fn memory_bytes(&self) -> u64 {
-        Memory::bytes(&self.state_sizes()) + self.gemma4.as_ref().map_or(0, |g| g.cache_bytes(self.hp.n_ctx_train).1)
-    }
-
-    /// Lengths of what the linear attention of each layer remembers, all 0 for other layers.
-    fn state_sizes(&self) -> Vec<[usize; 3]> {
-        match &self.nemochonk {
-            Some(nemo) => nemo.state_sizes(),
-            None => self.linear_layers().map(|l| l.map_or([0; 3], |net| net.state_sizes())).collect(),
-        }
+        Memory::bytes(&self.keeps()) + self.gemma4.as_ref().map_or(0, |g| g.cache_bytes(self.hp.n_ctx_train).1)
     }
 }
 
@@ -1555,7 +1641,7 @@ impl Worker {
     fn add_branch(&self, x: &mut [f32], y: &mut [f32], norm: Option<&[f32]>, hp: &Hparams) {
         let d = hp.n_embd;
         if let Some(norm) = norm {
-            self.tokens(y, d, |cpu, _, y| math::rmsnorm(cpu, y, norm, hp.eps));
+            self.tokens(y, d, |cpu, _, y| math::rmsnorm(cpu, y, norm, hp.output_eps));
         }
         self.tokens(x, d, |cpu, t, x| math::add_scaled(cpu, x, &y[t * d..(t + 1) * d], hp.residual_scale));
     }
@@ -1622,7 +1708,7 @@ pub struct Session {
     /// Set when the model runs on a graph backend, which then holds the cache. It is an
     /// error when the device has no room for the cache, which every `forward` returns.
     graph: Option<std::result::Result<Box<dyn GraphSession>, String>>,
-    /// What the layers with linear attention remember, when the model has any.
+    /// What the layers without a cache remember, when the model has any.
     memory: Option<Memory>,
     /// Which part of the text the caches of the layers with a window hold, when that isn't all of it.
     windows: Option<Windows>,
@@ -1668,26 +1754,26 @@ impl Session {
         let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
         let on_card = graph.is_some();
         let windows = model.gemma4.as_ref().filter(|_| !on_card && !whole).and_then(|g| g.windows(n_ctx));
-        let rows = |linear: bool| if linear || on_card { 0 } else { n_ctx };
+        let rows = |cached: bool| if cached && !on_card { n_ctx } else { 0 };
         Session {
             n_ctx,
             cache: match (&model.gemma4, &model.nemochonk) {
                 (Some(g), _) => {
-                    let caches = g.caches(kv, rows(false), windows.as_ref());
+                    let caches = g.caches(kv, rows(true), windows.as_ref());
                     let took = caches.iter().map(|c| c.bytes() as u64).sum::<u64>();
                     let text = model.kv_bytes_per_token() * n_ctx.next_multiple_of(BLOCK) as u64;
                     debug_assert!(whole || took <= text + model.memory_bytes(), "the plan knows less than the caches take");
                     caches
                 }
-                (_, Some(nemo)) => nemo.caches(kv, rows(false)),
-                _ => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+                (_, Some(nemo)) => nemo.caches(kv, rows(true)),
+                _ => model.cached().map(|c| Cache::new(kv, rows(c), hp.n_head_kv, hp.head_dim)).collect(),
             },
             keys: match &model.nemochonk {
                 Some(nemo) => nemo.keys(n_ctx),
                 None => model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
             },
             graph,
-            memory: if on_card { None } else { Memory::new(&model.state_sizes()) },
+            memory: if on_card { None } else { Memory::new(&model.keeps()) },
             windows,
             times: Times::default(),
             expert_log: None,
@@ -1745,10 +1831,10 @@ impl Session {
 
     /// Whether `truncate` can always drop the tokens of the last `forward` and keep all others.
     pub fn cuts_ends(&self) -> bool {
-        Memory::bytes(&self.model.state_sizes()) == 0
+        Memory::bytes(&self.model.keeps()) == 0
     }
 
-    /// Drops the tokens after the first `n` and returns how many are left. Linear attention can only go back to a
+    /// Drops the tokens after the first `n` and returns how many are left. Layers without a cache can only go back to a
     /// checkpoint or to the start, and so can layers of Gemma 4 with a window if `n` is far back. So that may be fewer than
     /// `n`, and the tokens in between have to be read again.
     #[must_use = "fewer tokens than asked for may be left"]
@@ -1900,6 +1986,10 @@ impl Session {
         let mut lines = String::new();
         let mut x = vec![0f32; n * d];
         m.embed(toks, &mut x);
+        if hp.embd_norm {
+            let plain = vec![1.0; d];
+            w.tokens(&mut x, d, |cpu, _, row| math::rmsnorm(cpu, row, &plain, hp.eps));
+        }
         // Every stream starts with the embedding.
         let streams = m.out_norm.streams();
         if streams > 1 {
@@ -1923,14 +2013,22 @@ impl Session {
         if let Some(nemo) = &m.nemochonk {
             x = nemo.forward(&mut w, &x, d, pos0, hp.eps, &mut self.cache, &mut self.keys, &mut self.memory, &self.cancel, &mut lines)?;
         }
+        const KEEPS: &str = "a model with layers that keep something has a memory";
         for (li, l) in m.layers.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(Code::Cancelled, "cancelled"));
             }
             let a = match &l.mixer {
                 Mixer::Attention(a) => a,
+                Mixer::Convolution(conv) => {
+                    let (before, after) = self.memory.as_mut().expect(KEEPS).layer(li);
+                    let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
+                    conv.forward(&mut w, &xn, before, after, &mut proj);
+                    finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
+                    continue;
+                }
                 Mixer::Linear(net) => {
-                    let (before, after) = self.memory.as_mut().expect("a model with linear attention has a memory").layer(li);
+                    let (before, after) = self.memory.as_mut().expect(KEEPS).layer(li);
                     if let Some(table) = &net.ngrams {
                         table.add(&mut w, &self.tokens, toks, &mut x, hp.eps, &before.ngrams, &mut after.ngrams);
                     }
@@ -2015,7 +2113,7 @@ impl Session {
         logits.resize(nout * hp.n_vocab, 0.0);
         w.mul(vec![Job { mat: &m.out, x: last, out: &mut logits[..] }]);
         if hp.logit_scale != 1.0 {
-            logits.iter_mut().for_each(|v| *v /= hp.logit_scale);
+            logits.iter_mut().for_each(|v| *v *= hp.logit_scale);
         }
         if hp.final_softcap > 0.0 {
             logits.iter_mut().for_each(|v| *v = hp.final_softcap * (*v / hp.final_softcap).tanh());
@@ -2214,13 +2312,15 @@ mod tests {
             n_ctx_train: 8,
             n_vocab: 4,
             eps: 1e-6,
+            output_eps: 1e-6,
             rope_base: 1e4,
             rope_scale: 1.0,
             rope_style: RopeStyle::Norm,
             embd_scale: 1.0,
+            embd_norm: false,
             gelu: false,
             sliding_window: 0,
-            swa_period: 0,
+            windowed: Vec::new(),
             attn_scale: 1.0,
             attn_softcap: 0.0,
             final_softcap: 0.0,
@@ -2330,13 +2430,15 @@ mod tests {
             n_ctx_train: 8,
             n_vocab: 4,
             eps: 1e-6,
+            output_eps: 1e-6,
             rope_base: 1e4,
             rope_scale: 1.0,
             rope_style: RopeStyle::Norm,
             embd_scale: 1.0,
+            embd_norm: false,
             gelu: false,
             sliding_window: 0,
-            swa_period: 0,
+            windowed: Vec::new(),
             attn_scale: 1.0,
             attn_softcap: 0.0,
             final_softcap: 0.0,
@@ -2361,6 +2463,27 @@ mod tests {
     }
 
     #[test]
+    fn a_config_gives_its_rope_settings_in_either_form() {
+        let base = |extra: serde_json::Value| {
+            let mut cfg = serde_json::json!({
+                "model_type": "qwen3", "hidden_size": 8, "num_attention_heads": 1, "num_hidden_layers": 1,
+                "intermediate_size": 8
+            });
+            cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            Meta::from_hf(&cfg).unwrap()
+        };
+        let old = base(serde_json::json!({ "rope_theta": 1e6, "rope_scaling": null }));
+        let new = base(serde_json::json!({ "rope_parameters": { "rope_theta": 1e6, "rope_type": "default" } }));
+        assert_eq!((old.rope_base, new.rope_base), (1e6, 1e6));
+        let yarn = base(serde_json::json!({ "rope_parameters": {
+            "rope_theta": 1e6, "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64,
+            "attention_factor": 1.25
+        } }));
+        let (_, mscale) = rope_frequencies(yarn.rope_base, yarn.n_rot, None, yarn.scaling);
+        assert!((mscale - 1.25).abs() < 1e-6, "{mscale}");
+    }
+
+    #[test]
     fn linear_scaling_divides_every_frequency() {
         let (a, _) = rope_frequencies(10000.0, 8, None, RopeScaling::None);
         let (b, _) = rope_frequencies(10000.0, 8, None, RopeScaling::Linear { factor: 2.0 });
@@ -2381,13 +2504,15 @@ mod tests {
             n_ctx_train: 128,
             n_vocab: 10,
             eps: 1e-6,
+            output_eps: 1e-6,
             rope_base: 1e6,
             rope_scale: 1.0,
             rope_style: RopeStyle::Neox,
             embd_scale: 1.0,
+            embd_norm: false,
             gelu: true,
             sliding_window: 4,
-            swa_period: 6,
+            windowed: all_but_each(6, 12),
             attn_scale: 1.0,
             attn_softcap: 0.0,
             final_softcap: 0.0,

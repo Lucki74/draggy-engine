@@ -121,7 +121,7 @@ fn same_key(a: &[u8], b: &[u8]) -> bool {
 /// Without `keys` everybody may ask. As in llama-server nobody needs one to see whether the server is ready.
 fn check_key(head: &Head, keys: &[String]) -> Result<(), Refusal> {
     let known = |given: &Vec<u8>| keys.iter().fold(false, |found, key| found | same_key(given, key.as_bytes()));
-    if keys.is_empty() || head.method == "GET" && head.path == "/health" || head.keys.iter().any(known) {
+    if keys.is_empty() || head.method == "GET" && ["/health", "/v1/health"].contains(&head.path.as_str()) || head.keys.iter().any(known) {
         return Ok(());
     }
     Err(Refusal::new(401, Error::new(Code::Refused, "Invalid API Key")))
@@ -201,7 +201,13 @@ pub fn reply(sock: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
         reason(status),
         body.len()
     );
-    sock.write_all(&[head.as_bytes(), body.as_bytes()].concat())
+    // Write the head and 64 KiB slices: a single multi-megabyte HTTP send loses its trailing segment
+    // after ~19 s with WSAECONNRESET (10054) under some Windows loopback filter drivers.
+    sock.write_all(head.as_bytes())?;
+    for part in body.as_bytes().chunks(64 << 10) {
+        sock.write_all(part)?;
+    }
+    Ok(())
 }
 
 /// Ends the connection so that a client still sending its request gets the reply first: a socket closed with unread

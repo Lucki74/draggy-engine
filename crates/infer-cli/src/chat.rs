@@ -2,6 +2,7 @@
 //! builds prompts from the stored branch and saves every message.
 
 use crate::renderer::Renderer;
+use crate::serve::{Marks, Split, MARKS};
 use crate::store::{Store, StoredMessage};
 use infer_core::config::Config;
 use infer_core::generate::{generate, GenStats, Stop};
@@ -11,6 +12,7 @@ use infer_core::sampler::{Sampler, SamplerParams};
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
 use serde_json::json;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -108,16 +110,34 @@ impl Chat {
         Ok(c)
     }
 
-    /// Goes on with another model in an empty conversation.
-    pub fn use_model(&mut self, model: Arc<Model>) -> Result<()> {
-        let mut sess = session(&model, &self.cfg);
-        // Whoever stops the replies keeps the flag from the start.
-        sess.cancel = self.cancel_flag();
-        self.sess = sess;
-        self.renderer = model.template.clone().map(Renderer::new);
-        self.model_name = model.name.clone();
-        self.model = model;
-        self.new_chat()
+    /// Goes on with another model in an empty conversation. It lets go of the old one before `load` reads the new one, so
+    /// that the two are never in memory together. When the new one can't be loaded, the old one is loaded again from `from` and the conversation
+    /// stays as it was. The result inside says which of the two happened. Without either model there is no chat left.
+    ///
+    /// After a switch, the `Ok` holds whether the empty conversation could be started. If not, the new model goes on in the old one.
+    pub fn switch_model(self, from: &Path, to: &Path, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<(Chat, Result<Result<()>>)> {
+        // A wrong path is the usual mistake, and it is not worth loading the old model twice.
+        if let Err(e) = std::fs::metadata(to) {
+            return Ok((self, Err(e.into())));
+        }
+        let Chat { model, sess, renderer, store, conv, leaf, cfg, system, model_name, oldest } = self;
+        let cancel = sess.cancel.clone();
+        drop((sess, renderer, model, model_name));
+        let (model, switched) = match load(to) {
+            Ok(model) => (model, Ok(())),
+            Err(e) => match load(from) {
+                Ok(model) => (model, Err(e)),
+                Err(_) => return Err(e),
+            },
+        };
+        let mut sess = session(&model, &cfg);
+        sess.cancel = cancel;
+        let renderer = model.template.clone().map(Renderer::new);
+        let model_name = model.name.clone();
+        let mut chat = Chat { model, sess, renderer, store, conv, leaf, cfg, system, model_name, oldest };
+        // The new model is loaded even if the database can't write, so that failure must not end the chat.
+        let switched = switched.map(|()| chat.new_chat());
+        Ok((chat, switched))
     }
 
     /// Stops the reply when it is set. It stays the same one as long as the chat lives. Clear it before `send`.
@@ -158,8 +178,8 @@ impl Chat {
     }
 
     /// The prompt for `text` after the answered questions in `hist`, without the oldest of them if they don't fit the
-    /// context. With it come whether the template has opened the reasoning and how many were left out.
-    fn prompt(&self, hist: &[StoredMessage], text: &str, max_new: usize) -> Result<(Vec<u32>, bool, usize)> {
+    /// context, as tokens and as text. With them comes how many were left out.
+    fn prompt(&self, hist: &[StoredMessage], text: &str, max_new: usize) -> Result<(Vec<u32>, String, usize)> {
         let renderer = self.renderer.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let turns = answered(hist);
         let build = |left_out: usize| {
@@ -171,7 +191,7 @@ impl Chat {
             messages.push(json!({ "role": "user", "content": text }));
             let vars = json!({ "messages": messages, "add_generation_prompt": true, "enable_thinking": self.cfg.thinking });
             let text = renderer.render(vars)?;
-            Ok((self.model.tok.encode(&text, true, true), text.trim_end().ends_with("<think>"), left_out))
+            Ok((self.model.tok.encode(&text, true, true), text, left_out))
         };
         let before = turns.iter().position(|t| Some(t[0].id) == self.oldest).unwrap_or(0);
         keeping(turns.len(), before, self.sess.n_ctx.saturating_sub(max_new), build, |(ids, ..)| ids.len())
@@ -183,7 +203,7 @@ impl Chat {
         let stopped = || Error::new(Code::Cancelled, "stopped before the answer began");
         let max_new = (self.sess.n_ctx / 2).clamp(64, 4096);
         let hist = self.history()?;
-        let (ids, open, left_out) = self.prompt(&hist, text, max_new)?;
+        let (ids, prompt, left_out) = self.prompt(&hist, text, max_new)?;
         if ids.len() >= self.sess.n_ctx {
             return Err(Error::new(Code::Invalid, "the message is longer than the context window"));
         }
@@ -194,7 +214,8 @@ impl Chat {
         let mut sampler = Sampler::new(sampler_params(&self.cfg));
         sampler.prime(&ids);
         let mut det = Detok::new();
-        let mut parser = if open { ReasoningParser::starting_in_reasoning() } else { ReasoningParser::new() };
+        let marks = self.renderer.as_ref().and_then(|r| Marks::of(r.template().source()));
+        let mut parser = Splitter::new(marks, &prompt);
         let (mut reasoning, mut answer) = (String::new(), String::new());
         let model = self.model.clone();
         let mut sink = |parts: Vec<(Part, String)>, on: &mut dyn FnMut(Part, &str)| {
@@ -207,7 +228,9 @@ impl Chat {
             }
         };
         let stats = generate(&mut self.sess, &ids, &mut sampler, max_new, |id| {
-            let piece = det.push(&model.tok, id, false);
+            // Some files mark the tags of the reasoning as control tokens, which are otherwise no part of the text.
+            let tag = marks.zip(model.tok.tokens.get(id as usize)).is_some_and(|(m, t)| m.writes(t));
+            let piece = det.push(&model.tok, id, tag);
             if !piece.is_empty() {
                 sink(parser.push(&piece), &mut on);
             }
@@ -239,6 +262,43 @@ impl Chat {
     }
 }
 
+/// Splits a reply into reasoning and answer. A template that shows how it marks them is read as the server reads it.
+enum Splitter {
+    Marked(Split),
+    Unmarked(ReasoningParser),
+}
+
+impl Splitter {
+    /// For the reply to `prompt`.
+    fn new(marks: Option<&'static Marks>, prompt: &str) -> Splitter {
+        let end = prompt.trim_end();
+        match marks {
+            Some(m) if end.ends_with(m.end) => Splitter::Marked(Split::after(m)),
+            Some(m) if end.ends_with(m.open) => Splitter::Marked(Split::inside(m)),
+            Some(m) => Splitter::Marked(Split::maybe(m)),
+            // Harmony, whose channels can follow each other.
+            None if prompt.contains("<|start|>") => Splitter::Unmarked(ReasoningParser::new()),
+            // Any other reply is the answer, unless it thinks first. It can write about tags.
+            None if end.ends_with("<think>") => Splitter::Marked(Split::inside(&MARKS[0])),
+            None => Splitter::Marked(Split::maybe(&MARKS[0])),
+        }
+    }
+
+    fn push(&mut self, piece: &str) -> Vec<(Part, String)> {
+        match self {
+            Splitter::Marked(s) => s.push(piece),
+            Splitter::Unmarked(p) => p.push(piece),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<(Part, String)> {
+        match self {
+            Splitter::Marked(s) => s.finish(),
+            Splitter::Unmarked(p) => p.finish(),
+        }
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -255,10 +315,13 @@ pub mod tests {
 
     #[test]
     fn another_model_brings_its_template_and_can_be_stopped() {
-        let mut chat = Chat::new(model("first", TEMPLATE), Store::memory().unwrap(), Config::default()).unwrap();
+        let chat = Chat::new(model("first", TEMPLATE), Store::memory().unwrap(), Config::default()).unwrap();
         let stop = chat.cancel_flag();
         let second = model("second", "{{ bos_token }}another");
-        chat.use_model(second.clone()).unwrap();
+        // Any file that exists will do, because `load` is what reads it.
+        let file = std::env::current_exe().unwrap();
+        let (mut chat, switched) = chat.switch_model(&file, &file, |_| Ok(second.clone())).unwrap();
+        switched.unwrap().unwrap();
         let template = chat.renderer.as_ref().unwrap().template();
         assert_eq!(template.source(), "{{ bos_token }}another");
         let of_model = second.template.as_ref().unwrap();
@@ -266,6 +329,47 @@ pub mod tests {
         assert!(chat.sess.forward(&[5], false).is_ok());
         stop.store(true, Ordering::Relaxed);
         assert_eq!(chat.sess.forward(&[5], false).unwrap_err().code, Code::Cancelled);
+    }
+
+    #[test]
+    fn a_switch_stands_when_no_new_conversation_can_be_saved() {
+        let chat = Chat::new(model("unsaved-first", TEMPLATE), Store::memory().unwrap(), Config::default()).unwrap();
+        let conv = chat.conv;
+        chat.store.refuse_writes();
+        let file = std::env::current_exe().unwrap();
+        let (chat, switched) = chat.switch_model(&file, &file, |_| Ok(model("unsaved-second", TEMPLATE))).unwrap();
+        assert_eq!(switched.unwrap().unwrap_err().code, Code::Storage);
+        assert!(chat.model_name.contains("second"));
+        assert_eq!(chat.conv, conv);
+    }
+
+    #[test]
+    fn the_old_model_is_gone_before_the_new_one_loads_and_comes_back_after_a_failure() {
+        let first = model("kept", TEMPLATE);
+        let old = Arc::downgrade(&first);
+        let chat = Chat::new(first, Store::memory().unwrap(), Config::default()).unwrap();
+        let (conv, stop) = (chat.conv, chat.cancel_flag());
+        let file = std::env::current_exe().unwrap();
+        let (broken, back) = (file.with_file_name("broken"), file.clone());
+        std::fs::write(&broken, "").unwrap();
+        let (mut chat, switched) = chat
+            .switch_model(&back, &broken, |p| {
+                if p == broken {
+                    assert!(old.upgrade().is_none(), "the old model is still in memory");
+                    return Err(Error::new(Code::GgufCorrupt, "broken"));
+                }
+                Ok(model("again", TEMPLATE))
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&broken);
+        assert_eq!(switched.unwrap_err().code, Code::GgufCorrupt);
+        assert_eq!(chat.conv, conv);
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(chat.sess.forward(&[5], false).unwrap_err().code, Code::Cancelled);
+
+        let missing = file.with_file_name("no-such-model");
+        let (_, switched) = chat.switch_model(&file, &missing, |_| panic!("nothing to load")).unwrap();
+        assert!(switched.is_err());
     }
 
     #[test]

@@ -19,6 +19,8 @@ mod gated;
 mod growth;
 #[path = "graph/linear.rs"]
 mod linear;
+#[path = "graph/random.rs"]
+mod random;
 
 const N_EMBD: usize = 512;
 const N_FF: usize = 1024;
@@ -328,6 +330,12 @@ fn tokens(seed: u64, n: usize, vocab: usize) -> Vec<u32> {
     (0..n).map(|_| (rng.next() % vocab as u64) as u32).collect()
 }
 
+/// How far `a` is from `b`, relative to the length of `b`.
+fn distance(a: &[f32], b: &[f32]) -> f64 {
+    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|e| (e * e) as f64).sum::<f64>().sqrt();
+    norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied())
+}
+
 /// Compares lists of logits. The largest gap measured is 0.046, from the different rounding of activations. A wrong
 /// mask or position gives more than 1.
 fn assert_close(what: &str, ours: &[Vec<f32>], theirs: &[Vec<f32>]) {
@@ -343,9 +351,7 @@ fn assert_within(most: f64, what: &str, ours: &[Vec<f32>], theirs: &[Vec<f32>]) 
 /// How far each list is from the other, relative to the length of the other as a vector.
 fn distances(ours: &[Vec<f32>], theirs: &[Vec<f32>]) -> Vec<f64> {
     assert_eq!(ours.len(), theirs.len());
-    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|e| (e * e) as f64).sum::<f64>().sqrt();
-    let one = |(a, b): (&Vec<f32>, &Vec<f32>)| norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied());
-    ours.iter().zip(theirs).map(one).collect()
+    ours.iter().zip(theirs).map(|(a, b)| distance(a, b)).collect()
 }
 
 /// Logits after each of several batch sizes, then of every token of a last batch.

@@ -69,6 +69,7 @@ const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]
 const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// The same, but it keeps a number whole, which `in_threes` cuts afterwards.
 const TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DEEPSEEK3: [&str; 3] = [
     r"\p{N}{1,3}",
     "[一-龥぀-ゟ゠-ヿ]+",
@@ -89,6 +90,7 @@ fn pre_patterns(pre: &str) -> Result<Vec<String>> {
             vec![r"\p{N}", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"]
         }
         "tekken" | "pixtral" => vec![TEKKEN],
+        "inkling2" => vec![O200K],
         "tekken-num3" => vec![TEKKEN_NUM3],
         "deepseek-v3" => DEEPSEEK3.to_vec(),
         "falcon" => {
@@ -252,8 +254,8 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
 
 /// Finds the special tokens in `text`: where each one starts and ends, and which it is. `specials` begins with the longest,
 /// and the first of them go first, as in llama.cpp. The text is read a few times for each length that they have, no matter
-/// how many there are or in how many pieces the others have cut it.
-fn find_specials(specials: &[(String, u32)], text: &str) -> Vec<(usize, usize, u32)> {
+/// how many there are or in how many pieces the others have cut it. Those that `wanted` turns down are not looked for.
+fn find_specials(specials: &[(String, u32)], text: &str, wanted: impl Fn(u32) -> bool) -> Vec<(usize, usize, u32)> {
     let mut taken = vec![false; text.len()];
     let mut found = Vec::new();
     for words in specials.chunk_by(|a, b| a.0.len() == b.0.len()) {
@@ -263,7 +265,7 @@ fn find_specials(specials: &[(String, u32)], text: &str) -> Vec<(usize, usize, u
         for (word, start) in places {
             let end = start + len;
             // Those before it are at least as long, so one that is in the way covers its first or its last byte.
-            if !taken[start] && !taken[end - 1] && text.as_bytes()[start..end] == *words[word].0.as_bytes() {
+            if wanted(words[word].1) && !taken[start] && !taken[end - 1] && text.as_bytes()[start..end] == *words[word].0.as_bytes() {
                 taken[start..end].fill(true);
                 found.push((start, end, words[word].1));
             }
@@ -430,6 +432,7 @@ impl Tokenizer {
                         | "falcon3"
                         | "qwen4"
                         | "minicpm5"
+                        | "inkling2"
                 );
                 tk.add_bos = matches!(
                     pre,
@@ -678,15 +681,8 @@ impl Tokenizer {
                 out.push(b);
             }
         }
-        let specials = match self.model {
-            _ if parse_special => find_specials(&self.specials, text),
-            Model::Gemma4 => {
-                let mut plain = self.specials.clone();
-                plain.retain(|(_, id)| self.kinds[*id as usize] == TokKind::UserDefined);
-                find_specials(&plain, text)
-            }
-            _ => Vec::new(),
-        };
+        // Added tokens that aren't control tokens are found in any text, as in llama.cpp.
+        let specials = find_specials(&self.specials, text, |id| parse_special || self.kinds[id as usize] == TokKind::UserDefined);
         let (mut first_text, mut at) = (true, 0);
         for (start, end, special) in specials.into_iter().map(|(start, end, id)| (start, end, Some(id))).chain([(text.len(), 0, None)]) {
             let part = &text[at..start];
@@ -751,7 +747,14 @@ impl Tokenizer {
         if self.numbers_in_threes {
             pieces = pieces.into_iter().flat_map(in_threes).collect();
         }
+        // Text repeats the same words over and over, so each is merged once: this is where its tokens are in `out`.
+        let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
         for piece in pieces {
+            if let Some(&(from, to)) = seen.get(piece) {
+                out.extend_from_within(from..to);
+                continue;
+            }
+            let from = out.len();
             let mapped: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
             if self.ignore_merges {
                 if let Some(id) = self.ids.get(&mapped) {
@@ -772,6 +775,7 @@ impl Tokenizer {
                     }
                 }
             }
+            seen.insert(piece, (from, out.len()));
         }
     }
 
@@ -826,7 +830,7 @@ impl Tokenizer {
     pub fn token_bytes(&self, id: u32, special: bool) -> Vec<u8> {
         let Some(t) = self.tokens.get(id as usize) else { return Vec::new() };
         match self.kinds[id as usize] {
-            TokKind::Control | TokKind::UserDefined if self.model == Model::Bpe && !special => Vec::new(),
+            TokKind::Control if self.model == Model::Bpe && !special => Vec::new(),
             TokKind::Control | TokKind::Unknown | TokKind::Unused if self.model != Model::Bpe => {
                 if special {
                     t.as_bytes().to_vec()
@@ -901,27 +905,21 @@ impl Detok {
             }
         }
         self.pending.extend(b);
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let r = s.to_string();
-                self.pending.clear();
-                r
-            }
-            Err(e) => {
-                let good = e.valid_up_to();
-                let r = String::from_utf8_lossy(&self.pending[..good]).into_owned();
-                if e.error_len().is_some() {
-                    // invalid bytes in the middle: emit replacement and drop them
-                    let bad = e.error_len().unwrap();
-                    let mut s = r;
-                    s.push('\u{FFFD}');
-                    self.pending.drain(..good + bad);
-                    return s;
-                }
+        let mut text = String::new();
+        // What is left after it is at most the start of a character.
+        while let Err(e) = std::str::from_utf8(&self.pending) {
+            let (good, bad) = (e.valid_up_to(), e.error_len());
+            text.push_str(&String::from_utf8_lossy(&self.pending[..good]));
+            let Some(bad) = bad else {
                 self.pending.drain(..good);
-                r
-            }
+                return text;
+            };
+            text.push('\u{FFFD}');
+            self.pending.drain(..good + bad);
         }
+        text.push_str(&String::from_utf8_lossy(&self.pending));
+        self.pending.clear();
+        text
     }
 
     pub fn flush(&mut self) -> String {
@@ -948,7 +946,7 @@ mod tests {
     fn a_run_of_one_character_never_blocks_the_split() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "tekken-num3", "deepseek-v3", "default"] {
+            for name in ["gpt2", "llama3", "qwen2", "qwen35", "minicpm5", "tekken", "tekken-num3", "inkling2", "deepseek-v3", "default"] {
                 let pre: Vec<Regex> = pre_patterns(name).unwrap().iter().map(|p| Regex::new(p).unwrap()).collect();
                 for c in [" ", "a", "!", "\n", "1", "é"] {
                     let text = format!("Hi {} there", c.repeat(1_200_000));
@@ -986,6 +984,15 @@ mod tests {
         assert_eq!(split("minicpm5", "a  1234 b"), ["a", "  ", "123", "4", " b"]);
         // The other types leave the last space before a number on its own.
         assert_eq!(split("llama3", "a  1234 b"), ["a", " ", " ", "123", "4", " b"]);
+    }
+
+    #[test]
+    fn inkling2_cuts_words_where_capitals_start() {
+        let pre: Vec<Regex> = pre_patterns("inkling2").unwrap().iter().map(|p| Regex::new(p).unwrap()).collect();
+        let split = |text: &'static str| Tokenizer::pre_split(&pre, text);
+        assert_eq!(split("camelCase HTMLPage it's 12345"), ["camel", "Case", " HTMLPage", " it's", " ", "123", "45"]);
+        // A slash on the line after punctuation still belongs to it.
+        assert_eq!(split("x.\n/y"), ["x", ".\n/", "y"]);
     }
 
     #[test]
@@ -1104,7 +1111,7 @@ mod tests {
             let text: String = (0..next() % 20).map(|_| ['a', 'b', 'é', 'c'][next() % 4]).collect();
             // Some without the last ones, which are found nearly everywhere.
             let specials = &specials[..3 + next() % 4];
-            assert_eq!(find_specials(specials, &text), one_after_the_other(specials, &text), "{text}");
+            assert_eq!(find_specials(specials, &text, |_| true), one_after_the_other(specials, &text), "{text}");
         }
     }
 
@@ -1135,7 +1142,7 @@ mod tests {
                 (seed >> 33) as usize
             };
             let text: String = (0..next() % 20).map(|_| ["a", "b", "é", "c"][next() % 4]).collect();
-            assert_eq!(find_specials(&specials, &text), one_after_the_other(&specials, &text), "{text}");
+            assert_eq!(find_specials(&specials, &text, |_| true), one_after_the_other(&specials, &text), "{text}");
         }
     }
 
@@ -1155,6 +1162,29 @@ mod tests {
     }
 
     #[test]
+    fn detok_writes_what_follows_bad_bytes_at_once() {
+        let mut tk = tokenizer(["<0xFF>", "<0xC3>", "ab"].map(String::from).to_vec());
+        tk.kinds = vec![TokKind::Byte, TokKind::Byte, TokKind::Normal];
+        tk.byte_dec = [('a', b'a'), ('b', b'b')].into();
+        let mut det = Detok::new();
+        assert_eq!(det.push(&tk, 1, false), "");
+        assert_eq!(det.push(&tk, 0, false), "\u{FFFD}\u{FFFD}");
+        assert_eq!(det.push(&tk, 1, false), "");
+        assert_eq!(det.push(&tk, 2, false), "\u{FFFD}ab");
+        assert_eq!(det.flush(), "");
+    }
+
+    #[test]
+    fn added_tokens_are_found_without_parsing_special_ones() {
+        let mut tk = tokenizer(["a", "<think>", "<|end|>"].map(String::from).to_vec());
+        tk.kinds = vec![TokKind::Normal, TokKind::UserDefined, TokKind::Control];
+        tk.specials = vec![("<think>".into(), 1), ("<|end|>".into(), 2)];
+        assert_eq!(tk.encode("a<think>a", false, false), [0, 1, 0]);
+        assert_eq!(tk.encode("a<|end|>", false, true), [0, 2]);
+        assert!(!tk.encode("a<|end|>", false, false).contains(&2));
+    }
+
+    #[test]
     fn detok_holds_partial_utf8() {
         // minimal tokenizer with two byte tokens making the euro sign
         let (enc, _) = byte_tables();
@@ -1163,6 +1193,21 @@ mod tests {
         assert_eq!(d.push(&tk, 0, false), "");
         assert_eq!(d.push(&tk, 1, false), "");
         assert_eq!(d.push(&tk, 2, false), "€");
+    }
+
+    #[test]
+    fn a_word_that_comes_again_gets_the_same_tokens() {
+        let mut tk = tokenizer(["a", "b", "c", "ab", "\u{120}"].map(String::from).to_vec());
+        tk.ranks.insert("a b".into(), 0);
+        tk.pre = vec![Regex::new(r" ?[a-z]+| ").unwrap()];
+        assert_eq!(tk.encode("abc ab abc ab abc", false, false), [3, 2, 4, 3, 4, 3, 2, 4, 3, 4, 3, 2]);
+    }
+
+    #[test]
+    fn added_tokens_that_are_not_special_are_text() {
+        let mut tk = tokenizer(vec!["<tool_call>".into(), "<|im_end|>".into()]);
+        tk.kinds = vec![TokKind::UserDefined, TokKind::Control];
+        assert_eq!(tk.decode(&[0, 1], false), "<tool_call>");
     }
 
     /// Knows these tokens and nothing about how they are joined.

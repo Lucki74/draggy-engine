@@ -30,7 +30,7 @@ A local LLM engine written in Rust from scratch. It loads GGUF and safetensors m
 | **CPU** | Works, and is the default |
 | **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama, Qwen 3 and Qwen 3.5 models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
 | **Windows and Linux on x86-64** | Built and tested in CI |
-| **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q8_0, Q4_0 and F32 and runs plain code for the rest |
+| **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
 
 The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server). [PLAN.md](PLAN.md) has the full scope.
@@ -55,6 +55,8 @@ If you have no model yet, download one from Hugging Face. This one is about 0.8 
 ./target/release/draggy-engine chat
 ```
 
+For a model that is split into several files, name the first (`…-00001-of-00003.gguf`), and `pull` fetches them all.
+
 Without a path, `chat` opens the first chat model in your library. The commands work the same in PowerShell, where the file is `draggy-engine.exe`. With `target/release` on your `PATH`, `draggy-engine` is enough, and the rest of this page writes it that way.
 
 On Windows, `./start.ps1` in PowerShell 7 builds the engine and opens the chat in one step. To limit its build, set `$env:CARGO_BUILD_JOBS = 4` first.
@@ -75,6 +77,8 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
 | Gemma 4 without experts, text only | `gemma4` | GGUF |
 | MiniCPM5 with experts | `minicpm5_moe` | GGUF |
+| LFM3 | `lfm3` | GGUF |
+| Muse Glimmer, text only | `muse-glimmer` | GGUF |
 | NemoChonk | `nemochonk` | GGUF |
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
@@ -84,11 +88,15 @@ A large model may come in several files, such as `name-00001-of-00002.gguf`. Dow
 
 `draggy-engine info model.gguf` prints a file's architecture as `general.architecture`. Any other architecture stops with error `E2101`.
 
-Llama 3.2, SmolLM2, Gemma 3, Gemma 4, Qwen 3, Qwen 3.5 and Qwen4 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
+Llama 3.2, SmolLM2, Gemma 3, Gemma 4, Qwen 3, Qwen 3.5, Qwen4 and LFM3 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
 
 The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Qwen4 (`qwen4exp`) has been run with Qwen4-35B-A3B. All three types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU. `vulkan-graph` runs Qwen 3.5 without experts. That has only been tested with small made-up models on a Vulkan driver that computes on the CPU, not on a graphics card.
 
-MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of MiniCPM5 15B-A2.5B match too. Nobody has run the 9 GB model itself yet. The engine doesn't read its tool calls.
+MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of MiniCPM5 15B-A2.5B match too. Nobody has run the 9 GB model itself yet. The engine reads its tool calls.
+
+LFM3 (`lfm3`) runs on the CPU, and LFM3 1.7B matches llama.cpp there. Most of its layers remember only the last few tokens in place of a cache, so cutting a chat back can mean that some of it is read again. The engine reads its tool calls. `vulkan-graph` doesn't support it, and no other backend has been tried.
+
+Muse Glimmer (`muse-glimmer`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of Muse Glimmer 1.5 30B match too. Nobody has run the real model, whose smallest file is over 10 GB. The engine doesn't read its tool calls, so they stay in the text, and it can't look at pictures.
 
 NemoChonk (`nemochonk`) has only run small made-up models on the CPU, which match llama.cpp, and its tokenizer matches with the real vocabulary. Nobody has run the real model, whose smallest file is 21.5 GB. In texts of more than 2,048 tokens, an index picks the tokens that some of its layers look at. When several tokens fit equally well, the engine picks the same ones as llama.cpp built with GCC. Another build of llama.cpp may pick others. The prompts from its chat template match llama.cpp, and its tool calls are tested with made-up replies.
 
@@ -108,7 +116,7 @@ These are the tensor types inside a file. Mixes such as Q4_K_M are made of them.
 
 ### Backends
 
-Choose one with `--backend`, or set `DRAGGY_BACKEND`.
+Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backend` in `config.json` sets it too, and the other two win over it.
 
 | Backend | Weights it takes | Notes |
 | --- | --- | --- |
@@ -175,9 +183,9 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_BACKEND` | Same as `--backend` |
 | `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain`. Without it the engine uses the fastest the processor has |
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
-| `DRAGGY_VRAM_MB` | Most GPU memory to use for weights, in MiB |
-| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16 |
-| `DRAGGY_DRAFT=4` | Guesses up to 4 tokens ahead from the text so far, which can help with repetitive text. Has no effect on Qwen 3.5 and Qwen4, which can't take back a wrong guess |
+| `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
+| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead, and `vulkan-graph` ignores it |
+| `DRAGGY_DRAFT=4` | Makes `chat` and `run` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` doesn't use it. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
 </details>
@@ -200,6 +208,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 | `POST /v1/completions` | The continuation of a text |
 | `POST /tokenize`, `POST /apply-template` | The tokens of a text, and the prompt made from a list of messages |
 
+As in llama-server, `/v1/health`, `/models` and `/chat/completions` work too.
+
 It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
 
 For search by meaning, start a server of its own with an embedding model:
@@ -215,7 +225,7 @@ A request can limit what the model writes with a GBNF `grammar`, a JSON schema o
 
 A schema is followed as far as `llama-server` follows it: types, properties, `required`, `enum`, `const`, `anyOf`, `allOf`, `$ref`, lengths, the limits of whole numbers, and the formats `date`, `time`, `date-time` and `uuid`. Other keywords, such as `multipleOf` and `pattern`, are left out, and the log names them. If the schemas of many tools are too large together, the largest ones aren't checked, and the log says how many.
 
-The server only listens on this computer. It refuses requests from web pages and never writes the text of a request to the log. Any program on this computer can use it, unless you set a key with `--api-key` or, better, in the variable `LLAMA_API_KEY`, which other users can't read. Clients then send it as `Authorization: Bearer KEY`. Only `/health` answers without it. Images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
+The server only listens on this computer. It refuses requests from web pages and never writes the text of a request to the log. Any program on this computer can use it, unless you set a key with `--api-key` or, better, in the variable `LLAMA_API_KEY`, which other users can't read. Clients then send it as `Authorization: Bearer KEY`. Only `/health` and `/v1/health` answer without it. Images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
 
 ## How correctness is checked
 
@@ -235,9 +245,12 @@ With `--text file.txt` it compares the two over pieces of a text instead, using 
 | MiniCPM-OCR 1.0 Q8_0 (`qwen35`, text only) | 0.0002 |
 | SmolLM2-135M, other quantizations | 0.002 to 0.016 |
 | Gemma 4 E2B, mostly Q4_0 | 0.0018 |
+| LFM3 1.7B Q4_K_M | 0.0035 |
 | Qwen4-35B-A3B UD-Q4_K_M | 0.025 |
 
 Gemma 4 E2B ran on the CPU of an AMD Ryzen 9 PRO 8945HS. It chose the same token as llama.cpp in all 16 steps, and also in all 12 steps after a prompt of 1,347 tokens, which is longer than its window of 512. The mean KL there was 0.0024. Over 255 tokens of a text, 97.6% of the top choices were the same and the mean KL was 0.0015.
+
+LFM3 1.7B ran on the same CPU with llama.cpp b13648. It chose the same token in all 16 steps. Over 510 tokens of a text, 98.8% of the top choices were the same when it read them in one batch, and 98.2% one by one. The mean KL was 0.0065 and 0.0070. llama.cpp with and without `--no-repack`, which use different kernels, are 0.0066 apart on the same text.
 
 The Qwen4 run, on the CPU of a Windows PC, is only a first look, and it is above the limit of 0.02 below. All 8 words were the same as in llama.cpp. Over 255 tokens of a text the mean KL was 0.013 to 0.015, and 95.7% of the top choices were the same. The first two words after a prompt of 2,975 tokens were the same too, with a KL of 0.020 and 0.168. Then the time was up. The PC had less free memory than the model needs, so its speed says nothing. After this run a rounding difference to llama.cpp in Q8_0 was fixed, and the file has not been run again since.
 
@@ -258,7 +271,7 @@ Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS,
 
 A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
 
-CI compares nineteen small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type and two are Gemma 4 models. Three are NemoChonk models, one of which has a text long enough for its index. The other five are two Gemma 2 models, a Gemma 3, a Granite and a plain Llama model, of which the last splits numbers like NemoChonk. The weights are made up, so they show that the math matches and not that the text is good.
+CI compares twenty-five small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type, three the LFM3 type, three the Muse Glimmer type, and two are Gemma 4 models. Three are NemoChonk models, one of which has a text long enough for its index. The other five are two Gemma 2 models, a Gemma 3, a Granite and a plain Llama model, of which the last splits numbers like NemoChonk. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
 

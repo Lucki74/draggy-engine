@@ -2,7 +2,7 @@
 //! validated against the file length and against each other; no code is ever
 //! executed from a model.
 
-use crate::error::{st_err, Result};
+use crate::error::{st_err, Error, Result};
 use crate::mmap::Bytes;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -178,8 +178,12 @@ impl Checkpoint {
             return Ok(Checkpoint { shards: vec![f], weight_map, read: Mutex::default() });
         }
         let dir = path.parent().unwrap_or(Path::new("."));
-        let idx: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        let wm = idx.get("weight_map").and_then(Value::as_object).ok_or_else(|| st_err("index.json has no weight_map"))?;
+        // The errors name the file, as a checkpoint has many and only one of them may be bad.
+        let in_file =
+            |file: &str, e: Error| Error { message: format!("{file}: {}", e.message), detail: format!("{file}: {}", e.detail), ..e };
+        let index = path.file_name().unwrap_or_default().to_string_lossy();
+        let idx: Value = serde_json::from_slice(&std::fs::read(path)?).map_err(|e| in_file(&index, st_err(format!("header json: {e}"))))?;
+        let wm = idx.get("weight_map").and_then(Value::as_object).ok_or_else(|| in_file(&index, st_err("no weight_map")))?;
         let mut files: Vec<String> = Vec::new();
         let mut weight_map = HashMap::new();
         for (name, f) in wm {
@@ -200,7 +204,7 @@ impl Checkpoint {
         let mut shards = Vec::new();
         for f in &files {
             let p: PathBuf = dir.join(f);
-            shards.push(SafeTensorsFile::open(&p)?);
+            shards.push(SafeTensorsFile::open(&p).map_err(|e| in_file(f, e))?);
         }
         for (name, i) in &weight_map {
             if shards[*i].tensor(name).is_none() {
@@ -256,6 +260,21 @@ mod tests {
     fn rejects_overlap() {
         let h = r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#;
         assert!(SafeTensorsFile::parse(Bytes::from_vec(build(h, &[0; 12]))).is_err());
+    }
+
+    #[test]
+    fn a_bad_file_of_a_checkpoint_is_named() {
+        let dir = std::env::temp_dir().join(format!("draggy-named-shard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("model.safetensors.index.json");
+        let message = || Checkpoint::open(&index).err().map(|e| e.message).unwrap_or_default();
+        std::fs::write(&index, "{").unwrap();
+        assert!(message().starts_with("model.safetensors.index.json: "), "{}", message());
+        std::fs::write(&index, serde_json::json!({ "weight_map": { "a": "part.safetensors" } }).to_string()).unwrap();
+        assert!(message().starts_with("part.safetensors: "), "{}", message());
+        std::fs::write(dir.join("part.safetensors"), [1, 2, 3]).unwrap();
+        assert!(message().starts_with("part.safetensors: "), "{}", message());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -96,10 +96,7 @@ impl Plan {
             known::without(g, &["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"])?;
         }
         // Other types run without these.
-        let need = |i: usize, s: &str| {
-            let name = format!("blk.{i}.{s}");
-            g.tensor(&name).ok_or_else(|| Error::new(Code::MissingTensor, format!("model is missing tensor {name}")))
-        };
+        let need = |i: usize, s: &str| known::need(g, &format!("blk.{i}.{s}"));
         (0..dense_first.min(n_layer)).try_for_each(|i| need(i, "ffn_gate.weight").map(|_| ()))?;
         for i in dense_first..n_layer {
             need(i, "exp_probs_b.bias")?;
