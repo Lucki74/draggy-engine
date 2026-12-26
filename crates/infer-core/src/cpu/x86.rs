@@ -9,6 +9,45 @@ use super::kquant::{Block, Panel, PANEL};
 use crate::iq_tables::KVALUES_IQ4NL;
 use std::arch::x86_64::*;
 
+/// A row of Q8_0 weights, or of four bits that stand for the values in `table` when `FOUR_BIT`, times four Q8_0
+/// activation rows. Each result is added up as for one row.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `nb` weight blocks and each of `a` as many Q8_0 blocks.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_rows<const FOUR_BIT: bool>(table: &[i8; 16], w: *const u8, a: [*const u8; 4], nb: usize) -> [f32; 4] {
+    let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(table.as_ptr().cast()));
+    let (low, ones) = (_mm_set1_epi8(15), _mm256_set1_epi16(1));
+    let scale = |p: *const u8| _mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned())));
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for b in 0..nb {
+        let wb = w.add(b * if FOUR_BIT { 18 } else { 34 });
+        let x = if FOUR_BIT {
+            // The low halves of 16 bytes are the first 16 weights, the high halves the rest.
+            let packed = _mm_loadu_si128(wb.add(2).cast());
+            let places = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(packed), low), _mm_and_si128(packed, low));
+            _mm256_shuffle_epi8(table, places)
+        } else {
+            _mm256_loadu_si256(wb.add(2).cast())
+        };
+        let (ax, dw) = (_mm256_sign_epi8(x, x), scale(wb));
+        for (acc, a) in acc.iter_mut().zip(a) {
+            let ab = a.add(b * 34);
+            let y = _mm256_loadu_si256(ab.add(2).cast());
+            // The activations don't reach -128, so the sums of two products fit 16 bits.
+            let pairs = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(y, x));
+            let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
+            let d = _mm_cvtss_f32(_mm_mul_ss(dw, scale(ab)));
+            *acc = _mm256_fmadd_ps(sums, _mm256_set1_ps(d), *acc);
+        }
+    }
+    acc.map(|acc| {
+        let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
+    })
+}
+
 /// Dot product of a Q4_0 or IQ4_NL row with a Q8_0 row. A weight is four bits that pick one of the 16 values in `table`,
 /// and 32 weights share a scale.
 ///
