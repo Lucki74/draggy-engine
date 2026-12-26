@@ -23,6 +23,7 @@ mod known;
 mod lfm3;
 pub mod loading;
 mod memory;
+mod minicpm;
 mod minicpm5;
 pub mod mmap;
 pub mod model;

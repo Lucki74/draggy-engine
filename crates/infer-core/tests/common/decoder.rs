@@ -13,6 +13,8 @@ struct Parts {
     biases: bool,
     /// Uses the embeddings as the output matrix.
     tied: bool,
+    /// Factors on the rotary positions, for short and for long contexts.
+    long_rope: bool,
     /// Splits text like NemoChonk, with tokens for groups of digits.
     numbers: bool,
     /// Has a SentencePiece vocabulary.
@@ -82,6 +84,33 @@ pub fn mistral3() -> Gguf {
         ("rope.scaling.yarn_log_multiplier", Meta::F32(1.0)),
     ];
     decoder("mistral3", &options, &Parts { layers: 3, ..Parts::default() })
+}
+
+/// The factors of Granite with other numbers, and LongRoPE in a context that is short enough for its first list.
+pub fn minicpm() -> Gguf {
+    let options = [
+        ("embedding_scale", Meta::F32(3.0)),
+        ("residual_scale", Meta::F32(0.4)),
+        ("logit_scale", Meta::F32(1.6)),
+        ("rope.scaling.type", Meta::Str("longrope".into())),
+        ("rope.scaling.attn_factor", Meta::F32(1.5)),
+    ];
+    decoder("minicpm", &options, &Parts { layers: 3, long_rope: true, ..Parts::default() })
+}
+
+/// The same type with the usual factors on the embeddings and the blocks, which the file leaves out then, and with a
+/// context that needs the second list. Its blocks have outputs that are large enough to count next to the embeddings.
+pub fn minicpm_long() -> Gguf {
+    let options = [
+        ("logit_scale", Meta::F32(2.0)),
+        ("rope.scaling.type", Meta::Str("longrope".into())),
+        ("rope.scaling.original_context_length", Meta::U32(100)),
+    ];
+    let mut g = decoder("minicpm", &options, &Parts { layers: 3, biases: true, tied: true, long_rope: true, ..Parts::default() });
+    for end in ["attn_output.weight", "ffn_down.weight"] {
+        g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).flat_map(|t| &mut t.data).for_each(|v| *v *= 8.0);
+    }
+    g
 }
 
 /// A plain Llama with the way of splitting text called `tekken-num3`.
@@ -202,6 +231,10 @@ fn decoder(arch: &str, options: &[(&str, Meta)], parts: &Parts) -> Gguf {
         g.tensors.push(Tensor { name, dims: vec![n], data });
     };
     vector("output_norm.weight".into(), EMBD, 1.0, 0.3);
+    if parts.long_rope {
+        vector("rope_factors_short.weight".into(), HEAD_DIM / 2, 1.5, 0.5);
+        vector("rope_factors_long.weight".into(), HEAD_DIM / 2, 5.0, 3.0);
+    }
     for i in 0..parts.layers {
         for (name, n, there) in [
             ("attn_norm", EMBD, true),

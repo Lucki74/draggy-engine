@@ -3,18 +3,20 @@
 mod common;
 
 use common::compare::{divergence, largest_gap, load, prompt, read, try_load, LIMIT, SAME};
-use common::decoder::{gemma2, gemma2_bare, gemma3, granite, mistral3, numbers, pieces, HEADS, HEAD_DIM};
+use common::decoder::{gemma2, gemma2_bare, gemma3, granite, minicpm, minicpm_long, mistral3, numbers, pieces, HEADS, HEAD_DIM};
 use common::{Gguf, Meta, Tensor};
 use infer_core::error::Code;
 use infer_core::model::{KvType, Session};
 use std::path::PathBuf;
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 7] = [
+const ALL: [Named; 9] = [
     ("gemma3", gemma3),
     ("gemma2", gemma2),
     ("gemma2_bare", gemma2_bare),
     ("granite", granite),
+    ("minicpm", minicpm),
+    ("minicpm_long", minicpm_long),
     ("mistral3", mistral3),
     ("numbers", numbers),
     ("pieces", pieces),
@@ -75,6 +77,10 @@ fn every_option_counts() {
         ("granite", "logit_scale", 1.0),
         ("granite", "rope.scaling.factor", 2.0),
         ("granite", "rope.scaling.attn_factor", 1.2),
+        ("minicpm", "embedding_scale", 12.0),
+        ("minicpm", "residual_scale", 0.8),
+        ("minicpm", "logit_scale", 1.0),
+        ("minicpm", "rope.scaling.attn_factor", 1.0),
         ("mistral3", "attention.temperature_scale", 0.0),
         ("mistral3", "attention.temperature_scale", 0.13),
         ("mistral3", "rope.scaling.factor", 2.0),
@@ -85,6 +91,10 @@ fn every_option_counts() {
     for key in ["attn_logit_softcapping", "final_logit_softcapping"] {
         far("gemma2_bare", &format!("no {key}"), &|g| g.set(&format!("gemma2.{key}"), Meta::F32(0.0)));
     }
+    for (key, v) in [("embedding_scale", 1.0), ("residual_scale", 1.0)] {
+        far("minicpm_long", key, &|g| g.set(&format!("minicpm.{key}"), Meta::F32(v)));
+    }
+    far("minicpm_long", "a longer first context", &|g| g.set("minicpm.rope.scaling.original_context_length", Meta::U32(128)));
     for (name, tokens) in [("gemma3", 19), ("gemma3", 21), ("gemma2", 19), ("gemma2", 21)] {
         far(name, &format!("a window of {tokens}"), &|g| g.set(&format!("{name}.attention.sliding_window"), Meta::U32(tokens)));
     }
@@ -97,9 +107,43 @@ fn every_option_counts() {
         ("granite", "attn_q.bias", 0.0),
         ("granite", "attn_k.bias", 0.0),
         ("granite", "attn_v.bias", 0.0),
+        ("minicpm", "rope_factors_short.weight", 1.0),
+        ("minicpm_long", "rope_factors_long.weight", 1.0),
     ] {
         far(name, end, &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).for_each(|t| t.data.fill(v)));
     }
+}
+
+#[test]
+fn minicpm_files_that_would_run_wrong_are_refused() {
+    let refusal = |change: &dyn Fn(&mut Gguf)| {
+        let mut g = minicpm();
+        change(&mut g);
+        try_load(&g).err().expect("the file is refused")
+    };
+    for name in ["rope_freqs.weight", "blk.1.attn_q_norm.weight", "blk.1.attn_output.bias", "blk.1.ffn_up.bias"] {
+        let e = refusal(&|g| g.tensors.push(Tensor { name: name.into(), dims: vec![16], data: vec![1.0; 16] }));
+        assert!(e.code == Code::UnsupportedArch && e.message.contains(name), "{name}: {e}");
+    }
+    // Only LongRoPE uses these two, and only together.
+    let e = refusal(&|g| g.remove("minicpm.rope.scaling.type"));
+    assert!(e.code == Code::UnsupportedArch && e.message.contains("rope_factors"), "{e}");
+    let e = refusal(&|g| g.remove("rope_factors_long.weight"));
+    assert!(e.code == Code::UnsupportedArch && e.message.contains("rope_factors_short"), "{e}");
+    for (key, v) in [
+        ("rope.scaling.type", Meta::Str("yarn".into())),
+        ("rope.scaling.factor", Meta::F32(4.0)),
+        ("expert_count", Meta::U32(4)),
+        ("attention.value_length", Meta::U32(16)),
+    ] {
+        let e = refusal(&|g| g.set(&format!("minicpm.{key}"), v.clone()));
+        assert_eq!(e.code, Code::UnsupportedArch, "{key}: {e}");
+    }
+    let e = refusal(&|g| g.remove("minicpm.logit_scale"));
+    assert!(e.code == Code::GgufCorrupt && e.message.contains("minicpm.logit_scale"), "{e}");
+    let e = refusal(&|g| g.set("minicpm.embedding_scale", Meta::Str("12".into())));
+    assert!(e.code == Code::GgufCorrupt && e.message.contains("embedding_scale"), "{e}");
+    assert_eq!(refusal(&|g| g.remove("blk.2.ffn_gate.weight")).code, Code::MissingTensor);
 }
 
 #[test]
