@@ -260,6 +260,9 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
         }
     }
     let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
+    if acc.is_none() && kind == "auto" {
+        eprintln!("backend: cpu, as no GPU could be opened");
+    }
     let model = match acc {
         Some(a) => {
             eprintln!("backend: {}", a.name());

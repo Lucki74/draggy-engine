@@ -593,6 +593,25 @@ fn the_other_commands_stop_such_a_template_too() {
     assert!(String::from_utf8(out.stderr).unwrap().contains("too much memory"));
 }
 
+// macOS has Metal, which the variables below do not hide.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn auto_says_when_it_falls_back_to_the_cpu() {
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, model_file()).unwrap();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+    run.args(["--backend", "auto", "run"]).arg(&model).args(["-p", "x", "--max-tokens", "1"]);
+    // No GPU for CUDA to see and no driver for Vulkan to load.
+    run.env("CUDA_VISIBLE_DEVICES", "-1");
+    let nothing = dir.0.join("no-driver.json");
+    run.env("VK_DRIVER_FILES", &nothing).env("VK_ICD_FILENAMES", &nothing);
+    let out = run.output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("backend: cpu, as no GPU could be opened"), "{said}");
+}
+
 #[test]
 fn a_template_that_breaks_its_program_leaves_the_server() {
     // The text would be longer than any memory.
