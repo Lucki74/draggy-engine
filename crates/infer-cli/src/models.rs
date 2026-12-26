@@ -55,7 +55,9 @@ pub fn library(dir: &Path) -> Vec<LocalModel> {
                     };
                     out.push(LocalModel { path: p, size, quant, arch, chat });
                 }
-                "safetensors" => out.push(LocalModel { path: p, size: md.len(), quant: "safetensors".into(), arch: String::new(), chat: false }),
+                "safetensors" => {
+                    out.push(LocalModel { path: p, size: md.len(), quant: "safetensors".into(), arch: String::new(), chat: false })
+                }
                 _ => {}
             }
         }
