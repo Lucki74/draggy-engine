@@ -66,10 +66,11 @@ foreach ($name in 'Engine', 'Model', 'LlamaVulkan', 'LlamaCuda') {
 }
 
 # Leaves only the last part of the paths the script was given, and replaces the home folder, the account and the PC by
-# neutral words.
+# neutral words. Windows also has short names for home folders, such as C:\Users\SOMEON~1.
 function Hide-Names($text) {
     foreach ($f in $folders) { $text = $text -replace "(?<![\w.])$([regex]::Escape($f))[\\/]+", '' }
     foreach ($h in $HOME, ($HOME -replace '\\', '/')) { $text = $text -replace [regex]::Escape($h), '~' }
+    $text = $text -replace '\b[A-Z]:[\\/]+Users[\\/]+[^\\/\s"]+', '~'
     foreach ($n in @{ user = [Environment]::UserName; pc = [Environment]::MachineName }.GetEnumerator()) {
         if ($n.Value) { $text = $text -replace "(?<!\w)$([regex]::Escape($n.Value))(?!\w)", $n.Key }
     }

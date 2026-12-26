@@ -3,7 +3,7 @@
 use super::{assert_close, no_gpu, open};
 use common::Sizes;
 use infer_core::error::Code;
-use infer_core::graph::LoadError;
+use infer_core::graph::{LoadError, Timing};
 use infer_core::model::{Model, Session};
 use infer_vulkan::graph::Without;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,6 +82,33 @@ fn linear_attention_matches_the_cpu() {
         let [want, got] = [&cpu, &gpu].map(|m| read(&mut session(m), &toks[..100], &[70, 30], true));
         assert_close("every token", &got, &want);
     }
+}
+
+/// Passes of a few tokens with the kernels for one, which the other tests don't wait for.
+fn small_passes_match_the_cpu(sizes: &Sizes) {
+    if no_gpu() {
+        return;
+    }
+    let [cpu, gpu] = both(sizes, Without { background: true, ..Without::default() });
+    let mut s = session(&gpu);
+    s.set_graph_timing(Timing::Each);
+    s.forward(&tokens(7, 5), true).unwrap();
+    assert!(s.take_graph_times().iter().any(|t| t.name.ends_with(" as vectors")), "other kernels ran");
+    let (toks, pieces) = (tokens(8, 80), [2, 1, 8, 3, 9, 5, 4]);
+    for all in [true, false] {
+        let [want, got] = [&cpu, &gpu].map(|m| read(&mut session(m), &toks, &pieces, all));
+        assert_close("small passes", &got, &want);
+    }
+}
+
+#[test]
+fn small_passes_with_linear_attention() {
+    small_passes_match_the_cpu(&floats());
+}
+
+#[test]
+fn small_passes_with_linear_attention_and_8_bit_weights() {
+    small_passes_match_the_cpu(&bytes());
 }
 
 #[test]

@@ -3,6 +3,7 @@
 mod api;
 mod embeddings;
 mod format;
+mod gemma;
 mod http;
 mod room;
 mod tagged;
@@ -11,7 +12,7 @@ mod tools;
 mod worker;
 
 use crate::renderer::Renderer;
-use api::{Form, Labels, Refusal, Served};
+use api::{Form, Labels, Refusal};
 use clap::Args;
 use embeddings::Embeddings;
 use format::Format;
@@ -32,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use text::{Marks, MARKS};
 use worker::{Event, Job, Queue};
 
 /// Connections served at once. As many again are told that the server is busy, and the rest are dropped.
@@ -308,10 +310,11 @@ impl Server {
                 (0..model.tok.tokens.len()).filter(|id| model.tok.is_eog(*id as u32)).map(|id| &*model.tok.tokens[id]).collect();
             Format::of(r.template().source(), &|vars| r.render(vars).ok(), &ends, &model.tok.tokens).map(Arc::new)
         });
+        let marks = renderer.as_ref().and_then(|r| Marks::of(r.template().source())).unwrap_or(&MARKS[0]);
         let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, format: format.clone() };
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
-        worker::run(model, sess, kv, format.as_deref(), &self.queue)
+        worker::run(model, sess, kv, format.as_deref(), marks, &self.queue)
     }
 
     /// Ends the replies and gives them a moment to say so.
@@ -393,23 +396,16 @@ impl Server {
         if !known {
             return Ok(Err(Refusal::not_found()));
         }
-        let Some(loaded) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
-        let served = Served {
-            model: &loaded.model,
-            n_ctx: loaded.n_ctx,
-            defaults: &loaded.defaults,
-            renderer: loaded.renderer.as_ref(),
-            format: loaded.format.as_ref(),
-        };
+        let Some(served) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
         if REPLIES.contains(&r.path.as_str()) {
-            return self.while_there(sock, |sock, cancel| self.write(sock, &served, r, cancel));
+            return self.while_there(sock, |sock, cancel| self.write(sock, served, r, cancel));
         }
         // What a body turns into can take 90 times its size.
         let room = self.room.take(r.body.len());
         let body = match r.path.as_str() {
             "/health" => Ok(json!({ "status": "ok" })),
-            "/props" => Ok(api::props(&served, &self.path)),
-            "/v1/models" => Ok(api::models(&served, &self.path, now())),
+            "/props" => Ok(api::props(served, &self.path)),
+            "/v1/models" => Ok(api::models(served, &self.path, now())),
             "/tokenize" => api::parse_body(&r.body).and_then(|b| served.tokenize(&b)),
             _ => api::parse_body(&r.body).and_then(|b| served.apply_template(&b)),
         };
@@ -479,7 +475,7 @@ impl Server {
     fn write(
         &self,
         sock: &mut TcpStream,
-        served: &Served,
+        served: &Loaded,
         r: http::Request,
         cancel: &Arc<AtomicBool>,
     ) -> io::Result<std::result::Result<(), Refusal>> {
@@ -502,18 +498,7 @@ impl Server {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let (tx, events) = channel();
-        let job = Job {
-            prompt: g.prompt,
-            sampling: g.sampling,
-            max_new: g.max_new,
-            stops: g.stops,
-            reuse: g.reuse,
-            split: g.split,
-            budget: g.budget,
-            limits: g.limits,
-            events: tx,
-            cancel: cancel.clone(),
-        };
+        let job = Job { task: g.task, events: tx, cancel: cancel.clone() };
         if let Err(e) = self.queue.push(job) {
             return Ok(Err(e.into()));
         }
@@ -672,11 +657,12 @@ mod made_up;
 #[cfg(test)]
 #[path = "../../tests/tiny/mod.rs"]
 #[allow(dead_code)]
-mod tiny;
+pub mod tiny;
 
 #[cfg(test)]
 mod tests {
     use super::text::Split;
+    use super::worker::Task;
     use super::*;
     use clap::Parser;
     use infer_core::graph::{Decoder, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Timing};
@@ -846,14 +832,16 @@ mod tests {
         let (events, replies) = channel();
         for _ in 0..3 {
             let job = Job {
-                prompt: vec![1, 2],
-                sampling: SamplerParams::greedy(),
-                max_new: 1,
-                stops: Vec::new(),
-                reuse: true,
-                split: Split::off(),
-                budget: None,
-                limits: Default::default(),
+                task: Task {
+                    prompt: vec![1, 2],
+                    sampling: SamplerParams::greedy(),
+                    max_new: 1,
+                    stops: Vec::new(),
+                    reuse: true,
+                    split: Split::off(),
+                    budget: None,
+                    limits: Default::default(),
+                },
                 events: events.clone(),
                 cancel: Arc::default(),
             };

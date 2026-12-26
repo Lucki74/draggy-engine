@@ -1,12 +1,12 @@
 //! Reads the JSON of requests and writes the JSON of replies, in the shape llama-server uses.
 
-use super::format::Format;
-use super::text::{Split, END_THINK, THINK};
+use super::text::{Marks, Split, MARKS};
 use super::tools::{schema_grammar, Choice, Reader, Tool};
+use super::worker::Task;
+use super::Loaded;
 use crate::renderer::Renderer;
 use infer_core::generate::GenStats;
 use infer_core::grammar::{Grammar, Meter};
-use infer_core::model::Model;
 use infer_core::sampler::SamplerParams;
 use infer_core::{Code, Error};
 use serde_json::{json, Map, Value};
@@ -245,14 +245,7 @@ pub struct Form {
 /// A request to generate text, ready for the model.
 pub struct Generation {
     pub form: Form,
-    pub prompt: Vec<u32>,
-    pub sampling: SamplerParams,
-    pub max_new: usize,
-    pub stops: Vec<String>,
-    pub reuse: bool,
-    pub split: Split,
-    pub budget: Option<usize>,
-    pub limits: Limits,
+    pub task: Task,
     /// The start of the reply that the client wrote itself: reasoning and answer.
     pub begun: (String, String),
 }
@@ -268,16 +261,8 @@ pub struct Limits {
     pub meter: Meter,
 }
 
-/// What requests are checked against.
-pub struct Served<'a> {
-    pub model: &'a Model,
-    pub n_ctx: usize,
-    pub defaults: &'a SamplerParams,
-    pub renderer: Option<&'a Renderer>,
-    pub format: Option<&'a Arc<Format>>,
-}
-
-impl Served<'_> {
+/// What requests are checked against, and what they are answered with.
+impl Loaded {
     /// Stops early once `cancel` is set.
     pub fn chat(&self, body: &Map<String, Value>, cancel: &Arc<AtomicBool>) -> Answer<Generation> {
         refuse_what_we_cannot(body)?;
@@ -290,7 +275,7 @@ impl Served<'_> {
         let options = field(body, "stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool);
         let mut generation = self.generation(body, tokens, prompt.split, false, options.unwrap_or(false))?;
         generation.begun = prompt.begun;
-        generation.limits = limits;
+        generation.task.limits = limits;
         Ok(generation)
     }
 
@@ -303,7 +288,7 @@ impl Served<'_> {
         let tokens = self.encode(prompt)?;
         let limits = self.limits(body, &mut Split::off(), cancel)?;
         let mut generation = self.generation(body, tokens, Split::off(), true, false)?;
-        generation.limits = limits;
+        generation.task.limits = limits;
         Ok(generation)
     }
 
@@ -321,15 +306,17 @@ impl Served<'_> {
                 usage,
                 progress: flag(body, "return_progress")?.unwrap_or(false),
             },
-            prompt,
-            sampling: sampling(body, self.defaults)?,
-            max_new,
-            stops: stops(body)?,
-            reuse: flag(body, "cache_prompt")?.unwrap_or(true),
-            split,
-            // A negative budget is no budget.
-            budget: whole(body, "thinking_budget_tokens")?.and_then(|n| usize::try_from(n).ok()),
-            limits: Limits::default(),
+            task: Task {
+                prompt,
+                sampling: sampling(body, &self.defaults)?,
+                max_new,
+                stops: stops(body)?,
+                reuse: flag(body, "cache_prompt")?.unwrap_or(true),
+                split,
+                // A negative budget is no budget.
+                budget: whole(body, "thinking_budget_tokens")?.and_then(|n| usize::try_from(n).ok()),
+                limits: Limits::default(),
+            },
             begun: Default::default(),
         })
     }
@@ -350,7 +337,7 @@ impl Served<'_> {
         }
         if let Some((tools, choice)) = tools {
             let several = flag(body, "parallel_tool_calls")?;
-            let Some(format) = self.format else {
+            let Some(format) = &self.format else {
                 if choice == Choice::Must {
                     return Err(unsupported("nothing shows how this model writes tool calls, so it can't be made to write one"));
                 }
@@ -369,6 +356,9 @@ impl Served<'_> {
                 }
                 Choice::Must => (limits.whole, limits.calls) = (grammar, Some((reader, None))),
             }
+        }
+        if limits.whole.is_some() {
+            split.only_once();
         }
         Ok(limits)
     }
@@ -407,7 +397,7 @@ impl Served<'_> {
     }
 
     fn prompt(&self, body: &Map<String, Value>) -> Answer<Prompt> {
-        let renderer = self.renderer.ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
+        let renderer = self.renderer.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let template = renderer.template();
         let mut prompt = render(renderer, body)?;
         // The tokenizer adds the first token itself.
@@ -533,31 +523,44 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     }
     let ask = continues || flag(body, "add_generation_prompt")?.unwrap_or(true);
     vars.insert("add_generation_prompt".into(), json!(ask));
-    let mut text = renderer.render(Value::Object(vars)).map_err(|e| {
+    // Some templates only know the efforts of a model that always thinks.
+    let without = (field(&vars, "reasoning_effort").is_some_and(|e| e == "none")).then(|| {
+        let mut vars = vars.clone();
+        vars.retain(|name, _| !matches!(&**name, "reasoning_effort" | "reasoning_strength"));
+        vars
+    });
+    let rendered = renderer.render(Value::Object(vars)).or_else(|e| without.map_or(Err(e), |v| renderer.render(Value::Object(v))));
+    let mut text = rendered.map_err(|e| {
         // The detail can quote the conversation, so it goes to the client and never to the log.
         let message = format!("{}: {}", e.message, e.detail);
         Refusal::from(Error::new(e.code, message))
     })?;
 
-    let thinks = renderer.template().source().contains(END_THINK);
+    // After a text and the result of its call, Gemma 4's template forgets to begin the reply. llama.cpp adds this too.
+    if ask && text.ends_with("<turn|>\n") {
+        text.push_str("<|turn>model\n");
+    }
+    let marks = Marks::of(renderer.template().source());
     let end = text.trim_end();
-    let mut split = match () {
-        _ if !thinks => Split::off(),
-        _ if end.ends_with(END_THINK) => Split::after(),
-        _ if end.ends_with(THINK) => Split::inside(),
-        _ => Split::maybe(),
+    let mut split = match marks {
+        None => Split::off(),
+        Some(marks) if end.ends_with(marks.end) => Split::after(marks),
+        Some(marks) if end.ends_with(marks.open) => Split::inside(marks),
+        Some(marks) => Split::maybe(marks),
     };
     if continues {
-        split = Split::off();
+        let marks = marks.unwrap_or(&MARKS[0]);
+        split = Split::answer(marks);
         if !begun.0.is_empty() {
-            if !end.ends_with(THINK) {
-                text.push_str("<think>\n");
+            let [opened, ending, closed] = marks.space;
+            if !end.ends_with(marks.open) {
+                text.push_str(&[marks.open, opened].concat());
             }
             text.push_str(&begun.0);
             if begun.1.is_empty() {
-                split = Split::inside();
+                split = Split::inside(marks);
             } else {
-                text.push_str("\n</think>\n\n");
+                text.push_str(&[ending, marks.end, closed].concat());
             }
         }
         text.push_str(&begun.1);
@@ -711,8 +714,8 @@ pub fn timings(s: &GenStats) -> Value {
     })
 }
 
-pub fn props(served: &Served, path: &str) -> Value {
-    let p = served.defaults;
+pub fn props(served: &Loaded, path: &str) -> Value {
+    let p = &served.defaults;
     let template = served.model.template.as_ref();
     json!({
         "default_generation_settings": {
@@ -743,7 +746,7 @@ pub fn props(served: &Served, path: &str) -> Value {
     })
 }
 
-pub fn models(served: &Served, path: &str, created: u64) -> Value {
+pub fn models(served: &Loaded, path: &str, created: u64) -> Value {
     let hp = &served.model.hp;
     let meta = json!({
         "n_vocab": hp.n_vocab,

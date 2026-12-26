@@ -108,47 +108,34 @@ fn the_context_limits_the_length_of_a_text() {
     assert_eq!(s.post("/v1/embeddings", ids(2048)).0, 200);
 }
 
-/// So many tokens that a request with them ends only when it is cancelled.
-fn endless() -> String {
-    json!({ "input": vec![vec![5; 2048]; 2048] }).to_string()
+/// A request that the model is at work on, with so many tokens that it ends only when it is cancelled.
+fn endless(s: &Server) -> TcpStream {
+    let request = s.open("POST", "/v1/embeddings", &json!({ "input": vec![vec![5; 2048]; 2048] }).to_string());
+    s.until("at work", || s.log().contains("computing 2048 texts with 4194304 tokens"));
+    request
 }
 
 #[test]
 fn a_client_that_leaves_stops_the_work() {
     let s = start(&DRAGGY);
-    let gone = s.open("POST", "/v1/embeddings", &endless());
-    drop(until_busy(&s));
+    let gone = endless(&s);
     assert!(!s.log().contains("cancelled"), "{}", s.log());
     drop(gone);
     assert_eq!(s.post("/v1/embeddings", json!({ "input": "a cat" })).0, 200);
+    s.until("cancelled", || s.log().contains("ms: 2048 texts with 4194304 tokens"));
     let log = s.log();
-    assert!(log.contains("ms: 2048 texts with 4194304 tokens"), "{log}");
     assert!(!log.contains("2048 texts with 4194304 tokens in") && !log.contains("failed"), "{log}");
-}
-
-/// Returns a small request once one has waited for a second. Nothing else shows that the model is at work.
-fn until_busy(s: &Server) -> TcpStream {
-    let start = Instant::now();
-    loop {
-        assert!(start.elapsed() < Duration::from_secs(60), "the model never began: {}", s.log());
-        let small = s.open("POST", "/v1/embeddings", &json!({ "input": "a" }).to_string());
-        small.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        if small.peek(&mut [0]).is_err() {
-            return small;
-        }
-    }
 }
 
 #[test]
 fn a_full_line_answers_as_it_does_for_chat() {
     let s = start(&DRAGGY);
-    let first = s.open("POST", "/v1/embeddings", &endless());
-    // With this one, 32 can wait.
-    let _small = until_busy(&s);
+    let first = endless(&s);
+    // The model is busy and nobody waits, so there is room for 32 of these.
     let asks: Vec<TcpStream> = (0..40).map(|_| s.open("POST", "/v1/embeddings", &json!({ "input": "a cat" }).to_string())).collect();
     asks.iter().for_each(|a| a.set_nonblocking(true).unwrap());
     let answered = |a: &TcpStream| a.peek(&mut [0]).is_ok();
-    s.until("refused", || asks.iter().filter(|a| answered(a)).count() == 9);
+    s.until("refused", || asks.iter().filter(|a| answered(a)).count() == 8);
     let (refusals, waiting): (Vec<_>, Vec<_>) = asks.into_iter().partition(answered);
     assert_eq!(s.get("/health").0, 200);
     drop(first);

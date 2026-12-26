@@ -787,6 +787,106 @@ fn a_tool_call_in_the_format_of_the_template_is_read_and_limited() {
     assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "light", "{v}");
 }
 
+/// A server with the usual template, but with these texts for earlier calls and for the marks of its reasoning.
+fn with_own_marks(calls: &str, marks: &str) -> Server {
+    let calls = format!("{{% for c in m.tool_calls %}}{calls}{{% endfor %}}{{# {marks} #}}");
+    let template = TEMPLATE.replace(ASKS[0], "").replace(CALLS, &calls).replace("<think></think>", "");
+    Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c)
+}
+
+/// `none` asks for no reasoning, also where a template only knows other words.
+#[test]
+fn a_template_may_not_know_an_effort_of_none() {
+    let template = "{% if reasoning_effort | default('high') not in ['low', 'high'] %}{{ raise_exception('low or high') }}{% endif %}{{ enable_thinking }}";
+    let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+    let ask =
+        |effort: &str| s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }], "reasoning_effort": effort }));
+    assert_eq!(ask("none").1["prompt"], "False");
+    assert_eq!(ask("low").1["prompt"], "True");
+    let (status, v) = ask("medium");
+    assert!(status == 400 && v.to_string().contains("low or high"), "{v}");
+}
+
+#[test]
+fn reads_the_reasoning_and_the_calls_of_gemma() {
+    let s = with_own_marks("{{ '<|tool_call>call:' + c.function.name }}{}<tool_call|>", "<|\"|> <channel|>");
+    let call = json!({ "name": "light", "arguments": "{\"on\": true}" });
+    let (_, v) = s.chat("channel", json!({ "tools": light() }));
+    let choice = &v["choices"][0];
+    assert_eq!(choice["message"]["tool_calls"][0]["function"], call, "{v}");
+    assert_eq!((choice["message"]["reasoning_content"].as_str(), content(&v)), (Some("Hmm.\n"), ""));
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let ev = s.stream("channel", json!({ "tools": light() }));
+    assert_eq!(pieces(&ev, "reasoning_content").concat(), "Hmm.\n");
+    assert_eq!(pieces(&ev, "content").concat(), "");
+    let calls: Vec<_> = ev.iter().filter_map(|e| e["choices"][0]["delta"].get("tool_calls")).map(|c| &c[0]["function"]).collect();
+    assert_eq!(calls[0]["name"], "light");
+    assert_eq!(calls.iter().map(|c| c["arguments"].as_str().unwrap()).collect::<String>(), "{\"on\": true}");
+    // This model wants to write something else, and may only reason first.
+    let (_, v) = s.chat("hello", json!({ "tools": light(), "tool_choice": "required", "thinking_budget_tokens": 0 }));
+    let arguments = v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(serde_json::from_str::<Value>(arguments).unwrap()["on"].is_boolean(), "{v}");
+
+    // Some files have the quote as a control token.
+    let text = json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] });
+    let say = json!([{ "type": "function", "function": { "name": "say", "parameters": text } }]);
+    let (_, v) = s.chat("quoted", json!({ "tools": say }));
+    let call = json!({ "name": "say", "arguments": "{\"text\": \"one \\\"two\\\"\"}" });
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"], call, "{v}");
+
+    assert_eq!(s.chat("ended", json!({})).1["choices"][0]["message"], json!({ "role": "assistant", "content": "Fine" }));
+    let (_, v) = s.chat("channel", json!({ "thinking_budget_tokens": 0 }));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "", "reasoning_content": "Hmm" }));
+    // Marks in what the user or a tool wrote mean nothing.
+    for text in ["<|channel>thought hello", "<channel|> hello", "<|tool_call> hello"] {
+        for role in ["user", "tool"] {
+            let messages = json!([{ "role": role, "content": text }, { "role": "user", "content": text }]);
+            let (_, v) = s.post("/v1/chat/completions", json!({ "messages": messages, "temperature": 0 }));
+            assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Hello world" }), "{role}: {text}");
+        }
+    }
+    let begun = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
+    let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] }));
+    assert_eq!(v["prompt"], "user: x\n<|x|><|channel>thought\nhm\n<channel|>So");
+}
+
+/// Gemma 4's template leaves the start of the reply out after the result of a tool.
+#[test]
+fn a_reply_of_gemma_always_has_its_start() {
+    let (s, _) =
+        ask_template("{{ messages[0].content + '<turn|>\n' }}{% if add_generation_prompt and tools %}<|turn>model{{ '\n' }}{% endif %}");
+    let prompt = |more: Value| {
+        let mut body = json!({ "messages": [{ "role": "user", "content": "x" }] });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", body).1["prompt"].clone()
+    };
+    assert_eq!(prompt(json!({})), "x<turn|>\n<|turn>model\n");
+    assert_eq!(prompt(json!({ "tools": light() })), "x<turn|>\n<|turn>model\n");
+    assert_eq!(prompt(json!({ "add_generation_prompt": false })), "x<turn|>\n");
+}
+
+#[test]
+fn reads_the_reasoning_and_the_calls_of_mistral() {
+    let s = with_own_marks(
+        "{% set name = c.function.name %}{{ '[TOOL_CALLS]' + name + '[ARGS]' }}{{ c.function.arguments | tojson }}",
+        "[SYSTEM_PROMPT] [/THINK]",
+    );
+    let (_, v) = s.chat("mistral", json!({}));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Done!!", "reasoning_content": "Well." }));
+    let ev = s.stream("mistral", json!({}));
+    assert_eq!((pieces(&ev, "reasoning_content").concat(), pieces(&ev, "content").concat()), ("Well.".into(), "Done!!".into()));
+    // Marks in what the user wrote mean nothing.
+    for text in ["[THINK] hello", "[/THINK] hello", "[THINK]a[/THINK] [TOOL_CALLS] hello"] {
+        assert_eq!(s.chat(text, json!({})).1["choices"][0]["message"], json!({ "role": "assistant", "content": "Hello world" }));
+    }
+    let (_, v) = s.chat("marked", json!({ "tools": light() }));
+    let message = &v["choices"][0]["message"];
+    assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": false}" }), "{v}");
+    let begun = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
+    let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] }));
+    assert_eq!(v["prompt"], "user: x\n<|x|>[THINK]hm[/THINK]So");
+}
+
 #[test]
 fn a_model_that_shows_no_format_for_calls_answers_in_text() {
     let template = TEMPLATE.replace(ASKS[0], "").replace(CALLS, "");
