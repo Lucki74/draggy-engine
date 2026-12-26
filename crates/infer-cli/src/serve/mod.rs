@@ -401,7 +401,7 @@ impl Server {
             return Ok(Err(embeddings::not_here("this server has a model that writes text. Start one with --embedding for vectors")));
         }
         if is("GET", "/models/sse") {
-            return self.follow_load(sock, r.chunked).map(Ok);
+            return self.while_there(sock, |sock, gone| self.follow_load(sock, r.chunked, gone).map(Ok));
         }
         let known = r.method == "GET" && ["/health", "/props", "/v1/models"].contains(&r.path.as_str())
             || r.method == "POST" && POSTS.iter().chain(&REPLIES).any(|p| *p == r.path);
@@ -432,13 +432,13 @@ impl Server {
 
     /// Reports the load as it happens, in steps of at least a hundredth while weights are copied to a device, and ends
     /// with it.
-    fn follow_load(&self, sock: &mut TcpStream, chunked: bool) -> io::Result<()> {
+    fn follow_load(&self, sock: &mut TcpStream, chunked: bool, gone: &AtomicBool) -> io::Result<()> {
         let mut events = http::Events::start(sock, chunked)?;
         if self.loaded.get().is_none() {
             let mut told = loading::share();
             events.send(&api::load_event(&self.path, Some(told)).to_string())?;
             while self.loaded.get().is_none() {
-                if self.stopping.load(Ordering::SeqCst) {
+                if self.stopping.load(Ordering::SeqCst) || gone.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 let share = loading::share();
@@ -831,7 +831,7 @@ mod tests {
         client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let (mut sock, _) = listener.accept().unwrap();
         let following = server.clone();
-        let feed = std::thread::spawn(move || following.follow_load(&mut sock, false));
+        let feed = std::thread::spawn(move || following.follow_load(&mut sock, false, &AtomicBool::new(false)));
         let mut lines = io::BufReader::new(client).lines().map(|l| l.unwrap());
         let mut next = || lines.find(|l| l.starts_with("data: ")).unwrap();
         assert!(next().contains(r#""value":0.0"#));
@@ -842,6 +842,28 @@ mod tests {
         assert!(next().contains(r#""value":0.75"#));
         server.stopping.store(true, Ordering::SeqCst);
         feed.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_follower_that_leaves_gives_up_its_place_before_the_model_is_loaded() {
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let (following, (done, ended)) = (server.clone(), channel());
+        std::thread::spawn(move || {
+            let request = http::Request { method: "GET".into(), path: "/models/sse".into(), body: Vec::new(), chunked: false };
+            let _ = following.route(&mut sock, request);
+            let _ = done.send(());
+        });
+        // The client leaves after the only line that a load without progress sends.
+        let mut lines = io::BufRead::lines(io::BufReader::new(client));
+        assert!(lines.any(|l| l.unwrap().starts_with("data: ")));
+        drop(lines);
+        let left = ended.recv_timeout(Duration::from_secs(20));
+        server.stopping.store(true, Ordering::SeqCst);
+        left.expect("the feed ends with its client");
     }
 
     #[test]
