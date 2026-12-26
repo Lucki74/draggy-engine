@@ -390,9 +390,19 @@ impl Server {
     }
 
     /// Answers a request, or says why it is refused. An I/O error means that the client left.
-    fn route(&self, sock: &mut TcpStream, r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
+    fn route(&self, sock: &mut TcpStream, mut r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
         const POSTS: [&str; 2] = ["/tokenize", "/apply-template"];
         const REPLIES: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
+        // Other names that llama-server has for these, which its clients may use.
+        let other = match r.path.as_str() {
+            "/v1/health" => Some("/health"),
+            "/models" => Some("/v1/models"),
+            "/chat/completions" => Some("/v1/chat/completions"),
+            _ => None,
+        };
+        if let Some(other) = other {
+            r.path = other.into();
+        }
         if let Some(embeddings) = &self.embeddings {
             return embeddings.route(self, sock, r);
         }
