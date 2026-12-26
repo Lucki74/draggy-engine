@@ -1,9 +1,9 @@
 //! Linear attention on the graph, on models whose layers have nothing else.
 
 use super::{assert_close, no_gpu, open};
-use common::Sizes;
+use common::{Gguf, Sizes};
 use infer_core::error::Code;
-use infer_core::graph::LoadError;
+use infer_core::graph::{LoadError, Timing};
 use infer_core::model::{Model, Session};
 use infer_vulkan::graph::Without;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,15 +27,14 @@ fn bytes() -> Sizes {
 }
 
 /// The model on the CPU and on the graph.
-pub fn both(sizes: &Sizes, without: Without) -> [Arc<Model>; 2] {
+pub fn both(g: &Gguf, without: Without) -> [Arc<Model>; 2] {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let name = format!("draggy-graph-linear-{}-{}.gguf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
     let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, common::model(sizes).bytes()).unwrap();
+    std::fs::write(&path, g.bytes()).unwrap();
     let cpu = Model::load(&path).unwrap();
     let mut gpu = Model::load(&path).unwrap();
-    let how = gpu.use_graph(open(without).unwrap().as_ref()).unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(how.contains("linear attention"), "{how}");
+    gpu.use_graph(open(without).unwrap().as_ref()).unwrap_or_else(|e| panic!("{e:?}"));
     // Windows can't remove a file that is mapped, so there it stays until the system cleans up.
     let _ = std::fs::remove_file(&path);
     [Arc::new(cpu), Arc::new(gpu)]
@@ -50,7 +49,7 @@ pub fn session(m: &Arc<Model>) -> Session {
 }
 
 /// The logits of every token, or only of the last one of each piece.
-fn read(s: &mut Session, toks: &[u32], pieces: &[usize], all: bool) -> Vec<Vec<f32>> {
+pub fn read(s: &mut Session, toks: &[u32], pieces: &[usize], all: bool) -> Vec<Vec<f32>> {
     let (mut out, mut rest, mut pieces) = (Vec::new(), toks, pieces.iter().cycle());
     while !rest.is_empty() {
         let (now, later) = rest.split_at((*pieces.next().unwrap()).min(rest.len()));
@@ -74,7 +73,7 @@ fn linear_attention_matches_the_cpu() {
         (bytes(), none),
         (bytes(), Without { int_matrix: true, host_logits: true, ..none }),
     ] {
-        let [cpu, gpu] = both(&sizes, without);
+        let [cpu, gpu] = both(&common::model(&sizes), without);
         // Pieces shorter than the convolution, one as long, and enough tokens for every matrix tile.
         let (toks, pieces) = (tokens(1, 420), [1, 1, 2, 3, 4, 1, 40, 128, 1, 200]);
         let [want, got] = [&cpu, &gpu].map(|m| read(&mut session(m), &toks, &pieces, false));
@@ -84,13 +83,40 @@ fn linear_attention_matches_the_cpu() {
     }
 }
 
+/// Passes of a few tokens with the kernels for one, which the other tests don't wait for.
+fn small_passes_match_the_cpu(sizes: &Sizes) {
+    if no_gpu() {
+        return;
+    }
+    let [cpu, gpu] = both(&common::model(sizes), Without { background: true, ..Without::default() });
+    let mut s = session(&gpu);
+    s.set_graph_timing(Timing::Each);
+    s.forward(&tokens(7, 5), true).unwrap();
+    assert!(s.take_graph_times().iter().any(|t| t.name.ends_with(" as vectors")), "other kernels ran");
+    let (toks, pieces) = (tokens(8, 80), [2, 1, 8, 3, 9, 5, 4]);
+    for all in [true, false] {
+        let [want, got] = [&cpu, &gpu].map(|m| read(&mut session(m), &toks, &pieces, all));
+        assert_close("small passes", &got, &want);
+    }
+}
+
+#[test]
+fn small_passes_with_linear_attention() {
+    small_passes_match_the_cpu(&floats());
+}
+
+#[test]
+fn small_passes_with_linear_attention_and_8_bit_weights() {
+    small_passes_match_the_cpu(&bytes());
+}
+
 #[test]
 fn a_prompt_gives_the_same_memory_in_pieces_of_any_size() {
     if no_gpu() {
         return;
     }
     for sizes in [floats(), bytes()] {
-        let [cpu, gpu] = both(&sizes, Without::default());
+        let [cpu, gpu] = both(&common::model(&sizes), Without::default());
         // The graph takes 512 tokens at a time, so it runs these in two pieces, of which the last has 1 to 3 tokens.
         for n in [513, 514, 515] {
             let (toks, next) = (tokens(2, n), tokens(3, 20));
@@ -116,10 +142,10 @@ fn a_cut_never_leaves_the_memory_of_dropped_tokens() {
         return;
     }
     for sizes in [floats(), bytes()] {
-        let [cpu, gpu] = both(&sizes, Without::default());
+        let [cpu, gpu] = both(&common::model(&sizes), Without::default());
         let toks = tokens(4, 60);
         let mut s = session(&gpu);
-        assert!(!s.cuts_anywhere());
+        assert!(!s.cuts_ends());
         for upto in [10, 20, 30] {
             s.forward(&toks[s.len()..upto], false).unwrap();
             s.checkpoint();
@@ -150,7 +176,7 @@ fn a_cancelled_run_leaves_the_memory_alone() {
     if no_gpu() {
         return;
     }
-    let [_, gpu] = both(&floats(), Without::default());
+    let [_, gpu] = both(&common::model(&floats()), Without::default());
     let work = |s: &Session| s.graph_stats().unwrap().dispatches;
     // With logits for every token the graph takes 32 at a time, and a cancelled run ends between two of these.
     let (before, toks) = (tokens(5, 40), tokens(6, 640));

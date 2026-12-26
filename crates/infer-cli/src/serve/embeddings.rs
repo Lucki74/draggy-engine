@@ -77,11 +77,12 @@ impl Embeddings {
             if job.cancel.load(Ordering::Relaxed) {
                 continue;
             }
+            let (n, tokens) = (job.texts.len(), count(&job.texts));
+            say(format_args!("computing {n} texts with {tokens} tokens"));
             let start = Instant::now();
             let outcome = catch_unwind(AssertUnwindSafe(|| model.embed_until(&job.texts, &job.cancel)))
                 .unwrap_or_else(|_| Err(Error::new(Code::Backend, "the engine failed while it computed these vectors")));
             let ms = start.elapsed().as_millis();
-            let (n, tokens) = (job.texts.len(), count(&job.texts));
             match outcome {
                 Ok(vectors) => {
                     say(format_args!("{n} texts with {tokens} tokens in {ms} ms"));

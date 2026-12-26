@@ -1,7 +1,7 @@
 //! The graph against the CPU on random models, with cuts, checkpoints and two chats that take turns. A memory that isn't
 //! put back or belongs to the other chat gives wrong text without an error, so only a comparison shows it.
 
-use super::linear::common::{wide, Sizes};
+use super::linear::common::{model as build, wide, Sizes};
 use super::linear::{both, session, tokens};
 use super::{distance, no_gpu, Rng};
 use infer_vulkan::graph::Without;
@@ -36,7 +36,7 @@ fn random_models_and_chats_match_the_cpu() {
         let mut pick = |n: usize| (rng.next() >> 20) as usize % n;
         let s = sizes(&mut pick);
         let model = format!("seed {seed}, heads {}/{} of {}, kernel {}", s.key_heads, s.value_heads, s.state, s.kernel);
-        let [cpu, gpu] = both(&s, Without { subgroup_64: true, ..Without::default() });
+        let [cpu, gpu] = both(&build(&s), Without { subgroup_64: true, ..Without::default() });
         let mut chats = [(); 2].map(|_| [session(&cpu), session(&gpu)]);
         for step in 0..60 {
             let which = pick(2);

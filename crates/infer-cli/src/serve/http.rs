@@ -87,7 +87,8 @@ fn parse_head(bytes: &[u8]) -> Result<Option<(Head, usize)>, Refusal> {
                 }
                 head.length = n.unwrap_or(0);
             }
-            "expect" => head.expects_continue = value == "100-continue",
+            // HTTP/1.0 has no interim replies.
+            "expect" => head.expects_continue = head.http11 && value == "100-continue",
             _ => {}
         }
     }
@@ -102,10 +103,12 @@ fn check_source(head: &Head, address: SocketAddr) -> Result<(), Refusal> {
         return refuse("requests from web pages are not accepted");
     }
     let host = head.host.as_deref().unwrap_or_default();
-    match host.strip_suffix(&format!(":{}", address.port())) {
+    // Clients leave out port 80, which HTTP has on its own.
+    let name = host.strip_suffix(&format!(":{}", address.port())).or((address.port() == 80).then_some(host));
+    match name {
         Some("127.0.0.1" | "localhost" | "[::1]") => Ok(()),
         // Another loopback address, such as 127.0.0.2.
-        _ if host == address.to_string() => Ok(()),
+        Some(name) if format!("{name}:{}", address.port()) == address.to_string() => Ok(()),
         _ => Err(Refusal::new(403, Error::new(Code::Refused, format!("this server only answers on {address}")))),
     }
 }
@@ -154,8 +157,10 @@ pub fn read(sock: &mut TcpStream, address: SocketAddr, keys: &[String]) -> io::R
     if let Err(e) = check_source(&head, address).and_then(|_| check_key(&head, keys)) {
         return Ok(Err(e));
     }
-    if head.length > MAX_BODY {
-        return Ok(Err(too_large(format!("the request is larger than {} MiB", MAX_BODY >> 20))));
+    // Only a POST has a use for its body. The health check needs no key, so it must not get to fill the memory.
+    let most = if head.method == "POST" { MAX_BODY } else { MAX_HEAD };
+    if head.length > most {
+        return Ok(Err(too_large(format!("the request is larger than {} KiB", most >> 10))));
     }
     if head.expects_continue {
         sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
@@ -259,6 +264,40 @@ mod tests {
         assert!(check_source(&h, at("127.0.0.1:80")).is_ok());
         assert!(check_source(&h, at("127.0.0.1:81")).is_err());
         assert!(parse_head(b"GET / HTTP/1.1\r\nHost: x").unwrap().is_none());
+        assert!(!head("POST / HTTP/1.0\r\nExpect: 100-continue\r\n\r\n").unwrap().expects_continue);
+    }
+
+    #[test]
+    fn a_client_of_port_80_need_not_name_it() {
+        for (host, address, ok) in [
+            ("localhost", "127.0.0.1:80", true),
+            ("[::1]", "[::1]:80", true),
+            ("127.0.0.2", "127.0.0.2:80", true),
+            ("localhost:80", "127.0.0.1:80", true),
+            ("localhost:81", "127.0.0.1:80", false),
+            ("evil.example", "127.0.0.1:80", false),
+            ("localhost", "127.0.0.1:81", false),
+        ] {
+            let h = head(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).unwrap();
+            assert_eq!(check_source(&h, at(address)).is_ok(), ok, "{host} {address}");
+        }
+    }
+
+    #[test]
+    fn only_a_post_may_carry_a_large_body() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        // The client announces a body and sends none of it.
+        let ask = |method: &str, keys: &[String]| {
+            let mut client = TcpStream::connect(address).unwrap();
+            write!(client, "{method} /health HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\n\r\n", MAX_HEAD + 1).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            read(&mut listener.accept().unwrap().0, address, keys)
+        };
+        let refused = ask("GET", &["secret".into()]).unwrap().err();
+        assert_eq!(refused.map(|r| r.status), Some(413));
+        // The server waits for the body of a POST, which never comes.
+        assert!(ask("POST", &[]).is_err());
     }
 
     #[test]

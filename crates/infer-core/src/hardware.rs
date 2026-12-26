@@ -12,7 +12,7 @@ pub struct HardwareInfo {
     pub physical_cores: usize,
     pub logical_cores: usize,
     pub cpu_features: Vec<&'static str>,
-    /// The kernels the CPU backend uses: plain, avx2, avx-vnni or avx512.
+    /// The kernels the CPU backend uses: plain, avx2, avx-vnni, avx512, neon or dotprod.
     pub cpu_kernels: &'static str,
     pub ram_total: u64,
     pub ram_available: u64,

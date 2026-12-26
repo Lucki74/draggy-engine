@@ -8,10 +8,15 @@ use infer_core::graph::{GraphDevice, Timing};
 use infer_core::model::{Model, Session};
 use infer_vulkan::graph::{open_without, Without};
 use sha2::{Digest, Sha256};
+use std::panic::catch_unwind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "graph/gated.rs"]
+mod gated;
+#[path = "graph/growth.rs"]
+mod growth;
 #[path = "graph/linear.rs"]
 mod linear;
 #[path = "graph/random.rs"]
@@ -43,6 +48,8 @@ struct Shape {
     /// Experts in each layer, and how many of them a token uses. Without any, the layers have a dense network.
     experts: usize,
     used: usize,
+    /// How much the queries grow every 50 tokens, which makes it a Mistral 3.
+    growth: Option<f32>,
 }
 
 const SHAPE: Shape = Shape {
@@ -54,6 +61,7 @@ const SHAPE: Shape = Shape {
     types: [[Q4_K, Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K], [Q4_K; 7]],
     experts: 0,
     used: 0,
+    growth: None,
 };
 /// A token uses all experts, as rounding could turn the choice between two that are almost equal.
 const EXPERTS: Shape = Shape { experts: 4, used: 4, ..SHAPE };
@@ -196,21 +204,26 @@ fn model_file(shape: Shape) -> Vec<u8> {
         ("context_length", 2048),
         ("expert_count", shape.experts),
         ("expert_used_count", shape.used),
+        ("rope.scaling.original_context_length", 50),
     ];
+    let arch = if shape.growth.is_some() { "mistral3" } else { "llama" };
     let mut v = b"GGUF".to_vec();
     v.extend(3u32.to_le_bytes());
     v.extend((tensors.len() as u64).to_le_bytes());
-    v.extend((numbers.len() as u64 + 3).to_le_bytes());
-    for (key, value) in [("general.architecture", "llama"), ("tokenizer.ggml.model", "llama")] {
+    v.extend((numbers.len() as u64 + 4).to_le_bytes());
+    for (key, value) in [("general.architecture", arch), ("tokenizer.ggml.model", "llama")] {
         text(&mut v, key);
         v.extend(8u32.to_le_bytes());
         text(&mut v, value);
     }
     for (key, n) in numbers {
-        text(&mut v, &format!("llama.{key}"));
+        text(&mut v, &format!("{arch}.{key}"));
         v.extend(4u32.to_le_bytes());
         v.extend((n as u32).to_le_bytes());
     }
+    text(&mut v, &format!("{arch}.attention.temperature_scale"));
+    v.extend(6u32.to_le_bytes());
+    v.extend(shape.growth.unwrap_or(0.0).to_le_bytes());
     text(&mut v, "tokenizer.ggml.tokens");
     v.extend(9u32.to_le_bytes());
     v.extend(8u32.to_le_bytes());
@@ -326,11 +339,19 @@ fn distance(a: &[f32], b: &[f32]) -> f64 {
 /// Compares lists of logits. The largest gap measured is 0.046, from the different rounding of activations. A wrong
 /// mask or position gives more than 1.
 fn assert_close(what: &str, ours: &[Vec<f32>], theirs: &[Vec<f32>]) {
-    assert_eq!(ours.len(), theirs.len());
-    for (i, (a, b)) in ours.iter().zip(theirs).enumerate() {
-        let off = distance(a, b);
-        assert!(off < 0.1, "{what}: result {i} is {off:.3} away from the CPU");
+    assert_within(0.1, what, ours, theirs);
+}
+
+fn assert_within(most: f64, what: &str, ours: &[Vec<f32>], theirs: &[Vec<f32>]) {
+    for (i, off) in distances(ours, theirs).into_iter().enumerate() {
+        assert!(off < most, "{what}: result {i} is {off:.4} away from the CPU");
     }
+}
+
+/// How far each list is from the other, relative to the length of the other as a vector.
+fn distances(ours: &[Vec<f32>], theirs: &[Vec<f32>]) -> Vec<f64> {
+    assert_eq!(ours.len(), theirs.len());
+    ours.iter().zip(theirs).map(|(a, b)| distance(a, b)).collect()
 }
 
 /// Logits after each of several batch sizes, then of every token of a last batch.
@@ -360,6 +381,24 @@ fn graph_matches_the_cpu_with_and_without_card_features() {
         let (m, name) = file.gpu(without).unwrap();
         assert_close(&name, &logits(m), &cpu);
     }
+}
+
+/// The batches of `logits` start and end inside the steps, and one of them reaches over four.
+#[test]
+fn queries_that_grow_with_the_position() {
+    if no_gpu() {
+        return;
+    }
+    // Larger queries make the rounding of quantized products count for more, so this model has none.
+    let floats = Shape { types: [[F32; 7]; N_LAYER], output: Some(F32), ..SHAPE };
+    let plain = logits(TestModel::new("no-growth", floats).cpu());
+    let file = TestModel::new("growth", Shape { growth: Some(1.0), ..floats });
+    let cpu = logits(file.cpu());
+    let (m, name) = file.gpu(Without::default()).unwrap();
+    assert_close(&name, &logits(m), &cpu);
+    // The first three batches end in the first step.
+    assert_close("no growth", &plain[..3], &cpu[..3]);
+    assert!(catch_unwind(|| assert_close("no growth", &plain[3..], &cpu[3..])).is_err(), "the growth is too small to notice");
 }
 
 /// Compares a model with the CPU, with and without some features of the card.
@@ -431,6 +470,169 @@ fn experts_on_the_cpu_match_a_model_that_runs_there_as_a_whole() {
         assert!(name.contains("experts on the CPU"), "{name}");
         assert_close(&name, &logits(m), &cpu);
     }
+}
+
+/// Whether a pass of `n` tokens uses the kernels for one token, by the names of its steps.
+fn few_as_vectors(s: &mut Session, n: usize) -> bool {
+    s.set_graph_timing(Timing::Each);
+    s.forward(&tokens(77, n, SHAPE.vocab), true).unwrap();
+    let as_vectors = s.take_graph_times().iter().any(|t| t.name.ends_with(" as vectors"));
+    s.set_graph_timing(Timing::Off);
+    as_vectors
+}
+
+/// Compares every token of passes of these sizes with the CPU: across a step in the cache length, then with each pass
+/// ending at the last row of the context. `few` are the sizes that use the kernels for one token.
+fn small_passes_match_the_cpu(what: &str, shape: Shape, without: Without, sizes: &[usize], few: &[usize]) {
+    if no_gpu() {
+        return;
+    }
+    let start = 256 - sizes.iter().sum::<usize>() / 2;
+    let run = |m: Arc<Model>| -> Vec<Vec<f32>> {
+        let mut s = Session::new(m, 512);
+        let mut out = vec![s.forward(&tokens(20, start, shape.vocab), false).unwrap()];
+        let mut pass = |s: &mut Session, n: usize| {
+            let all = s.forward(&tokens(n as u64 + s.len() as u64, n, shape.vocab), true).unwrap();
+            out.extend(all.chunks(shape.vocab).map(|c| c.to_vec()));
+        };
+        sizes.iter().for_each(|n| pass(&mut s, *n));
+        s.forward(&tokens(21, 512 - s.len(), shape.vocab), false).unwrap();
+        for n in sizes {
+            assert_eq!(s.truncate(512 - n), 512 - n);
+            pass(&mut s, *n);
+        }
+        out
+    };
+    let file = TestModel::new(what, shape);
+    let (m, name) = file.gpu(Without { background: true, ..without }).unwrap();
+    let mut s = Session::new(m.clone(), 256);
+    let used: Vec<_> = sizes.iter().copied().filter(|n| few_as_vectors(&mut s, *n)).collect();
+    assert_eq!(used, few, "{name}");
+    assert_close(&format!("{name}, small passes"), &run(m), &run(file.cpu()));
+}
+
+/// Every size up to the first that is too large for these kernels.
+const SIZES: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+#[test]
+fn small_passes() {
+    small_passes_match_the_cpu("small", SHAPE, Without::default(), &SIZES, &SIZES[1..8]);
+}
+
+#[test]
+fn small_passes_beside_experts() {
+    small_passes_match_the_cpu("small-experts", EXPERTS, Without::default(), &SIZES, &SIZES[1..8]);
+}
+
+#[test]
+fn small_passes_with_float_vectors() {
+    let without = Without { int_vectors: true, ..Without::default() };
+    small_passes_match_the_cpu("small-float", SHAPE, without, &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_with_narrow_vectors() {
+    let without = Without { wide_vectors: true, ..Without::default() };
+    small_passes_match_the_cpu("small-narrow", SHAPE, without, &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_with_an_output_layer_of_its_own() {
+    let shape = Shape { vocab: 1001, output: Some(Q6_K), ..SHAPE };
+    small_passes_match_the_cpu("small-output", shape, Without::default(), &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_with_q8_0_and_q5_k_weights() {
+    let shape = Shape { types: [[Q8_0; 7], [Q5_K; 7]], ..SHAPE };
+    small_passes_match_the_cpu("small-bytes", shape, Without::default(), &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_with_float_weights() {
+    let shape = Shape { types: [[BF16; 7], [F32; 7]], ..SHAPE };
+    small_passes_match_the_cpu("small-floats", shape, Without::default(), &[1, 2, 8, 9], &[2, 8]);
+}
+
+#[test]
+fn small_passes_beside_kernels_for_nvidia_cards() {
+    let without = Without { nv_hardware: true, ..Without::default() };
+    small_passes_match_the_cpu("small-nv", SHAPE, without, &[4, 5], &[4]);
+}
+
+#[test]
+fn small_passes_without_the_kernels_for_them() {
+    let without = Without { few_tokens: true, ..Without::default() };
+    small_passes_match_the_cpu("small-off", SHAPE, without, &[2, 8], &[]);
+}
+
+#[test]
+fn kernels_for_few_tokens_that_compute_wrongly_are_left_out() {
+    let without = Without { last_of_few: true, ..Without::default() };
+    small_passes_match_the_cpu("small-wrong", SHAPE, without, &[3], &[]);
+}
+
+/// Loading does not wait for these kernels, and neither does the first pass that wants them.
+#[test]
+fn kernels_for_few_tokens_take_over_later() {
+    if no_gpu() {
+        return;
+    }
+    let file = TestModel::new("few-late", SHAPE);
+    let without = Without::default();
+    let (prompt, start) = (tokens(4, 5, SHAPE.vocab), Instant::now());
+    let cpu = [Session::new(file.cpu(), 64).forward(&prompt, false).unwrap()];
+    let mut s = Session::new(file.gpu(without).unwrap().0, 64);
+    let mut rounds = 0;
+    while !few_as_vectors(&mut s, 5) {
+        let _ = s.truncate(0);
+        assert_close("before the kernels take over", &[s.forward(&prompt, false).unwrap()], &cpu);
+        let _ = s.truncate(0);
+        rounds += 1;
+        assert!(start.elapsed() < Duration::from_secs(300), "they never took over");
+    }
+    assert!(rounds > 0, "nothing ran before they were compiled");
+    let _ = s.truncate(0);
+    assert_close("after", &[s.forward(&prompt, false).unwrap()], &cpu);
+    // A model that goes away while they compile ends that and leaves nothing behind.
+    Session::new(file.gpu(without).unwrap().0, 64).forward(&prompt, false).unwrap();
+}
+
+/// Tokens that a pass read and that were then taken back must not change anything that follows. Attention with float
+/// matrices is left out: on a Radeon the signs of the values in the row after the last one change how the sums are
+/// rounded, although the weight of that row is 0. The size of the values and the keys change nothing.
+#[test]
+fn guesses_taken_back_leave_nothing_behind() {
+    if no_gpu() {
+        return;
+    }
+    let file = TestModel::new("guesses", SHAPE);
+    let (m, _) = file.gpu(Without { background: true, float_matrix: true, ..Without::default() }).unwrap();
+    let text = tokens(30, 300, SHAPE.vocab);
+    // Reads the text from 230 on in passes of five tokens. The first one to four are right, and the others are taken
+    // back. Every third pass is one token instead, and without wrong tokens all of them are.
+    let run = |wrong: Option<u64>| -> Vec<Vec<f32>> {
+        let mut s = Session::new(m.clone(), 512);
+        s.forward(&text[..230], false).unwrap();
+        let mut out = Vec::new();
+        for i in 0.. {
+            let at = s.len();
+            if at == text.len() {
+                break;
+            }
+            let seed = wrong.filter(|_| i % 3 < 2);
+            let right = seed.map_or(1, |_| 1 + i % 4).min(text.len() - at);
+            let guessed = seed.map_or(vec![], |seed| tokens(seed + at as u64, 5 - right, SHAPE.vocab));
+            let all = s.forward(&[&text[at..at + right], &guessed].concat(), true).unwrap();
+            out.extend(all.chunks(SHAPE.vocab).take(right).map(|c| c.to_vec()));
+            assert_eq!(s.truncate(at + right), at + right);
+        }
+        out
+    };
+    let bits = |v: &[Vec<f32>]| v.concat().iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let (one, other, none) = (run(Some(100)), run(Some(1000)), run(None));
+    assert_close("with guesses taken back", &one, &none);
+    assert!(bits(&one) == bits(&other), "the results depend on tokens that were taken back");
 }
 
 /// The lines about experts of a session that reads some prompts, by position and layer.

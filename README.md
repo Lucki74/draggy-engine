@@ -28,9 +28,9 @@ A local LLM engine written in Rust from scratch. It loads GGUF and safetensors m
 | | Today |
 | --- | --- |
 | **CPU** | Works, and is the default |
-| **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
+| **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama, Qwen 3 and Qwen 3.5 models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
 | **Windows and Linux on x86-64** | Built and tested in CI |
-| **Linux on ARM** | Built and tested in CI. The fast CPU kernels are for x86-64, so it runs plain code |
+| **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q8_0, Q4_0 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
 
 The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server). [PLAN.md](PLAN.md) has the full scope.
@@ -86,13 +86,13 @@ A large model may come in several files, such as `name-00001-of-00002.gguf`. Dow
 
 Llama 3.2, SmolLM2, Gemma 3, Gemma 4, Qwen 3, Qwen 3.5 and Qwen4 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
 
-The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Qwen4 (`qwen4exp`) has been run with Qwen4-35B-A3B. All three types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU, and `vulkan-graph` doesn't support them.
+The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Qwen4 (`qwen4exp`) has been run with Qwen4-35B-A3B. All three types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU. `vulkan-graph` runs Qwen 3.5 without experts. That has only been tested with small made-up models on a Vulkan driver that computes on the CPU, not on a graphics card.
 
 MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of MiniCPM5 15B-A2.5B match too. Nobody has run the 9 GB model itself yet. The engine doesn't read its tool calls.
 
 NemoChonk (`nemochonk`) has only run small made-up models on the CPU, which match llama.cpp, and its tokenizer matches with the real vocabulary. Nobody has run the real model, whose smallest file is 21.5 GB. In texts of more than 2,048 tokens, an index picks the tokens that some of its layers look at. When several tokens fit equally well, the engine picks the same ones as llama.cpp built with GCC. Another build of llama.cpp may pick others. The prompts from its chat template match llama.cpp, and its tool calls are tested with made-up replies.
 
-The small Gemma 4 models, such as E2B, hold a table with a vector for each token and layer. The engine reads one row of it per token from the file and never loads it as a whole. `gemma4` is tested on the CPU only, and `vulkan-graph` doesn't support it.
+The small Gemma 4 models, such as E2B, hold a table with a vector for each token and layer. The engine reads one row of it per token from the file and never loads it as a whole. Most layers of Gemma 4 only look at the last tokens, 512 of them in E2B, so their cache holds little more than that, however long the chat is. When you cut a chat back by more than 512 tokens, the engine may have to read a part of it again. `gemma4` is tested on the CPU only, and `vulkan-graph` doesn't support it.
 
 Qwen4 files hold a table of n-grams that is about half as large as the rest of the model (11.5 GB next to 23.7 GB for Qwen4-35B-A3B in UD-Q4_K_M). It is never loaded as a whole. The engine reads 16 short rows per token from the file, so an SSD helps.
 
@@ -112,10 +112,10 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`.
 
 | Backend | Weights it takes | Notes |
 | --- | --- | --- |
-| `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2, whichever the processor has |
+| `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2 on x86-64 and NEON, with SDOT if present, on ARM |
 | `cuda` | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 | Loads the NVIDIA driver at run time, so you don't need the CUDA toolkit |
 | `vulkan` | The same, plus BF16 and Q5_0 | Uses Vulkan through [wgpu](https://github.com/gfx-rs/wgpu) |
-| `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Llama models only | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
+| `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K, only Llama, Qwen 3 and Qwen 3.5 models | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
 | `auto` | | Tries CUDA, then Vulkan, then the CPU |
 
 Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`. `vulkan-graph` also takes a part of the card's name, as in `vulkan-graph:4070`.
@@ -173,7 +173,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | Variable | Effect |
 | --- | --- |
 | `DRAGGY_BACKEND` | Same as `--backend` |
-| `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2` or `plain`. Without it the engine uses the fastest the processor has |
+| `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain`. Without it the engine uses the fastest the processor has |
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
 | `DRAGGY_VRAM_MB` | Most GPU memory to use for weights, in MiB |
 | `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16 |

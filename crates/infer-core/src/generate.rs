@@ -1,7 +1,7 @@
 //! Token generation loop shared by the CLI and the chat UI.
 
 use crate::error::Result;
-use crate::model::Session;
+use crate::model::{Session, OPENING};
 use crate::sampler::Sampler;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -84,10 +84,6 @@ pub fn generate(
     generate_with(sess, prompt, sampler, max_new, draft, on_token)
 }
 
-/// Tokens at the end of a prompt that the next prompt of the same chat may have in another form. A template opens the
-/// answer there, for example with an empty block of reasoning, and leaves that out once the answer is known.
-const OPENING: usize = 16;
-
 /// Prefills `prompt` (reusing any cached prefix) and samples until an end token,
 /// `max_new` tokens, cancellation or a full context. `on_token` returns false to stop.
 /// With `draft > 0`, prompt-lookup speculation checks up to that many guessed tokens in one
@@ -122,7 +118,8 @@ pub fn generate_steered(
     // prefill in slices so cancellation stays responsive
     let mut logits = Vec::new();
     let mut i = reused;
-    let mark = if sess.cuts_anywhere() { prompt.len() } else { prompt.len().saturating_sub(OPENING) };
+    // Linear attention can only mark the position where it is.
+    let mark = if sess.cuts_ends() { prompt.len() } else { prompt.len().saturating_sub(OPENING) };
     while i < prompt.len() {
         let stop = if i < mark { mark } else { prompt.len() };
         let end = (i + sess.prefill_slice()).min(stop);
@@ -147,7 +144,7 @@ pub fn generate_steered(
             sess.checkpoint();
         }
     }
-    let draft_len = if sess.cuts_anywhere() { draft_len } else { 0 };
+    let draft_len = if sess.cuts_ends() { draft_len.min(sess.prefill_slice() - 1) } else { 0 };
     let prefill = t0.elapsed();
     sampler.prime(prompt);
     let t1 = Instant::now();

@@ -23,7 +23,7 @@ use std::time::Instant;
 const MAX_WAITING: usize = 32;
 
 /// What to generate, checked and tokenized.
-pub struct Job {
+pub struct Task {
     pub prompt: Vec<u32>,
     pub sampling: SamplerParams,
     pub max_new: usize,
@@ -34,6 +34,11 @@ pub struct Job {
     /// Reasoning tokens after which the block is closed.
     pub budget: Option<usize>,
     pub limits: Limits,
+}
+
+/// A task in the queue, with where its reply goes.
+pub struct Job {
+    pub task: Task,
     pub events: Sender<Event>,
     /// Set when nobody waits for the reply any more.
     pub cancel: Arc<AtomicBool>,
@@ -371,25 +376,25 @@ fn answer(
     job: Job,
 ) -> Result<Result<GenStats>> {
     sess.cancel = job.cancel.clone();
-    if !job.reuse {
+    if !job.task.reuse {
         let _ = sess.truncate(0);
     }
-    let (calls, call_grammar) = job.limits.calls.unzip();
-    let grammar = match job.limits.whole.map(|g| Matcher::within(g, job.limits.meter.clone())).transpose() {
+    let (calls, call_grammar) = job.task.limits.calls.unzip();
+    let grammar = match job.task.limits.whole.map(|g| Matcher::within(g, job.task.limits.meter.clone())).transpose() {
         Ok(grammar) => grammar,
         Err(e) => return Ok(Err(e)),
     };
     let mut reply = Reply {
         model,
         events: &job.events,
-        meter: job.limits.meter,
+        meter: job.task.limits.meter,
         started: Instant::now(),
-        total: job.prompt.len(),
+        total: job.task.prompt.len(),
         cached: None,
         detok: Detok::new(),
-        stops: Stops::new(job.stops),
-        split: job.split,
-        budget: job.budget,
+        stops: Stops::new(job.task.stops),
+        split: job.task.split,
+        budget: job.task.budget,
         thought: 0,
         forced: VecDeque::new(),
         stopped: false,
@@ -402,8 +407,8 @@ fn answer(
         failed: None,
     };
     reply.check_budget();
-    let mut sampler = Sampler::new(job.sampling);
-    let stats = generate_steered(sess, &job.prompt, &mut sampler, job.max_new, 0, &mut reply)?;
+    let mut sampler = Sampler::new(job.task.sampling);
+    let stats = generate_steered(sess, &job.task.prompt, &mut sampler, job.task.max_new, 0, &mut reply)?;
     Ok(finish(reply, stats))
 }
 

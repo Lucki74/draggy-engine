@@ -92,6 +92,37 @@ fn desc(a: &Cand, b: &Cand) -> std::cmp::Ordering {
     b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
 }
 
+/// The `k` highest scores, best first, found in one pass that keeps only a few of the vocabulary. `None` when sorting all
+/// of it could give another answer: two of the best are equal, the next one is as good as the last, or none is possible.
+fn best_few(logits: &[f32], k: usize) -> Option<Vec<Cand>> {
+    // One more than asked for shows whether the cut falls between equal scores.
+    let keep = k + 1;
+    let mut best: Vec<Cand> = Vec::with_capacity(2 * keep + 32);
+    // What a score must beat to be among the best. Minus infinity and NaN never do.
+    let mut floor = f32::NEG_INFINITY;
+    for (block, scores) in logits.chunks(32).enumerate() {
+        // Most blocks hold nothing that beats the floor, and the compiler checks one with vector code.
+        if !scores.iter().fold(false, |any, l| any | (*l > floor)) {
+            continue;
+        }
+        for (i, l) in scores.iter().enumerate() {
+            if *l > floor {
+                best.push(((block * 32 + i) as u32, *l));
+            }
+        }
+        if best.len() >= 2 * keep {
+            best.select_nth_unstable_by(keep - 1, desc);
+            best.truncate(keep);
+            floor = best[keep - 1].1;
+        }
+    }
+    best.sort_unstable_by(desc);
+    best.truncate(keep);
+    let one_answer = !best.is_empty() && best.windows(2).all(|w| w[0].1 > w[1].1);
+    best.truncate(k);
+    one_answer.then_some(best)
+}
+
 /// Probabilities for candidates sorted by descending logit.
 fn softmax(c: &[Cand]) -> Vec<f32> {
     let max = c.first().map(|x| x.1).unwrap_or(0.0);
@@ -190,31 +221,40 @@ impl Sampler {
         if self.p.temperature <= 0.0 {
             return argmax(logits);
         }
-        // A grammar rules tokens out with minus infinity.
-        let mut c: Vec<Cand> = logits.iter().enumerate().map(|(i, l)| (i as u32, *l)).filter(|c| c.1 > f32::NEG_INFINITY).collect();
-        if c.is_empty() {
-            return argmax(logits);
-        }
-        if self.p.mirostat == 2 {
-            return self.mirostat2(c);
-        }
-        if self.p.top_n_sigma > 0.0 {
-            let n = c.len() as f32;
-            let max = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
-            let mean = c.iter().map(|x| x.1).sum::<f32>() / n;
-            let sd = (c.iter().map(|x| (x.1 - mean).powi(2)).sum::<f32>() / n).sqrt();
-            let floor = max - self.p.top_n_sigma * sd;
-            // Scores too large to have a deviation say nothing about it.
-            if floor.is_finite() {
-                c.retain(|x| x.1 >= floor);
-            }
-        }
         let k = self.p.top_k as usize;
-        if k > 0 && k < c.len() {
-            c.select_nth_unstable_by(k - 1, desc);
-            c.truncate(k);
-        }
-        c.sort_by(desc);
+        let by_deviation = self.p.top_n_sigma > 0.0;
+        // Usually only the best few of a large vocabulary matter, and they are quicker to find on their own.
+        let few = self.p.mirostat != 2 && !by_deviation && k > 0 && k < logits.len() / 8;
+        let mut c = match few.then(|| best_few(logits, k)).flatten() {
+            Some(c) => c,
+            None => {
+                // A grammar rules tokens out with minus infinity.
+                let mut c: Vec<Cand> = logits.iter().enumerate().map(|(i, l)| (i as u32, *l)).filter(|c| c.1 > f32::NEG_INFINITY).collect();
+                if c.is_empty() {
+                    return argmax(logits);
+                }
+                if self.p.mirostat == 2 {
+                    return self.mirostat2(c);
+                }
+                if by_deviation {
+                    let n = c.len() as f32;
+                    let max = c.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
+                    let mean = c.iter().map(|x| x.1).sum::<f32>() / n;
+                    let sd = (c.iter().map(|x| (x.1 - mean).powi(2)).sum::<f32>() / n).sqrt();
+                    let floor = max - self.p.top_n_sigma * sd;
+                    // Scores too large to have a deviation say nothing about it.
+                    if floor.is_finite() {
+                        c.retain(|x| x.1 >= floor);
+                    }
+                }
+                if k > 0 && k < c.len() {
+                    c.select_nth_unstable_by(k - 1, desc);
+                    c.truncate(k);
+                }
+                c.sort_by(desc);
+                c
+            }
+        };
         if self.p.typical_p < 1.0 {
             c = typical(c, self.p.typical_p);
         }
@@ -350,6 +390,42 @@ mod tests {
         l[60] = f32::NAN;
         assert_eq!(argmax(&l), 3);
         assert_eq!(argmax(&[f32::NEG_INFINITY; 20]), 0);
+    }
+
+    #[test]
+    fn the_best_few_are_those_of_sorting_everything() {
+        let mut state = 1u64;
+        let mut found = 0;
+        for round in 0..4000 {
+            let mut next = |n: u64| splitmix(&mut state) % n;
+            let n = 1 + next(3000) as usize;
+            let k = 1 + next(60) as usize;
+            // Every other round has few levels, so that many scores are equal.
+            let levels = if round % 2 == 0 { 1 << 24 } else { 50 };
+            let mut logits: Vec<f32> = (0..n)
+                .map(|_| match next(40) {
+                    0 => f32::NEG_INFINITY,
+                    1 => f32::NAN,
+                    2 if round % 3 == 0 => f32::INFINITY,
+                    _ => next(levels) as f32 / levels as f32 * 20.0 - 10.0,
+                })
+                .collect();
+            // Rising scores replace the floor most often.
+            if round % 5 == 0 {
+                logits.sort_by(f32::total_cmp);
+            }
+            let mut all: Vec<Cand> = (0..).zip(logits.iter().copied()).filter(|c| c.1 > f32::NEG_INFINITY).collect();
+            all.sort_by(desc);
+            let tie = all[..all.len().min(k + 1)].windows(2).any(|w| w[0].1 == w[1].1);
+            let few = best_few(&logits, k);
+            assert_eq!(few.is_none(), tie || all.is_empty(), "round {round}");
+            if let Some(few) = few {
+                all.truncate(k);
+                assert_eq!(few, all, "round {round}");
+                found += 1;
+            }
+        }
+        assert!(found > 1000, "{found}");
     }
 
     #[test]

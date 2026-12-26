@@ -2,8 +2,9 @@
 //! runs in a transaction, so a killed process never leaves a half-written chat.
 
 use infer_core::{Code, Error, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Each entry upgrades the database by one version. Never edit a shipped entry; append a new one.
 const MIGRATIONS: &[&str] = &[
@@ -54,6 +55,9 @@ pub struct StoredMessage {
     pub tokens_per_second: f64,
 }
 
+/// How long to wait for another program that uses the database.
+const PATIENCE: Duration = Duration::from_secs(5);
+
 pub struct Store {
     db: Connection,
 }
@@ -64,6 +68,23 @@ fn db_err(e: rusqlite::Error) -> Error {
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn version(db: &Connection) -> Result<usize> {
+    db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map(|v| v as usize).map_err(db_err)
+}
+
+/// SQLite doesn't wait by itself when two programs switch a new database at once, but fails for one of them.
+fn switch_to_wal(db: &Connection) -> rusqlite::Result<()> {
+    let start = Instant::now();
+    loop {
+        match db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)) {
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && start.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other.map(|_| ()),
+        }
+    }
 }
 
 impl Store {
@@ -80,30 +101,36 @@ impl Store {
     }
 
     fn from_connection(db: Connection) -> Result<Store> {
-        let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).map_err(db_err)?;
-        db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;").map_err(db_err)?;
+        db.busy_timeout(PATIENCE).map_err(db_err)?;
+        switch_to_wal(&db).map_err(db_err)?;
+        db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;").map_err(db_err)?;
         let mut s = Store { db };
         s.migrate()?;
         Ok(s)
     }
 
     pub fn version(&self) -> Result<usize> {
-        self.db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map(|v| v as usize).map_err(db_err)
+        version(&self.db)
     }
 
     fn migrate(&mut self) -> Result<()> {
-        let v = self.version()?;
-        if v > SCHEMA_VERSION {
-            return Err(Error::new(Code::Storage, "chat database was written by a newer version of draggy-engine")
-                .with_detail(format!("schema {v}, this build knows {SCHEMA_VERSION}")));
+        loop {
+            let v = self.version()?;
+            if v > SCHEMA_VERSION {
+                return Err(Error::new(Code::Storage, "chat database was written by a newer version of draggy-engine")
+                    .with_detail(format!("schema {v}, this build knows {SCHEMA_VERSION}")));
+            }
+            if v == SCHEMA_VERSION {
+                return Ok(());
+            }
+            let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+            // Another program may have done this step while this one waited for the transaction.
+            if version(&tx)? == v {
+                tx.execute_batch(MIGRATIONS[v]).map_err(db_err)?;
+                tx.execute_batch(&format!("PRAGMA user_version = {}", v + 1)).map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+            }
         }
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(v) {
-            let tx = self.db.transaction().map_err(db_err)?;
-            tx.execute_batch(sql).map_err(db_err)?;
-            tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1)).map_err(db_err)?;
-            tx.commit().map_err(db_err)?;
-        }
-        Ok(())
     }
 
     pub fn new_conversation(&mut self, model: &str, system: &str) -> Result<i64> {
@@ -381,6 +408,35 @@ mod tests {
             s.add_message(c, None, "user", "new", "", 4, 2.0).unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Many connections open a database that isn't there yet, or an old one, at the same moment.
+    #[test]
+    fn several_can_open_a_new_database_at_once() {
+        const STARTS: usize = 8;
+        let dir = tmp("at-once");
+        for round in 0..40 {
+            let path = dir.join(format!("{round}")).join("chats.db");
+            if round % 2 == 1 {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let db = Connection::open(&path).unwrap();
+                db.execute_batch(MIGRATIONS[0]).unwrap();
+                db.execute_batch("PRAGMA user_version = 1").unwrap();
+            }
+            let together = std::sync::Barrier::new(STARTS);
+            std::thread::scope(|s| {
+                let start = || {
+                    together.wait();
+                    let mut store = Store::open(&path).unwrap_or_else(|e| panic!("round {round}: {e} ({:?})", e.detail));
+                    store.new_conversation("m", "").unwrap();
+                };
+                let all: Vec<_> = (0..STARTS).map(|_| s.spawn(start)).collect();
+                all.into_iter().for_each(|t| t.join().unwrap());
+            });
+            let s = Store::open(&path).unwrap();
+            assert_eq!((s.version().unwrap(), s.conversations().unwrap().len()), (SCHEMA_VERSION, STARTS));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

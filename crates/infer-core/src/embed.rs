@@ -89,7 +89,7 @@ fn norm(src: &Src, name: &str, n: usize) -> Result<Norm> {
 
 impl Embedder {
     pub fn load(path: &Path) -> Result<Embedder> {
-        let g = Gguf::open(path)?;
+        let g = Gguf::open_with_weights(path)?;
         let arch = g.get_str("general.architecture").unwrap_or_default();
         if arch != ARCH {
             return Err(Error::new(Code::UnsupportedArch, format!("'{arch}' is not a supported type of embedding model")));
