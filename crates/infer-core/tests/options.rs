@@ -2,15 +2,19 @@
 
 mod common;
 
-use common::compare::{divergence, largest_gap, load, prompt, read, try_load, LIMIT, SAME};
-use common::decoder::{gemma2, gemma2_bare, gemma3, granite, minicpm, minicpm_long, mistral3, numbers, pieces, HEADS, HEAD_DIM};
+use common::compare::{divergence, largest_gap, load, prompt, read, try_load, WholeTokens, LIMIT, SAME};
+use common::decoder::{
+    cohere2, cohere2_list, gemma2, gemma2_bare, gemma3, granite, minicpm, minicpm_long, mistral3, numbers, pieces, HEADS, HEAD_DIM,
+};
 use common::{Gguf, Meta, Tensor};
 use infer_core::error::Code;
+use infer_core::graph::LoadError;
 use infer_core::model::{KvType, Session};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 9] = [
+const ALL: [Named; 11] = [
     ("gemma3", gemma3),
     ("gemma2", gemma2),
     ("gemma2_bare", gemma2_bare),
@@ -20,6 +24,8 @@ const ALL: [Named; 9] = [
     ("mistral3", mistral3),
     ("numbers", numbers),
     ("pieces", pieces),
+    ("cohere2", cohere2),
+    ("cohere2_list", cohere2_list),
 ];
 
 /// Writes the models for `scripts/record-llama.py`.
@@ -85,6 +91,8 @@ fn every_option_counts() {
         ("mistral3", "attention.temperature_scale", 0.13),
         ("mistral3", "rope.scaling.factor", 2.0),
         ("mistral3", "rope.scaling.yarn_log_multiplier", 0.0),
+        ("cohere2", "attention.layer_norm_epsilon", 0.3),
+        ("cohere2", "rope.freq_base", 10000.0),
     ] {
         far(name, key, &|g| g.set(&format!("{name}.{key}"), Meta::F32(v)));
     }
@@ -95,6 +103,15 @@ fn every_option_counts() {
         far("minicpm_long", key, &|g| g.set(&format!("minicpm.{key}"), Meta::F32(v)));
     }
     far("minicpm_long", "a longer first context", &|g| g.set("minicpm.rope.scaling.original_context_length", Meta::U32(128)));
+    for (name, key, v) in [
+        ("cohere2", "attention.sliding_window", Meta::U32(19)),
+        ("cohere2", "attention.sliding_window", Meta::U32(21)),
+        ("cohere2", "attention.sliding_window_pattern", Meta::U32(5)),
+        ("cohere2_list", "attention.sliding_window_pattern", Meta::Bools(vec![true, true, false])),
+        ("cohere2_list", "logit_scale", Meta::F32(1.0)),
+    ] {
+        far(name, key, &|g| g.set(&format!("cohere2.{key}"), v.clone()));
+    }
     for (name, tokens) in [("gemma3", 19), ("gemma3", 21), ("gemma2", 19), ("gemma2", 21)] {
         far(name, &format!("a window of {tokens}"), &|g| g.set(&format!("{name}.attention.sliding_window"), Meta::U32(tokens)));
     }
@@ -144,6 +161,50 @@ fn minicpm_files_that_would_run_wrong_are_refused() {
     let e = refusal(&|g| g.set("minicpm.embedding_scale", Meta::Str("12".into())));
     assert!(e.code == Code::GgufCorrupt && e.message.contains("embedding_scale"), "{e}");
     assert_eq!(refusal(&|g| g.remove("blk.2.ffn_gate.weight")).code, Code::MissingTensor);
+}
+
+/// Without the refusals the graph would compute something else. The first model has nothing more that the graph lacks.
+#[test]
+fn the_graph_refuses_cohere2_by_name_and_the_processor_runs_it() {
+    let both = "norms that take the mean away and one norm for both blocks of a layer";
+    for (name, g, lacks) in
+        [("cohere2", cohere2(), both.to_string()), ("cohere2_list", cohere2_list(), format!("residual or logit scales and {both}"))]
+    {
+        let mut m = try_load(&g).unwrap();
+        let Err(LoadError::Unsupported(why)) = m.use_graph(&WholeTokens) else { panic!("no refusal") };
+        assert_eq!(why, format!("the model uses {lacks}, which the whole-token graph does not support"));
+        let kl = divergence(&Arc::new(m), &recorded(name));
+        assert!(kl.abs() < LIMIT, "{name}: {kl}");
+    }
+}
+
+#[test]
+fn cohere2_files_that_would_run_wrong_are_refused() {
+    let refused = |what: &str, code: Code, change: &dyn Fn(&mut Gguf)| {
+        let mut g = cohere2();
+        change(&mut g);
+        let e = try_load(&g).err().unwrap_or_else(|| panic!("{what} loads"));
+        assert_eq!(e.code, code, "{what}: {e}");
+    };
+    for name in ["rope_freqs.weight", "blk.1.attn_q_norm.weight", "blk.1.ffn_norm.weight", "blk.1.attn_output.bias"] {
+        let t = Tensor { name: name.into(), dims: vec![64], data: vec![1.0; 64] };
+        refused(name, Code::UnsupportedArch, &|g| g.tensors.push(t.clone()));
+    }
+    for (key, v) in [
+        ("rope.scaling.type", Meta::Str("linear".into())),
+        ("attention.value_length", Meta::U32(16)),
+        ("attention.layer_norm_rms_epsilon", Meta::F32(1e-5)),
+        ("expert_count", Meta::U32(4)),
+    ] {
+        refused(key, Code::UnsupportedArch, &|g| g.set(&format!("cohere2.{key}"), v.clone()));
+    }
+    refused("a list that is too short", Code::GgufCorrupt, &|g| {
+        g.set("cohere2.attention.sliding_window_pattern", Meta::Bools(vec![true; 4]))
+    });
+    for key in ["logit_scale", "attention.sliding_window", "attention.layer_norm_epsilon"] {
+        refused(key, Code::GgufCorrupt, &|g| g.remove(&format!("cohere2.{key}")));
+    }
+    refused("no gate", Code::MissingTensor, &|g| g.remove("blk.2.ffn_gate.weight"));
 }
 
 #[test]
