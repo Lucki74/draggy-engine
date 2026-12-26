@@ -593,7 +593,38 @@ fn the_other_commands_stop_such_a_template_too() {
     assert!(String::from_utf8(out.stderr).unwrap().contains("too much memory"));
 }
 
-// macOS has Metal, which the variables below do not hide.
+/// Leaves no GPU for CUDA to see and no driver for Vulkan to load.
+#[cfg(not(target_os = "macos"))]
+fn without_gpu<'a>(c: &'a mut Command, dir: &Dir) -> &'a mut Command {
+    let nothing = dir.0.join("no-driver.json");
+    c.env("CUDA_VISIBLE_DEVICES", "-1").env("VK_DRIVER_FILES", &nothing).env("VK_ICD_FILENAMES", &nothing)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn auto_without_a_gpu_refuses_a_cache_that_does_not_fit_in_memory() {
+    // The longest the engine accepts.
+    const HUGE: u32 = 1 << 24;
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    // The model says it was trained on a context whose cache no computer has room for.
+    // Each token takes 16 KiB of cache, so 256 GiB in all.
+    let mut file = tiny::model_of_width(TEMPLATE, &[], 4096);
+    let key = b"llama.context_length";
+    // The value follows its key and its type.
+    let at = file.windows(key.len()).position(|w| w == key).unwrap() + key.len() + 4;
+    file[at..at + 4].copy_from_slice(&HUGE.to_le_bytes());
+    std::fs::write(&model, file).unwrap();
+    let ctx = HUGE.to_string();
+    // Not `command`, whose -ngl 0 keeps the model on the CPU from the start.
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+    serve.args(["--backend", "auto", "serve", "--port", "0", "-c", &ctx, "-m"]).arg(&model).env_remove("LLAMA_API_KEY");
+    let out = without_gpu(&mut serve, &dir).stderr(Stdio::piped()).output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success() && said.contains("MiB free"), "{said}");
+}
+
+// macOS has Metal, which `without_gpu` does not hide.
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn auto_says_when_it_falls_back_to_the_cpu() {
@@ -602,11 +633,7 @@ fn auto_says_when_it_falls_back_to_the_cpu() {
     std::fs::write(&model, model_file()).unwrap();
     let mut run = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
     run.args(["--backend", "auto", "run"]).arg(&model).args(["-p", "x", "--max-tokens", "1"]);
-    // No GPU for CUDA to see and no driver for Vulkan to load.
-    run.env("CUDA_VISIBLE_DEVICES", "-1");
-    let nothing = dir.0.join("no-driver.json");
-    run.env("VK_DRIVER_FILES", &nothing).env("VK_ICD_FILENAMES", &nothing);
-    let out = run.output().unwrap();
+    let out = without_gpu(&mut run, &dir).output().unwrap();
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(out.status.success(), "{said}");
     assert!(said.contains("backend: cpu, as no GPU could be opened"), "{said}");

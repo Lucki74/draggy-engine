@@ -20,6 +20,7 @@ use infer_core::sampler::{Sampler, SamplerParams};
 use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -231,6 +232,13 @@ pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>
     }
 }
 
+/// Set when `--backend auto` found no GPU, so that the model and its cache are in this computer's memory.
+static NO_GPU: AtomicBool = AtomicBool::new(false);
+
+pub fn no_gpu() -> bool {
+    NO_GPU.load(Ordering::Relaxed)
+}
+
 pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     let start = Instant::now();
     infer_core::loading::reset();
@@ -261,6 +269,7 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     }
     let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
     if acc.is_none() && kind == "auto" {
+        NO_GPU.store(true, Ordering::Relaxed);
         eprintln!("backend: cpu, as no GPU could be opened");
     }
     let model = match acc {
