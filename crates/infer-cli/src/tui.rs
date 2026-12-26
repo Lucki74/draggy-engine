@@ -165,6 +165,12 @@ pub fn key_is(key: &KeyEvent, spec: &str) -> bool {
     got == code && key.modifiers.difference(KeyModifiers::SHIFT) == mods.difference(KeyModifiers::SHIFT)
 }
 
+/// True when a character key types its character. AltGr, which many keyboards need for `@` or `{`, arrives on Windows as
+/// Ctrl and Alt together.
+fn typed(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) == key.modifiers.contains(KeyModifiers::ALT)
+}
+
 #[derive(PartialEq)]
 enum Mode {
     Chat,
@@ -478,7 +484,7 @@ impl App {
                 }
                 self.filter.clear();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if typed(&key) => {
                 self.filter.push(c);
                 self.list.select(Some(0));
             }
@@ -504,7 +510,7 @@ impl App {
             self.mode = Mode::Palette;
             return;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Esc => {
                 if self.busy {
@@ -553,7 +559,7 @@ impl App {
                 self.input.drain(i..self.cursor);
                 self.cursor = i;
             }
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => self.insert(c),
+            KeyCode::Char(c) if typed(&key) => self.insert(c),
             _ => {}
         }
     }
@@ -923,6 +929,20 @@ mod tests {
         assert!(commands.try_recv().is_err());
         app.send_text("/exit".into());
         assert!(app.quit);
+    }
+
+    #[test]
+    fn altgr_characters_are_typed() {
+        let (tx, _rx) = channel();
+        let mut app = app(tx);
+        for c in ['@', '{', 'u'] {
+            app.on_key(key(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        }
+        app.on_key(key(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert_eq!(app.input.iter().collect::<String>(), "@{u");
+        app.mode = Mode::Palette;
+        app.on_key(key(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT));
+        assert_eq!(app.filter, "@");
     }
 
     #[test]
