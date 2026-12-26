@@ -821,3 +821,10 @@ pub fn load_event(path: &str, loaded: Option<f64>) -> Value {
     };
     json!({ "model": path, "event": "status_change", "data": data })
 }
+
+/// The last line of the feed when the model could not be loaded. llama-server sends `unloaded` before it exits.
+pub fn load_failed(path: &str, e: &Error) -> Value {
+    let error = json!({ "engine_code": e.code.as_str(), "message": e.message });
+    let data = json!({ "status": "unloaded", "exit_code": 1, "error": error });
+    json!({ "model": path, "event": "status_change", "data": data })
+}
