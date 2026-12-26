@@ -63,6 +63,12 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
         c mat_mul_$t mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float
         c mat_mul_${t}_add mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float -DDRAGGY_RESIDUAL=1
         c mat_mul_${t}_kv mul_mmq_cm1.comp $mm -DDATA_A_$T=1 -DD_TYPE=float16_t -DDRAGGY_KV_STORE=1
+        # For tiles of 256 tokens. Those for Q6_K have half as many rows instead.
+        if [ $t != q6_k ]; then
+            c mat_mul_${t}_short mul_mmq_cm1.comp $mm -DBK_STEP=2 -DDATA_A_$T=1 -DD_TYPE=float
+            c mat_mul_${t}_short_add mul_mmq_cm1.comp $mm -DBK_STEP=2 -DDATA_A_$T=1 -DD_TYPE=float -DDRAGGY_RESIDUAL=1
+            c mat_mul_${t}_short_kv mul_mmq_cm1.comp $mm -DBK_STEP=2 -DDATA_A_$T=1 -DD_TYPE=float16_t -DDRAGGY_KV_STORE=1
+        fi
         c mat_dot_$t mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float
         c mat_dot_${t}_add mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float -DDRAGGY_RESIDUAL=1
         c mat_dot_${t}_kv mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float16_t -DDRAGGY_KV_STORE=1
