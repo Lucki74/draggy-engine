@@ -318,6 +318,12 @@ impl App {
                 let _ = self.tx.send(Cmd::Export(if arg.is_empty() { None } else { Some(PathBuf::from(arg)) }));
             }
             "model" if !arg.is_empty() => {
+                if self.busy {
+                    self.status = STILL_ANSWERING.into();
+                    return;
+                }
+                // Nothing else may start until the model is there, or its reply would be taken for over.
+                self.busy = true;
                 self.status = "loading model…".into();
                 let _ = self.tx.send(Cmd::Model(PathBuf::from(arg)));
             }
@@ -507,7 +513,8 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
-                if self.busy {
+                // Only a reply can be stopped.
+                if self.busy && self.pending_user.is_some() {
                     self.cancel.store(true, Ordering::Relaxed);
                     self.status = "stopping…".into();
                 }
@@ -702,7 +709,7 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     if let Some(u) = &app.pending_user {
         push_msg("user", "", u, None, &mut lines);
     }
-    if app.busy {
+    if app.busy && app.pending_user.is_some() {
         push_msg("assistant", app.live_reasoning.trim(), &app.live_answer, None, &mut lines);
     }
     if lines.is_empty() {
@@ -833,6 +840,10 @@ pub fn run(chat: Chat) -> Result<()> {
     let mut term = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     while !app.quit {
         while let Ok(ev) = erx.try_recv() {
+            // Loading a model writes to stderr, over the screen. Draw all of it again.
+            if matches!(&ev, Ev::Loaded { model, .. } if *model != app.model) || matches!(ev, Ev::Error(_)) {
+                term.clear()?;
+            }
             app.on_event(ev);
         }
         term.draw(|f| draw(f, &mut app))?;
@@ -887,6 +898,19 @@ mod tests {
 
     fn app(tx: Sender<Cmd>) -> App {
         App::new(tx, Arc::new(AtomicBool::new(false)), &Config::default())
+    }
+
+    #[test]
+    fn nothing_is_sent_while_a_model_loads() {
+        let (tx, commands) = channel();
+        let mut app = app(tx);
+        app.send_text("/model other.gguf".into());
+        assert!(matches!(commands.try_recv(), Ok(Cmd::Model(_))) && app.busy);
+        app.send_text("hello".into());
+        app.send_text("/model third.gguf".into());
+        assert!(commands.try_recv().is_err() && app.status == STILL_ANSWERING);
+        app.on_event(Ev::Loaded { history: Vec::new(), title: String::new(), model: "other".into() });
+        assert!(!app.busy);
     }
 
     #[test]
