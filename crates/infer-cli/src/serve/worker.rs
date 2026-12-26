@@ -129,6 +129,8 @@ impl<J: Waits> Queue<J> {
     pub fn pop(&self) -> J {
         let mut s = self.state();
         s.running = None;
+        // The model gets no job that nobody waits for any more.
+        s.jobs.retain(|j| !j.cancel().load(Ordering::Relaxed));
         loop {
             if let Some(job) = s.jobs.pop_front() {
                 s.running = Some(job.cancel().clone());
@@ -136,6 +138,15 @@ impl<J: Waits> Queue<J> {
             }
             s = self.filled.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// How many jobs come before the one with this flag, counting the running one. None when it doesn't wait. New jobs go
+    /// to the end, so the number of a job never goes up.
+    pub fn ahead(&self, cancel: &Arc<AtomicBool>) -> Option<usize> {
+        let s = self.state();
+        let at = s.jobs.iter().position(|j| Arc::ptr_eq(j.cancel(), cancel))?;
+        let waiting = s.jobs.iter().take(at).filter(|j| !j.cancel().load(Ordering::Relaxed)).count();
+        Some(waiting + usize::from(s.running.is_some()))
     }
 
     /// Ends the running reply and every waiting one, and takes no more. The first reason counts.
@@ -518,6 +529,33 @@ fn finish(mut reply: Reply, mut stats: GenStats) -> Result<GenStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Waits for Arc<AtomicBool> {
+        fn cancel(&self) -> &Arc<AtomicBool> {
+            self
+        }
+
+        fn fail(&self, _: Error) {}
+    }
+
+    #[test]
+    fn the_number_of_jobs_ahead_only_goes_down() {
+        let queue = Queue::default();
+        let jobs: [Arc<AtomicBool>; 4] = Default::default();
+        let ahead = || jobs.each_ref().map(|j| queue.ahead(j));
+        jobs[..3].iter().for_each(|j| queue.push(j.clone()).unwrap());
+        assert_eq!(ahead(), [Some(0), Some(1), Some(2), None]);
+        assert!(Arc::ptr_eq(&queue.pop(), &jobs[0]));
+        assert_eq!(ahead(), [None, Some(1), Some(2), None]);
+        // Its client leaves. The model must not get it, or it would count as the running one.
+        jobs[1].store(true, Ordering::Relaxed);
+        assert_eq!(ahead()[2], Some(1));
+        queue.push(jobs[3].clone()).unwrap();
+        assert_eq!(ahead(), [None, None, Some(1), Some(2)]);
+        jobs[2].store(true, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&queue.pop(), &jobs[3]));
+        assert_eq!(ahead(), [None; 4]);
+    }
 
     #[test]
     fn a_session_is_kept_for_the_next_turn_of_its_chat() {

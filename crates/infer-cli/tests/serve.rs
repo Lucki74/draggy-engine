@@ -461,6 +461,42 @@ fn requests_wait_their_turn_and_too_many_are_refused() {
 }
 
 #[test]
+fn a_waiting_client_hears_how_many_are_ahead() {
+    let s = Server::start(LONG);
+    let mut first = s.open_chat("loop", json!({ "stream": true }));
+    wait_for_text(&mut first);
+    let ask = json!({ "stream": true, "return_progress": true, "stream_options": { "include_usage": true } });
+    let hear = |client: &mut TcpStream, got: &mut Vec<u8>, waiting: &str| {
+        while !got.ends_with(waiting.as_bytes()) {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            got.push(byte[0]);
+        }
+    };
+    let mut second = s.open_chat("hello", ask.clone());
+    hear(&mut second, &mut Vec::new(), "\"waiting\":1");
+    let (mut third, mut got) = (s.open_chat("hello", ask), Vec::new());
+    hear(&mut third, &mut got, "\"waiting\":2");
+    let silent = s.open_chat("hello", json!({ "stream": true }));
+    // One that leaves makes room.
+    drop(second);
+    hear(&mut third, &mut got, "\"waiting\":1");
+    silent.set_nonblocking(true).unwrap();
+    assert!(silent.peek(&mut [0]).is_err(), "a client that did not ask hears nothing");
+    drop((silent, first));
+    third.read_to_end(&mut got).unwrap();
+    let got = String::from_utf8(got).unwrap();
+    let events: Vec<Value> = got.lines().filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok()).collect();
+    assert_eq!(pieces(&events, "content").concat(), "Hello world");
+    let total = events.last().unwrap()["usage"]["prompt_tokens"].as_u64().unwrap();
+    let told: Vec<_> = events.iter().filter_map(|e| e.get("prompt_progress")).collect();
+    assert!(told.iter().all(|p| p["total"] == total), "{got}");
+    let waits: Vec<_> = told.iter().filter_map(|p| p["waiting"].as_u64()).collect();
+    assert!(waits.starts_with(&[2, 1]) && waits.is_sorted_by(|a, b| a > b), "{got}");
+    assert!(told.last().unwrap().get("waiting").is_none(), "{got}");
+}
+
+#[test]
 fn a_slow_reader_holds_nobody_up() {
     let s = Server::start(LONG);
     // 20 MB, which is more than the socket buffers of both sides hold.
