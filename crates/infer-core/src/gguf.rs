@@ -217,17 +217,31 @@ impl ReadAhead {
         let stopped = stop.clone();
         let read = move || {
             let start = std::time::Instant::now();
-            for (bytes, range) in &ranges {
-                for at in range.clone().step_by(PIECE) {
-                    if stopped.load(Ordering::Relaxed) {
-                        return;
+            let pieces =
+                ranges.iter().flat_map(|(bytes, range)| range.clone().step_by(PIECE).map(move |at| (bytes, at, PIECE.min(range.end - at))));
+            // The next piece is asked for while this one is waited for.
+            std::thread::scope(|s| {
+                let (asked, coming) = std::sync::mpsc::sync_channel(1);
+                let ask = move || {
+                    for (bytes, at, len) in pieces {
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        bytes.read_ahead(at, len);
+                        if asked.send((bytes, at, len)).is_err() {
+                            return;
+                        }
                     }
-                    let len = PIECE.min(range.end - at);
-                    bytes.read_ahead(at, len);
+                };
+                // Without this thread too, the weights are read when they are first used.
+                if std::thread::Builder::new().name("read-ahead-ask".into()).spawn_scoped(s, ask).is_err() {
+                    return;
+                }
+                for (bytes, at, len) in coming {
                     bytes.wait_for(at, len);
                     loading::add(len as u64);
                 }
-            }
+            });
             log::debug!("load: {} ms to read the weights ahead", start.elapsed().as_millis());
         };
         // Without the thread the weights are read when they are first used.
