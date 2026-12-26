@@ -272,6 +272,10 @@ impl Accel for Cuda {
         if row0 + rows > trows || x.len() < n * cols || out.len() < n * rows || n * rows >= u32::MAX as usize {
             return false;
         }
+        // Nothing to compute. The driver refuses an empty grid, which would turn the backend off.
+        if rows == 0 {
+            return true;
+        }
         let Some(k) = ptx::kernel(ty) else { return false };
         // SAFETY: the context is current; device buffers are sized for `n * cols` and
         // `n * rows` floats; kernel arguments match the PTX signature in order and width.
