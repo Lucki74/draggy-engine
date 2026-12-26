@@ -176,7 +176,8 @@ pub trait GraphModel: Send + Sync {
     fn name(&self) -> String;
     /// Allocates a cache for `n_ctx` positions.
     fn session(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String>;
-    /// Runs each matrix kernel the card could use on the model's matrices, and returns the median time of each.
+    /// Runs each matrix kernel the card could use on the model's matrices and copies memory to the card, and returns the
+    /// median time of each.
     fn measure_kernels(&self) -> Result<Vec<StepTime>, String>;
 }
 
