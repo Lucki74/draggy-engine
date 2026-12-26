@@ -87,7 +87,8 @@ impl Waits for Job {
 struct Waiting<J> {
     jobs: VecDeque<J>,
     running: Option<Arc<AtomicBool>>,
-    stopping: bool,
+    /// Why there are no more replies.
+    stopping: Option<Error>,
 }
 
 /// The jobs waiting for the model.
@@ -98,7 +99,7 @@ pub struct Queue<J = Job> {
 
 impl<J> Default for Queue<J> {
     fn default() -> Self {
-        Queue { state: Mutex::new(Waiting { jobs: VecDeque::new(), running: None, stopping: false }), filled: Condvar::new() }
+        Queue { state: Mutex::new(Waiting { jobs: VecDeque::new(), running: None, stopping: None }), filled: Condvar::new() }
     }
 }
 
@@ -113,8 +114,8 @@ impl<J: Waits> Queue<J> {
 
     pub fn push(&self, job: J) -> Result<()> {
         let mut s = self.state();
-        if s.stopping {
-            return Err(stopping());
+        if let Some(why) = &s.stopping {
+            return Err(why.clone());
         }
         s.jobs.retain(|j| !j.cancel().load(Ordering::Relaxed));
         if s.jobs.len() >= MAX_WAITING {
@@ -137,20 +138,20 @@ impl<J: Waits> Queue<J> {
         }
     }
 
-    /// Ends the running reply and every waiting one, and takes no more.
-    pub fn stop(&self) {
+    /// Ends the running reply and every waiting one, and takes no more. The first reason counts.
+    pub fn stop(&self, why: &Error) {
         let mut s = self.state();
-        s.stopping = true;
+        let why = s.stopping.get_or_insert_with(|| why.clone()).clone();
         if let Some(cancel) = &s.running {
             cancel.store(true, Ordering::Relaxed);
         }
         for job in s.jobs.drain(..) {
-            job.fail(stopping());
+            job.fail(why.clone());
         }
     }
 
     fn is_stopping(&self) -> bool {
-        self.state().stopping
+        self.state().stopping.is_some()
     }
 }
 

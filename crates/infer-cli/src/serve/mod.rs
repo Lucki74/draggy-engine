@@ -357,8 +357,9 @@ impl Server {
     /// Ends the replies and gives them a moment to say so.
     fn close(&self) {
         self.stopping.store(true, Ordering::SeqCst);
-        self.queue.stop();
-        self.embeddings.iter().for_each(|e| e.queue.stop());
+        let why = self.failed.get().cloned().unwrap_or_else(worker::stopping);
+        self.queue.stop(&why);
+        self.embeddings.iter().for_each(|e| e.queue.stop(&why));
         let start = Instant::now();
         while self.connections.load(Ordering::SeqCst) > 0 && start.elapsed() < STOP_TIME {
             std::thread::sleep(Duration::from_millis(5));
@@ -1196,7 +1197,7 @@ mod tests {
     fn a_failed_session_goes_before_the_next_one_comes() {
         let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
         let (events, replies) = channel();
-        for _ in 0..3 {
+        let ask = || {
             let job = Job {
                 task: Task {
                     prompt: vec![1, 2],
@@ -1211,12 +1212,20 @@ mod tests {
                 events: events.clone(),
                 cancel: Arc::default(),
             };
-            server.queue.push(job).unwrap();
-        }
+            server.queue.push(job)
+        };
+        (0..4).for_each(|_| ask().unwrap());
         let e = work(&server, 3);
         assert_eq!((e.code, e.detail.as_str()), (Code::Backend, "no room"));
         let failures = replies.try_iter().filter(|e| matches!(e, Event::Failed(e) if e.detail == "lost")).count();
         assert_eq!(failures, 3, "each job had a session of its own");
+        // The last one still waits. It and a later one hear why there is no reply.
+        server.finish(Err(e)).unwrap_err();
+        assert!(matches!(replies.try_recv(), Ok(Event::Failed(e)) if e.detail == "no room"));
+        assert_eq!(ask().unwrap_err().detail, "no room");
+        // A signal that comes now changes nothing about that.
+        server.queue.stop(&worker::stopping());
+        assert_eq!(ask().unwrap_err().detail, "no room");
     }
 
     #[test]
@@ -1235,7 +1244,7 @@ mod tests {
         };
         let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
         // A request that gets as far as the queue is refused there.
-        server.queue.stop();
+        server.queue.stop(&worker::stopping());
         let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let text = r#"{"prompt": "hello", "max_tokens": 1}"#;
         for (version, leaves) in [("1.1", true), ("1.0", true), ("1.1", false), ("1.0", false)] {
