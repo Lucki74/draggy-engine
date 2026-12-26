@@ -72,6 +72,9 @@ pub fn remove(models_dir: &Path, file: &Path) -> Result<Vec<PathBuf>> {
     }
     let files = split_files(&target).unwrap_or_else(|| vec![target]);
     let there: Vec<PathBuf> = files.into_iter().filter(|f| f.is_file()).collect();
+    if there.is_empty() {
+        return Err(Error::new(Code::NotFound, "that is a folder, not a model file"));
+    }
     there.iter().try_for_each(std::fs::remove_file)?;
     Ok(there)
 }
@@ -607,6 +610,8 @@ mod tests {
         std::fs::write(&outside, b"x").unwrap();
         assert!(remove(&dir, &outside).is_err());
         assert!(outside.exists());
+        std::fs::create_dir(dir.join("repo")).unwrap();
+        assert!(remove(&dir, &dir.join("repo")).is_err(), "nothing would be deleted");
         remove(&dir, &dir.join("a.safetensors")).unwrap();
         assert!(library(&dir).is_empty());
     }
