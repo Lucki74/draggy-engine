@@ -156,6 +156,10 @@ pub fn generate_steered(
         if sess.cancel.load(Ordering::Relaxed) {
             break Stop::Cancelled;
         }
+        // No tokens wanted: the prompt is in the cache and that is all.
+        if max_new == 0 {
+            break Stop::MaxTokens;
+        }
         let id = steer.pick(sampler, &mut logits);
         sampler.accept(id);
         n += 1;
