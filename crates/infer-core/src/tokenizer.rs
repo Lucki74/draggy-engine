@@ -747,7 +747,14 @@ impl Tokenizer {
         if self.numbers_in_threes {
             pieces = pieces.into_iter().flat_map(in_threes).collect();
         }
+        // Text repeats the same words over and over, so each is merged once: this is where its tokens are in `out`.
+        let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
         for piece in pieces {
+            if let Some(&(from, to)) = seen.get(piece) {
+                out.extend_from_within(from..to);
+                continue;
+            }
+            let from = out.len();
             let mapped: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
             if self.ignore_merges {
                 if let Some(id) = self.ids.get(&mapped) {
@@ -768,6 +775,7 @@ impl Tokenizer {
                     }
                 }
             }
+            seen.insert(piece, (from, out.len()));
         }
     }
 
@@ -1185,6 +1193,14 @@ mod tests {
         assert_eq!(d.push(&tk, 0, false), "");
         assert_eq!(d.push(&tk, 1, false), "");
         assert_eq!(d.push(&tk, 2, false), "€");
+    }
+
+    #[test]
+    fn a_word_that_comes_again_gets_the_same_tokens() {
+        let mut tk = tokenizer(["a", "b", "c", "ab", "\u{120}"].map(String::from).to_vec());
+        tk.ranks.insert("a b".into(), 0);
+        tk.pre = vec![Regex::new(r" ?[a-z]+| ").unwrap()];
+        assert_eq!(tk.encode("abc ab abc ab abc", false, false), [3, 2, 4, 3, 4, 3, 2, 4, 3, 4, 3, 2]);
     }
 
     #[test]
