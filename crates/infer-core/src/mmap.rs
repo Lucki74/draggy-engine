@@ -64,6 +64,39 @@ impl Bytes {
         }
     }
 
+    /// Asks the OS to read `start..start + len` from the disk in large requests, without adding the pages to this
+    /// process. On Windows the call returns when they are read, so a long range belongs on a thread of its own.
+    /// Out-of-range requests are clamped.
+    pub fn read_ahead(&self, start: usize, len: usize) {
+        let Inner::Mapped(m, ..) = &self.0 else { return };
+        let start = start.min(m.len());
+        let len = len.min(m.len() - start);
+        if len == 0 {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = m.advise_range(memmap2::Advice::WillNeed, start, len);
+        }
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct Range {
+                address: *const u8,
+                bytes: usize,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn PrefetchVirtualMemory(process: *mut std::ffi::c_void, count: usize, ranges: *const Range, flags: u32) -> i32;
+            }
+            let range = Range { address: m[start..start + len].as_ptr(), bytes: len };
+            // SAFETY: one range that lies inside the map, which lives as long as `self`. The call only reads pages in,
+            // and a failure leaves them to be read when they are touched.
+            unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) };
+        }
+    }
+
     /// Fills `out` with the bytes from `start` on. It reads the file and leaves the mapping alone, whose pages come in
     /// one fault at a time and then count as memory of this process.
     pub fn read(&self, start: usize, out: &mut [u8]) -> io::Result<()> {
@@ -160,6 +193,12 @@ mod tests {
         b.prefetch(9_999, 1 << 40);
         b.prefetch(1 << 40, 5);
         b.prefetch(0, 0);
+        b.read_ahead(0, usize::MAX);
+        b.read_ahead(9_999, 1 << 40);
+        b.read_ahead(1 << 40, 5);
+        b.read_ahead(0, 0);
+        Bytes::from_vec(vec![1, 2, 3]).read_ahead(0, 3);
+        assert_eq!(b.as_slice(), vec![7u8; 10_000], "reading ahead changes nothing");
         Bytes::from_vec(vec![1, 2, 3]).prefetch(0, 3);
         drop(b);
         let _ = std::fs::remove_file(&p);

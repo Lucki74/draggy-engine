@@ -371,6 +371,22 @@ impl Gguf {
         self.parts.iter().map(|p| p.bytes.len() as u64).sum()
     }
 
+    /// Reads the weights of all files into memory on a thread of its own, in the order they are stored.
+    pub fn read_ahead(&self) {
+        let parts: Vec<_> = self.parts.iter().map(|p| (p.bytes.clone(), p.data_start)).collect();
+        // In pieces, because the OS can make the rest of the load wait for as long as one request takes.
+        const PIECE: usize = 64 << 20;
+        let read = move || {
+            let start = std::time::Instant::now();
+            for (bytes, from) in &parts {
+                (*from..bytes.as_slice().len()).step_by(PIECE).for_each(|at| bytes.read_ahead(at, PIECE));
+            }
+            log::debug!("load: {} ms to read the weights ahead", start.elapsed().as_millis());
+        };
+        // Without the thread the weights are read when they are first used.
+        let _ = std::thread::Builder::new().name("read-ahead".into()).spawn(read);
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.index.get(name).map(|i| &self.tensors[*i])
     }
