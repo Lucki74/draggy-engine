@@ -578,7 +578,12 @@ fn wrap(chars: &[Seg], width: usize, indent: usize) -> Vec<Line<'static>> {
     let mut rows: Vec<Vec<Seg>> = Vec::new();
     let mut row: Vec<Seg> = Vec::new();
     let mut w = 0;
-    for &(c, st) in chars {
+    // A terminal leaves tabs out, which would take the indentation of code with them.
+    let spaced = chars.iter().flat_map(|&(c, st)| match c {
+        '\t' => vec![(' ', st); 4],
+        c => vec![(c, st)],
+    });
+    for (c, st) in spaced {
         if c == '\n' {
             rows.push(std::mem::take(&mut row));
             w = 0;
@@ -898,6 +903,13 @@ mod tests {
         assert!(text.iter().all(|l| UnicodeWidthChar::width('a').unwrap() * l.chars().count() <= 10));
         assert_eq!(text.join("").replace(' ', ""), "hellowonderfulworld");
         assert!(text[0].starts_with("hello"));
+    }
+
+    #[test]
+    fn tabs_keep_code_indented() {
+        let lines = wrap(&markdown("```\n\tx\n```", Style::default()), 20, 0);
+        let row: String = lines[1].spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(row, "    x");
     }
 
     #[test]
