@@ -21,7 +21,7 @@ half = "2"
 fancy-regex = "0.14"
 minijinja = { version = "3", features = ["builtins", "fuel", "json", "loop_controls", "preserve_order", "serde"] }
 minijinja-contrib = { version = "3", features = ["pycompat"] }
-sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 dirs = "6"
 log = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
