@@ -145,7 +145,7 @@ fn a_cut_never_leaves_the_memory_of_dropped_tokens() {
         let [cpu, gpu] = both(&common::model(&sizes), Without::default());
         let toks = tokens(4, 60);
         let mut s = session(&gpu);
-        assert!(!s.cuts_anywhere());
+        assert!(!s.cuts_ends());
         for upto in [10, 20, 30] {
             s.forward(&toks[s.len()..upto], false).unwrap();
             s.checkpoint();

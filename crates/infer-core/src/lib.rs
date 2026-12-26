@@ -36,6 +36,7 @@ pub mod template;
 pub mod threads;
 mod token_index;
 pub mod tokenizer;
+mod windows;
 #[rustfmt::skip]
 mod word_chars;
 mod wordpiece;

@@ -118,7 +118,7 @@ pub fn run(model_path: &Path, llama_dir: &Path, prompt: &str, steps: usize, max_
     }
 
     let letter = m.tok.encode("a", false, false).first().copied().unwrap_or(0);
-    let mut s = Session::new(m.clone(), ids.len() + steps + 1);
+    let mut s = Session::whole(m.clone(), ids.len() + steps + 1);
     let mut seq = ids.clone();
     let mut logits = s.forward(&ids, false)?;
     let (mut kl_sum, mut kl_max, mut same, mut near) = (0f64, 0f64, 0usize, 0usize);
@@ -264,7 +264,7 @@ pub fn run_text(model_path: &Path, llama_dir: &Path, text: &Path, pieces: usize,
         if let (true, Some(bos)) = (m.tok.add_bos, m.tok.bos) {
             toks[0] = bos;
         }
-        let mut s = Session::new(m.clone(), PIECE);
+        let mut s = Session::whole(m.clone(), PIECE);
         s.forward(&toks[..half], false)?;
         let all = s.forward(&toks[half..PIECE - 1], true)?;
         let kept = s.truncate(half);
