@@ -234,10 +234,17 @@ impl Signs {
         self.send(sock, GO_ON)
     }
 
-    /// Sends a sign when it is time for one. The answer to an earlier one shows as an error of the socket.
+    /// Sends a sign when it is time for one. The answer of a client that is gone to an earlier one shows as an error of the
+    /// socket on Linux, but on Windows only when something is read. The client has ended its side, so a read never waits
+    /// and there is nothing left that it could take away.
     fn send(&mut self, sock: &mut TcpStream, sign: &[u8]) -> io::Result<()> {
         if let Some(e) = sock.take_error()? {
             return Err(e);
+        }
+        if let Err(e) = sock.read(&mut [0]) {
+            if !is_wait(&e) {
+                return Err(e);
+            }
         }
         if Instant::now() < self.next {
             return Ok(());
@@ -432,6 +439,22 @@ mod tests {
             assert!(check_key(&of("GET", "/health"), &keys).is_ok());
             assert_eq!(check_key(&of("POST", "/health"), &keys).is_ok(), ok, "{lines}");
         }
+    }
+
+    /// Each system shows it in another way, so what this finds on one says nothing about the others.
+    #[test]
+    fn the_first_sign_is_enough_to_see_that_a_client_left() {
+        let door = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        let mut sock = door.accept().unwrap().0;
+        drop(client);
+        assert_eq!(sock.read(&mut [0]).unwrap(), 0);
+        let mut signs = Signs::new();
+        while signs.before_reply(&mut sock).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Each sign doubles the pause.
+        assert_eq!(signs.pause, FIRST_SIGN * 2, "only a later sign showed it");
     }
 
     #[test]
