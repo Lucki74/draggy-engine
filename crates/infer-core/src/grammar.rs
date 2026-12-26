@@ -486,10 +486,21 @@ fn spell(first: u32, last: u32, out: &mut Vec<Vec<(u8, u8)>>) {
 pub struct Vocab {
     /// Tells the masks of one vocabulary from those of another.
     number: u64,
-    tokens: Vec<(Vec<u8>, u32)>,
-    /// How many bytes a token shares with the one before it.
-    shared: Vec<usize>,
+    tokens: Vec<Token>,
+    /// The bytes of each token that the one before it does not start with, one token after the other. A mask reads
+    /// them from front to back, which the processor can fetch ahead, unlike a buffer of its own for each token.
+    bytes: Vec<u8>,
     ends: Vec<u32>,
+    /// Words of a mask that has room for every token.
+    words: usize,
+}
+
+struct Token {
+    id: u32,
+    /// How many bytes it shares with the one before it.
+    shared: u32,
+    /// How many bytes it has after those.
+    rest: u32,
 }
 
 impl Vocab {
@@ -497,7 +508,7 @@ impl Vocab {
     pub fn new(tok: &Tokenizer, written: impl Fn(u32) -> bool) -> Vocab {
         let ids = 0..tok.tokens.len() as u32;
         let ends: Vec<u32> = ids.clone().filter(|id| tok.is_eog(*id)).collect();
-        let mut tokens: Vec<_> = ids
+        let tokens = ids
             .filter(|id| match tok.kinds[*id as usize] {
                 TokKind::Unknown | TokKind::Unused => false,
                 _ => written(*id) && !tok.is_eog(*id),
@@ -505,13 +516,21 @@ impl Vocab {
             .map(|id| (tok.token_bytes(id, true), id))
             .filter(|(bytes, _)| !bytes.is_empty())
             .collect();
-        tokens.sort_unstable();
-        let shared = |i: usize| match i {
-            0 => 0,
-            _ => tokens[i - 1].0.iter().zip(&tokens[i].0).take_while(|(a, b)| a == b).count(),
-        };
-        let shared = (0..tokens.len()).map(shared).collect();
-        Vocab { number: Vocab::number(), tokens, shared, ends }
+        Vocab::of(tokens, ends)
+    }
+
+    fn of(mut sorted: Vec<(Vec<u8>, u32)>, ends: Vec<u32>) -> Vocab {
+        sorted.sort_unstable();
+        let (mut tokens, mut bytes) = (Vec::with_capacity(sorted.len()), Vec::new());
+        let mut before: &[u8] = &[];
+        for (text, id) in &sorted {
+            let shared = before.iter().zip(text).take_while(|(a, b)| a == b).count();
+            tokens.push(Token { id: *id, shared: shared as u32, rest: (text.len() - shared) as u32 });
+            bytes.extend_from_slice(&text[shared..]);
+            before = text;
+        }
+        let words = sorted.iter().map(|(_, id)| id).chain(&ends).max().map_or(0, |id| *id as usize / 64 + 1);
+        Vocab { number: Vocab::number(), tokens, bytes, ends, words }
     }
 
     fn number() -> u64 {
@@ -683,31 +702,34 @@ impl Matcher {
             self.meter.spend(0)?;
             return Ok(bits.clone());
         }
-        let mut allowed = Vec::new();
+        let mut bits = vec![0u64; vocab.words];
+        let allow = |bits: &mut [u64], id: u32| bits[id as usize / 64] |= 1 << (id % 64);
         // The state after each byte of the token before, as far as it lived.
         let mut path = vec![self.at];
-        for ((bytes, id), shared) in vocab.tokens.iter().zip(&vocab.shared) {
-            if path.len() <= *shared {
+        let mut bytes = vocab.bytes.as_slice();
+        for &Token { id, shared, rest } in &vocab.tokens {
+            let (rest, later) = bytes.split_at(rest as usize);
+            bytes = later;
+            let shared = shared as usize;
+            if path.len() <= shared {
                 // It shares the byte that ended the one before.
                 continue;
             }
             path.truncate(shared + 1);
-            for b in &bytes[*shared..] {
+            for b in rest {
                 let to = self.step(path[path.len() - 1], *b)?;
                 if to == DEAD {
                     break;
                 }
                 path.push(to);
             }
-            if path.len() == bytes.len() + 1 {
-                allowed.push(*id);
+            if path.len() == shared + rest.len() + 1 {
+                allow(&mut bits, id);
             }
         }
         if self.may_end() {
-            allowed.extend(&vocab.ends);
+            vocab.ends.iter().for_each(|id| allow(&mut bits, *id));
         }
-        let mut bits = vec![0; allowed.iter().max().map_or(0, |id| *id as usize / 64 + 1)];
-        allowed.iter().for_each(|id| bits[*id as usize / 64] |= 1 << (id % 64));
         let bits: Arc<[u64]> = bits.into();
         if self.masks.len() < MAX_MASKS {
             self.masks.insert(key, bits.clone());
@@ -775,9 +797,8 @@ mod tests {
     /// Every token of an alphabet of pairs, so that a mask meets many states.
     fn pairs() -> Vocab {
         let letters = || b'a'..=b'z';
-        let tokens: Vec<_> = letters().flat_map(|a| letters().map(move |b| vec![a, b])).zip(0..).collect();
-        let shared = (0..tokens.len()).map(|i| usize::from(i % 26 > 0)).collect();
-        Vocab { number: Vocab::number(), tokens, shared, ends: vec![] }
+        let tokens = letters().flat_map(|a| letters().map(move |b| vec![a, b])).zip(0..).collect();
+        Vocab::of(tokens, vec![])
     }
 
     fn random(seed: &mut u64) -> usize {
@@ -836,7 +857,7 @@ mod tests {
     fn a_mask_is_right_for_any_number_of_scores() {
         let vocab = pairs();
         let mut m = Matcher::new(Grammar::parse("root ::= [b-y] [a-z]").unwrap()).unwrap();
-        let allowed: Vec<bool> = vocab.tokens.iter().map(|(bytes, _)| m.allows(bytes).unwrap()).collect();
+        let allowed: Vec<bool> = (0..676).map(|i| m.allows(&[b'a' + (i / 26) as u8, b'a' + (i % 26) as u8]).unwrap()).collect();
         // Twice, so that the kept mask is applied too, to fewer and more scores than there are tokens.
         for scores in [0, 1, 26, 27, 64, 100, 676, 700, 100] {
             let mut logits = vec![1.0; scores];
@@ -848,7 +869,7 @@ mod tests {
         }
         assert_eq!(m.masks.len(), 1);
         // Another vocabulary in the same state has a mask of its own.
-        let other = Vocab { number: Vocab::number(), tokens: vec![(b"cc".to_vec(), 3)], shared: vec![0], ends: vec![] };
+        let other = Vocab::of(vec![(b"cc".to_vec(), 3)], vec![]);
         let mut logits = vec![1.0; 64];
         assert!(m.mask(&other, &mut logits).unwrap());
         assert_eq!(logits.iter().filter(|l| l.is_finite()).count(), 1);
@@ -941,14 +962,11 @@ mod tests {
 
     #[test]
     fn the_mask_is_what_each_token_would_be_told_alone() {
-        let words = ["a", "ab", "abc", "abd", "b", "ba", "bb", "é", "c", "ca"];
+        let words = ["a", "ab", "abc", "abd", "b", "ba", "bb", "é", "c", "ca", "ab"];
         let mut tokens: Vec<(Vec<u8>, u32)> = words.iter().zip(0..).map(|(w, id)| (w.as_bytes().to_vec(), id)).collect();
         // The first half of a character.
-        tokens.push((vec![0xc3], 10));
-        tokens.sort();
-        let shared = |i: usize| if i == 0 { 0 } else { tokens[i - 1].0.iter().zip(&tokens[i].0).take_while(|(a, b)| a == b).count() };
-        let vocab =
-            Vocab { number: Vocab::number(), shared: (0..tokens.len()).map(shared).collect(), tokens: tokens.clone(), ends: vec![11] };
+        tokens.push((vec![0xc3], 11));
+        let vocab = Vocab::of(tokens.clone(), vec![12]);
         for grammar in ["root ::= \"ab\" [cé]*", "root ::= [ab]+", "root ::= \"c\"?", "root ::= \"é\"", "root ::= \"x\""] {
             let mut m = Matcher::new(Grammar::parse(grammar).unwrap()).unwrap();
             for text in ["", "ab", "abc"] {
@@ -957,16 +975,16 @@ mod tests {
                 }
                 let before = m.at;
                 m.advance(text.as_bytes()).unwrap();
-                let mut logits: Vec<f32> = (0..12).map(|i| i as f32).collect();
+                let mut logits: Vec<f32> = (0..13).map(|i| i as f32).collect();
                 let any = m.mask(&vocab, &mut logits).unwrap();
                 for (bytes, id) in &tokens {
                     let alone = m.allows(bytes).unwrap();
                     assert_eq!(logits[*id as usize].is_finite(), alone, "{grammar} after {text:?}: {bytes:?}");
                 }
-                assert_eq!(logits[11].is_finite(), m.may_end());
+                assert_eq!(logits[12].is_finite(), m.may_end());
                 assert_eq!(any, logits.iter().any(|l| l.is_finite()));
                 // A second look comes from the mask that was kept.
-                let mut again: Vec<f32> = (0..12).map(|i| i as f32).collect();
+                let mut again: Vec<f32> = (0..13).map(|i| i as f32).collect();
                 assert_eq!((m.mask(&vocab, &mut again).unwrap(), again), (any, logits));
                 m.at = before;
             }
