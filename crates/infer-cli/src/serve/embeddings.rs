@@ -102,13 +102,18 @@ impl Embeddings {
 
     pub fn route(&self, server: &Server, sock: &mut TcpStream, r: http::Request) -> io::Result<Answer<()>> {
         match (r.method.as_str(), r.path.as_str()) {
-            ("GET", "/health") | ("POST", PATH) => {}
+            ("GET", "/health" | "/v1/models") | ("POST", PATH) => {}
             ("POST", "/v1/chat/completions" | "/v1/completions") => {
                 return Ok(Err(not_here("this server was started with --embedding and writes no text")))
             }
             _ => return Ok(Err(Refusal::not_found())),
         }
         let Some(loaded) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
+        if r.path == "/v1/models" {
+            let model = &loaded.model;
+            let meta = json!({ "n_vocab": model.tok.tokens.len(), "n_ctx": loaded.longest, "n_embd": model.dim() });
+            return http::reply(sock, 200, &api::model_list(&server.path, super::now(), meta, "embedding").to_string()).map(Ok);
+        }
         if r.path != PATH {
             return http::reply(sock, 200, &json!({ "status": "ok" }).to_string()).map(Ok);
         }

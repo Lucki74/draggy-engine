@@ -798,10 +798,15 @@ pub fn models(served: &Loaded, path: &str, created: u64) -> Value {
         "n_embd": hp.n_embd,
         "size": served.model.file_bytes,
     });
+    model_list(path, created, meta, "completion")
+}
+
+/// The list of the one model a server has, with what it can do.
+pub fn model_list(path: &str, created: u64, meta: Value, capability: &str) -> Value {
     json!({
         "object": "list",
         "data": [{ "id": path, "object": "model", "created": created, "owned_by": "draggy-engine", "meta": meta }],
-        "models": [{ "name": path, "model": path, "type": "model", "capabilities": ["completion"] }],
+        "models": [{ "name": path, "model": path, "type": "model", "capabilities": [capability] }],
     })
 }
 
