@@ -6,7 +6,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.90"
+rust-version = "1.95"
 
 [workspace.lints.clippy]
 # Style rules about functions newer than most of this code.
