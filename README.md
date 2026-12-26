@@ -114,7 +114,7 @@ These are the tensor types inside a file. Mixes such as Q4_K_M are made of them.
 
 ### Backends
 
-Choose one with `--backend`, or set `DRAGGY_BACKEND`.
+Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backend` in `config.json` sets it too, and the other two win over it.
 
 | Backend | Weights it takes | Notes |
 | --- | --- | --- |
