@@ -1002,7 +1002,8 @@ impl Model {
     }
 
     /// Like `load`, for a model that the CPU is going to compute. The weights of a GGUF file are read from the disk
-    /// while the rest loads, instead of a page at a time on the first token.
+    /// while the rest loads, instead of a page at a time on the first token. The load ends when they are in memory,
+    /// and `loading::share` says how far they are.
     pub fn load_for_cpu(path: &Path) -> Result<Model> {
         Self::load_from(path, None, true)
     }
@@ -1025,9 +1026,7 @@ impl Model {
             g.get_str("general.architecture").ok_or_else(|| Error::new(Code::GgufCorrupt, "general.architecture missing"))?.to_string();
         let meta = Meta::from_gguf(&g, &arch)?;
         // The experts of a mixture are read as they are chosen, and a file that does not fit would push itself out.
-        if read_ahead && meta.x.n_expert == 0 && file_bytes < crate::hardware::ram_available() {
-            g.read_ahead();
-        }
+        let reading = (read_ahead && meta.x.n_expert == 0 && file_bytes < crate::hardware::ram_available()).then(|| g.read_ahead());
         let start = Instant::now();
         let tok = Tokenizer::from_gguf(&g)?;
         log::debug!("load: {} ms for the tokenizer", start.elapsed().as_millis());
@@ -1036,7 +1035,11 @@ impl Model {
             .get_str("general.name")
             .map(String::from)
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)
+        let model = Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)?;
+        if let Some(reading) = reading {
+            reading.finish();
+        }
+        Ok(model)
     }
 
     fn load_hf(path: &Path, acc: Option<Arc<dyn Accel>>) -> Result<Model> {
