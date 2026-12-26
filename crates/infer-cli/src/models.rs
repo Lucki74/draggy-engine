@@ -304,13 +304,40 @@ fn finish(
     Ok(())
 }
 
-/// Downloads a file of a Hugging Face repository into `models_dir/<repo>/`.
-pub fn pull(base: &str, repo: &str, file: &RepoFile, models_dir: &Path, progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
-    let rel = safe_name(&file.path)?;
-    let dest = models_dir.join(repo.replace('/', "__")).join(rel);
-    let url = format!("{base}/{}/resolve/main/{}", escaped(repo), escaped(&file.path));
-    download(&url, &dest, file.size, file.sha256.as_deref(), progress)?;
-    Ok(dest)
+/// Downloads `name` from a Hugging Face repository into `models_dir/<repo>/`. `files` is what the repository holds. For the
+/// first file of a split model the others come along, and `progress` counts them all together.
+pub fn pull(
+    base: &str,
+    repo: &str,
+    files: &[RepoFile],
+    name: &str,
+    models_dir: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    let (folder, last) = name.split_at(name.rfind('/').map_or(0, |i| i + 1));
+    let names = match split_files(Path::new(last)) {
+        Some(parts) => parts.iter().map(|p| format!("{folder}{}", p.display())).collect(),
+        None => vec![name.to_string()],
+    };
+    // Every file has to be there before the first one is fetched.
+    let wanted = names
+        .iter()
+        .map(|n| {
+            let missing = || Error::new(Code::NotFound, "that file is not in the repository").with_detail(n.clone());
+            files.iter().find(|f| f.path == *n).ok_or_else(missing)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let total: u64 = wanted.iter().map(|f| f.size).sum();
+    let folder = models_dir.join(repo.replace('/', "__"));
+    let (mut before, mut first) = (0, None);
+    for file in wanted {
+        let dest = folder.join(safe_name(&file.path)?);
+        let url = format!("{base}/{}/resolve/main/{}", escaped(repo), escaped(&file.path));
+        download(&url, &dest, file.size, file.sha256.as_deref(), |done, of| progress(before + done, total.max(of)))?;
+        before += file.size;
+        first.get_or_insert(dest);
+    }
+    first.ok_or_else(|| Error::new(Code::NotFound, "that file is not in the repository"))
 }
 
 #[cfg(test)]
@@ -390,6 +417,41 @@ mod tests {
 
     fn payload() -> Vec<u8> {
         (0..40_000u32).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn pulls_every_file_of_a_split_model() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        // Answers each request with the path it asked for.
+        let h = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            while asked.len() < 2 {
+                let mut s = l.accept().unwrap().0;
+                let mut lines = BufReader::new(s.try_clone().unwrap()).lines().map_while(|l| l.ok());
+                let Some(first) = lines.next() else { continue };
+                lines.find(|l| l.is_empty());
+                let path = first.split(' ').nth(1).unwrap().to_string();
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}", path.len()).unwrap();
+                asked.push(path);
+            }
+            asked
+        });
+        let names = ["q/m-00001-of-00002.gguf", "q/m-00002-of-00002.gguf"];
+        let paths = names.map(|n| format!("/o/r/resolve/main/{n}"));
+        let files: Vec<RepoFile> =
+            names.iter().zip(&paths).map(|(n, p)| RepoFile { path: n.to_string(), size: p.len() as u64, sha256: None }).collect();
+        let dir = tmp("pull-split");
+        // Nothing is fetched when a part is missing.
+        assert_eq!(pull(&base, "o/r", &files[..1], names[0], &dir, |_, _| {}).unwrap_err().code, Code::NotFound);
+        let mut last = (0, 0);
+        let dest = pull(&base, "o/r", &files, names[0], &dir, |done, total| last = (done, total)).unwrap();
+        assert_eq!(h.join().unwrap(), paths);
+        assert_eq!(dest, dir.join("o__r").join("q").join("m-00001-of-00002.gguf"));
+        assert_eq!(std::fs::read_to_string(dir.join("o__r/q/m-00002-of-00002.gguf")).unwrap(), paths[1]);
+        let all = files.iter().map(|f| f.size).sum();
+        assert_eq!(last, (all, all));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -498,7 +560,7 @@ mod tests {
         for (name, asked) in names {
             let (url, h) = serve(d.clone(), true, None);
             let file = RepoFile { path: name.into(), size: d.len() as u64, sha256: Some(sha(&d)) };
-            let dest = pull(url.trim_end_matches("/f"), "some/repo", &file, &dir, |_, _| {}).unwrap();
+            let dest = pull(url.trim_end_matches("/f"), "some/repo", &[file], name, &dir, |_, _| {}).unwrap();
             assert_eq!(h.join().unwrap(), format!("GET /some/repo/resolve/main/{asked} HTTP/1.1"));
             assert!(dest == dir.join("some__repo").join(name) && std::fs::read(&dest).unwrap() == d, "{name}");
         }

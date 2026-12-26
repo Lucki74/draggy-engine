@@ -615,12 +615,8 @@ fn run() -> Result<()> {
                 }
                 ModelsCmd::Pull { repo, file } => {
                     let files = models::repo_files(models::HF_BASE, &repo)?;
-                    let f = files
-                        .iter()
-                        .find(|f| f.path == file)
-                        .ok_or_else(|| Error::new(Code::NotFound, "that file is not in the repository"))?;
                     let mut shown = 0;
-                    let dest = models::pull(models::HF_BASE, &repo, f, &dir, |done, total| {
+                    let dest = models::pull(models::HF_BASE, &repo, &files, &file, &dir, |done, total| {
                         let pct = (done * 100).checked_div(total).unwrap_or(0);
                         if pct != shown {
                             shown = pct;

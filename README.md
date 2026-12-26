@@ -55,6 +55,8 @@ If you have no model yet, download one from Hugging Face. This one is about 0.8 
 ./target/release/draggy-engine chat
 ```
 
+For a model that is split into several files, name the first (`…-00001-of-00003.gguf`), and `pull` fetches them all.
+
 Without a path, `chat` opens the first chat model in your library. The commands work the same in PowerShell, where the file is `draggy-engine.exe`. With `target/release` on your `PATH`, `draggy-engine` is enough, and the rest of this page writes it that way.
 
 On Windows, `./start.ps1` in PowerShell 7 builds the engine and opens the chat in one step. To limit its build, set `$env:CARGO_BUILD_JOBS = 4` first.
