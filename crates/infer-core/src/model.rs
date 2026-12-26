@@ -1074,6 +1074,9 @@ impl Model {
         // A file that does not fit would push itself out.
         let reading = (read_ahead && file_bytes < crate::hardware::ram_available())
             .then(|| ReadAhead::start(ck.shards.iter().map(|s| (s.bytes().clone(), 0..s.bytes().len())).collect()));
+        if read_ahead && reading.is_none() {
+            loading::skip();
+        }
         let emb_rows = {
             let (_, t) = ck.tensor("model.embed_tokens.weight").ok_or_else(|| missing("token_embd.weight"))?;
             match t.shape[..] {

@@ -1,21 +1,34 @@
 //! How far the weights of the model being loaded are, for whoever waits for them. A program loads one model at a time.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
 /// In thousandths.
 static SHARE: AtomicU32 = AtomicU32::new(0);
+static UNKNOWN: AtomicBool = AtomicBool::new(false);
 
 /// Another model is about to be loaded, and nothing of it is there yet.
 pub fn reset() {
     SHARE.store(0, Relaxed);
+    UNKNOWN.store(false, Relaxed);
 }
 
 /// A copy of about `bytes` of weights starts.
 pub fn expect(bytes: u64) {
     DONE.store(0, Relaxed);
     TOTAL.store(bytes, Relaxed);
+    UNKNOWN.store(false, Relaxed);
+}
+
+/// The weights are not copied ahead of their use, so nothing says how far they are.
+pub fn skip() {
+    UNKNOWN.store(true, Relaxed);
+}
+
+/// [`share`], or nothing when no copy counts it.
+pub fn known_share() -> Option<f64> {
+    (!UNKNOWN.load(Relaxed)).then(share)
 }
 
 /// `bytes` more of them are copied.

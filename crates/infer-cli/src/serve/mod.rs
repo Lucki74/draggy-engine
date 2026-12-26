@@ -441,16 +441,23 @@ impl Server {
     fn follow_load(&self, sock: &mut TcpStream, chunked: bool, gone: &AtomicBool) -> io::Result<()> {
         let mut events = http::Events::start(sock, chunked)?;
         if !self.ready() {
-            let mut told = loading::share();
-            events.send(&api::load_event(&self.path, Some(told)).to_string())?;
+            let line = |share: Option<f64>| {
+                let mut event = api::load_event(&self.path, Some(share.unwrap_or_default()));
+                if share.is_none() {
+                    event["data"] = json!({ "status": "loading" });
+                }
+                event.to_string()
+            };
+            let mut told = loading::known_share();
+            events.send(&line(told))?;
             while !self.ready() {
                 if self.stopping.load(Ordering::SeqCst) || gone.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let share = loading::share();
-                if share - told >= 0.01 {
+                let share = loading::known_share();
+                if told.zip(share).map_or(told != share, |(told, share)| share - told >= 0.01) {
                     told = share;
-                    events.send(&api::load_event(&self.path, Some(told)).to_string())?;
+                    events.send(&line(told))?;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -866,6 +873,10 @@ mod tests {
         assert!(next().contains(r#""value":0.25"#));
         loading::add(2);
         assert!(next().contains(r#""value":0.75"#));
+        // Nothing says how far weights are that are not read ahead, so the line has no share.
+        loading::skip();
+        let line = next();
+        assert!(line.contains(r#""status":"loading""#) && !line.contains("progress"), "{line}");
         server.stopping.store(true, Ordering::SeqCst);
         feed.join().unwrap().unwrap();
     }
