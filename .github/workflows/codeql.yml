@@ -9,6 +9,11 @@ on:
 
 permissions: {}
 
+# A new commit in a pull request cancels the run of the commit before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   analyze:
     runs-on: ubuntu-latest

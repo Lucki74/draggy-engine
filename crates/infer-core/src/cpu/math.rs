@@ -5,6 +5,7 @@ use super::Cpu;
 #[cfg(target_arch = "x86_64")]
 use super::Level;
 use crate::quant::{quantize_act, ActFmt};
+use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 
 /// `a * b + c`, fused where the level has the instruction. Without it `mul_add` is a slow call.
 #[inline(always)]
@@ -176,7 +177,7 @@ fn add_scaled_body<const F: bool>(x: &mut [f32], y: &[f32], s: f32) {
     }
 }
 
-/// `quantize_act` with a faster Q8_K encoder where the processor has one.
+/// `quantize_act` with faster Q8_0 and Q8_K encoders where the processor has them.
 pub fn quantize(cpu: Cpu, fmt: ActFmt, x: &[f32], out: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     if fmt == ActFmt::Q8K && cpu.level() != Level::Plain {
@@ -185,6 +186,14 @@ pub fn quantize(cpu: Cpu, fmt: ActFmt, x: &[f32], out: &mut [u8]) {
             if !unsafe { super::x86::quantize_q8k(x.as_ptr(), o.as_mut_ptr()) } {
                 o.fill(0);
             }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if fmt == ActFmt::Q8_0 && cpu.level() != Level::Plain {
+        for (x, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
+            // SAFETY: every level above plain has AVX2 and F16C, and the chunks have the sizes asked for.
+            unsafe { super::x86::quantize_q8_0(x.as_ptr(), o.as_mut_ptr()) };
         }
         return;
     }
@@ -202,9 +211,8 @@ pub fn from_f16(cpu: Cpu, x: &[u16], out: &mut [f32]) {
         return;
     }
     let _ = cpu;
-    for (o, v) in out.iter_mut().zip(x) {
-        *o = half::f16::from_bits(*v).to_f32();
-    }
+    // Where the processor can, as on 64-bit ARM, this converts four values with one instruction.
+    x.reinterpret_cast::<half::f16>().convert_to_f32_slice(out);
 }
 
 /// Converts f32 to f16 bits, rounding to the nearest.
@@ -217,9 +225,7 @@ pub fn to_f16(cpu: Cpu, x: &[f32], out: &mut [u16]) {
         return;
     }
     let _ = cpu;
-    for (o, v) in out.iter_mut().zip(x) {
-        *o = half::f16::from_f32(*v).to_bits();
-    }
+    out.reinterpret_cast_mut::<half::f16>().convert_from_f32_slice(x);
 }
 
 #[cfg(test)]
@@ -240,6 +246,29 @@ mod tests {
             }
         }
         assert_eq!(exp::<false>(f32::NEG_INFINITY), 0.0);
+    }
+
+    /// Every half float, and floats that need rounding, in lengths that leave each size of rest behind a group of four.
+    #[test]
+    fn half_floats_convert_as_one_at_a_time() {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let floats: Vec<f32> = (0..4099).map(|i| (i as f32 - 2049.0) * 1.000_244_1 * [1e-8, 1e-4, 1.0, 40.0][i % 4]).collect();
+        for cpu in Cpu::all() {
+            for rest in 0..9 {
+                let x = &all[..all.len() - rest];
+                let mut wide = vec![0f32; x.len()];
+                from_f16(cpu, x, &mut wide);
+                for (got, v) in wide.iter().zip(x) {
+                    assert_eq!(got.to_bits(), half::f16::from_bits(*v).to_f32().to_bits(), "{} {v:#06x}", cpu.name());
+                }
+                let x = &floats[..floats.len() - rest];
+                let mut half = vec![0u16; x.len()];
+                to_f16(cpu, x, &mut half);
+                for (got, v) in half.iter().zip(x) {
+                    assert_eq!(*got, half::f16::from_f32(*v).to_bits(), "{} {v}", cpu.name());
+                }
+            }
+        }
     }
 
     #[test]
@@ -296,6 +325,25 @@ mod tests {
             let (mut a, mut b) = (vec![1u8; 4 * 292], vec![2u8; 4 * 292]);
             quantize(cpu, ActFmt::Q8K, &x, &mut a);
             quantize(plain, ActFmt::Q8K, &x, &mut b);
+            assert_eq!(a, b, "{}", cpu.name());
+
+            // Halves between two steps, both zeros, NaN, infinity, and values so small that 127 / max overflows.
+            let mut x: Vec<f32> = (0..8 * 32).map(|i| (i % 255) as f32 * 0.5 - 63.5).collect();
+            x[0] = 127.0;
+            x[32..64].fill(0.0);
+            x[33] = -0.0;
+            x[70] = f32::NAN;
+            x[100] = f32::INFINITY;
+            x[101] = -1.0;
+            x[128..160].fill(f32::NAN);
+            x[160..192].fill(1e-44);
+            x[161] = -1e-44;
+            x[162] = 0.0;
+            x[192..224].fill(f32::MAX);
+            x[193] = f32::MIN;
+            let (mut a, mut b) = (vec![1u8; 8 * 34], vec![2u8; 8 * 34]);
+            quantize(cpu, ActFmt::Q8_0, &x, &mut a);
+            quantize(plain, ActFmt::Q8_0, &x, &mut b);
             assert_eq!(a, b, "{}", cpu.name());
         }
     }

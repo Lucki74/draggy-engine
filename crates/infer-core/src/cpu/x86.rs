@@ -9,6 +9,45 @@ use super::kquant::{Block, Panel, PANEL};
 use crate::iq_tables::KVALUES_IQ4NL;
 use std::arch::x86_64::*;
 
+/// A row of Q8_0 weights, or of four bits that stand for the values in `table` when `FOUR_BIT`, times four Q8_0
+/// activation rows. Each result is added up as for one row.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `nb` weight blocks and each of `a` as many Q8_0 blocks.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_rows<const FOUR_BIT: bool>(table: &[i8; 16], w: *const u8, a: [*const u8; 4], nb: usize) -> [f32; 4] {
+    let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(table.as_ptr().cast()));
+    let (low, ones) = (_mm_set1_epi8(15), _mm256_set1_epi16(1));
+    let scale = |p: *const u8| _mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned())));
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for b in 0..nb {
+        let wb = w.add(b * if FOUR_BIT { 18 } else { 34 });
+        let x = if FOUR_BIT {
+            // The low halves of 16 bytes are the first 16 weights, the high halves the rest.
+            let packed = _mm_loadu_si128(wb.add(2).cast());
+            let places = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(packed), low), _mm_and_si128(packed, low));
+            _mm256_shuffle_epi8(table, places)
+        } else {
+            _mm256_loadu_si256(wb.add(2).cast())
+        };
+        let (ax, dw) = (_mm256_sign_epi8(x, x), scale(wb));
+        for (acc, a) in acc.iter_mut().zip(a) {
+            let ab = a.add(b * 34);
+            let y = _mm256_loadu_si256(ab.add(2).cast());
+            // The activations don't reach -128, so the sums of two products fit 16 bits.
+            let pairs = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(y, x));
+            let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
+            let d = _mm_cvtss_f32(_mm_mul_ss(dw, scale(ab)));
+            *acc = _mm256_fmadd_ps(sums, _mm256_set1_ps(d), *acc);
+        }
+    }
+    acc.map(|acc| {
+        let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
+    })
+}
+
 /// Dot product of a Q4_0 or IQ4_NL row with a Q8_0 row. A weight is four bits that pick one of the 16 values in `table`,
 /// and 32 weights share a scale.
 ///
@@ -36,6 +75,37 @@ pub unsafe fn dot_4bit(table: &[i8; 16], w: *const u8, a: *const u8, nb: usize) 
     let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
     let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
+}
+
+/// Encodes 32 activations as `quantize_act` does in Q8_0.
+///
+/// # Safety
+/// Needs AVX2 and F16C. `x` holds 32 floats and `out` has room for a Q8_0 block of 34 bytes.
+#[target_feature(enable = "avx2,f16c")]
+pub unsafe fn quantize_q8_0(x: *const f32, out: *mut u8) {
+    let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let v = [0, 8, 16, 24].map(|i| _mm256_loadu_ps(x.add(i)));
+    let mut top = _mm256_setzero_ps();
+    for v in v {
+        // With NaN in the first operand the second is the result, so the largest value so far stays.
+        top = _mm256_max_ps(_mm256_and_ps(abs, v), top);
+    }
+    let mut lanes = [0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), top);
+    let amax = lanes.iter().fold(0f32, |a, b| a.max(*b));
+    let d = _mm_cvtsi128_si32(_mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_set_ss(amax / 127.0)));
+    (out as *mut u16).write_unaligned(d as u16);
+    let id = _mm256_set1_ps(if amax != 0.0 { 127.0 / amax } else { 0.0 });
+    // As in a cast: NaN becomes 0 and values out of range stop at the ends.
+    let q = v.map(|v| {
+        let v = _mm256_mul_ps(v, id);
+        let v = _mm256_and_ps(v, _mm256_cmp_ps::<_CMP_ORD_Q>(v, v));
+        let v = _mm256_max_ps(_mm256_min_ps(v, _mm256_set1_ps(127.0)), _mm256_set1_ps(-128.0));
+        _mm256_cvtps_epi32(v)
+    });
+    let bytes = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    _mm256_storeu_si256(out.add(2) as *mut __m256i, _mm256_permutevar8x32_epi32(bytes, order));
 }
 
 /// Encodes 256 activations as `quantize_act` does. False when the block is all zeros.
@@ -616,4 +686,43 @@ pub unsafe fn add_rows_avx512(out: *mut f32, rows: *const f32, width: usize, wei
         _mm512_mask_storeu_ps(out.add(at), part, s);
         at += 16;
     }
+}
+
+/// Dot product of a Q4_1, Q5_0 or Q5_1 row with a Q8_0 row. `FIRST` is where the 16 bytes of low halves begin in a block
+/// of `SIZE` bytes. The five-bit types have the fifth bit of all 32 weights in the four bytes before them.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `nb` blocks of `SIZE` bytes and `a` holds `nb` of 34.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_split<const SIZE: usize, const FIRST: usize, const FIVE: bool, const MIN: bool>(
+    w: *const u8,
+    a: *const u8,
+    nb: usize,
+) -> f32 {
+    let (low, ones) = (_mm_set1_epi8(15), _mm256_set1_epi16(1));
+    let scale = |p: *const u8| _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned()))));
+    // Byte i of a register takes byte i / 8 of the fifth bits and keeps bit i % 8 of it.
+    let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let mut acc = _mm256_setzero_ps();
+    for i in 0..nb {
+        let (wb, ab) = (w.add(i * SIZE), a.add(i * 34));
+        let packed = _mm_loadu_si128(wb.add(FIRST).cast());
+        let mut x = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(packed), low), _mm_and_si128(packed, low));
+        if FIVE {
+            let high = _mm256_set1_epi32(wb.add(FIRST - 4).cast::<i32>().read_unaligned());
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(high, spread), bits), bits);
+            x = _mm256_or_si256(x, _mm256_and_si256(set, _mm256_set1_epi8(16)));
+        }
+        let y = _mm256_loadu_si256(ab.add(2).cast());
+        // A weight is at most 31, so two products fit 16 bits.
+        let products = _mm256_madd_epi16(_mm256_maddubs_epi16(x, y), ones);
+        let activations = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), y), ones);
+        let (d, da) = (scale(wb), scale(ab));
+        // Without a minimum the five-bit weights are centred on 16.
+        let min = if MIN { scale(wb.add(2)) } else { -16.0 * d };
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(products), _mm256_set1_ps(d * da), acc);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(activations), _mm256_set1_ps(min * da), acc);
+    }
+    sum(acc)
 }
