@@ -1386,7 +1386,7 @@ fn a_key_keeps_others_out() {
 
 #[test]
 fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
-    let file = |penalty| model_and_numbers(TEMPLATE, &[("general.sampling.penalty_repeat", penalty)]);
+    let file = |penalty| model_and_numbers(TEMPLATE, &[("general.sampling.penalty_repeat", penalty), ("general.sampling.temp", 0.5)]);
     for (penalty, used) in [(1000.0, false), (0.0, false), (f32::NAN, false), (1.5, true)] {
         let s = Server::start_model(256, &file(penalty), "127.0.0.1", |c| c);
         let (status, v) = s.chat("hello", json!({}));
@@ -1396,6 +1396,8 @@ fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
             s.until("warned", warned);
         }
         assert_eq!(warned(), !used, "{}", s.log());
+        let params = &s.get("/props").1["default_generation_settings"]["params"];
+        assert_eq!((&params["repeat_penalty"], &params["temperature"]), (&json!(if used { 1.5 } else { 1.0 }), &json!(0.5)));
     }
 }
 

@@ -17,7 +17,6 @@ use api::{Form, Labels, Refusal};
 use clap::Args;
 use embeddings::Embeddings;
 use format::Format;
-use infer_core::gguf::Gguf;
 use infer_core::hardware;
 use infer_core::loading;
 use infer_core::model::{KvType, Model};
@@ -227,33 +226,30 @@ fn keys(line: Option<String>, variable: Option<OsString>) -> Result<Vec<String>>
 }
 
 /// llama-server's defaults, then what the model file recommends, then the command line.
-fn defaults(args: &ServeArgs) -> Result<SamplerParams> {
+fn defaults(args: &ServeArgs, model: &Model) -> SamplerParams {
     let mut p = SamplerParams { temperature: 0.8, ..Default::default() };
-    if args.model.is_file() && args.model.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
-        let g = Gguf::open(&args.model)?;
-        let any = f32::MIN..=f32::MAX;
-        for (name, slot, range) in [
-            ("temp", &mut p.temperature, any.clone()),
-            ("top_p", &mut p.top_p, any.clone()),
-            ("min_p", &mut p.min_p, any.clone()),
-            ("xtc_probability", &mut p.xtc_probability, any.clone()),
-            ("xtc_threshold", &mut p.xtc_threshold, any),
-            ("penalty_repeat", &mut p.repeat_penalty, api::REPEAT_PENALTIES),
-        ] {
-            let Some(value) = g.get_f64(&format!("general.sampling.{name}")).map(|v| v as f32) else { continue };
-            // A request could not ask for it either.
-            if range.contains(&value) {
-                *slot = value;
-            } else {
-                say(format_args!("the model file recommends {value} for '{name}', which is out of range and not used"));
-            }
+    let any = f32::MIN..=f32::MAX;
+    for (name, slot, range) in [
+        ("temp", &mut p.temperature, any.clone()),
+        ("top_p", &mut p.top_p, any.clone()),
+        ("min_p", &mut p.min_p, any.clone()),
+        ("xtc_probability", &mut p.xtc_probability, any.clone()),
+        ("xtc_threshold", &mut p.xtc_threshold, any),
+        ("penalty_repeat", &mut p.repeat_penalty, api::REPEAT_PENALTIES),
+    ] {
+        let Some(value) = model.recommended.get(name).and_then(|v| v.as_f64()).map(|v| v as f32) else { continue };
+        // A request could not ask for it either.
+        if range.contains(&value) {
+            *slot = value;
+        } else {
+            say(format_args!("the model file recommends {value} for '{name}', which is out of range and not used"));
         }
-        let whole = |k: &str| g.get(&format!("general.sampling.{k}")).and_then(|v| v.as_i64());
-        p.top_k = whole("top_k").map_or(p.top_k, |k| k.clamp(0, u32::MAX as i64) as u32);
-        p.penalty_last_n = whole("penalty_last_n").map_or(p.penalty_last_n, |n| usize::try_from(n).unwrap_or(usize::MAX));
     }
+    let whole = |name: &str| model.recommended.get(name).and_then(|v| v.as_i64());
+    p.top_k = whole("top_k").map_or(p.top_k, |k| k.clamp(0, u32::MAX as i64) as u32);
+    p.penalty_last_n = whole("penalty_last_n").map_or(p.penalty_last_n, |n| usize::try_from(n).unwrap_or(usize::MAX));
     p.min_p = args.min_p.unwrap_or(p.min_p);
-    Ok(p)
+    p
 }
 
 /// The context window to run with, or why there is no memory for it.
@@ -327,8 +323,8 @@ impl Server {
     /// Loads the model and writes replies until that is no longer possible.
     fn work(&self, args: &ServeArgs, kv: KvType, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<()> {
         let start = Instant::now();
-        let defaults = defaults(args)?;
         let model = load(&args.model)?;
+        let defaults = defaults(args, &model);
         let n_ctx = context(args, &model, kv, on_cpu || crate::no_gpu(), hardware::ram_available())?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let sess = worker::session(&model, n_ctx, kv)?;
