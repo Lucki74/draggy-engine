@@ -933,7 +933,8 @@ fn a_model_that_shows_no_format_for_calls_answers_in_text() {
     let s = Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c);
     let (status, v) = s.chat("hello", json!({ "tools": light() }));
     assert_eq!((status, content(&v)), (200, "Hello world"), "{v}");
-    assert!(s.log().contains("nothing shows how this model writes tool calls"));
+    // The log is read on another thread, so it can be behind the reply.
+    s.until("logged", || s.log().contains("nothing shows how this model writes tool calls"));
     refused(s.chat("hello", json!({ "tools": light(), "tool_choice": "required" })), 400, "E7003");
 }
 
@@ -1065,7 +1066,11 @@ fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
         let s = Server::start_model(256, &file(penalty), "127.0.0.1", |c| c);
         let (status, v) = s.chat("hello", json!({}));
         assert_eq!(status, 200, "{v}");
-        assert_eq!(s.log().contains("'penalty_repeat', which is out of range"), !used, "{}", s.log());
+        let warned = || s.log().contains("'penalty_repeat', which is out of range");
+        if !used {
+            s.until("warned", warned);
+        }
+        assert_eq!(warned(), !used, "{}", s.log());
     }
 }
 
