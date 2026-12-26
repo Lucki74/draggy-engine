@@ -254,8 +254,8 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
 
 /// Finds the special tokens in `text`: where each one starts and ends, and which it is. `specials` begins with the longest,
 /// and the first of them go first, as in llama.cpp. The text is read a few times for each length that they have, no matter
-/// how many there are or in how many pieces the others have cut it.
-fn find_specials(specials: &[(String, u32)], text: &str) -> Vec<(usize, usize, u32)> {
+/// how many there are or in how many pieces the others have cut it. Those that `wanted` turns down are not looked for.
+fn find_specials(specials: &[(String, u32)], text: &str, wanted: impl Fn(u32) -> bool) -> Vec<(usize, usize, u32)> {
     let mut taken = vec![false; text.len()];
     let mut found = Vec::new();
     for words in specials.chunk_by(|a, b| a.0.len() == b.0.len()) {
@@ -265,7 +265,7 @@ fn find_specials(specials: &[(String, u32)], text: &str) -> Vec<(usize, usize, u
         for (word, start) in places {
             let end = start + len;
             // Those before it are at least as long, so one that is in the way covers its first or its last byte.
-            if !taken[start] && !taken[end - 1] && text.as_bytes()[start..end] == *words[word].0.as_bytes() {
+            if wanted(words[word].1) && !taken[start] && !taken[end - 1] && text.as_bytes()[start..end] == *words[word].0.as_bytes() {
                 taken[start..end].fill(true);
                 found.push((start, end, words[word].1));
             }
@@ -681,15 +681,8 @@ impl Tokenizer {
                 out.push(b);
             }
         }
-        let specials = match self.model {
-            _ if parse_special => find_specials(&self.specials, text),
-            Model::Gemma4 => {
-                let mut plain = self.specials.clone();
-                plain.retain(|(_, id)| self.kinds[*id as usize] == TokKind::UserDefined);
-                find_specials(&plain, text)
-            }
-            _ => Vec::new(),
-        };
+        // Added tokens that aren't control tokens are found in any text, as in llama.cpp.
+        let specials = find_specials(&self.specials, text, |id| parse_special || self.kinds[id as usize] == TokKind::UserDefined);
         let (mut first_text, mut at) = (true, 0);
         for (start, end, special) in specials.into_iter().map(|(start, end, id)| (start, end, Some(id))).chain([(text.len(), 0, None)]) {
             let part = &text[at..start];
@@ -1116,7 +1109,7 @@ mod tests {
             let text: String = (0..next() % 20).map(|_| ['a', 'b', 'é', 'c'][next() % 4]).collect();
             // Some without the last ones, which are found nearly everywhere.
             let specials = &specials[..3 + next() % 4];
-            assert_eq!(find_specials(specials, &text), one_after_the_other(specials, &text), "{text}");
+            assert_eq!(find_specials(specials, &text, |_| true), one_after_the_other(specials, &text), "{text}");
         }
     }
 
@@ -1147,7 +1140,7 @@ mod tests {
                 (seed >> 33) as usize
             };
             let text: String = (0..next() % 20).map(|_| ["a", "b", "é", "c"][next() % 4]).collect();
-            assert_eq!(find_specials(&specials, &text), one_after_the_other(&specials, &text), "{text}");
+            assert_eq!(find_specials(&specials, &text, |_| true), one_after_the_other(&specials, &text), "{text}");
         }
     }
 
@@ -1164,6 +1157,16 @@ mod tests {
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it ends soon");
+    }
+
+    #[test]
+    fn added_tokens_are_found_without_parsing_special_ones() {
+        let mut tk = tokenizer(["a", "<think>", "<|end|>"].map(String::from).to_vec());
+        tk.kinds = vec![TokKind::Normal, TokKind::UserDefined, TokKind::Control];
+        tk.specials = vec![("<think>".into(), 1), ("<|end|>".into(), 2)];
+        assert_eq!(tk.encode("a<think>a", false, false), [0, 1, 0]);
+        assert_eq!(tk.encode("a<|end|>", false, true), [0, 2]);
+        assert!(!tk.encode("a<|end|>", false, false).contains(&2));
     }
 
     #[test]
