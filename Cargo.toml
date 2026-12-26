@@ -20,7 +20,7 @@ serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "
 half = "2"
 fancy-regex = "0.14"
 minijinja = { version = "2", features = ["builtins", "fuel", "json", "loop_controls", "preserve_order"] }
-minijinja-contrib = { version = "2", features = ["pycompat"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
 dirs = "6"
 log = "0.4"
