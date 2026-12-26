@@ -7,30 +7,89 @@ use infer_core::reasoning::Part;
 pub struct Marks {
     pub open: &'static str,
     pub end: &'static str,
-    /// The white space that templates put after `open`, before `end` and after it.
+    /// The words that templates put after `open`, before `end` and after it.
     pub space: [&'static str; 3],
     /// More reasoning can follow the answer, and `end` can turn up without `open`.
     again: bool,
+    /// How each message of a reply begins, if a reply can have several.
+    pub header: Option<Header>,
+}
+
+/// The words that say whom a message is for, such as `<|start|>assistant to=user<|message|>`. The prompt ends after `start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub start: &'static str,
+    /// Before the name.
+    pub to: &'static str,
+    /// After the name.
+    pub end: &'static str,
+}
+
+/// No tool has a longer name than this.
+const MAX_NAME: usize = 256;
+
+enum Read {
+    /// So many bytes are a header.
+    Header(usize),
+    /// It can still become one.
+    More,
+    No,
+}
+
+impl Header {
+    /// Whom an answer is for.
+    pub fn user(&self) -> String {
+        [self.to, "user", self.end].concat()
+    }
+
+    /// A header at the start of `text`. The words before its end are optional.
+    fn read(&self, text: &str) -> Read {
+        let rest = text.strip_prefix(self.start).unwrap_or(text);
+        if self.start.starts_with(rest) || self.to.starts_with(rest) || self.end.starts_with(rest) && rest != self.end {
+            return Read::More;
+        }
+        let name = rest.strip_prefix(self.to).unwrap_or(rest);
+        let length = match name.len() == rest.len() {
+            true => 0,
+            false => name.find(|c: char| c.is_whitespace() || self.end.starts_with(c)).unwrap_or(name.len()),
+        };
+        match &name[length..] {
+            _ if length > MAX_NAME => Read::No,
+            end if end.starts_with(self.end) => Read::Header(text.len() - end.len() + self.end.len()),
+            end if self.end.starts_with(end) => Read::More,
+            _ => Read::No,
+        }
+    }
 }
 
 /// Those of most models come first, so that a template that knows several keeps them.
 pub const MARKS: &[Marks] = &[
-    Marks { open: "<think>", end: "</think>", space: ["\n", "\n", "\n\n"], again: false },
+    Marks { open: "<think>", end: "</think>", space: ["\n", "\n", "\n\n"], again: false, header: None },
     // NemoChonk and other models of Mistral
-    Marks { open: "[THINK]", end: "[/THINK]", space: ["", "", ""], again: false },
+    Marks { open: "[THINK]", end: "[/THINK]", space: ["", "", ""], again: false, header: None },
     // Gemma 4. It can write an empty block or a single end mark after its answer, which llama.cpp drops as well.
-    Marks { open: "<|channel>thought", end: "<channel|>", space: ["\n", "\n", ""], again: true },
+    Marks { open: "<|channel>thought", end: "<channel|>", space: ["\n", "\n", ""], again: true, header: None },
+    // Muse Glimmer. Its reasoning is a message of its own.
+    Marks {
+        open: " to=self<|message|>",
+        end: "<|eom|>",
+        space: ["", "", "<|start|>assistant to=user<|message|>"],
+        again: true,
+        header: Some(Header { start: "<|start|>assistant", to: " to=", end: "<|message|>" }),
+    },
 ];
 
 impl Marks {
     /// The marks that a chat template knows.
     pub fn of(template: &str) -> Option<&'static Marks> {
-        MARKS.iter().find(|m| template.contains(m.end))
+        let begins = |m: &Marks| m.header.is_none_or(|h| template.contains(&[h.start, m.open].concat()));
+        MARKS.iter().find(|m| template.contains(m.end) && begins(m))
     }
 
     /// Whether a token with this text is a mark or begins one.
     pub fn writes(&self, token: &str) -> bool {
-        token == self.end || token.len() > 1 && self.open.starts_with(token)
+        let begins = |word: &str| token.len() > 1 && word.starts_with(token);
+        token == self.end || begins(self.open) || self.header.is_some_and(|h| begins(h.start) || begins(h.end))
     }
 }
 
@@ -78,6 +137,8 @@ enum At {
     Reasoning,
     /// Right after `</think>`, whose blank line is not part of the answer.
     Closed,
+    /// Before the header of a message.
+    Header,
     Answer,
 }
 
@@ -105,7 +166,7 @@ impl Split {
 
     /// For a model that opens the block itself.
     pub fn maybe(marks: &'static Marks) -> Split {
-        Split::new(At::Start, marks)
+        Split::new(if marks.header.is_some() { At::Header } else { At::Start }, marks)
     }
 
     /// For a prompt that ends right after a reasoning block.
@@ -143,7 +204,7 @@ impl Split {
 
     /// Whether a reasoning block can still open.
     pub fn may_open(&self) -> bool {
-        self.at == At::Start
+        matches!(self.at, At::Start | At::Header)
     }
 
     pub fn push(&mut self, piece: &str) -> Vec<(Part, String)> {
@@ -181,7 +242,22 @@ impl Split {
                     if self.held.is_empty() {
                         break;
                     }
-                    self.at = if self.at == At::Opened { At::Reasoning } else { At::Answer };
+                    self.at = match self.at {
+                        At::Opened => At::Reasoning,
+                        _ if self.marks.header.is_some() => At::Header,
+                        _ => At::Answer,
+                    };
+                }
+                At::Header => {
+                    let read = self.marks.header.map_or(Read::No, |h| h.read(&self.held));
+                    match read {
+                        Read::More if !last => break,
+                        Read::Header(length) => {
+                            let header: String = self.held.drain(..length).collect();
+                            self.at = if header.ends_with(self.marks.open) { At::Opened } else { At::Answer };
+                        }
+                        _ => self.at = At::Answer,
+                    }
                 }
                 At::Reasoning => {
                     let (end, or) = (self.held.find(self.marks.end), self.or.as_ref().and_then(|or| self.held.find(or)));
@@ -224,6 +300,8 @@ impl Split {
                     self.held.drain(..len);
                     if open == Some((i, len)) {
                         self.at = At::Opened;
+                    } else if self.marks.header.is_some() {
+                        self.at = At::Header;
                     }
                 }
                 At::Answer => {
@@ -303,7 +381,7 @@ mod tests {
         assert_eq!(Marks::of("{% for part in text.split('<channel|>') %}").unwrap().open, "<|channel>thought");
         assert_eq!(Marks::of("<think></think> <channel|> [/THINK]").unwrap().open, "<think>");
         assert_eq!(Marks::of("{{ m.content }} <|channel|>"), None);
-        let [_, _, gemma] = MARKS else { panic!() };
+        let gemma = &MARKS[2];
         assert!(gemma.writes("<|channel>") && gemma.writes("<channel|>") && !gemma.writes("<") && !gemma.writes("thought"));
     }
 
@@ -320,6 +398,31 @@ mod tests {
         assert_eq!(split(gemma, "<|channel>thought\n<channel|>hi<|channel>thought\n<channel|>"), pair("", "hi"));
         assert_eq!(split(gemma, "hi<channel|> you <|chan"), pair("", "hi you <|chan"));
         assert_eq!(split(|| Split::inside(&MARKS[2]), "a<channel|>b"), pair("a", "b"));
+    }
+
+    #[test]
+    fn a_reply_can_be_several_messages() {
+        let muse = || Split::maybe(&MARKS[3]);
+        let all = " to=self<|message|>a < b<|eom|><|start|>assistant to=commentary<|message|>Wait. <|eom|><|start|>assistant to=user<|message|>hi to=you";
+        assert_eq!(split(muse, all), pair("a < b", "Wait. hi to=you"));
+        assert_eq!(split(muse, " to=user<|message|> to=self\nhi"), pair("", " to=self\nhi"));
+        assert_eq!(split(muse, "<|message|>hi"), pair("", "hi"));
+        assert_eq!(split(muse, " to=self<|message|>a<|eom|><|start|>assistant to=self<|message|>b"), pair("ab", ""));
+        assert_eq!(
+            split(muse, " to=read_file<|message|><x>1</x><|eom|><|start|>assistant to=ls<|message|><x>2</x>"),
+            pair("", "<x>1</x><x>2</x>")
+        );
+        // What only looks like a header is kept.
+        for text in ["hi", " to=a b<|message|>", " to=", " to=user<|mess", "<|start|>user"] {
+            assert_eq!(split(muse, text), pair("", text));
+        }
+        let long = format!(" to={}<|message|>", "x".repeat(MAX_NAME + 1));
+        assert_eq!(split(muse, &long), pair("", &long));
+        assert_eq!(split(|| Split::inside(&MARKS[3]), "a<|eom|><|start|>assistant to=user<|message|>b"), pair("a", "b"));
+        assert_eq!(Marks::of("'<|start|>assistant to=self<|message|>' '<|eom|>'"), Some(&MARKS[3]));
+        assert_eq!(Marks::of("'<|start|>assistant<|message|>' '<|eom|>'"), None);
+        let shown = ["<|start|>", "<|message|>", "<|eom|>"].map(|t| MARKS[3].writes(t));
+        assert!(shown == [true; 3] && !MARKS[3].writes("<|eot|>") && !MARKS[2].writes("<|message|>"));
     }
 
     /// The text of a call can hold the marks, for example when it writes a file about them.

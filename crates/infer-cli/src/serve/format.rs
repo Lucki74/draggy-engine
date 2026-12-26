@@ -1,7 +1,7 @@
 //! How a model writes tool calls. Common formats are listed here. Any other one is read from the chat template, which gets
 //! calls with known names and values to write down.
 
-use super::text::MARKS;
+use super::text::{Header, Marks, MARKS};
 use super::tools::inside;
 use infer_core::schema::{literal, Notation};
 use serde_json::{json, Map, Value};
@@ -231,7 +231,9 @@ impl Format {
 
     /// The format of a model. `ends` are the texts that end a reply. None if nobody can tell how it writes a call.
     pub fn of(template: &str, render: Render, ends: &[&str], tokens: &[String]) -> Option<Format> {
-        let Some(mut format) = Format::listed(template, tokens) else { return derived(render, ends) };
+        let Some(mut format) = Format::listed(template, tokens) else {
+            return derived(render, ends, Marks::of(template).and_then(|m| m.header));
+        };
         format.several |= writes_several(render);
         Some(format)
     }
@@ -358,8 +360,9 @@ impl Writer<'_> {
 
 /// Whether a template writes more than the first call of a message.
 fn writes_several(render: Render) -> bool {
-    let both = Writer { render }.calls(&[values(1), values(1)]);
-    both.is_some_and(|text| text.matches(TOOLS[1]).count() > text.matches(TOOLS[0]).count().saturating_sub(1))
+    // The list of tools names the second one too.
+    let named = |calls: &[_]| Writer { render }.calls(calls).map(|text| text.matches(TOOLS[1]).count());
+    named(&[values(1), values(1)]).is_some_and(|both| both > named(&[values(1)]).unwrap_or(0))
 }
 
 /// Length of what two texts have in common at their start.
@@ -377,7 +380,7 @@ fn around<'a>(text: &'a str, word: &str) -> Option<(&'a str, &'a str)> {
     text.split_once(word).filter(|(_, rest)| !rest.contains(word))
 }
 
-fn derived(render: Render, ends: &[&str]) -> Option<Format> {
+fn derived(render: Render, ends: &[&str], header: Option<Header>) -> Option<Format> {
     let w = Writer { render };
     let one = w.calls(&[values(3)])?;
     let asked = w.write(None)?;
@@ -385,12 +388,18 @@ fn derived(render: Render, ends: &[&str]) -> Option<Format> {
     let (_, tail) = said.rsplit_once(ANSWER)?;
     // What the model itself writes: from the prompt for its reply to the end of the turn.
     let reply = |full: &str| -> Option<String> {
-        let name = full.rfind(USER)? + full[full.rfind(USER)?..].find(TOOLS[0])?;
+        let asked_for = full.rfind(USER)?;
+        // A header can say the name too, and that is not part of the call.
+        let named = header.map(|h| [h.to, TOOLS[0], h.end].concat());
+        let named = named.and_then(|named| Some(asked_for + full[asked_for..].find(&named)? + named.len()));
+        let from = named.unwrap_or(asked_for);
+        let name = from + full[from..].find(TOOLS[0])?;
         let mut start = if full.starts_with(&asked) { asked.len() } else { common(full, &said) };
         // Two marks can begin alike.
         if let Some(mark) = full[..start.min(name)].rfind(['<', '[']).filter(|i| !full[*i..start.min(name)].contains(['>', ']'])) {
             start = mark;
         }
+        let start = start.max(from);
         let head = full.get(start..name)?;
         let start = start + MARKS.iter().filter_map(|m| Some(head.rfind(m.end)? + m.end.len())).max().unwrap_or(0);
         let mut text = &full[start..];
@@ -423,8 +432,10 @@ fn derived(render: Render, ends: &[&str]) -> Option<Format> {
         let first = format!("{before}{}{after}{arguments}", TOOLS[0]);
         let last = format!("{}{after}{arguments}{end}", TOOLS[1]);
         let again = both.strip_prefix(&first)?.strip_suffix(&last)?;
-        Some(Text::from(again.to_string())).filter(|t| !t.is_empty())
+        Some(Text::from(again.to_string())).filter(|t| !t.is_empty() && !t.contains(TOOLS[1]))
     });
+    // With headers each call is a message of its own.
+    let several = again.is_some() || header.is_some() && writes_several(render);
     let (open, alone) = opening(before)?;
     // It would turn up in ordinary answers too.
     if said[said.rfind(USER)?..].contains(&open) {
@@ -439,7 +450,7 @@ fn derived(render: Render, ends: &[&str]) -> Option<Format> {
     }
     let before = before[open.len()..].to_string().into();
     let body = Body::Exact(Exact { before, after: after.into(), tags, notation: Notation::Json, end: end.into(), again: again.clone() });
-    Some(Format { open: open.into(), alone, ends_reasoning: false, several: again.is_some(), body })
+    Some(Format { open: open.into(), alone, ends_reasoning: false, several, body })
 }
 
 /// What stands around [`ODD`] beside the usual words.
@@ -676,7 +687,8 @@ pub mod tests {
                 let json = if python { reply.replace(">True<", ">true<").replace(">False<", ">false<") } else { reply.to_string() };
                 let json = if python { json.replace("\nTrue\n", "\ntrue\n").replace("\nFalse\n", "\nfalse\n") } else { json };
                 let reply = json.trim_end();
-                let grammar = format.grammar(&tools, Choice::Auto, true, &Split::off(), &Meter::default()).map_err(|e| e.to_string())?;
+                let split = Marks::of(template).map_or_else(Split::off, Split::maybe);
+                let grammar = format.grammar(&tools, Choice::Auto, true, &split, &Meter::default()).map_err(|e| e.to_string())?;
                 let mut m = Matcher::new(grammar).map_err(|e| e.to_string())?;
                 let rest = &reply[format.open.len()..];
                 if !m.advance(rest.as_bytes()).unwrap() || !m.may_end() {
@@ -733,6 +745,40 @@ pub mod tests {
             let format = round_trip(&template, "<s>", &["<|end|>"]).unwrap();
             assert!(format.open == open && format.ends_reasoning && format.several, "{format:?}");
         }
+    }
+
+    /// The header of a message says the tool's name before the call does.
+    #[test]
+    fn a_header_is_no_part_of_a_call() {
+        let value = "{%- if v is string or v is number and v is not boolean %}{{ v }}{%- else %}{{ v | tojson }}{%- endif %}";
+        let arguments = named("<atem:parameter name=\"", &format!("\">{value}</atem:parameter>\n"), "");
+        let call = format!(
+            "<|start|>assistant to={{{{ f.name }}}}<|message|><atem:function_calls>\n<atem:invoke name=\"{{{{ f.name }}}}\">{{{{ '\\n' }}}}{arguments}</atem:invoke>\n</atem:function_calls>"
+        );
+        let template = format!(
+            "{{%- if tools %}}{{{{ tools | tojson }}}} such as {{{{ tools[0].function.name }}}}{{%- endif %}}{{%- for m in messages %}}{{%- if m.role != 'assistant' %}}<|start|>{{{{ m.role }}}}<|message|>{{{{ m.content }}}}\
+            {{%- else %}}{{%- if m.reasoning %}}<|start|>assistant to=self<|message|>{{{{ m.reasoning }}}}<|eom|>{{%- endif %}}\
+            {{%- for c in m.tool_calls %}}{{%- set f = c.function %}}{call}{{%- if not loop.last %}}<|eom|>{{%- endif %}}\
+            {{%- else %}}<|start|>assistant to=user<|message|>{{{{ m.content }}}}{{%- endfor %}}{{%- endif %}}<|eot|>{{%- endfor %}}\
+            {{%- if add_generation_prompt %}}<|start|>assistant{{%- endif %}}"
+        );
+        let format = round_trip(&template, "", &["<|eot|>"]).unwrap();
+        assert!(format.open == "<atem:function_calls>" && format.several && !format.alone, "{format:?}");
+        let tools = [Tool { name: "edit", parameters: None }, Tool { name: "ls", parameters: None }];
+        let split = Split::maybe(Marks::of(&template).unwrap());
+        let fits = |choice, several, text: &str| {
+            let mut m = Matcher::new(format.grammar(&tools, choice, several, &split, &Meter::default()).unwrap()).unwrap();
+            m.advance(text.as_bytes()).unwrap() && m.may_end()
+        };
+        let one = |name: &str| {
+            format!(" to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n</atem:invoke>\n</atem:function_calls>")
+        };
+        let thought = " to=self<|message|>I look.<|eom|><|start|>assistant";
+        let both = format!("{}<|eom|><|start|>assistant{}", one("edit"), one("ls"));
+        assert!(fits(Choice::Must, false, &one("ls")));
+        assert!(fits(Choice::Must, false, &format!("{thought}{}", one("edit"))));
+        assert!(fits(Choice::Must, true, &both) && !fits(Choice::Must, false, &both));
+        assert!(!fits(Choice::Must, false, &one("rm")) && !fits(Choice::Must, false, " to=user<|message|>hi"));
     }
 
     #[test]
@@ -805,7 +851,6 @@ pub mod tests {
                 "<|im_end|>",
                 "<|eot_id|>",
                 "<|eom_id|>",
-                "<|eom|>",
                 "<|eot|>",
                 "<turn|>",
                 "<|end|>",

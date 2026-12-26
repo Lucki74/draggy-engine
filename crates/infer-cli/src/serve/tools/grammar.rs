@@ -79,6 +79,7 @@ impl Format {
             calls.push(format!("call-{i}"));
         }
         let (open, calls) = (literal(&self.open), calls.join(" | "));
+        let header = split.marks().header;
         let mut anew = several && !self.alone;
         let _ = match &self.body {
             Body::Json { before_name, close, .. } => {
@@ -97,10 +98,19 @@ impl Format {
                 writeln!(out, "body ::= {} ({calls}) {more} {}", format::rule(&e.before), format::rule(&e.end))
             }
         };
-        let more = if anew { format!("(space {open} body)*") } else { String::new() };
+        // With headers each call is a message of its own, and its header says the name as well.
+        let head = header.map(|h| {
+            let names: Vec<String> = tools.iter().map(|t| literal(&self.written(t.name))).collect();
+            format!("{} ({}) {} ", literal(h.to), names.join(" | "), literal(h.end))
+        });
+        let before_next = match (&head, header) {
+            (Some(head), Some(h)) => format!("{} {head}", literal(&[split.marks().end, h.start].concat())),
+            _ => "space ".to_string(),
+        };
+        let more = if anew { format!("({before_next}{open} body)*") } else { String::new() };
         let start = match choice {
             Choice::Auto => String::new(),
-            Choice::Must => format!("thinking {open} "),
+            Choice::Must => format!("thinking {}{open} ", head.unwrap_or_default()),
         };
         Grammar::parse_within(&format!("root ::= {start}body {more}\n{out}{}{}", self.base(), thinking(split)), meter)
     }
@@ -146,9 +156,10 @@ fn is_object(schema: &Value) -> bool {
 /// The rule `thinking`: the reasoning that may come before a reply of a fixed format.
 fn thinking(split: &Split) -> String {
     let marks = split.marks();
+    let then = marks.header.map_or("blank".to_string(), |h| literal(h.start));
     let block = match split {
-        s if s.is_reasoning() => "in blank".to_string(),
-        s if s.may_open() => format!("({} in blank)?", literal(marks.open)),
+        s if s.is_reasoning() => format!("in {then}"),
+        s if s.may_open() => format!("({} in {then})?", literal(marks.open)),
         _ => "\"\"".to_string(),
     };
     format!("thinking ::= {block}\nblank ::= [ \\n]{{0,4}}\n{}", until("in", marks.end))
@@ -163,5 +174,6 @@ pub fn schema_grammar(schema: &Value, split: &Split, meter: &Meter) -> Result<Gr
         let words: Vec<&str> = rules.skipped().iter().copied().collect();
         say(format_args!("the reply is not held to these words of its JSON schema: {}", words.join(", ")));
     }
-    Grammar::parse_within(&format!("root ::= thinking {start}\n{}{BASE}{}", rules.finish(), thinking(split)), meter)
+    let header = split.marks().header.map_or(String::new(), |h| literal(&h.user()));
+    Grammar::parse_within(&format!("root ::= thinking {header} {start}\n{}{BASE}{}", rules.finish(), thinking(split)), meter)
 }

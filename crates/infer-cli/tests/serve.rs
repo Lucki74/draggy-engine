@@ -898,6 +898,32 @@ fn with_own_marks(calls: &str, marks: &str) -> Server {
     Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c)
 }
 
+#[test]
+fn reads_the_messages_and_the_calls_of_muse_glimmer() {
+    let template = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{% if m.role != 'assistant' %}<|start|>{{ m.role }}<|message|>{{ m.content }}\
+        {% else %}{% if m.reasoning_content %}<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>{% endif %}\
+        {% for c in m.tool_calls %}<|start|>assistant to={{ c.function.name }}<|message|><atem:function_calls>\n<atem:invoke name=\"{{ c.function.name }}\">\n\
+        {% for k, v in c.function.arguments | items %}<atem:parameter name=\"{{ k }}\">{% if v is string %}{{ v }}{% else %}{{ v | tojson }}{% endif %}</atem:parameter>\n{% endfor %}\
+        </atem:invoke>\n</atem:function_calls>{% else %}<|start|>assistant to=user<|message|>{{ m.content }}{% endfor %}{% endif %}<|eot|>{% endfor %}\
+        {% if add_generation_prompt %}<|start|>assistant<|{{ messages[-1].content.split(' ')[-1] }}|>{% endif %}";
+    let s = Server::start_model(4096, &model_with(template), "127.0.0.1", |c| c);
+    let (_, v) = s.chat("muse", json!({ "tools": light() }));
+    let message = &v["choices"][0]["message"];
+    assert_eq!((&message["reasoning_content"], &message["content"]), (&json!("Hm."), &json!("")), "{v}");
+    assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": true}" }), "{v}");
+    let (_, v) = s.chat("hello", json!({ "tools": light(), "tool_choice": "required" }));
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "light", "{v}");
+    // A reply that the client began is for the user.
+    let begun = |more: Value| {
+        let mut begun = json!({ "role": "assistant", "content": "So" });
+        begun.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] })).1["prompt"].clone()
+    };
+    assert_eq!(begun(json!({})), "<|start|>user<|message|>x<|eot|><|start|>assistant<|x|> to=user<|message|>So");
+    let thought = " to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>So";
+    assert_eq!(begun(json!({ "reasoning_content": "hm" })), format!("<|start|>user<|message|>x<|eot|><|start|>assistant<|x|>{thought}"));
+}
+
 /// `none` asks for no reasoning, also where a template only knows other words.
 #[test]
 fn a_template_may_not_know_an_effort_of_none() {

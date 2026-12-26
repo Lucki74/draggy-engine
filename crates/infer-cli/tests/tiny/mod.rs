@@ -48,6 +48,20 @@ pub const SCRIPTS: &[(&str, &[&str])] = &[
     ("mistral", &["[THINK]", "Well", ".", "[/THINK]", "Done", "!!"]),
     // Calls in a format that only the template shows.
     ("marked", &["Sure. ", "[TOOL_CALLS]", "light[ARGS]", "{\"on\": false}"]),
+    // Muse Glimmer, whose reasoning and calls are messages of their own.
+    (
+        "muse",
+        &[
+            " to=self<|message|>",
+            "Hm.",
+            "<|eom|>",
+            "<|start|>",
+            "assistant to=light<|message|>",
+            "<atem:function_calls>\n<atem:invoke name=\"light\">\n",
+            "<atem:parameter name=\"on\">true</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls>",
+        ],
+    ),
     ("sign", &["<s>", "!"]),
     ("turn", &["so", "<|eom_id|>", " on"]),
 ];
@@ -109,7 +123,8 @@ pub fn model_of_width(template: &str, numbers: &[(&str, f32)], head: usize) -> V
                 let text = if *piece == "#" { "#".repeat(WIDE) } else { piece.to_string() };
                 // Qwen 4 marks the tags of a call as control tokens too, and Qwen 3 as text.
                 let tag = ["<think>", "</think>", "<tool_call>", "</tool_call>", "[TOOL_CALLS]"].contains(piece)
-                    || ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|\"|>", "[THINK]", "[/THINK]"].contains(piece);
+                    || ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|\"|>", "[THINK]", "[/THINK]"].contains(piece)
+                    || ["<|eom|>", "<|start|>"].contains(piece);
                 tokens.push((text, if tag { CONTROL } else { NORMAL }));
                 tokens.len() - 1
             });
