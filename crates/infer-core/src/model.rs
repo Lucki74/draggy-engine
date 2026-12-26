@@ -1,4 +1,5 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, nemochonk, mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, lfm3, nemochonk,
+//! mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
@@ -7,7 +8,7 @@ pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache, BLOCK};
 use crate::cpu::matmul::{products, Product};
 use crate::cpu::{math, Cpu, Pool};
-use crate::delta_net::{self, DeltaNet, Memory};
+use crate::delta_net::{self, DeltaNet};
 use crate::error::{Code, Error, Result};
 use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
@@ -18,13 +19,16 @@ use crate::graph::{
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known;
+use crate::lfm3;
 use crate::loading;
+use crate::memory::{Memory, Sizes};
 use crate::minicpm5;
 use crate::mmap::Bytes;
 use crate::nemochonk::{self, NemoChonk};
 use crate::ngram::{self, Ngrams};
 use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
 use crate::safetensors::{Checkpoint, Dtype};
+use crate::short_conv::ShortConv;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
 use crate::windows::Windows;
@@ -63,9 +67,9 @@ pub struct Hparams {
     pub embd_scale: f32,
     /// GELU (tanh) gate instead of SiLU.
     pub gelu: bool,
-    /// Sliding window length and the layer period: every `swa_period`-th layer is global. 0 disables.
+    /// Sliding window length, 0 without one, and whether each layer stays within it.
     pub sliding_window: usize,
-    pub swa_period: usize,
+    pub windowed: Vec<bool>,
     pub attn_scale: f32,
     /// tanh soft cap on attention scores and on final logits (0 disables).
     pub attn_softcap: f32,
@@ -81,8 +85,13 @@ pub struct Hparams {
 impl Hparams {
     /// True when layer `i` only attends within the sliding window.
     pub fn layer_is_local(&self, i: usize) -> bool {
-        self.sliding_window > 0 && self.swa_period > 0 && (i + 1) % self.swa_period != 0
+        self.sliding_window > 0 && self.windowed.get(i) == Some(&true)
     }
+}
+
+/// Marks `n` layers except each `period`-th one.
+fn all_but_each(period: usize, n: usize) -> Vec<bool> {
+    (1..=n).map(|i| i % period != 0).collect()
 }
 
 /// A weight matrix that stays in the mapped file.
@@ -216,6 +225,18 @@ enum Ffn {
 enum Mixer {
     Attention(FullAttention),
     Linear(DeltaNet),
+    Convolution(ShortConv),
+}
+
+impl Mixer {
+    /// What the layer remembers besides a key/value cache.
+    fn keeps(&self) -> Sizes {
+        match self {
+            Mixer::Attention(_) => Sizes::default(),
+            Mixer::Linear(net) => net.keeps(),
+            Mixer::Convolution(conv) => conv.keeps(),
+        }
+    }
 }
 
 struct FullAttention {
@@ -572,7 +593,7 @@ struct Extra {
     embd_scale: f32,
     gelu: bool,
     sliding_window: usize,
-    swa_period: usize,
+    windowed: Vec<bool>,
     local_base: Option<f32>,
     /// Original training context (LongRoPE switches to the long factors beyond it).
     orig_ctx: Option<usize>,
@@ -592,8 +613,11 @@ struct Extra {
     /// Layers at the start that have no experts though the others do, and the length of their feed-forward networks.
     dense_first: usize,
     dense_ff: usize,
-    /// A matrix in each layer computes a gate on the output of the attention.
-    own_gate: bool,
+    /// Rows of the matrix in each layer that computes a gate on the output of the attention.
+    own_gate: Option<usize>,
+    /// Which layers have a short convolution, and how many tokens it looks at.
+    convolves: Vec<bool>,
+    reach: usize,
     linear: Option<delta_net::Plan>,
     hyper: Option<hyper::Shape>,
     ngrams: Option<ngram::Plan>,
@@ -609,7 +633,7 @@ impl Default for Extra {
             embd_scale: 1.0,
             gelu: false,
             sliding_window: 0,
-            swa_period: 0,
+            windowed: Vec::new(),
             local_base: None,
             orig_ctx: None,
             attn_scale: None,
@@ -627,7 +651,9 @@ impl Default for Extra {
             moe_groups_used: 1,
             dense_first: 0,
             dense_ff: 0,
-            own_gate: false,
+            own_gate: None,
+            convolves: Vec::new(),
+            reach: 0,
             linear: None,
             hyper: None,
             ngrams: None,
@@ -675,7 +701,7 @@ impl Meta {
         let style = match arch {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
-            | "minicpm5_moe" | "nemochonk" => RopeStyle::Neox,
+            | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
         };
         known::plain_weights(g)?;
@@ -687,7 +713,7 @@ impl Meta {
         };
         let n_embd = need("embedding_length")?;
         let n_head = need("attention.head_count")?;
-        let n_head_kv = size("attention.head_count_kv", MAX_SIZE)?.unwrap_or(n_head);
+        let mut n_head_kv = size("attention.head_count_kv", MAX_SIZE)?.unwrap_or(n_head);
         let head_dim = size("attention.key_length", MAX_SIZE)?.unwrap_or(n_embd / n_head);
         let n_rot = size("rope.dimension_count", MAX_SIZE)?.unwrap_or(head_dim);
         let factor = g.get_f64(&k("rope.scaling.factor")).unwrap_or(1.0) as f32;
@@ -765,14 +791,14 @@ impl Meta {
                 x.gelu = true;
                 x.sliding_window = g.get_u64(&k("attention.sliding_window")).unwrap_or(0) as usize;
                 if arch == "gemma2" {
-                    x.swa_period = 2;
+                    x.windowed = all_but_each(2, n_layer);
                     x.attn_softcap = f("attn_logit_softcapping").unwrap_or(50.0);
                     x.final_softcap = f("final_logit_softcapping").unwrap_or(30.0);
                     if n_layer == 46 {
                         x.attn_scale = Some(1.0 / ((n_embd / n_head) as f32).sqrt());
                     }
                 } else {
-                    x.swa_period = 6;
+                    x.windowed = all_but_each(6, n_layer);
                     x.local_base = Some(10000.0);
                     // the 27B model scales queries by n_embd / n_head instead of the head size
                     if n_layer == 62 {
@@ -815,9 +841,17 @@ impl Meta {
             }
             "minicpm5_moe" => {
                 let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
-                x.own_gate = true;
+                x.own_gate = Some(n_head * head_dim);
                 x.moe_sigmoid = plan.sigmoid;
                 (x.dense_first, x.dense_ff) = (plan.dense_first, plan.dense_ff);
+            }
+            "lfm3" => {
+                let plan = lfm3::Plan::from_gguf(g, arch, n_layer)?;
+                n_head_kv = plan.n_head_kv;
+                x.own_gate = Some(n_head);
+                (x.convolves, x.reach) = (plan.convolves, plan.reach);
+                (x.windowed, x.sliding_window) = (plan.windowed, plan.window);
+                x.local_base = Some(plan.window_base);
             }
             _ => {}
         }
@@ -1096,7 +1130,7 @@ impl Model {
             embd_scale: x.embd_scale,
             gelu: x.gelu,
             sliding_window: x.sliding_window,
-            swa_period: x.swa_period,
+            windowed: x.windowed,
             attn_scale: x.attn_scale.unwrap_or(1.0 / (head_dim as f32).sqrt()),
             attn_softcap: x.attn_softcap,
             final_softcap: x.final_softcap,
@@ -1145,10 +1179,11 @@ impl Model {
                     let ngrams = ngrams.map(|p| Ngrams::load(&src, p, out_norm.streams(), n_embd, off)).transpose()?;
                     Mixer::Linear(DeltaNet::load(&src, i, plan, ngrams, n_embd, off)?)
                 }
+                _ if x.convolves.get(i) == Some(&true) => Mixer::Convolution(ShortConv::load(&src, i, x.reach, n_embd, off)?),
                 _ => {
                     let gate = match x.own_gate {
-                        true => Some(Gate::Own(off(src.mat(&b("attn_gate.weight"), n_embd, qd)?))),
-                        false => x.linear.is_some().then_some(Gate::InQuery),
+                        Some(rows) => Some(Gate::Own(off(src.mat(&b("attn_gate.weight"), n_embd, rows)?))),
+                        None => x.linear.is_some().then_some(Gate::InQuery),
                     };
                     let q_rows = if matches!(gate, Some(Gate::InQuery)) { 2 * qd } else { qd };
                     let (wq, wk, wv) = if src.has(&b("attn_qkv.weight")) {
@@ -1384,6 +1419,7 @@ impl Model {
                 }
                 Mixer::Linear(net) if net.ngrams.is_some() => return Err(unsupported("an n-gram table")),
                 Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
+                Mixer::Convolution(_) => return Err(unsupported("short convolutions")),
             };
             let ffn = match &l.ffn {
                 Ffn::Dense { gate, up, down } => DecoderFfn::Dense { gate: gate.weight(), up: up.weight(), down: down.weight() },
@@ -1416,19 +1452,24 @@ impl Model {
         })
     }
 
-    /// The linear attention of each layer, `None` for full attention.
-    fn linear_layers(&self) -> impl Iterator<Item = Option<&DeltaNet>> + Clone {
-        self.layers.iter().map(|l| match &l.mixer {
-            Mixer::Linear(net) => Some(net),
-            Mixer::Attention(_) => None,
-        })
+    /// What each layer remembers besides a key/value cache.
+    fn keeps(&self) -> Vec<Sizes> {
+        match &self.nemochonk {
+            Some(nemo) => nemo.keeps(),
+            None => self.layers.iter().map(|l| l.mixer.keeps()).collect(),
+        }
+    }
+
+    /// Whether each layer has a key/value cache.
+    fn cached(&self) -> impl Iterator<Item = bool> + '_ {
+        self.layers.iter().map(|l| matches!(l.mixer, Mixer::Attention(_)))
     }
 
     /// The index of each layer, `None` where there is none.
     fn indexes(&self) -> impl Iterator<Item = Option<&Index>> {
         self.layers.iter().map(|l| match &l.mixer {
             Mixer::Attention(a) => a.index.as_ref(),
-            Mixer::Linear(_) => None,
+            Mixer::Linear(_) | Mixer::Convolution(_) => None,
         })
     }
 
@@ -1449,7 +1490,7 @@ impl Model {
         if let Some(nemo) = &self.nemochonk {
             return nemo.kv_bytes_per_token();
         }
-        let cached = self.linear_layers().filter(|l| l.is_none()).count();
+        let cached = self.cached().filter(|c| *c).count();
         (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
     }
 
@@ -1461,22 +1502,17 @@ impl Model {
     /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the
     /// n-gram table and the per-layer embeddings.
     pub fn bytes_read_as_needed(&self) -> u64 {
-        let ngrams = self.linear_layers().flatten().filter_map(|l| l.ngrams.as_ref()).map(|n| n.table_bytes());
-        ngrams.sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
+        let ngrams = self.layers.iter().filter_map(|l| match &l.mixer {
+            Mixer::Linear(net) => net.ngrams.as_ref(),
+            _ => None,
+        });
+        ngrams.map(|n| n.table_bytes()).sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
     /// Bytes that a session needs whatever the length of its text: what linear attention remembers, and the caches of
     /// the layers of Gemma 4 that see a window, with the copies of them.
     pub fn memory_bytes(&self) -> u64 {
-        Memory::bytes(&self.state_sizes()) + self.gemma4.as_ref().map_or(0, |g| g.cache_bytes(self.hp.n_ctx_train).1)
-    }
-
-    /// Lengths of what the linear attention of each layer remembers, all 0 for other layers.
-    fn state_sizes(&self) -> Vec<[usize; 3]> {
-        match &self.nemochonk {
-            Some(nemo) => nemo.state_sizes(),
-            None => self.linear_layers().map(|l| l.map_or([0; 3], |net| net.state_sizes())).collect(),
-        }
+        Memory::bytes(&self.keeps()) + self.gemma4.as_ref().map_or(0, |g| g.cache_bytes(self.hp.n_ctx_train).1)
     }
 }
 
@@ -1622,7 +1658,7 @@ pub struct Session {
     /// Set when the model runs on a graph backend, which then holds the cache. It is an
     /// error when the device has no room for the cache, which every `forward` returns.
     graph: Option<std::result::Result<Box<dyn GraphSession>, String>>,
-    /// What the layers with linear attention remember, when the model has any.
+    /// What the layers without a cache remember, when the model has any.
     memory: Option<Memory>,
     /// Which part of the text the caches of the layers with a window hold, when that isn't all of it.
     windows: Option<Windows>,
@@ -1668,26 +1704,26 @@ impl Session {
         let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
         let on_card = graph.is_some();
         let windows = model.gemma4.as_ref().filter(|_| !on_card && !whole).and_then(|g| g.windows(n_ctx));
-        let rows = |linear: bool| if linear || on_card { 0 } else { n_ctx };
+        let rows = |cached: bool| if cached && !on_card { n_ctx } else { 0 };
         Session {
             n_ctx,
             cache: match (&model.gemma4, &model.nemochonk) {
                 (Some(g), _) => {
-                    let caches = g.caches(kv, rows(false), windows.as_ref());
+                    let caches = g.caches(kv, rows(true), windows.as_ref());
                     let took = caches.iter().map(|c| c.bytes() as u64).sum::<u64>();
                     let text = model.kv_bytes_per_token() * n_ctx.next_multiple_of(BLOCK) as u64;
                     debug_assert!(whole || took <= text + model.memory_bytes(), "the plan knows less than the caches take");
                     caches
                 }
-                (_, Some(nemo)) => nemo.caches(kv, rows(false)),
-                _ => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
+                (_, Some(nemo)) => nemo.caches(kv, rows(true)),
+                _ => model.cached().map(|c| Cache::new(kv, rows(c), hp.n_head_kv, hp.head_dim)).collect(),
             },
             keys: match &model.nemochonk {
                 Some(nemo) => nemo.keys(n_ctx),
                 None => model.indexes().map(|i| Keys::new(i, n_ctx)).collect(),
             },
             graph,
-            memory: if on_card { None } else { Memory::new(&model.state_sizes()) },
+            memory: if on_card { None } else { Memory::new(&model.keeps()) },
             windows,
             times: Times::default(),
             expert_log: None,
@@ -1745,10 +1781,10 @@ impl Session {
 
     /// Whether `truncate` can always drop the tokens of the last `forward` and keep all others.
     pub fn cuts_ends(&self) -> bool {
-        Memory::bytes(&self.model.state_sizes()) == 0
+        Memory::bytes(&self.model.keeps()) == 0
     }
 
-    /// Drops the tokens after the first `n` and returns how many are left. Linear attention can only go back to a
+    /// Drops the tokens after the first `n` and returns how many are left. Layers without a cache can only go back to a
     /// checkpoint or to the start, and so can layers of Gemma 4 with a window if `n` is far back. So that may be fewer than
     /// `n`, and the tokens in between have to be read again.
     #[must_use = "fewer tokens than asked for may be left"]
@@ -1923,14 +1959,22 @@ impl Session {
         if let Some(nemo) = &m.nemochonk {
             x = nemo.forward(&mut w, &x, d, pos0, hp.eps, &mut self.cache, &mut self.keys, &mut self.memory, &self.cancel, &mut lines)?;
         }
+        const KEEPS: &str = "a model with layers that keep something has a memory";
         for (li, l) in m.layers.iter().enumerate() {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(Error::new(Code::Cancelled, "cancelled"));
             }
             let a = match &l.mixer {
                 Mixer::Attention(a) => a,
+                Mixer::Convolution(conv) => {
+                    let (before, after) = self.memory.as_mut().expect(KEEPS).layer(li);
+                    let weights = l.attn_norm.read(&mut w, &x, hp, &mut xn);
+                    conv.forward(&mut w, &xn, before, after, &mut proj);
+                    finish_layer(&mut w, l, hp, &mut x, &mut xn, &mut proj, &weights);
+                    continue;
+                }
                 Mixer::Linear(net) => {
-                    let (before, after) = self.memory.as_mut().expect("a model with linear attention has a memory").layer(li);
+                    let (before, after) = self.memory.as_mut().expect(KEEPS).layer(li);
                     if let Some(table) = &net.ngrams {
                         table.add(&mut w, &self.tokens, toks, &mut x, hp.eps, &before.ngrams, &mut after.ngrams);
                     }
@@ -2220,7 +2264,7 @@ mod tests {
             embd_scale: 1.0,
             gelu: false,
             sliding_window: 0,
-            swa_period: 0,
+            windowed: Vec::new(),
             attn_scale: 1.0,
             attn_softcap: 0.0,
             final_softcap: 0.0,
@@ -2336,7 +2380,7 @@ mod tests {
             embd_scale: 1.0,
             gelu: false,
             sliding_window: 0,
-            swa_period: 0,
+            windowed: Vec::new(),
             attn_scale: 1.0,
             attn_softcap: 0.0,
             final_softcap: 0.0,
@@ -2387,7 +2431,7 @@ mod tests {
             embd_scale: 1.0,
             gelu: true,
             sliding_window: 4,
-            swa_period: 6,
+            windowed: all_but_each(6, 12),
             attn_scale: 1.0,
             attn_softcap: 0.0,
             final_softcap: 0.0,

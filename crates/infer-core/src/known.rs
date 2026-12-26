@@ -1,7 +1,7 @@
 //! Refuses files with settings or weights that the engine doesn't use, as leaving one out would change the answers.
 
 use crate::error::{Code, Error, Result};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, TensorInfo};
 use crate::model::Src;
 
 fn unused(what: &str, name: &str) -> Error {
@@ -24,6 +24,11 @@ pub(crate) fn settings(g: &Gguf, arch: &str, known: &[&str]) -> Result<()> {
         Some(key) => Err(unused("a setting", key)),
         None => Ok(()),
     }
+}
+
+/// A weight that other types run without.
+pub(crate) fn need<'a>(g: &'a Gguf, name: &str) -> Result<&'a TensorInfo> {
+    g.tensor(name).ok_or_else(|| Error::new(Code::MissingTensor, format!("model is missing tensor {name}")))
 }
 
 /// Refuses weights with these names, in any layer or outside them. The loader reads some weights of every type that has

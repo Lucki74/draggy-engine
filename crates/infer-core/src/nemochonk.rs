@@ -11,11 +11,12 @@
 use crate::block_index::Keys;
 use crate::cpu::attention::{Attention, Cache, KvType};
 use crate::cpu::math;
-use crate::delta_net::{corrupt, sigmoid, Memory};
+use crate::delta_net::{corrupt, sigmoid};
 use crate::delta_product::{self, DeltaProduct};
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
 use crate::known;
+use crate::memory::{Memory, Sizes};
 use crate::model::{checked, note_experts, Job, Mat, Src, Worker, MAX_SIZE};
 use crate::token_index::{self, Picks, TokenIndex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -470,9 +471,9 @@ impl NemoChonk {
         (cached * (2 * self.head_dim + self.index_dim) * 2) as u64
     }
 
-    /// Lengths of what each layer remembers.
-    pub fn state_sizes(&self) -> Vec<[usize; 3]> {
-        self.layers.iter().map(|l| if let Mixer::Linear(net) = &l.mixer { net.state_sizes() } else { [0; 3] }).collect()
+    /// What each layer remembers besides a key/value cache.
+    pub fn keeps(&self) -> Vec<Sizes> {
+        self.layers.iter().map(|l| if let Mixer::Linear(net) = &l.mixer { net.keeps() } else { Sizes::default() }).collect()
     }
 
     /// Runs the layers over `x`, the embeddings of the tokens from position `pos` on, and returns the text after the last

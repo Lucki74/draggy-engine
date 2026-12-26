@@ -5,8 +5,9 @@
 //! MIT License, Copyright (c) 2023-2026 The ggml authors. The license text is in NOTICE.
 
 use crate::cpu::math;
-use crate::delta_net::{dot, sigmoid, silu, softplus, State};
+use crate::delta_net::{dot, sigmoid, silu, softplus};
 use crate::error::Result;
+use crate::memory::{Sizes, State};
 use crate::model::{Job, Mat, Src, Worker};
 
 /// Tokens that the convolution looks at, the current one included.
@@ -69,9 +70,9 @@ impl DeltaProduct {
         self.q.rows + self.k.rows + self.v.rows
     }
 
-    /// Lengths of what the layer remembers: the last inputs of the convolution, and a matrix per head.
-    pub fn state_sizes(&self) -> [usize; 3] {
-        [(KERNEL - 1) * self.channels(), self.heads * VALUE * KEY, 0]
+    /// What the layer keeps: the last inputs of the convolution, and a matrix per head.
+    pub fn keeps(&self) -> Sizes {
+        Sizes { conv: (KERNEL - 1) * self.channels(), heads: self.heads * VALUE * KEY, ngrams: 0 }
     }
 
     /// Runs the tokens of `x` one after the other from the memory `before`, which leaves `after`, and returns the

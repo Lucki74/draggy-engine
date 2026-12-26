@@ -10,9 +10,9 @@ use crate::cpu::math;
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
 use crate::graph::DecoderLinear;
+use crate::memory::{Sizes, State};
 use crate::model::{Job, Mat, Src, Worker};
 use crate::ngram::Ngrams;
-use std::convert::Infallible;
 
 /// Most values in the memory of one layer. Real models stay near a million, and a broken file could ask for
 /// more than any computer has.
@@ -176,10 +176,14 @@ impl DeltaNet {
         }
     }
 
-    /// Lengths of what the layer remembers, in the order of `State`.
-    pub fn state_sizes(&self) -> [usize; 3] {
-        let [conv, heads] = self.shape.memory();
-        [conv, heads, self.ngrams.as_ref().map_or(0, |n| n.memory())]
+    /// What this layer keeps: the inputs of the convolution, a square matrix per value head, and the n-grams.
+    pub fn keeps(&self) -> Sizes {
+        let s = self.shape;
+        Sizes {
+            conv: (s.kernel - 1) * s.channels(),
+            heads: s.head_dim * s.head_dim * s.value_heads,
+            ngrams: self.ngrams.as_ref().map_or(0, |n| n.memory()),
+        }
     }
 
     /// Runs the tokens of `x` one after the other from the memory `before`, which leaves `after`, and writes the
@@ -243,110 +247,6 @@ impl DeltaNet {
             }
         });
         w.mul(vec![Job { mat: &self.out, x: &gated, out }]);
-    }
-}
-
-/// What one layer remembers. Empty for layers with full attention.
-#[derive(Clone, Default)]
-pub(crate) struct State {
-    /// Inputs of the convolution for the last `kernel - 1` tokens, the oldest first.
-    pub conv: Vec<f32>,
-    /// A matrix per value head, with a row for each value.
-    pub heads: Vec<f32>,
-    pub ngrams: Vec<f32>,
-}
-
-impl State {
-    fn new(sizes: [usize; 3]) -> State {
-        let [conv, heads, ngrams] = sizes.map(|n| vec![0.0; n]);
-        State { conv, heads, ngrams }
-    }
-
-    fn clear(&mut self) {
-        self.conv.fill(0.0);
-        self.heads.fill(0.0);
-        self.ngrams.fill(0.0);
-    }
-}
-
-/// Copies of the memory that a session keeps to go back to.
-const CHECKPOINTS: usize = 2;
-
-/// Copies of a memory after some numbers of tokens, in ascending order.
-pub struct Checkpoints<T>(Vec<(usize, T)>);
-
-impl<T> Default for Checkpoints<T> {
-    fn default() -> Self {
-        Checkpoints(Vec::new())
-    }
-}
-
-impl<T> Checkpoints<T> {
-    /// Keeps the copy that `make` returns, which holds `n` tokens. `make` gets the oldest one to use again when there
-    /// are enough.
-    pub fn save<E>(&mut self, n: usize, make: impl FnOnce(Option<T>) -> std::result::Result<T, E>) -> std::result::Result<(), E> {
-        self.0.retain(|(at, _)| *at < n);
-        let old = (self.0.len() == CHECKPOINTS).then(|| self.0.remove(0).1);
-        self.0.push((n, make(old)?));
-        Ok(())
-    }
-
-    /// Forgets the copies with more than `n` tokens and returns the latest that is left.
-    pub fn back_to(&mut self, n: usize) -> Option<&(usize, T)> {
-        self.0.retain(|(at, _)| *at <= n);
-        self.0.last()
-    }
-}
-
-/// What the linear attention layers of a session remember of its tokens.
-pub(crate) struct Memory {
-    now: Vec<State>,
-    /// Written by a run, and swapped with `now` once the whole run succeeded. A run that fails or is cancelled
-    /// leaves some layers ahead of others.
-    next: Vec<State>,
-    checkpoints: Checkpoints<Vec<State>>,
-}
-
-impl Memory {
-    /// `layers` has the lengths for each layer, all 0 for those without linear attention. `None` when no layer has any.
-    pub fn new(layers: &[[usize; 3]]) -> Option<Memory> {
-        layers.iter().any(|l| *l != [0; 3]).then(|| {
-            let now: Vec<State> = layers.iter().copied().map(State::new).collect();
-            Memory { next: now.clone(), now, checkpoints: Checkpoints::default() }
-        })
-    }
-
-    /// Bytes that a session needs besides its key/value cache.
-    pub fn bytes(layers: &[[usize; 3]]) -> u64 {
-        let values: usize = layers.iter().flatten().sum();
-        (values * size_of::<f32>() * (2 + CHECKPOINTS)) as u64
-    }
-
-    pub fn layer(&mut self, i: usize) -> (&State, &mut State) {
-        (&self.now[i], &mut self.next[i])
-    }
-
-    pub fn commit(&mut self) {
-        std::mem::swap(&mut self.now, &mut self.next);
-    }
-
-    /// Keeps a copy of the memory, which holds `n` tokens.
-    pub fn save(&mut self, n: usize) {
-        let Ok(()) = self.checkpoints.save(n, |_| Ok::<_, Infallible>(self.now.clone()));
-    }
-
-    /// Goes back to the latest checkpoint within the first `n` tokens, or to the start, and returns its position.
-    pub fn rewind(&mut self, n: usize) -> usize {
-        match self.checkpoints.back_to(n) {
-            Some((at, states)) => {
-                self.now.clone_from(states);
-                *at
-            }
-            None => {
-                self.now.iter_mut().for_each(State::clear);
-                0
-            }
-        }
     }
 }
 
