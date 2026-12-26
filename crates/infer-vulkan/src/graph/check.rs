@@ -379,7 +379,7 @@ impl<'a> Check<'a> {
         let out = self.buffer(n * h * hd * 4)?;
         let splits = self.buffer((h * hd + h * 2) * net.split(KV).0 * 4)?;
         let heads = Heads { q: self.of_floats(&q)?, out: out.clone(), splits };
-        self.b.attention(&heads, (&kc, &vc), &pos, n, KV);
+        self.b.attention(&heads, (&kc, &vc), &pos, n, KV, self.b.net.attn_scale);
 
         let mut want = Vec::with_capacity(n * h * hd);
         for t in 0..n {

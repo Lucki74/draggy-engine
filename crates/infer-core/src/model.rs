@@ -14,7 +14,7 @@ use crate::gemma4::{self, Gemma4};
 use crate::gguf::Gguf;
 use crate::graph::{
     part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
-    StepTime, Times, Timing, Weight,
+    QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known;
@@ -309,6 +309,7 @@ pub struct Model {
     inv_freq_local: Vec<f32>,
     /// Cos/sin scale from YaRN or the attention factor (1.0 otherwise).
     rope_mscale: f32,
+    query_growth: Option<QueryGrowth>,
     /// LongRoPE: original context length and the long-context frequencies, used when the
     /// session context exceeds it (`inv_freq` then holds the short ones).
     long_rope: Option<(usize, Vec<f32>)>,
@@ -573,6 +574,7 @@ struct Extra {
     /// Original training context (LongRoPE switches to the long factors beyond it).
     orig_ctx: Option<usize>,
     attn_scale: Option<f32>,
+    query_growth: Option<QueryGrowth>,
     attn_softcap: f32,
     final_softcap: f32,
     residual_scale: f32,
@@ -608,6 +610,7 @@ impl Default for Extra {
             local_base: None,
             orig_ctx: None,
             attn_scale: None,
+            query_growth: None,
             attn_softcap: 0.0,
             final_softcap: 0.0,
             residual_scale: 1.0,
@@ -797,6 +800,15 @@ impl Meta {
                 x.attn_scale = f("attention.scale");
                 x.residual_scale = f("residual_scale").unwrap_or(1.0);
                 x.logit_scale = f("logit_scale").unwrap_or(1.0);
+            }
+            "mistral3" => {
+                let length = x.orig_ctx.unwrap_or(n_ctx_train);
+                if let Some(by) = f("attention.temperature_scale").filter(|v| *v != 0.0) {
+                    if length == 0 {
+                        return Err(Error::new(Code::GgufCorrupt, format!("{} is 0", k("rope.scaling.original_context_length"))));
+                    }
+                    x.query_growth = Some(QueryGrowth { length, by });
+                }
             }
             "minicpm5_moe" => {
                 let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
@@ -1279,6 +1291,7 @@ impl Model {
             inv_freq,
             inv_freq_local,
             rope_mscale,
+            query_growth: x.query_growth,
             long_rope,
             graph: None,
         })
@@ -1385,6 +1398,7 @@ impl Model {
             inv_freq: &self.inv_freq,
             halves: hp.rope_style == RopeStyle::Neox,
             rope_mscale: self.rope_mscale,
+            query_growth: self.query_growth,
             layers,
             out_norm: self.out_norm.scales().ok_or_else(hyper)?,
             out: self.out.weight(),
@@ -1797,7 +1811,12 @@ impl Session {
             let mut w = Worker::new();
             w.chosen = self.expert_log.is_some().then(Vec::new);
             let mut lines = String::new();
-            for (i, some) in toks.chunks(g.max_batch(all)).enumerate() {
+            let mut left = toks;
+            while !left.is_empty() {
+                let pos = pos0 + n - left.len();
+                let most = m.query_growth.map_or(usize::MAX, |q| q.same(pos)).min(g.max_batch(all));
+                let some;
+                (some, left) = left.split_at(most.min(left.len()));
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err(Error::new(Code::Cancelled, "cancelled"));
                 }
@@ -1807,7 +1826,6 @@ impl Session {
                 self.times.lap(None);
                 m.embed(some, g.input(some.len()));
                 self.times.lap(Some(part::EMBED));
-                let pos = pos0 + i * g.max_batch(all);
                 let mut experts = |layer: usize, xn: &[f32], out: &mut [f32]| {
                     let Ffn::Moe(moe) = &m.layers[layer].ffn else { unreachable!("the device was told which layers have experts") };
                     if self.cancel.load(Ordering::Relaxed) {
@@ -1904,6 +1922,12 @@ impl Session {
                         }
                         turns.turn(cpu, t, head);
                     }
+                });
+            }
+            if let Some(growth) = m.query_growth.filter(|g| pos0 + n > g.length) {
+                w.tokens(&mut q, qd, |_, t, row| {
+                    let by = growth.at(pos0 + t);
+                    row.iter_mut().for_each(|v| *v *= by);
                 });
             }
             let choice = a.index.as_ref().map(|index| {
