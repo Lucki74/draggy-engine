@@ -6,7 +6,7 @@ use crate::store::{Conversation, StoredMessage};
 use crossterm::event::{self, Event as CtEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
-use infer_core::config::KeyMap;
+use infer_core::config::{Config, KeyMap};
 use infer_core::reasoning::Part;
 use infer_core::{Error, Result};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -56,105 +56,87 @@ pub enum Ev {
 }
 
 fn worker(mut chat: Chat, rx: Receiver<Cmd>, tx: Sender<Ev>) {
-    let loaded = |c: &Chat, tx: &Sender<Ev>| {
-        let title = c.store.conversation(c.conv).ok().flatten().map(|x| x.title).unwrap_or_default();
-        let _ = tx.send(Ev::Loaded { history: c.history().unwrap_or_default(), title, model: c.model_name.clone() });
-    };
     loaded(&chat, &tx);
     while let Ok(cmd) = rx.recv() {
-        match cmd {
-            Cmd::Quit => break,
-            Cmd::Send(text) => {
-                let t = tx.clone();
-                let r = chat.send(&text, |p, s| {
-                    let _ = t.send(match p {
-                        Part::Reasoning => Ev::Reasoning(s.to_string()),
-                        Part::Answer => Ev::Answer(s.to_string()),
-                    });
-                });
-                let _ = tx.send(match r {
-                    Ok(st) => Ev::Done(format!(
-                        "{} tokens, {:.1} tok/s, prompt {:.0} tok/s ({:?})",
-                        st.new_tokens,
-                        st.decode_tps(),
-                        st.prefill_tps(),
-                        st.stop
-                    )),
-                    Err(e) => Ev::Unanswered { text, why: e.to_string() },
-                });
-                // reload so the stored copy (trimmed text) is what the screen shows
-                loaded(&chat, &tx);
-            }
-            Cmd::New => match chat.new_chat() {
-                Ok(()) => loaded(&chat, &tx),
-                Err(e) => {
-                    let _ = tx.send(Ev::Error(e.to_string()));
-                }
-            },
-            Cmd::Open(id) => match chat.open(id) {
-                Ok(()) => loaded(&chat, &tx),
-                Err(e) => {
-                    let _ = tx.send(Ev::Error(e.to_string()));
-                }
-            },
-            Cmd::List => match chat.store.conversations() {
-                Ok(v) => {
-                    let _ = tx.send(Ev::Chats(v));
-                }
-                Err(e) => {
-                    let _ = tx.send(Ev::Error(e.to_string()));
-                }
-            },
-            Cmd::System(s) => {
-                let _ = tx.send(match chat.set_system(&s) {
-                    Ok(()) => Ev::Info(if s.is_empty() { "system prompt cleared".into() } else { "system prompt set".into() }),
-                    Err(e) => Ev::Error(e.to_string()),
-                });
-            }
-            Cmd::Temp(t) => {
-                chat.cfg.temperature = t;
-                let _ = tx.send(Ev::Info(format!("temperature {t}")));
-            }
-            Cmd::Delete => {
-                let r = chat.store.delete_conversation(chat.conv).and_then(|_| chat.new_chat());
-                match r {
-                    Ok(()) => {
-                        let _ = tx.send(Ev::Info("chat deleted".into()));
-                        loaded(&chat, &tx);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Ev::Error(e.to_string()));
-                    }
-                }
-            }
-            Cmd::Search(q) => match chat.store.search(&q) {
-                Ok(v) => {
-                    let _ = tx.send(Ev::Chats(v));
-                }
-                Err(e) => {
-                    let _ = tx.send(Ev::Error(e.to_string()));
-                }
-            },
-            Cmd::SetThinking(b) => chat.cfg.thinking = b,
-            Cmd::Export(path) => {
-                let r = chat.store.export_markdown(chat.conv).and_then(|md| {
-                    let p = path.unwrap_or_else(|| infer_core::config::data_dir().join(format!("chat-{}.md", chat.conv)));
-                    std::fs::write(&p, md).map_err(Error::from)?;
-                    Ok(p)
-                });
-                let _ = tx.send(match r {
-                    Ok(p) => Ev::Info(format!("saved {}", p.display())),
-                    Err(e) => Ev::Error(e.to_string()),
-                });
-            }
-            Cmd::Model(p) => match crate::load_model(&p).and_then(|m| chat.use_model(m)) {
-                Ok(()) => loaded(&chat, &tx),
-                Err(e) => {
-                    let _ = tx.send(Ev::Error(e.to_string()));
-                }
-            },
+        if matches!(cmd, Cmd::Quit) {
+            break;
+        }
+        if let Err(e) = obey(&mut chat, cmd, &tx) {
+            let _ = tx.send(Ev::Error(e.to_string()));
         }
     }
+}
+
+/// Sends the screen the open chat as it is stored.
+fn loaded(chat: &Chat, tx: &Sender<Ev>) {
+    let title = chat.store.conversation(chat.conv).ok().flatten().map(|x| x.title).unwrap_or_default();
+    let _ = tx.send(Ev::Loaded { history: chat.history().unwrap_or_default(), title, model: chat.model_name.clone() });
+}
+
+/// Carries out one command on the worker thread.
+fn obey(chat: &mut Chat, cmd: Cmd, tx: &Sender<Ev>) -> Result<()> {
+    let tell = |ev| {
+        let _ = tx.send(ev);
+    };
+    match cmd {
+        Cmd::Quit => {}
+        Cmd::Send(text) => {
+            let r = chat.send(&text, |p, s| {
+                tell(match p {
+                    Part::Reasoning => Ev::Reasoning(s.to_string()),
+                    Part::Answer => Ev::Answer(s.to_string()),
+                });
+            });
+            tell(match r {
+                Ok(st) => Ev::Done(format!(
+                    "{} tokens, {:.1} tok/s, prompt {:.0} tok/s ({:?})",
+                    st.new_tokens,
+                    st.decode_tps(),
+                    st.prefill_tps(),
+                    st.stop
+                )),
+                Err(e) => Ev::Unanswered { text, why: e.to_string() },
+            });
+            // reload so the stored copy (trimmed text) is what the screen shows
+            loaded(chat, tx);
+        }
+        Cmd::New => {
+            chat.new_chat()?;
+            loaded(chat, tx);
+        }
+        Cmd::Open(id) => {
+            chat.open(id)?;
+            loaded(chat, tx);
+        }
+        Cmd::List => tell(Ev::Chats(chat.store.conversations()?)),
+        Cmd::Search(q) => tell(Ev::Chats(chat.store.search(&q)?)),
+        Cmd::System(s) => {
+            chat.set_system(&s)?;
+            tell(Ev::Info(if s.is_empty() { "system prompt cleared".into() } else { "system prompt set".into() }));
+        }
+        Cmd::Temp(t) => {
+            chat.cfg.temperature = t;
+            tell(Ev::Info(format!("temperature {t}")));
+        }
+        Cmd::Delete => {
+            chat.store.delete_conversation(chat.conv)?;
+            chat.new_chat()?;
+            tell(Ev::Info("chat deleted".into()));
+            loaded(chat, tx);
+        }
+        Cmd::SetThinking(b) => chat.cfg.thinking = b,
+        Cmd::Export(path) => {
+            let md = chat.store.export_markdown(chat.conv)?;
+            let p = path.unwrap_or_else(|| infer_core::config::data_dir().join(format!("chat-{}.md", chat.conv)));
+            std::fs::write(&p, md).map_err(Error::from)?;
+            tell(Ev::Info(format!("saved {}", p.display())));
+        }
+        Cmd::Model(p) => {
+            chat.use_model(crate::load_model(&p)?)?;
+            loaded(chat, tx);
+        }
+    }
+    Ok(())
 }
 
 /// True when `key` is the shortcut written as `spec`, such as `ctrl-r`, `alt-x` or `f2`.
@@ -215,18 +197,73 @@ struct App {
     quit: bool,
 }
 
-const PALETTE: &[(&str, &str)] = &[
-    ("new", "Start a new chat"),
-    ("chats", "Open a saved chat"),
-    ("reasoning", "Show or hide the model's reasoning"),
-    ("thinking", "Turn model thinking on or off"),
-    ("export", "Save this chat as Markdown"),
-    ("system", "Clear the system prompt"),
-    ("help", "List shortcuts and commands"),
-    ("quit", "Leave"),
+/// What a shortcut, a slash command or the palette can ask for.
+#[derive(Clone, Copy)]
+enum Action {
+    New,
+    Chats,
+    Reasoning,
+    Thinking,
+    Export,
+    System,
+    Help,
+    Quit,
+}
+
+struct PaletteEntry {
+    name: &'static str,
+    about: &'static str,
+    action: Action,
+}
+
+const fn entry(name: &'static str, about: &'static str, action: Action) -> PaletteEntry {
+    PaletteEntry { name, about, action }
+}
+
+const PALETTE: &[PaletteEntry] = &[
+    entry("new", "Start a new chat", Action::New),
+    entry("chats", "Open a saved chat", Action::Chats),
+    entry("reasoning", "Show or hide the model's reasoning", Action::Reasoning),
+    entry("thinking", "Turn model thinking on or off", Action::Thinking),
+    entry("export", "Save this chat as Markdown", Action::Export),
+    entry("system", "Clear the system prompt", Action::System),
+    entry("help", "List shortcuts and commands", Action::Help),
+    entry("quit", "Leave", Action::Quit),
 ];
 
+const STILL_ANSWERING: &str = "still answering, press Esc to stop";
+
 impl App {
+    fn new(tx: Sender<Cmd>, cancel: Arc<AtomicBool>, cfg: &Config) -> App {
+        App {
+            tx,
+            cancel,
+            keys: cfg.keys.clone(),
+            history: Vec::new(),
+            pending_user: None,
+            live_reasoning: String::new(),
+            live_answer: String::new(),
+            busy: false,
+            show_reasoning: cfg.show_reasoning,
+            thinking: cfg.thinking,
+            high_contrast: cfg.high_contrast,
+            input: Vec::new(),
+            cursor: 0,
+            scroll_up: 0,
+            status: format!(
+                "{} new  {} chats  {} palette  {} quit",
+                cfg.keys.new_chat, cfg.keys.chat_picker, cfg.keys.palette, cfg.keys.quit
+            ),
+            title: String::new(),
+            model: String::new(),
+            mode: Mode::Chat,
+            chats: Vec::new(),
+            list: ListState::default(),
+            filter: String::new(),
+            quit: false,
+        }
+    }
+
     fn dim(&self) -> Style {
         if self.high_contrast {
             Style::default().fg(Color::White)
@@ -245,7 +282,7 @@ impl App {
             return;
         }
         if self.busy {
-            self.status = "still answering, press Esc to stop".into();
+            self.status = STILL_ANSWERING.into();
             return;
         }
         self.pending_user = Some(t.clone());
@@ -261,12 +298,12 @@ impl App {
     fn slash(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((cmd, ""));
         match name {
-            "new" | "clear" => self.run_action("new"),
-            "chats" => self.run_action("chats"),
-            "reasoning" => self.run_action("reasoning"),
-            "thinking" => self.run_action("thinking"),
-            "help" => self.run_action("help"),
-            "quit" | "exit" => self.quit = true,
+            "new" | "clear" => self.run_action(Action::New),
+            "chats" => self.run_action(Action::Chats),
+            "reasoning" => self.run_action(Action::Reasoning),
+            "thinking" => self.run_action(Action::Thinking),
+            "help" => self.run_action(Action::Help),
+            "quit" | "exit" => self.run_action(Action::Quit),
             "delete" if !self.busy => {
                 let _ = self.tx.send(Cmd::Delete);
             }
@@ -294,35 +331,35 @@ impl App {
         }
     }
 
-    fn run_action(&mut self, name: &str) {
-        match name {
-            "new" => {
+    fn run_action(&mut self, action: Action) {
+        match action {
+            Action::New => {
                 if self.busy {
-                    self.status = "still answering, press Esc to stop".into();
+                    self.status = STILL_ANSWERING.into();
                 } else {
                     let _ = self.tx.send(Cmd::New);
                 }
             }
-            "chats" => {
+            Action::Chats => {
                 self.filter.clear();
                 let _ = self.tx.send(Cmd::List);
             }
-            "reasoning" => {
+            Action::Reasoning => {
                 self.show_reasoning = !self.show_reasoning;
                 self.status = if self.show_reasoning { "reasoning shown".into() } else { "reasoning hidden".into() };
             }
-            "thinking" => {
+            Action::Thinking => {
                 self.thinking = !self.thinking;
                 let _ = self.tx.send(Cmd::SetThinking(self.thinking));
                 self.status = if self.thinking { "thinking on".into() } else { "thinking off".into() };
             }
-            "export" => {
+            Action::Export => {
                 let _ = self.tx.send(Cmd::Export(None));
             }
-            "system" => {
+            Action::System => {
                 let _ = self.tx.send(Cmd::System(String::new()));
             }
-            "help" => {
+            Action::Help => {
                 self.status = format!(
                     "{} reasoning  {} thinking  {} new  {} chats  {} palette  {} quit  Esc stop  PgUp/PgDn scroll  Alt+Enter newline",
                     self.keys.toggle_reasoning,
@@ -333,8 +370,7 @@ impl App {
                     self.keys.quit
                 )
             }
-            "quit" => self.quit = true,
-            _ => {}
+            Action::Quit => self.quit = true,
         }
     }
 
@@ -386,16 +422,16 @@ impl App {
         self.chats.iter().filter(|c| f.is_empty() || c.title.to_lowercase().contains(&f)).collect()
     }
 
-    fn visible_actions(&self) -> Vec<&(&'static str, &'static str)> {
+    fn visible_actions(&self) -> Vec<&'static PaletteEntry> {
         let f = self.filter.to_lowercase();
-        PALETTE.iter().filter(|(n, d)| f.is_empty() || n.contains(&f) || d.to_lowercase().contains(&f)).collect()
+        PALETTE.iter().filter(|e| f.is_empty() || e.name.contains(&f) || e.about.to_lowercase().contains(&f)).collect()
     }
 
     fn on_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
-        if key_is(&key, &self.keys.quit.clone()) {
+        if key_is(&key, &self.keys.quit) {
             self.quit = true;
             return;
         }
@@ -434,7 +470,7 @@ impl App {
                     }
                     self.mode = Mode::Chat;
                 } else {
-                    let act = self.visible_actions().get(i).map(|a| a.0);
+                    let act = self.visible_actions().get(i).map(|e| e.action);
                     self.mode = Mode::Chat;
                     if let Some(a) = act {
                         self.run_action(a);
@@ -451,20 +487,18 @@ impl App {
     }
 
     fn on_chat_key(&mut self, key: KeyEvent) {
-        let k = self.keys.clone();
-        if key_is(&key, &k.toggle_reasoning) {
-            return self.run_action("reasoning");
+        let k = &self.keys;
+        let shortcuts = [
+            (&k.toggle_reasoning, Action::Reasoning),
+            (&k.toggle_thinking, Action::Thinking),
+            (&k.new_chat, Action::New),
+            (&k.chat_picker, Action::Chats),
+        ];
+        let pressed = shortcuts.into_iter().find(|(spec, _)| key_is(&key, spec)).map(|(_, action)| action);
+        if let Some(action) = pressed {
+            return self.run_action(action);
         }
-        if key_is(&key, &k.toggle_thinking) {
-            return self.run_action("thinking");
-        }
-        if key_is(&key, &k.new_chat) {
-            return self.run_action("new");
-        }
-        if key_is(&key, &k.chat_picker) {
-            return self.run_action("chats");
-        }
-        if key_is(&key, &k.palette) {
+        if key_is(&key, &self.keys.palette) {
             self.filter.clear();
             self.list.select(Some(0));
             self.mode = Mode::Palette;
@@ -761,7 +795,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             )
         } else {
             let v = app.visible_actions();
-            ("Commands (type to filter)", v.iter().map(|(n, d)| ListItem::new(format!("{n:<10} {d}"))).collect())
+            ("Commands (type to filter)", v.iter().map(|e| ListItem::new(format!("{:<10} {}", e.name, e.about))).collect())
         };
         let block = Block::default().borders(Borders::ALL).title(format!("{title}  > {}", app.filter));
         f.render_stateful_widget(
@@ -792,30 +826,7 @@ pub fn run(chat: Chat) -> Result<()> {
     let (ctx, crx) = channel();
     let (etx, erx) = channel();
     let handle = std::thread::spawn(move || worker(chat, crx, etx));
-    let mut app = App {
-        tx: ctx,
-        cancel,
-        keys: cfg.keys.clone(),
-        history: Vec::new(),
-        pending_user: None,
-        live_reasoning: String::new(),
-        live_answer: String::new(),
-        busy: false,
-        show_reasoning: cfg.show_reasoning,
-        thinking: cfg.thinking,
-        high_contrast: cfg.high_contrast,
-        input: Vec::new(),
-        cursor: 0,
-        scroll_up: 0,
-        status: format!("{} new  {} chats  {} palette  {} quit", cfg.keys.new_chat, cfg.keys.chat_picker, cfg.keys.palette, cfg.keys.quit),
-        title: String::new(),
-        model: String::new(),
-        mode: Mode::Chat,
-        chats: Vec::new(),
-        list: ListState::default(),
-        filter: String::new(),
-        quit: false,
-    };
+    let mut app = App::new(ctx, cancel, &cfg);
     enable_raw_mode()?;
     std::io::stdout().execute(EnterAlternateScreen)?;
     let _restore = Restore;
@@ -875,30 +886,7 @@ mod tests {
     }
 
     fn app(tx: Sender<Cmd>) -> App {
-        App {
-            tx,
-            cancel: Arc::new(AtomicBool::new(false)),
-            keys: KeyMap::default(),
-            history: vec![],
-            pending_user: None,
-            live_reasoning: String::new(),
-            live_answer: String::new(),
-            busy: false,
-            show_reasoning: false,
-            thinking: true,
-            high_contrast: false,
-            input: vec![],
-            cursor: 0,
-            scroll_up: 0,
-            status: String::new(),
-            title: String::new(),
-            model: String::new(),
-            mode: Mode::Chat,
-            chats: vec![],
-            list: ListState::default(),
-            filter: String::new(),
-            quit: false,
-        }
+        App::new(tx, Arc::new(AtomicBool::new(false)), &Config::default())
     }
 
     #[test]
@@ -916,6 +904,25 @@ mod tests {
         seen.iter().for_each(|ev| app.on_event(ev));
         assert_eq!((app.input.iter().collect::<String>(), app.cursor), ("hello\nmore".to_string(), 8));
         assert!(!app.busy && app.history.is_empty() && app.status.contains("no chat template"), "{}", app.status);
+    }
+
+    #[test]
+    fn slash_commands_and_the_palette_run_the_same_actions() {
+        let (tx, commands) = channel();
+        let mut app = app(tx);
+        app.send_text("/reasoning".into());
+        assert!(app.show_reasoning);
+        app.mode = Mode::Palette;
+        app.filter = "reasoning".into();
+        app.list.select(Some(0));
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.show_reasoning && app.mode == Mode::Chat);
+        app.busy = true;
+        app.send_text("/clear".into());
+        assert_eq!(app.status, STILL_ANSWERING);
+        assert!(commands.try_recv().is_err());
+        app.send_text("/exit".into());
+        assert!(app.quit);
     }
 
     #[test]
