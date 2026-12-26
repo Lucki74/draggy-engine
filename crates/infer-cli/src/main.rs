@@ -20,9 +20,9 @@ use infer_core::sampler::{Sampler, SamplerParams};
 use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
