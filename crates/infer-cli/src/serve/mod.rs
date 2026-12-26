@@ -34,8 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use text::MARKS;
-pub(crate) use text::{Marks, Split};
+pub(crate) use text::{Marks, Split, MARKS};
 use worker::{Event, Job, Queue};
 
 /// Connections served at once. As many again are told that the server is busy, and the rest are dropped.
@@ -310,7 +309,7 @@ impl Server {
         let start = Instant::now();
         let defaults = defaults(args)?;
         let model = load(&args.model)?;
-        let n_ctx = context(args, &model, kv, on_cpu, hardware::ram_available())?;
+        let n_ctx = context(args, &model, kv, on_cpu || crate::no_gpu(), hardware::ram_available())?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let sess = worker::session(&model, n_ctx, kv)?;
         let renderer = model.template.clone().map(Renderer::new);
@@ -387,9 +386,19 @@ impl Server {
     }
 
     /// Answers a request, or says why it is refused. An I/O error means that the client left.
-    fn route(&self, sock: &mut TcpStream, r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
+    fn route(&self, sock: &mut TcpStream, mut r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
         const POSTS: [&str; 2] = ["/tokenize", "/apply-template"];
         const REPLIES: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
+        // Other names that llama-server has for these, which its clients may use.
+        let other = match r.path.as_str() {
+            "/v1/health" => Some("/health"),
+            "/models" => Some("/v1/models"),
+            "/chat/completions" => Some("/v1/chat/completions"),
+            _ => None,
+        };
+        if let Some(other) = other {
+            r.path = other.into();
+        }
         if let Some(embeddings) = &self.embeddings {
             return embeddings.route(self, sock, r);
         }

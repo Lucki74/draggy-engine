@@ -55,11 +55,37 @@ pub enum Ev {
     Info(String),
 }
 
-fn worker(mut chat: Chat, rx: Receiver<Cmd>, tx: Sender<Ev>) {
+/// `path` is the file of the model that `chat` has.
+fn worker(mut chat: Chat, mut path: PathBuf, rx: Receiver<Cmd>, tx: Sender<Ev>) {
     loaded(&chat, &tx);
     while let Ok(cmd) = rx.recv() {
         if matches!(cmd, Cmd::Quit) {
             break;
+        }
+        // It takes the chat apart, which `obey` can't.
+        if let Cmd::Model(next) = cmd {
+            match chat.switch_model(&path, &next, crate::load_model) {
+                Ok((back, switched)) => {
+                    chat = back;
+                    match switched {
+                        Ok(new_chat) => {
+                            path = next;
+                            loaded(&chat, &tx);
+                            if let Err(e) = new_chat {
+                                let _ = tx.send(Ev::Error(e.to_string()));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Ev::Error(e.to_string()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Ev::Error(format!("{e}. The old model did not load again, so restart the chat")));
+                    break;
+                }
+            }
+            continue;
         }
         if let Err(e) = obey(&mut chat, cmd, &tx) {
             let _ = tx.send(Ev::Error(e.to_string()));
@@ -79,7 +105,8 @@ fn obey(chat: &mut Chat, cmd: Cmd, tx: &Sender<Ev>) -> Result<()> {
         let _ = tx.send(ev);
     };
     match cmd {
-        Cmd::Quit => {}
+        // The worker sees to these two.
+        Cmd::Quit | Cmd::Model(_) => {}
         Cmd::Send(text) => {
             let r = chat.send(&text, |p, s| {
                 tell(match p {
@@ -130,10 +157,6 @@ fn obey(chat: &mut Chat, cmd: Cmd, tx: &Sender<Ev>) -> Result<()> {
             let p = path.unwrap_or_else(|| infer_core::config::data_dir().join(format!("chat-{}.md", chat.conv)));
             std::fs::write(&p, md).map_err(Error::from)?;
             tell(Ev::Info(format!("saved {}", p.display())));
-        }
-        Cmd::Model(p) => {
-            chat.use_model(crate::load_model(&p)?)?;
-            loaded(chat, tx);
         }
     }
     Ok(())
@@ -238,6 +261,8 @@ const PALETTE: &[PaletteEntry] = &[
 ];
 
 const STILL_ANSWERING: &str = "still answering, press Esc to stop";
+// Esc can't stop this one.
+const STILL_LOADING: &str = "still loading the model";
 
 impl App {
     fn new(tx: Sender<Cmd>, cancel: Arc<AtomicBool>, cfg: &Config) -> App {
@@ -288,7 +313,7 @@ impl App {
             return;
         }
         if self.busy {
-            self.status = STILL_ANSWERING.into();
+            self.status = self.why_busy().into();
             return;
         }
         self.pending_user = Some(t.clone());
@@ -301,6 +326,13 @@ impl App {
         let _ = self.tx.send(Cmd::Send(t));
     }
 
+    fn why_busy(&self) -> &'static str {
+        match self.pending_user {
+            Some(_) => STILL_ANSWERING,
+            None => STILL_LOADING,
+        }
+    }
+
     fn slash(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((cmd, ""));
         match name {
@@ -310,8 +342,12 @@ impl App {
             "thinking" => self.run_action(Action::Thinking),
             "help" => self.run_action(Action::Help),
             "quit" | "exit" => self.run_action(Action::Quit),
-            "delete" if !self.busy => {
-                let _ = self.tx.send(Cmd::Delete);
+            "delete" => {
+                if self.busy {
+                    self.status = STILL_ANSWERING.into();
+                } else {
+                    let _ = self.tx.send(Cmd::Delete);
+                }
             }
             "search" if !arg.is_empty() => {
                 self.filter.clear();
@@ -324,6 +360,12 @@ impl App {
                 let _ = self.tx.send(Cmd::Export(if arg.is_empty() { None } else { Some(PathBuf::from(arg)) }));
             }
             "model" if !arg.is_empty() => {
+                if self.busy {
+                    self.status = self.why_busy().into();
+                    return;
+                }
+                // Nothing else may start until the model is there, or its reply would be taken for over.
+                self.busy = true;
                 self.status = "loading model…".into();
                 let _ = self.tx.send(Cmd::Model(PathBuf::from(arg)));
             }
@@ -341,7 +383,7 @@ impl App {
         match action {
             Action::New => {
                 if self.busy {
-                    self.status = STILL_ANSWERING.into();
+                    self.status = self.why_busy().into();
                 } else {
                     let _ = self.tx.send(Cmd::New);
                 }
@@ -513,7 +555,8 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
-                if self.busy {
+                // Only a reply can be stopped.
+                if self.busy && self.pending_user.is_some() {
                     self.cancel.store(true, Ordering::Relaxed);
                     self.status = "stopping…".into();
                 }
@@ -521,7 +564,13 @@ impl App {
             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => self.insert('\n'),
             KeyCode::Char('j') if ctrl => self.insert('\n'),
             KeyCode::Enter => {
-                let text: String = self.input.drain(..).collect();
+                let text: String = self.input.iter().collect();
+                // A message has to wait for the reply, so it stays in the input line. Commands don't.
+                if self.busy && !text.trim().is_empty() && !text.trim_start().starts_with('/') {
+                    self.status = STILL_ANSWERING.into();
+                    return;
+                }
+                self.input.clear();
                 self.cursor = 0;
                 self.send_text(text);
             }
@@ -713,7 +762,7 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     if let Some(u) = &app.pending_user {
         push_msg("user", "", u, None, &mut lines);
     }
-    if app.busy {
+    if app.busy && app.pending_user.is_some() {
         push_msg("assistant", app.live_reasoning.trim(), &app.live_answer, None, &mut lines);
     }
     if lines.is_empty() {
@@ -838,12 +887,12 @@ impl Drop for Restore {
     }
 }
 
-pub fn run(chat: Chat) -> Result<()> {
+pub fn run(chat: Chat, path: PathBuf) -> Result<()> {
     let cfg = chat.cfg.clone();
     let cancel = chat.cancel_flag();
     let (ctx, crx) = channel();
     let (etx, erx) = channel();
-    let handle = std::thread::spawn(move || worker(chat, crx, etx));
+    let handle = std::thread::spawn(move || worker(chat, path, crx, etx));
     let mut app = App::new(ctx, cancel, &cfg);
     enable_raw_mode()?;
     std::io::stdout().execute(EnterAlternateScreen)?;
@@ -851,6 +900,10 @@ pub fn run(chat: Chat) -> Result<()> {
     let mut term = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     while !app.quit {
         while let Ok(ev) = erx.try_recv() {
+            // Loading a model writes to stderr, over the screen. Draw all of it again.
+            if matches!(&ev, Ev::Loaded { model, .. } if *model != app.model) || matches!(ev, Ev::Error(_)) {
+                term.clear()?;
+            }
             app.on_event(ev);
         }
         term.draw(|f| draw(f, &mut app))?;
@@ -925,6 +978,19 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_sent_while_a_model_loads() {
+        let (tx, commands) = channel();
+        let mut app = app(tx);
+        app.send_text("/model other.gguf".into());
+        assert!(matches!(commands.try_recv(), Ok(Cmd::Model(_))) && app.busy);
+        app.send_text("hello".into());
+        app.send_text("/model third.gguf".into());
+        assert!(commands.try_recv().is_err() && app.status == STILL_LOADING);
+        app.on_event(Ev::Loaded { history: Vec::new(), title: String::new(), model: "other".into() });
+        assert!(!app.busy);
+    }
+
+    #[test]
     fn a_message_without_a_reply_comes_back_to_the_input() {
         let mut model = Arc::into_inner(crate::chat::tests::model("none", "")).unwrap();
         model.template = None;
@@ -935,10 +1001,22 @@ mod tests {
         app.input = "more".chars().collect();
         app.cursor = 2;
         app.tx.send(Cmd::Quit).unwrap();
-        worker(chat, commands, events);
+        worker(chat, PathBuf::new(), commands, events);
         seen.iter().for_each(|ev| app.on_event(ev));
         assert_eq!((app.input.iter().collect::<String>(), app.cursor), ("hello\nmore".to_string(), 8));
         assert!(!app.busy && app.history.is_empty() && app.status.contains("no chat template"), "{}", app.status);
+    }
+
+    #[test]
+    fn enter_during_a_reply_keeps_the_message() {
+        let (tx, commands) = channel();
+        let mut app = app(tx);
+        app.busy = true;
+        app.input = "next".chars().collect();
+        app.cursor = 2;
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!((app.input.iter().collect::<String>(), app.cursor, app.status.as_str()), ("next".into(), 2, STILL_ANSWERING));
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
@@ -953,6 +1031,7 @@ mod tests {
         app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.show_reasoning && app.mode == Mode::Chat);
         app.busy = true;
+        app.pending_user = Some("hello".into());
         app.send_text("/clear".into());
         assert_eq!(app.status, STILL_ANSWERING);
         assert!(commands.try_recv().is_err());

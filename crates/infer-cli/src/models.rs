@@ -19,6 +19,8 @@ pub struct LocalModel {
     /// Dominant tensor type for GGUF files, "safetensors" otherwise.
     pub quant: String,
     pub arch: String,
+    /// Whether the file has a chat template.
+    pub chat: bool,
 }
 
 /// Lists models directly inside `dir` and one level below. One that is split into several files counts once.
@@ -37,7 +39,7 @@ pub fn library(dir: &Path) -> Vec<LocalModel> {
             let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
             match ext.as_str() {
                 "gguf" => {
-                    let (quant, arch, size) = match Gguf::open(&p) {
+                    let (quant, arch, size, chat) = match Gguf::open(&p) {
                         // Only a vocabulary, which can't run.
                         Ok(g) if g.tensors.is_empty() => continue,
                         Ok(g) => {
@@ -46,13 +48,16 @@ pub fn library(dir: &Path) -> Vec<LocalModel> {
                                 *counts.entry(t.ty.name()).or_insert(0usize) += t.n_elements() as usize;
                             }
                             let q = counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k.to_string()).unwrap_or_default();
-                            (q, g.get_str("general.architecture").unwrap_or("").to_string(), g.size())
+                            let arch = g.get_str("general.architecture").unwrap_or("").to_string();
+                            (q, arch, g.size(), g.get_str("tokenizer.chat_template").is_some())
                         }
-                        Err(_) => ("unreadable".into(), String::new(), md.len()),
+                        Err(_) => ("unreadable".into(), String::new(), md.len(), false),
                     };
-                    out.push(LocalModel { path: p, size, quant, arch });
+                    out.push(LocalModel { path: p, size, quant, arch, chat });
                 }
-                "safetensors" => out.push(LocalModel { path: p, size: md.len(), quant: "safetensors".into(), arch: String::new() }),
+                "safetensors" => {
+                    out.push(LocalModel { path: p, size: md.len(), quant: "safetensors".into(), arch: String::new(), chat: false })
+                }
                 _ => {}
             }
         }
@@ -304,13 +309,40 @@ fn finish(
     Ok(())
 }
 
-/// Downloads a file of a Hugging Face repository into `models_dir/<repo>/`.
-pub fn pull(base: &str, repo: &str, file: &RepoFile, models_dir: &Path, progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
-    let rel = safe_name(&file.path)?;
-    let dest = models_dir.join(repo.replace('/', "__")).join(rel);
-    let url = format!("{base}/{}/resolve/main/{}", escaped(repo), escaped(&file.path));
-    download(&url, &dest, file.size, file.sha256.as_deref(), progress)?;
-    Ok(dest)
+/// Downloads `name` from a Hugging Face repository into `models_dir/<repo>/`. `files` is what the repository holds. For the
+/// first file of a split model the others come along, and `progress` counts them all together.
+pub fn pull(
+    base: &str,
+    repo: &str,
+    files: &[RepoFile],
+    name: &str,
+    models_dir: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    let (folder, last) = name.split_at(name.rfind('/').map_or(0, |i| i + 1));
+    let names = match split_files(Path::new(last)) {
+        Some(parts) => parts.iter().map(|p| format!("{folder}{}", p.display())).collect(),
+        None => vec![name.to_string()],
+    };
+    // Every file has to be there before the first one is fetched.
+    let wanted = names
+        .iter()
+        .map(|n| {
+            let missing = || Error::new(Code::NotFound, "that file is not in the repository").with_detail(n.clone());
+            files.iter().find(|f| f.path == *n).ok_or_else(missing)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let total: u64 = wanted.iter().map(|f| f.size).sum();
+    let folder = models_dir.join(repo.replace('/', "__"));
+    let (mut before, mut first) = (0, None);
+    for file in wanted {
+        let dest = folder.join(safe_name(&file.path)?);
+        let url = format!("{base}/{}/resolve/main/{}", escaped(repo), escaped(&file.path));
+        download(&url, &dest, file.size, file.sha256.as_deref(), |done, of| progress(before + done, total.max(of)))?;
+        before += file.size;
+        first.get_or_insert(dest);
+    }
+    first.ok_or_else(|| Error::new(Code::NotFound, "that file is not in the repository"))
 }
 
 #[cfg(test)]
@@ -390,6 +422,41 @@ mod tests {
 
     fn payload() -> Vec<u8> {
         (0..40_000u32).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn pulls_every_file_of_a_split_model() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        // Answers each request with the path it asked for.
+        let h = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            while asked.len() < 2 {
+                let mut s = l.accept().unwrap().0;
+                let mut lines = BufReader::new(s.try_clone().unwrap()).lines().map_while(|l| l.ok());
+                let Some(first) = lines.next() else { continue };
+                lines.find(|l| l.is_empty());
+                let path = first.split(' ').nth(1).unwrap().to_string();
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}", path.len()).unwrap();
+                asked.push(path);
+            }
+            asked
+        });
+        let names = ["q/m-00001-of-00002.gguf", "q/m-00002-of-00002.gguf"];
+        let paths = names.map(|n| format!("/o/r/resolve/main/{n}"));
+        let files: Vec<RepoFile> =
+            names.iter().zip(&paths).map(|(n, p)| RepoFile { path: n.to_string(), size: p.len() as u64, sha256: None }).collect();
+        let dir = tmp("pull-split");
+        // Nothing is fetched when a part is missing.
+        assert_eq!(pull(&base, "o/r", &files[..1], names[0], &dir, |_, _| {}).unwrap_err().code, Code::NotFound);
+        let mut last = (0, 0);
+        let dest = pull(&base, "o/r", &files, names[0], &dir, |done, total| last = (done, total)).unwrap();
+        assert_eq!(h.join().unwrap(), paths);
+        assert_eq!(dest, dir.join("o__r").join("q").join("m-00001-of-00002.gguf"));
+        assert_eq!(std::fs::read_to_string(dir.join("o__r/q/m-00002-of-00002.gguf")).unwrap(), paths[1]);
+        let all = files.iter().map(|f| f.size).sum();
+        assert_eq!(last, (all, all));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -498,7 +565,7 @@ mod tests {
         for (name, asked) in names {
             let (url, h) = serve(d.clone(), true, None);
             let file = RepoFile { path: name.into(), size: d.len() as u64, sha256: Some(sha(&d)) };
-            let dest = pull(url.trim_end_matches("/f"), "some/repo", &file, &dir, |_, _| {}).unwrap();
+            let dest = pull(url.trim_end_matches("/f"), "some/repo", &[file], name, &dir, |_, _| {}).unwrap();
             assert_eq!(h.join().unwrap(), format!("GET /some/repo/resolve/main/{asked} HTTP/1.1"));
             assert!(dest == dir.join("some__repo").join(name) && std::fs::read(&dest).unwrap() == d, "{name}");
         }
@@ -614,6 +681,30 @@ mod tests {
         assert!(remove(&dir, &dir.join("repo")).is_err(), "nothing would be deleted");
         remove(&dir, &dir.join("a.safetensors")).unwrap();
         assert!(library(&dir).is_empty());
+    }
+
+    #[test]
+    fn library_says_which_models_can_chat() {
+        let dir = tmp("chat");
+        let text = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+        let write = |name: &str, key: &str| {
+            let mut b = b"GGUF\x03\0\0\0".to_vec();
+            b.extend([1u64, 1].map(u64::to_le_bytes).concat());
+            // One string setting, then one F32 tensor of one element.
+            b.extend(text(key));
+            b.extend(8u32.to_le_bytes());
+            b.extend(text("x"));
+            b.extend(text("t"));
+            b.extend(1u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend([0; 4 + 8]);
+            b.resize(b.len().next_multiple_of(32) + 4, 0);
+            std::fs::write(dir.join(name), b).unwrap();
+        };
+        write("a.gguf", "general.name");
+        write("b.gguf", "tokenizer.chat_template");
+        assert_eq!(library(&dir).iter().map(|m| m.chat).collect::<Vec<_>>(), [false, true]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

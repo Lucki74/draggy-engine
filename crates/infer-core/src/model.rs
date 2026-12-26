@@ -12,7 +12,7 @@ use crate::delta_net::{self, DeltaNet};
 use crate::error::{Code, Error, Result};
 use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
-use crate::gguf::Gguf;
+use crate::gguf::{Gguf, ReadAhead};
 use crate::graph::{
     part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
     QueryGrowth, StepTime, Times, Timing, Weight,
@@ -1008,7 +1008,8 @@ impl Model {
     }
 
     /// Like `load`, for a model that the CPU is going to compute. The weights of a GGUF file are read from the disk
-    /// while the rest loads, instead of a page at a time on the first token.
+    /// while the rest loads, instead of a page at a time on the first token. The load ends when they are in memory,
+    /// and `loading::share` says how far they are.
     pub fn load_for_cpu(path: &Path) -> Result<Model> {
         Self::load_from(path, None, true)
     }
@@ -1016,7 +1017,7 @@ impl Model {
     fn load_from(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
         if path.is_dir() || matches!(ext.as_deref(), Some("safetensors") | Some("json")) {
-            Self::load_hf(path, acc)
+            Self::load_hf(path, acc, read_ahead)
         } else {
             Self::load_gguf(path, acc, read_ahead)
         }
@@ -1030,10 +1031,8 @@ impl Model {
         let arch =
             g.get_str("general.architecture").ok_or_else(|| Error::new(Code::GgufCorrupt, "general.architecture missing"))?.to_string();
         let meta = Meta::from_gguf(&g, &arch)?;
-        // The experts of a mixture are read as they are chosen, and a file that does not fit would push itself out.
-        if read_ahead && meta.x.n_expert == 0 && file_bytes < crate::hardware::ram_available() {
-            g.read_ahead();
-        }
+        // The experts of a mixture are left out: they are read as they are chosen.
+        let reading = read_ahead.then(|| g.read_ahead(|t| !t.name.contains("_exps."), crate::hardware::ram_available())).flatten();
         let start = Instant::now();
         let tok = Tokenizer::from_gguf(&g)?;
         log::debug!("load: {} ms for the tokenizer", start.elapsed().as_millis());
@@ -1042,10 +1041,14 @@ impl Model {
             .get_str("general.name")
             .map(String::from)
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)
+        let model = Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)?;
+        if let Some(reading) = reading {
+            reading.finish();
+        }
+        Ok(model)
     }
 
-    fn load_hf(path: &Path, acc: Option<Arc<dyn Accel>>) -> Result<Model> {
+    fn load_hf(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let dir = if path.is_dir() { path.to_path_buf() } else { path.parent().unwrap_or(Path::new(".")).to_path_buf() };
         let cfg_bytes = std::fs::read(dir.join("config.json")).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::new(Code::NotFound, "config.json not found next to the weights"),
@@ -1068,6 +1071,9 @@ impl Model {
         let ck = Checkpoint::open(&weights)?;
         let file_bytes = ck.shards.iter().map(|s| s.bytes().len() as u64).sum();
         let meta = Meta::from_hf(&cfg)?;
+        // A file that does not fit would push itself out.
+        let reading = (read_ahead && file_bytes < crate::hardware::ram_available())
+            .then(|| ReadAhead::start(ck.shards.iter().map(|s| (s.bytes().clone(), 0..s.bytes().len())).collect()));
         let emb_rows = {
             let (_, t) = ck.tensor("model.embed_tokens.weight").ok_or_else(|| missing("token_embd.weight"))?;
             match t.shape[..] {
@@ -1089,7 +1095,11 @@ impl Model {
                 _ => None,
             });
         let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        Self::build(Src::St(ck), meta, tok, tmpl, name, file_bytes, acc)
+        let model = Self::build(Src::St(ck), meta, tok, tmpl, name, file_bytes, acc)?;
+        if let Some(reading) = reading {
+            reading.finish();
+        }
+        Ok(model)
     }
 
     fn build(

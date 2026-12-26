@@ -2,6 +2,7 @@
 
 mod chat;
 mod models;
+mod offload;
 mod parity;
 mod plain;
 mod renderer;
@@ -22,6 +23,7 @@ use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,8 +33,9 @@ struct Cli {
     /// Compute backend: cpu, cuda, vulkan (metal on macOS), cuda:N or vulkan:N (device index), or auto.
     /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest. It takes a number
     /// too, or a part of the GPU's name: vulkan-graph:4070
-    #[arg(long, global = true, env = "DRAGGY_BACKEND", default_value = "cpu")]
-    backend: String,
+    /// The default is cpu, and for chat `default_backend` of config.json
+    #[arg(long, global = true, env = "DRAGGY_BACKEND")]
+    backend: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -236,6 +239,13 @@ pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>
     }
 }
 
+/// Set when `--backend auto` found no GPU, so that the model and its cache are in this computer's memory.
+static NO_GPU: AtomicBool = AtomicBool::new(false);
+
+pub fn no_gpu() -> bool {
+    NO_GPU.load(Ordering::Relaxed)
+}
+
 pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     let start = Instant::now();
     infer_core::loading::reset();
@@ -265,10 +275,19 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
         }
     }
     let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
+    if acc.is_none() && kind == "auto" {
+        NO_GPU.store(true, Ordering::Relaxed);
+        eprintln!("backend: cpu, as no GPU could be opened");
+    }
     let model = match acc {
         Some(a) => {
             eprintln!("backend: {}", a.name());
-            Model::load_with(p, Some(a))
+            let counted = offload::Counted::new(a);
+            let model = Model::load_with(p, Some(counted.clone()));
+            if model.is_ok() {
+                eprintln!("backend: {}", counted.summary());
+            }
+            model
         }
         None => Model::load_for_cpu(p),
     };
@@ -367,8 +386,14 @@ fn run() -> Result<()> {
     config::init_logging();
     mark("the log is open");
     let cli = Cli::parse_from(serve::long_names(std::env::args_os()));
-    let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(cli.backend.as_str(), "" | "cpu");
-    let _ = BACKEND.set(if on_cpu { "cpu".into() } else { cli.backend.clone() });
+    // Only chat reads the settings, so that a broken config.json stops no other command.
+    let backend = match (cli.backend, &cli.cmd) {
+        (Some(b), _) => b,
+        (None, Cmd::Chat { .. }) => config::Config::load()?.default_backend,
+        (None, _) => "cpu".into(),
+    };
+    let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(backend.as_str(), "" | "cpu");
+    let _ = BACKEND.set(if on_cpu { "cpu".into() } else { backend });
     match cli.cmd {
         Cmd::Serve(args) => {
             setup_threads(args.threads);
@@ -565,9 +590,7 @@ fn run() -> Result<()> {
                 None => {
                     let lib = models::library(&cfg.models_dir());
                     lib.iter()
-                        .find(|m| {
-                            infer_core::gguf::Gguf::open(&m.path).map(|g| g.get_str("tokenizer.chat_template").is_some()).unwrap_or(false)
-                        })
+                        .find(|m| m.chat)
                         .or_else(|| lib.first())
                         .map(|m| m.path.clone())
                         .ok_or_else(|| Error::new(Code::NotFound, "no models found; pass a model file or run `models pull`"))?
@@ -586,7 +609,7 @@ fn run() -> Result<()> {
                 let terminals = [std::io::stdout().is_terminal(), std::io::stderr().is_terminal()];
                 plain::run(&mut chat, std::io::stdin().lock(), std::io::stdout(), std::io::stderr(), terminals)?;
             } else {
-                tui::run(chat)?;
+                tui::run(chat, path)?;
             }
         }
         Cmd::Models { action } => {
@@ -609,12 +632,8 @@ fn run() -> Result<()> {
                 }
                 ModelsCmd::Pull { repo, file } => {
                     let files = models::repo_files(models::HF_BASE, &repo)?;
-                    let f = files
-                        .iter()
-                        .find(|f| f.path == file)
-                        .ok_or_else(|| Error::new(Code::NotFound, "that file is not in the repository"))?;
                     let mut shown = 0;
-                    let dest = models::pull(models::HF_BASE, &repo, f, &dir, |done, total| {
+                    let dest = models::pull(models::HF_BASE, &repo, &files, &file, &dir, |done, total| {
                         let pct = (done * 100).checked_div(total).unwrap_or(0);
                         if pct != shown {
                             shown = pct;

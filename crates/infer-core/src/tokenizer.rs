@@ -747,7 +747,14 @@ impl Tokenizer {
         if self.numbers_in_threes {
             pieces = pieces.into_iter().flat_map(in_threes).collect();
         }
+        // Text repeats the same words over and over, so each is merged once: this is where its tokens are in `out`.
+        let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
         for piece in pieces {
+            if let Some(&(from, to)) = seen.get(piece) {
+                out.extend_from_within(from..to);
+                continue;
+            }
+            let from = out.len();
             let mapped: String = piece.bytes().map(|b| self.byte_enc[b as usize]).collect();
             if self.ignore_merges {
                 if let Some(id) = self.ids.get(&mapped) {
@@ -768,6 +775,7 @@ impl Tokenizer {
                     }
                 }
             }
+            seen.insert(piece, (from, out.len()));
         }
     }
 
@@ -822,7 +830,7 @@ impl Tokenizer {
     pub fn token_bytes(&self, id: u32, special: bool) -> Vec<u8> {
         let Some(t) = self.tokens.get(id as usize) else { return Vec::new() };
         match self.kinds[id as usize] {
-            TokKind::Control | TokKind::UserDefined if self.model == Model::Bpe && !special => Vec::new(),
+            TokKind::Control if self.model == Model::Bpe && !special => Vec::new(),
             TokKind::Control | TokKind::Unknown | TokKind::Unused if self.model != Model::Bpe => {
                 if special {
                     t.as_bytes().to_vec()
@@ -897,27 +905,21 @@ impl Detok {
             }
         }
         self.pending.extend(b);
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let r = s.to_string();
-                self.pending.clear();
-                r
-            }
-            Err(e) => {
-                let good = e.valid_up_to();
-                let r = String::from_utf8_lossy(&self.pending[..good]).into_owned();
-                if e.error_len().is_some() {
-                    // invalid bytes in the middle: emit replacement and drop them
-                    let bad = e.error_len().unwrap();
-                    let mut s = r;
-                    s.push('\u{FFFD}');
-                    self.pending.drain(..good + bad);
-                    return s;
-                }
+        let mut text = String::new();
+        // What is left after it is at most the start of a character.
+        while let Err(e) = std::str::from_utf8(&self.pending) {
+            let (good, bad) = (e.valid_up_to(), e.error_len());
+            text.push_str(&String::from_utf8_lossy(&self.pending[..good]));
+            let Some(bad) = bad else {
                 self.pending.drain(..good);
-                r
-            }
+                return text;
+            };
+            text.push('\u{FFFD}');
+            self.pending.drain(..good + bad);
         }
+        text.push_str(&String::from_utf8_lossy(&self.pending));
+        self.pending.clear();
+        text
     }
 
     pub fn flush(&mut self) -> String {
@@ -1160,6 +1162,19 @@ mod tests {
     }
 
     #[test]
+    fn detok_writes_what_follows_bad_bytes_at_once() {
+        let mut tk = tokenizer(["<0xFF>", "<0xC3>", "ab"].map(String::from).to_vec());
+        tk.kinds = vec![TokKind::Byte, TokKind::Byte, TokKind::Normal];
+        tk.byte_dec = [('a', b'a'), ('b', b'b')].into();
+        let mut det = Detok::new();
+        assert_eq!(det.push(&tk, 1, false), "");
+        assert_eq!(det.push(&tk, 0, false), "\u{FFFD}\u{FFFD}");
+        assert_eq!(det.push(&tk, 1, false), "");
+        assert_eq!(det.push(&tk, 2, false), "\u{FFFD}ab");
+        assert_eq!(det.flush(), "");
+    }
+
+    #[test]
     fn added_tokens_are_found_without_parsing_special_ones() {
         let mut tk = tokenizer(["a", "<think>", "<|end|>"].map(String::from).to_vec());
         tk.kinds = vec![TokKind::Normal, TokKind::UserDefined, TokKind::Control];
@@ -1178,6 +1193,21 @@ mod tests {
         assert_eq!(d.push(&tk, 0, false), "");
         assert_eq!(d.push(&tk, 1, false), "");
         assert_eq!(d.push(&tk, 2, false), "€");
+    }
+
+    #[test]
+    fn a_word_that_comes_again_gets_the_same_tokens() {
+        let mut tk = tokenizer(["a", "b", "c", "ab", "\u{120}"].map(String::from).to_vec());
+        tk.ranks.insert("a b".into(), 0);
+        tk.pre = vec![Regex::new(r" ?[a-z]+| ").unwrap()];
+        assert_eq!(tk.encode("abc ab abc ab abc", false, false), [3, 2, 4, 3, 4, 3, 2, 4, 3, 4, 3, 2]);
+    }
+
+    #[test]
+    fn added_tokens_that_are_not_special_are_text() {
+        let mut tk = tokenizer(vec!["<tool_call>".into(), "<|im_end|>".into()]);
+        tk.kinds = vec![TokKind::UserDefined, TokKind::Control];
+        assert_eq!(tk.decode(&[0, 1], false), "<tool_call>");
     }
 
     /// Knows these tokens and nothing about how they are joined.

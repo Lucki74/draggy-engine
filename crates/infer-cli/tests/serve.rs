@@ -357,6 +357,22 @@ fn keeps_what_two_turns_share() {
 }
 
 #[test]
+fn a_request_in_between_leaves_a_chat_in_the_cache() {
+    let s = Server::start(2048);
+    let cached = |role: &str, text: &str| {
+        let body = json!({ "messages": [{ "role": role, "content": text }], "temperature": 0, "max_tokens": 1 });
+        let (_, v) = s.post("/v1/chat/completions", body);
+        let n = |v: &Value| v.as_u64().unwrap();
+        (n(&v["usage"]["prompt_tokens"]), n(&v["usage"]["prompt_tokens_details"]["cached_tokens"]))
+    };
+    let chat = "say hello ".repeat(20);
+    let (total, first) = cached("user", &chat);
+    assert_eq!(first, 0);
+    cached("system", &"coin ".repeat(20));
+    assert_eq!(cached("user", &chat), (total, total - 1));
+}
+
+#[test]
 fn samples_as_asked() {
     let s = Server::start(2048);
     let toss = |more: Value| content(&s.chat("coin", more).1).to_string();
@@ -593,6 +609,52 @@ fn the_other_commands_stop_such_a_template_too() {
     let out = Command::new(env!("CARGO_BIN_EXE_draggy-engine")).arg("run").arg(&model).args(["-p", "x", "--chat"]).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stderr).unwrap().contains("too much memory"));
+}
+
+/// Leaves no GPU for CUDA to see and no driver for Vulkan to load.
+#[cfg(not(target_os = "macos"))]
+fn without_gpu<'a>(c: &'a mut Command, dir: &Dir) -> &'a mut Command {
+    let nothing = dir.0.join("no-driver.json");
+    c.env("CUDA_VISIBLE_DEVICES", "-1").env("VK_DRIVER_FILES", &nothing).env("VK_ICD_FILENAMES", &nothing)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn auto_without_a_gpu_refuses_a_cache_that_does_not_fit_in_memory() {
+    // The longest the engine accepts.
+    const HUGE: u32 = 1 << 24;
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    // The model says it was trained on a context whose cache no computer has room for.
+    // Each token takes 16 KiB of cache, so 256 GiB in all.
+    let mut file = tiny::model_of_width(TEMPLATE, &[], 4096);
+    let key = b"llama.context_length";
+    // The value follows its key and its type.
+    let at = file.windows(key.len()).position(|w| w == key).unwrap() + key.len() + 4;
+    file[at..at + 4].copy_from_slice(&HUGE.to_le_bytes());
+    std::fs::write(&model, file).unwrap();
+    let ctx = HUGE.to_string();
+    // Not `command`, whose -ngl 0 keeps the model on the CPU from the start.
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+    serve.args(["--backend", "auto", "serve", "--port", "0", "-c", &ctx, "-m"]).arg(&model).env_remove("LLAMA_API_KEY");
+    let out = without_gpu(&mut serve, &dir).stderr(Stdio::piped()).output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success() && said.contains("MiB free"), "{said}");
+}
+
+// macOS has Metal, which `without_gpu` does not hide.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn auto_says_when_it_falls_back_to_the_cpu() {
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, model_file()).unwrap();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+    run.args(["--backend", "auto", "run"]).arg(&model).args(["-p", "x", "--max-tokens", "1"]);
+    let out = without_gpu(&mut run, &dir).output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("backend: cpu, as no GPU could be opened"), "{said}");
 }
 
 #[test]
@@ -935,7 +997,8 @@ fn a_model_that_shows_no_format_for_calls_answers_in_text() {
     let s = Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c);
     let (status, v) = s.chat("hello", json!({ "tools": light() }));
     assert_eq!((status, content(&v)), (200, "Hello world"), "{v}");
-    assert!(s.log().contains("nothing shows how this model writes tool calls"));
+    // The log is read on another thread, so it can be behind the reply.
+    s.until("logged", || s.log().contains("nothing shows how this model writes tool calls"));
     refused(s.chat("hello", json!({ "tools": light(), "tool_choice": "required" })), 400, "E7003");
 }
 
@@ -1067,7 +1130,11 @@ fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
         let s = Server::start_model(256, &file(penalty), "127.0.0.1", |c| c);
         let (status, v) = s.chat("hello", json!({}));
         assert_eq!(status, 200, "{v}");
-        assert_eq!(s.log().contains("'penalty_repeat', which is out of range"), !used, "{}", s.log());
+        let warned = || s.log().contains("'penalty_repeat', which is out of range");
+        if !used {
+            s.until("warned", warned);
+        }
+        assert_eq!(warned(), !used, "{}", s.log());
     }
 }
 
@@ -1175,4 +1242,18 @@ fn a_stop_signal_ends_replies_and_the_program() {
     let _ = running.read_to_string(&mut rest);
     assert!(rest.contains("the server is stopping") && !rest.contains("[DONE]"), "{}", &rest[rest.len().saturating_sub(300)..]);
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn answers_at_the_other_names_of_llama_server() {
+    let s = Server::start_with(256, "127.0.0.1", |mut c| {
+        c.env("LLAMA_API_KEY", "k");
+        c
+    });
+    assert_eq!(s.get("/v1/health"), (200, json!({ "status": "ok" })));
+    // The others still need the key.
+    assert_eq!(s.get("/models").0, 401);
+    let s = Server::start(256);
+    assert_eq!(s.get("/models").0, 200);
+    assert_eq!(s.post("/chat/completions", chat_body("hello", json!({}))).0, 200);
 }
