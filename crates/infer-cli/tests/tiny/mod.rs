@@ -84,6 +84,11 @@ pub fn model_with(template: &str) -> Vec<u8> {
 
 /// A model whose file also holds these numbers.
 pub fn model_and_numbers(template: &str, numbers: &[(&str, f32)]) -> Vec<u8> {
+    model_of_width(template, numbers, 32)
+}
+
+/// A model whose attention head has this width, which sets how much the cache takes for each token.
+pub fn model_of_width(template: &str, numbers: &[(&str, f32)], head: usize) -> Vec<u8> {
     const NORMAL: i32 = 1;
     const CONTROL: i32 = 3;
     let mut tokens: Vec<(String, i32)> = vec![("<unk>".into(), 2), ("<s>".into(), CONTROL), ("</s>".into(), CONTROL)];
@@ -124,7 +129,6 @@ pub fn model_and_numbers(template: &str, numbers: &[(&str, f32)]) -> Vec<u8> {
     }
 
     let n = tokens.len();
-    let head = 32;
     let table = |cells: &[(usize, usize)]| {
         let mut v = vec![0u8; n * n * 4];
         for (from, to) in cells {
