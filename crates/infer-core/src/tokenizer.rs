@@ -829,7 +829,7 @@ impl Tokenizer {
     pub fn token_bytes(&self, id: u32, special: bool) -> Vec<u8> {
         let Some(t) = self.tokens.get(id as usize) else { return Vec::new() };
         match self.kinds[id as usize] {
-            TokKind::Control | TokKind::UserDefined if self.model == Model::Bpe && !special => Vec::new(),
+            TokKind::Control if self.model == Model::Bpe && !special => Vec::new(),
             TokKind::Control | TokKind::Unknown | TokKind::Unused if self.model != Model::Bpe => {
                 if special {
                     t.as_bytes().to_vec()
@@ -1175,6 +1175,13 @@ mod tests {
         assert_eq!(d.push(&tk, 0, false), "");
         assert_eq!(d.push(&tk, 1, false), "");
         assert_eq!(d.push(&tk, 2, false), "€");
+    }
+
+    #[test]
+    fn added_tokens_that_are_not_special_are_text() {
+        let mut tk = tokenizer(vec!["<tool_call>".into(), "<|im_end|>".into()]);
+        tk.kinds = vec![TokKind::UserDefined, TokKind::Control];
+        assert_eq!(tk.decode(&[0, 1], false), "<tool_call>");
     }
 
     /// Knows these tokens and nothing about how they are joined.
