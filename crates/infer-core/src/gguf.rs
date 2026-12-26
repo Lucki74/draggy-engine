@@ -438,6 +438,7 @@ impl Gguf {
     pub fn read_ahead(&self, wanted: impl Fn(&TensorInfo) -> bool, room: u64) -> Option<ReadAhead> {
         let mut tensors: Vec<_> = self.tensors.iter().filter(|t| wanted(t)).collect();
         if tensors.iter().map(|t| t.nbytes).sum::<u64>() >= room {
+            loading::skip();
             return None;
         }
         tensors.sort_by_key(|t| (t.part, t.offset));

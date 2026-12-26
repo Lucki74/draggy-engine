@@ -7,6 +7,7 @@ use common::encoder::nomic;
 use common::*;
 use infer_core::accel::Accel;
 use infer_core::embed::Embedder;
+use infer_core::gguf::Gguf;
 use infer_core::loading;
 use infer_core::model::Model;
 use infer_core::quant::GgmlType;
@@ -99,4 +100,11 @@ fn a_table_that_stays_in_the_file_is_not_waited_for() {
     loading::reset();
     through_file(&nomic(), Embedder::load).unwrap();
     assert_eq!(loading::share(), 1.0, "an embedding model reports its load too");
+
+    // Weights that do not fit in memory are not read ahead, so nothing says how far they are.
+    loading::reset();
+    through_file(&nomic(), |p| Ok(assert!(Gguf::open(p)?.read_ahead(|_| true, 0).is_none()))).unwrap();
+    assert_eq!(loading::known_share(), None);
+    loading::reset();
+    assert_eq!(loading::known_share(), Some(0.0));
 }
