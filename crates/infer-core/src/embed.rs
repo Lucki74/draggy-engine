@@ -1,20 +1,22 @@
-//! Models that turn a text into one vector, on the CPU. So far the type `nomic-bert`: a BERT encoder with rotary positions
-//! and gated feed-forward blocks. Follows llama.cpp's `src/models/bert.cpp`, and its pooling and normalisation (MIT).
+//! Models that turn a text into one vector, on the CPU: BERT encoders with rotary positions and gated feed-forward blocks.
+//! The type `nomic-bert` is here, and what `modern-bert` has of its own in `modern_bert.rs`. Follows llama.cpp's
+//! `src/models/bert.cpp`, and its pooling and normalisation (MIT).
 
 use crate::cpu::attention::{Attention, Cache, KvType, BLOCK};
-use crate::cpu::math;
+use crate::cpu::math::{self, Act};
 use crate::cpu::matmul::PACK_FROM;
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
-use crate::known;
+use crate::known::{self, Settings};
 use crate::model::{rope_frequencies, Job, Mat, RopeScaling, Src, Worker};
+use crate::modern_bert::{self, Plan};
 use crate::quant::dequantize_row;
 use crate::tokenizer::Tokenizer;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const ARCH: &str = "nomic-bert";
+const NOMIC: &str = "nomic-bert";
 /// Tokens computed together, unless one text has more. This only limits the memory: the vectors don't depend on it.
 const BATCH: usize = 2048;
 
@@ -27,21 +29,35 @@ enum Pooling {
 }
 
 /// Factors and offsets of a layer norm.
-struct Norm {
+pub(crate) struct Norm {
     weight: Vec<f32>,
     bias: Vec<f32>,
 }
 
-struct Layer {
-    q: Mat,
-    k: Mat,
-    v: Mat,
-    out: Mat,
-    attn_norm: Norm,
-    gate: Mat,
-    up: Mat,
-    down: Mat,
-    ff_norm: Norm,
+impl Norm {
+    fn new(src: &Src, name: &str, n: usize) -> Result<Norm> {
+        Ok(Norm { weight: src.f32_tensor(&format!("{name}.weight"), n)?, bias: src.f32_tensor(&format!("{name}.bias"), n)? })
+    }
+
+    pub fn without_offsets(src: &Src, weight: &str, n: usize) -> Result<Norm> {
+        Ok(Norm { weight: src.f32_tensor(weight, n)?, bias: vec![0.0; n] })
+    }
+}
+
+/// The attention and then the feed-forward block. What each computes is added to its input.
+pub(crate) struct Layer {
+    /// For queries, keys and values.
+    pub qkv: [Mat; 3],
+    pub out: Mat,
+    pub gate: Mat,
+    pub up: Mat,
+    pub down: Mat,
+    /// Norms in front of the two, which what they are added to doesn't get.
+    pub before: [Option<Norm>; 2],
+    /// Norms after each addition.
+    pub after: [Option<Norm>; 2],
+    /// How many tokens a token sees to both sides. Without a number it sees the whole text.
+    pub reach: Option<usize>,
 }
 
 pub struct Embedder {
@@ -52,16 +68,18 @@ pub struct Embedder {
     max_tokens: usize,
     eps: f32,
     pooling: Pooling,
-    /// Turns per position for each pair of a head.
-    freqs: Vec<f32>,
+    act: Act,
+    /// Turns per position for each pair of a head, in the layers that see the whole text and in the others.
+    freqs: [Vec<f32>; 2],
     tokens: Mat,
     /// Added to every token: the vector for the first of two texts, the only kind there is here.
     kind: Option<Vec<f32>>,
     norm: Norm,
     layers: Vec<Layer>,
+    last_norm: Option<Norm>,
 }
 
-fn unsupported(what: impl std::fmt::Display) -> Error {
+pub(crate) fn unsupported(what: impl std::fmt::Display) -> Error {
     Error::new(Code::UnsupportedArch, format!("this embedding model is not supported: {what}"))
 }
 
@@ -83,20 +101,40 @@ const SETTINGS: [&str; 14] = [
     "rope.scaling.type",
 ];
 
-fn norm(src: &Src, name: &str, n: usize) -> Result<Norm> {
-    Ok(Norm { weight: src.f32_tensor(&format!("{name}.weight"), n)?, bias: src.f32_tensor(&format!("{name}.bias"), n)? })
+fn nomic_layer(src: &Src, i: usize, dim: usize, ff: usize) -> Result<Layer> {
+    let name = |s: &str| format!("blk.{i}.{s}");
+    // Queries, keys and values are in one matrix or in three.
+    let qkv = if src.has(&name("attn_qkv.weight")) {
+        let all = src.mat(&name("attn_qkv.weight"), dim, 3 * dim)?;
+        [0, 1, 2].map(|part| all.sub(part * dim, dim))
+    } else {
+        let one = |s: &str| src.mat(&name(s), dim, dim);
+        [one("attn_q.weight")?, one("attn_k.weight")?, one("attn_v.weight")?]
+    };
+    Ok(Layer {
+        qkv,
+        out: src.mat(&name("attn_output.weight"), dim, dim)?,
+        gate: src.mat(&name("ffn_gate.weight"), dim, ff)?,
+        up: src.mat(&name("ffn_up.weight"), dim, ff)?,
+        down: src.mat(&name("ffn_down.weight"), ff, dim)?,
+        before: [None, None],
+        after: [Some(Norm::new(src, &name("attn_output_norm"), dim)?), Some(Norm::new(src, &name("layer_output_norm"), dim)?)],
+        reach: None,
+    })
 }
 
 impl Embedder {
     pub fn load(path: &Path) -> Result<Embedder> {
         let g = Gguf::open_with_weights(path)?;
-        let arch = g.get_str("general.architecture").unwrap_or_default();
-        if arch != ARCH {
-            return Err(Error::new(Code::UnsupportedArch, format!("'{arch}' is not a supported type of embedding model")));
-        }
-        known::settings(&g, ARCH, &SETTINGS)?;
+        let arch = g.get_str("general.architecture").unwrap_or_default().to_string();
+        let more: &[&str] = match &arch[..] {
+            NOMIC => &[],
+            modern_bert::ARCH => &modern_bert::SETTINGS,
+            _ => return Err(Error::new(Code::UnsupportedArch, format!("'{arch}' is not a supported type of embedding model"))),
+        };
+        known::settings(&g, &arch, &[&SETTINGS, more].concat())?;
         known::plain_weights(&g)?;
-        let key = |s: &str| format!("{ARCH}.{s}");
+        let key = |s: &str| format!("{arch}.{s}");
         let need = |s: &str| {
             let missing = || Error::new(Code::GgufCorrupt, format!("missing metadata {}", key(s)));
             g.get_u64(&key(s)).map(|v| v as usize).ok_or_else(missing)
@@ -132,16 +170,18 @@ impl Embedder {
             Some(2) => Pooling::First,
             other => return Err(unsupported(format!("its pooling type is {other:?}"))),
         };
-        let base = g.get_f64(&key("rope.freq_base")).unwrap_or(10000.0) as f32;
+        let s = Settings { g: &g, arch: &arch };
+        let base = s.or("rope.freq_base", 10000.0, Settings::number)?;
+        let modern = if arch == modern_bert::ARCH { Some(Plan::read(&s, blocks)?) } else { None };
 
         let tok = Tokenizer::from_gguf(&g)?;
-        let name = g.get_str("general.name").unwrap_or(ARCH).to_string();
+        let name = g.get_str("general.name").unwrap_or(&arch).to_string();
         let kinds = g.get_u64("tokenizer.ggml.token_type_count").unwrap_or(0) as usize;
         let src = Src::Gguf(g);
         // Now `dim` is known to fit in the file. Before this, a damaged one could ask for any amount of memory.
         let tokens = src.mat("token_embd.weight", dim, tok.n_vocab())?;
-        let (freqs, _) = rope_frequencies(base, head_dim, None, RopeScaling::None);
-        let kind = if src.has("token_types.weight") {
+        let freqs = |base| rope_frequencies(base, head_dim, None, RopeScaling::None).0;
+        let kind = if modern.is_none() && src.has("token_types.weight") {
             let all = src.mat("token_types.weight", dim, kinds)?;
             if kinds == 0 {
                 return Err(Error::new(Code::GgufCorrupt, "the model has no token types"));
@@ -154,30 +194,21 @@ impl Embedder {
         };
         let mut layers = Vec::with_capacity(blocks);
         for i in 0..blocks {
-            let name = |s: &str| format!("blk.{i}.{s}");
-            // Queries, keys and values are in one matrix or in three.
-            let [q, k, v] = if src.has(&name("attn_qkv.weight")) {
-                let all = src.mat(&name("attn_qkv.weight"), dim, 3 * dim)?;
-                [0, 1, 2].map(|part| all.sub(part * dim, dim))
-            } else {
-                let one = |s: &str| src.mat(&name(s), dim, dim);
-                [one("attn_q.weight")?, one("attn_k.weight")?, one("attn_v.weight")?]
-            };
-            layers.push(Layer {
-                q,
-                k,
-                v,
-                out: src.mat(&name("attn_output.weight"), dim, dim)?,
-                attn_norm: norm(&src, &name("attn_output_norm"), dim)?,
-                gate: src.mat(&name("ffn_gate.weight"), dim, ff)?,
-                up: src.mat(&name("ffn_up.weight"), dim, ff)?,
-                down: src.mat(&name("ffn_down.weight"), ff, dim)?,
-                ff_norm: norm(&src, &name("layer_output_norm"), dim)?,
+            layers.push(match &modern {
+                Some(plan) => plan.layer(&src, i, dim, ff)?,
+                None => nomic_layer(&src, i, dim, ff)?,
             });
         }
-        let norm = norm(&src, "token_embd_norm", dim)?;
+        let (norm, last_norm, act, near_base) = match &modern {
+            Some(plan) => {
+                let norm = |name| Norm::without_offsets(&src, name, dim);
+                (norm("token_embd_norm.weight")?, Some(norm("output_norm.weight")?), plan.act, plan.near_base)
+            }
+            None => (Norm::new(&src, "token_embd_norm", dim)?, None, Act::Silu, base),
+        };
         known::weights(&src, blocks)?;
-        Ok(Embedder { tok, name, dim, heads, max_tokens, eps, pooling, freqs, tokens, kind, norm, layers })
+        let freqs = [freqs(base), freqs(near_base)];
+        Ok(Embedder { tok, name, dim, heads, max_tokens, eps, pooling, act, freqs, tokens, kind, norm, layers, last_norm })
     }
 
     /// Values in a vector.
@@ -269,8 +300,10 @@ impl Embedder {
         }
         let n = places.len();
         let longest = texts.iter().map(|text| text.len()).max().unwrap_or(0);
-        let angles = (0..longest).flat_map(|position| self.freqs.iter().map(move |f| (position as f32 * f).sin_cos()));
-        let (sin, cos): (Vec<f32>, Vec<f32>) = angles.unzip();
+        let angles = self.freqs.each_ref().map(|freqs| {
+            let angles = (0..longest).flat_map(|position| freqs.iter().map(move |f| (position as f32 * f).sin_cos()));
+            angles.unzip::<f32, f32, Vec<f32>, Vec<f32>>()
+        });
 
         let ids: Vec<u32> = texts.concat();
         let mut x = vec![0f32; n * d];
@@ -282,16 +315,16 @@ impl Embedder {
             self.normalise(cpu, x, &self.norm);
         });
         let mut cache = Cache::new(KvType::F16, rows.last().map_or(0, |r| r.end), self.heads, head_dim);
-        let [mut q, mut k, mut v, mut y] = [(); 4].map(|_| vec![0f32; n * d]);
+        let [mut q, mut k, mut v, mut y, mut room] = [(); 5].map(|_| vec![0f32; n * d]);
         for l in &self.layers {
-            w.mul(vec![
-                Job { mat: &l.q, x: &x, out: &mut q },
-                Job { mat: &l.k, x: &x, out: &mut k },
-                Job { mat: &l.v, x: &x, out: &mut v },
-            ]);
+            let input = self.input(w, &x, &l.before[0], &mut room);
+            let jobs = l.qkv.iter().zip([&mut q, &mut k, &mut v]).map(|(mat, out)| Job { mat, x: input, out });
+            w.mul(jobs.collect());
+            let (sin, cos) = &angles[l.reach.is_some() as usize];
+            let pairs = head_dim / 2;
             for heads in [&mut q, &mut k] {
                 w.tokens(heads, d, |cpu, t, heads| {
-                    let of = places[t].1 * self.freqs.len()..(places[t].1 + 1) * self.freqs.len();
+                    let of = places[t].1 * pairs..(places[t].1 + 1) * pairs;
                     heads.chunks_exact_mut(head_dim).for_each(|head| math::rotate(cpu, head, &cos[of.clone()], &sin[of.clone()], true));
                 });
             }
@@ -303,12 +336,24 @@ impl Embedder {
             }
             let scale = 1.0 / (head_dim as f32).sqrt();
             let how = Attention { cache: &cache, heads: self.heads, scale, softcap: 0.0, window: usize::MAX, sinks: None, sees: None };
-            how.run_over(w.cpu(), w.pool, &q, |t| rows[places[t].0].clone(), &mut y);
+            let sees = |t: usize| {
+                let (text, position) = places[t];
+                let Range { start, end } = rows[text].clone();
+                match l.reach {
+                    Some(reach) => start + position.saturating_sub(reach)..end.min((start + position).saturating_add(reach + 1)),
+                    None => start..end,
+                }
+            };
+            how.run_over(w.cpu(), w.pool, &q, sees, &mut y);
             // `q` has served its purpose and has the right size.
             w.mul(vec![Job { mat: &l.out, x: &y, out: &mut q }]);
-            self.add(w, &mut x, &q, &l.attn_norm);
-            w.feed_forward(false, vec![([&l.gate, &l.up, &l.down], &x, &mut y)]);
-            self.add(w, &mut x, &y, &l.ff_norm);
+            self.add(w, &mut x, &q, &l.after[0]);
+            let input = self.input(w, &x, &l.before[1], &mut room);
+            w.feed_forward(self.act, vec![([&l.gate, &l.up, &l.down], input, &mut y)]);
+            self.add(w, &mut x, &y, &l.after[1]);
+        }
+        if let Some(norm) = &self.last_norm {
+            w.tokens(&mut x, d, |cpu, _, x| self.normalise(cpu, x, norm));
         }
 
         let mut from = 0;
@@ -324,11 +369,23 @@ impl Embedder {
         math::layernorm(cpu, x, &norm.weight, &norm.bias, self.eps);
     }
 
-    /// `x = norm(x + y)`.
-    fn add(&self, w: &Worker, x: &mut [f32], y: &[f32], norm: &Norm) {
+    /// What a block works on: `x` or its norm, which is written to `room`.
+    fn input<'a>(&self, w: &Worker, x: &'a [f32], norm: &Option<Norm>, room: &'a mut [f32]) -> &'a [f32] {
+        let Some(norm) = norm else { return x };
+        w.tokens(room, self.dim, |cpu, t, room| {
+            room.copy_from_slice(&x[t * self.dim..(t + 1) * self.dim]);
+            self.normalise(cpu, room, norm);
+        });
+        room
+    }
+
+    /// `x = norm(x + y)`, or without the norm.
+    fn add(&self, w: &Worker, x: &mut [f32], y: &[f32], norm: &Option<Norm>) {
         w.tokens(x, self.dim, |cpu, t, x| {
             math::add_scaled(cpu, x, &y[t * self.dim..(t + 1) * self.dim], 1.0);
-            self.normalise(cpu, x, norm);
+            if let Some(norm) = norm {
+                self.normalise(cpu, x, norm);
+            }
         });
     }
 

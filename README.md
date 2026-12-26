@@ -83,6 +83,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Phi-3 | `phi3` | GGUF |
 | Granite | `granite`, `granitemoe` | GGUF |
 | Nomic Embed Text, for `embed` and `serve --embedding` only | `nomic-bert` | GGUF |
+| ModernBERT models such as Bekko Embedding, for the same two only | `modern-bert` | GGUF |
 
 A large model may come in several files, such as `name-00001-of-00002.gguf`. Download all of them into one folder and open the first. `models rm` on the first deletes them all.
 
@@ -97,6 +98,8 @@ MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the 
 LFM3 (`lfm3`) runs on the CPU, and LFM3 1.7B matches llama.cpp there. Most of its layers remember only the last few tokens in place of a cache, so cutting a chat back can mean that some of it is read again. The engine reads its tool calls. `vulkan-graph` doesn't support it, and no other backend has been tried.
 
 Muse Glimmer (`muse-glimmer`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of Muse Glimmer 1.5 30B match too. Nobody has run the real model, whose smallest file is over 10 GB. The engine doesn't read its tool calls, so they stay in the text, and it can't look at pictures.
+
+ModernBERT (`modern-bert`) runs on the CPU, and two files of Bekko Embedding match llama.cpp there. The tokens are the same, and the vectors are as close as two ways of running llama.cpp are to each other.
 
 NemoChonk (`nemochonk`) has only run small made-up models on the CPU, which match llama.cpp, and its tokenizer matches with the real vocabulary. Nobody has run the real model, whose smallest file is 21.5 GB. In texts of more than 2,048 tokens, an index picks the tokens that some of its layers look at. When several tokens fit equally well, the engine picks the same ones as llama.cpp built with GCC. Another build of llama.cpp may pick others. The prompts from its chat template match llama.cpp, and its tool calls are tested with made-up replies.
 

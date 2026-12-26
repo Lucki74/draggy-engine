@@ -6,7 +6,7 @@
 //! MIT License, Copyright (c) 2023-2026 The ggml authors. The license text is in NOTICE.
 
 use crate::cpu::attention::{Attention, Cache, KvType};
-use crate::cpu::math;
+use crate::cpu::math::{self, Act};
 use crate::error::{Code, Error, Result};
 use crate::gguf::{Gguf, Value};
 use crate::known;
@@ -377,14 +377,14 @@ impl Gemma4 {
             let xn = normed(w, x.clone(), &l.ffn_norm, eps);
             let mut y = vec![0f32; n * d];
             let [gate, up, down] = &l.ffn;
-            w.feed_forward(true, vec![([gate, up, down], &xn, &mut y)]);
+            w.feed_forward(Act::Gelu, vec![([gate, up, down], &xn, &mut y)]);
             add(w, &mut x, y, &l.ffn_post_norm, eps);
 
             if let Some(e) = &l.extra {
                 let (dim, all) = (e.gate.rows, vectors.len() / n);
                 let (mut g, mut y) = (vec![0f32; n * dim], vec![0f32; n * d]);
                 w.mul(vec![Job { mat: &e.gate, x: &x, out: &mut g }]);
-                w.tokens(&mut g, dim, |cpu, t, g| math::gated_act(cpu, g, &vectors[t * all + i * dim..][..dim], true));
+                w.tokens(&mut g, dim, |cpu, t, g| math::gated_act(cpu, g, &vectors[t * all + i * dim..][..dim], Act::Gelu));
                 w.mul(vec![Job { mat: &e.proj, x: &g, out: &mut y }]);
                 add(w, &mut x, y, &e.norm, eps);
             }

@@ -6,8 +6,9 @@ use crate::accel::Accel;
 use crate::block_index::{self, Index, Keys};
 pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache, BLOCK};
+use crate::cpu::math::{self, Act};
 use crate::cpu::matmul::{products, Product};
-use crate::cpu::{math, Cpu, Pool};
+use crate::cpu::{Cpu, Pool};
 use crate::delta_net::{self, DeltaNet};
 use crate::error::{Code, Error, Result};
 use crate::gate::{self, Gate};
@@ -91,6 +92,14 @@ impl Hparams {
     /// True when layer `i` only attends within the sliding window.
     pub fn layer_is_local(&self, i: usize) -> bool {
         self.sliding_window > 0 && self.windowed.get(i) == Some(&true)
+    }
+
+    fn act(&self) -> Act {
+        if self.gelu {
+            Act::Gelu
+        } else {
+            Act::Silu
+        }
     }
 }
 
@@ -1654,7 +1663,7 @@ impl Worker {
     }
 
     /// `out = down(act(gate(x)) * up(x))` for each set of matrices and its input.
-    pub fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
+    pub fn feed_forward(&mut self, act: Act, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
         let hidden = |(m, x, _): &([&Mat; 3], &[f32], &mut [f32])| x.len() / m[0].cols * m[0].rows;
         let total: usize = parts.iter().map(hidden).sum();
         let (mut g, mut u) = (vec![0f32; total], vec![0f32; total]);
@@ -1667,7 +1676,7 @@ impl Worker {
         }
         self.mul(jobs);
         const STEP: usize = 16 << 10;
-        self.pool.chunks(&mut g, STEP, |i, g| math::gated_act(self.cpu, g, &u[i * STEP..], gelu));
+        self.pool.chunks(&mut g, STEP, |i, g| math::gated_act(self.cpu, g, &u[i * STEP..], act));
         let mut at = 0;
         let mut jobs = Vec::with_capacity(parts.len());
         for p in parts {
@@ -2128,7 +2137,7 @@ fn finish_layer(w: &mut Worker, l: &Layer, hp: &Hparams, x: &mut [f32], xn: &mut
     l.attn_norm.add(w, x, proj, l.attn_post_norm.as_deref(), weights, hp);
     let weights = l.ffn_norm.read(w, x, hp, xn);
     match &l.ffn {
-        Ffn::Dense { gate, up, down } => w.feed_forward(hp.gelu, vec![([gate, up, down], &*xn, &mut *proj)]),
+        Ffn::Dense { gate, up, down } => w.feed_forward(hp.act(), vec![([gate, up, down], &*xn, &mut *proj)]),
         Ffn::Moe(moe) => moe_ffn(w, moe, hp, xn, proj),
     }
     l.ffn_norm.add(w, x, proj, l.ffn_post_norm.as_deref(), &weights, hp);
@@ -2202,7 +2211,7 @@ fn moe_ffn(w: &mut Worker, moe: &Moe, hp: &Hparams, xn: &[f32], out: &mut [f32])
     add_experts(w, moe, hp, &routed, xn, out);
     if let Some(sh) = &moe.shared {
         let mut y = vec![0f32; xn.len()];
-        w.feed_forward(hp.gelu, vec![([&sh.gate, &sh.up, &sh.down], xn, &mut y)]);
+        w.feed_forward(hp.act(), vec![([&sh.gate, &sh.up, &sh.down], xn, &mut y)]);
         for ((o, y), x) in out.chunks_exact_mut(d).zip(y.chunks_exact(d)).zip(xn.chunks_exact(d)) {
             let weight = sh.gate_inp.as_ref().map_or(1.0, |gi| {
                 let z: f32 = gi.iter().zip(x).map(|(a, b)| a * b).sum();
@@ -2240,7 +2249,7 @@ fn add_experts(w: &mut Worker, moe: &Moe, hp: &Hparams, chosen: &[Routed], xn: &
         (x_left, y_left) = (more_x, more_y);
         parts.push(([gate, up, down], x, y));
     }
-    w.feed_forward(hp.gelu, parts);
+    w.feed_forward(hp.act(), parts);
     for ((t, weight), y) in tokens().zip(y.chunks_exact(d)) {
         math::add_scaled(w.cpu, &mut out[t * d..(t + 1) * d], y, *weight);
     }
