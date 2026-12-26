@@ -72,6 +72,9 @@ pub fn remove(models_dir: &Path, file: &Path) -> Result<Vec<PathBuf>> {
     }
     let files = split_files(&target).unwrap_or_else(|| vec![target]);
     let there: Vec<PathBuf> = files.into_iter().filter(|f| f.is_file()).collect();
+    if there.is_empty() {
+        return Err(Error::new(Code::NotFound, "that is a folder, not a model file"));
+    }
     there.iter().try_for_each(std::fs::remove_file)?;
     Ok(there)
 }
@@ -200,6 +203,13 @@ fn lock(file: File) -> Result<File> {
 pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut progress: impl FnMut(u64, u64)) -> Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
+    }
+    // Nothing to fetch when the file is there and its hash shows that it is this version.
+    if let Some(want) = sha256.filter(|_| size > 0 && std::fs::metadata(dest).is_ok_and(|m| m.len() == size)) {
+        if sha256_file(&mut File::open(dest)?)?.eq_ignore_ascii_case(want) {
+            progress(size, size);
+            return Ok(());
+        }
     }
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let begun = match OpenOptions::new().read(true).write(true).open(&part) {
@@ -333,8 +343,7 @@ mod tests {
                     break (s, rd, start, first);
                 }
             };
-            let _ = s.set_nodelay(true);
-            // one write: head and body together
+            // Small pieces: on Windows one large write over loopback sometimes never arrives and the connection resets.
             let mut out = Vec::new();
             if start >= data.len() && honour_range {
                 out.extend_from_slice(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -355,7 +364,9 @@ mod tests {
                 out.extend_from_slice(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len()).as_bytes());
                 out.extend_from_slice(&data[..cut.unwrap_or(data.len())]);
             }
-            let _ = s.write_all(&out);
+            for c in out.chunks(1024) {
+                let _ = s.write_all(c);
+            }
             // hang up, then wait until the client has read everything and does the same
             let _ = s.shutdown(std::net::Shutdown::Write);
             // set on the handle that reads: Windows doesn't share it between clones
@@ -429,6 +440,7 @@ mod tests {
         let dir = tmp("versions");
         // The start of an older version without a hash that would show it, then an older version that was longer.
         for (old, hash) in [(1000, None), (d.len() + 10, Some(sha(&d)))] {
+            let _ = std::fs::remove_file(dir.join("m.gguf"));
             std::fs::write(dir.join("m.gguf.part"), vec![7; old]).unwrap();
             let (url, h) = serve(d.clone(), true, None);
             download(&url, &dir.join("m.gguf"), d.len() as u64, hash.as_deref(), |_, _| {}).unwrap();
@@ -524,6 +536,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_there_is_not_fetched_again() {
+        let d = payload();
+        let dir = tmp("there");
+        std::fs::write(dir.join("m.gguf"), &d).unwrap();
+        let mut last = 0;
+        // Nothing listens at this address.
+        download("http://127.0.0.1:1/f", &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |done, _| last = done).unwrap();
+        assert_eq!(last, d.len() as u64);
+        // Another version of the same size is fetched.
+        std::fs::write(dir.join("m.gguf"), vec![7; d.len()]).unwrap();
+        let (url, h) = serve(d.clone(), true, None);
+        download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |_, _| {}).unwrap();
+        h.join().unwrap();
+        assert!(std::fs::read(dir.join("m.gguf")).unwrap() == d);
+    }
+
+    #[test]
     fn bad_checksum_deletes_file() {
         let d = payload();
         let dir = tmp("bad");
@@ -581,6 +610,8 @@ mod tests {
         std::fs::write(&outside, b"x").unwrap();
         assert!(remove(&dir, &outside).is_err());
         assert!(outside.exists());
+        std::fs::create_dir(dir.join("repo")).unwrap();
+        assert!(remove(&dir, &dir.join("repo")).is_err(), "nothing would be deleted");
         remove(&dir, &dir.join("a.safetensors")).unwrap();
         assert!(library(&dir).is_empty());
     }

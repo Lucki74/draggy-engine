@@ -242,10 +242,7 @@ fn defaults(args: &ServeArgs) -> Result<SamplerParams> {
 
 /// The context window to run with, or why there is no memory for it.
 fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available: u64) -> Result<usize> {
-    let per_token = match model.kv_type(kv) {
-        KvType::F16 => model.kv_bytes_per_token(),
-        KvType::Q8_0 => model.kv_bytes_per_token() * 34 / 64,
-    };
+    let per_token = model.cache_bytes_per_token(kv);
     let free = available.saturating_sub(model.memory_bytes());
     let trained = model.hp.n_ctx_train;
     if args.ctx_size == 0 {
@@ -713,6 +710,21 @@ mod tests {
         assert_eq!(most(model.file_bytes, least), 0);
         assert!(context(&args, &model, KvType::F16, true, least).unwrap() > 0);
         assert_eq!(context(&args, &model, KvType::F16, true, least - 5000).unwrap_err().code, Code::OutOfMemory);
+    }
+
+    #[test]
+    fn the_keys_of_an_index_do_not_shrink_with_the_cache() {
+        let path = std::env::temp_dir().join(format!("draggy-serve-index-{}.gguf", std::process::id()));
+        let sizes = made_up::Sizes { head_dim: 32, ..made_up::sparse() };
+        std::fs::write(&path, made_up::model(&sizes).bytes()).unwrap();
+        let model = Model::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (all, small) = (model.kv_bytes_per_token(), model.cache_bytes_per_token(KvType::Q8_0));
+        assert!(small > all * 34 / 64 && small < all, "{small} of {all}");
+        let args = Line::parse_from(["serve", "-m", "x", "-c", "64"]).args;
+        let room = model.memory_bytes() + small * 64;
+        assert!(context(&args, &model, KvType::Q8_0, true, room).is_ok());
+        assert!(context(&args, &model, KvType::Q8_0, true, room - 1).is_err());
     }
 
     #[test]

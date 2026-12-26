@@ -728,13 +728,7 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], act: &[u8], n: usize) -> f32 {
     match ty {
         F32 => crate::simd::dot_f32_f32(w, act, n),
         F16 => crate::simd::dot_f16_f32(w, act, n),
-        Bf16 => {
-            let mut s = 0f32;
-            for i in 0..n {
-                s += bf16::from_bits(u16::from_le_bytes([w[i * 2], w[i * 2 + 1]])).to_f32() * rd_f32(&act[i * 4..]);
-            }
-            s
-        }
+        Bf16 => crate::simd::dot_bf16_f32(w, act, n),
         Q8_0 => crate::simd::dot_q8_0_q8_0(w, act, n),
         Q4_0 => crate::simd::dot_q4_0_q8_0(w, act, n),
         Q5_0 => {

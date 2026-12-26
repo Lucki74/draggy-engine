@@ -165,6 +165,12 @@ pub fn key_is(key: &KeyEvent, spec: &str) -> bool {
     got == code && key.modifiers.difference(KeyModifiers::SHIFT) == mods.difference(KeyModifiers::SHIFT)
 }
 
+/// Whether a key writes its character. Windows reports AltGr, which many keyboards need for `@` or `{`, as Ctrl and Alt.
+fn typed(c: char, mods: KeyModifiers) -> bool {
+    let (ctrl, alt) = (mods.contains(KeyModifiers::CONTROL), mods.contains(KeyModifiers::ALT));
+    !ctrl && !alt || cfg!(windows) && ctrl && alt && !c.is_ascii_alphanumeric()
+}
+
 #[derive(PartialEq)]
 enum Mode {
     Chat,
@@ -478,7 +484,7 @@ impl App {
                 }
                 self.filter.clear();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if typed(c, key.modifiers) => {
                 self.filter.push(c);
                 self.list.select(Some(0));
             }
@@ -553,7 +559,7 @@ impl App {
                 self.input.drain(i..self.cursor);
                 self.cursor = i;
             }
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => self.insert(c),
+            KeyCode::Char(c) if typed(c, key.modifiers) => self.insert(c),
             _ => {}
         }
     }
@@ -572,7 +578,12 @@ fn wrap(chars: &[Seg], width: usize, indent: usize) -> Vec<Line<'static>> {
     let mut rows: Vec<Vec<Seg>> = Vec::new();
     let mut row: Vec<Seg> = Vec::new();
     let mut w = 0;
-    for &(c, st) in chars {
+    // A terminal leaves tabs out, which would take the indentation of code with them.
+    let spaced = chars.iter().flat_map(|&(c, st)| match c {
+        '\t' => vec![(' ', st); 4],
+        c => vec![(c, st)],
+    });
+    for (c, st) in spaced {
         if c == '\n' {
             rows.push(std::mem::take(&mut row));
             w = 0;
@@ -744,6 +755,13 @@ fn wrap_input(app: &App, width: usize) -> (Vec<Line<'static>>, (u16, u16)) {
         cx = w;
         cy = rows.len() - 1;
     }
+    // Behind a full row the cursor belongs on the next one, not on the border.
+    if width > 0 && cx >= width {
+        (cx, cy) = (0, cy + 1);
+        if cy == rows.len() {
+            rows.push(Vec::new());
+        }
+    }
     let lines = rows.into_iter().map(|r| Line::styled(r.into_iter().collect::<String>(), plain)).collect();
     (lines, (cx as u16, cy as u16))
 }
@@ -868,6 +886,16 @@ mod tests {
     }
 
     #[test]
+    fn altgr_characters_are_typed() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut a = app(channel().0);
+        for c in ['@', '{', '€', 'q'] {
+            a.on_key(key(KeyCode::Char(c), altgr));
+        }
+        assert_eq!(a.input.iter().collect::<String>(), if cfg!(windows) { "@{€" } else { "" });
+    }
+
+    #[test]
     fn wrapping_respects_width_and_breaks_at_spaces() {
         let chars: Vec<Seg> = "hello wonderful world".chars().map(|c| (c, Style::default())).collect();
         let lines = wrap(&chars, 10, 0);
@@ -875,6 +903,13 @@ mod tests {
         assert!(text.iter().all(|l| UnicodeWidthChar::width('a').unwrap() * l.chars().count() <= 10));
         assert_eq!(text.join("").replace(' ', ""), "hellowonderfulworld");
         assert!(text[0].starts_with("hello"));
+    }
+
+    #[test]
+    fn tabs_keep_code_indented() {
+        let lines = wrap(&markdown("```\n\tx\n```", Style::default()), 20, 0);
+        let row: String = lines[1].spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(row, "    x");
     }
 
     #[test]
@@ -923,6 +958,19 @@ mod tests {
         assert!(commands.try_recv().is_err());
         app.send_text("/exit".into());
         assert!(app.quit);
+    }
+
+    #[test]
+    fn the_cursor_stays_inside_a_full_row() {
+        let (tx, _rx) = channel();
+        let mut app = app(tx);
+        for (text, cursor, at) in [("ab漢字", 4, (0, 1)), ("abcdef\ng", 6, (0, 1)), ("abc", 3, (3, 0))] {
+            app.input = text.chars().collect();
+            app.cursor = cursor;
+            let (rows, got) = wrap_input(&app, 6);
+            assert_eq!(got, at, "{text}");
+            assert!(usize::from(got.1) < rows.len());
+        }
     }
 
     #[test]

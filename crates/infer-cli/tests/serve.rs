@@ -289,6 +289,8 @@ fn limits_and_stop_strings_end_a_reply() {
         (content(&v).to_string(), v["choices"][0]["finish_reason"].as_str().unwrap().to_string())
     };
     let is = |text: &str, reason: &str| (text.to_string(), reason.to_string());
+    // No tokens at all only reads the prompt into the cache.
+    assert_eq!(end(json!({ "max_tokens": 0 })), is("", "length"));
     assert_eq!(end(json!({ "max_tokens": 2 })), is("Hello", "length"));
     assert_eq!(end(json!({ "max_completion_tokens": 1, "max_tokens": 3 })), is("Hel", "length"));
     assert_eq!(end(json!({ "stop": "o w" })), is("Hell", "stop"));

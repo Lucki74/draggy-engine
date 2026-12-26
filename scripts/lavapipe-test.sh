@@ -13,6 +13,15 @@ if [ -n "${PART:-}" ]; then
   part=${PART%/*} parts=${PART#*/}
   # Every test is in exactly one part, because the parts are dealt out from the list the test program prints itself.
   list=$("${run[@]}" --list | sed -n 's/: test$//p')
+  # The slowest tests are dealt out first, so that they land in different parts.
+  slow='head_shapes_and_output_weights
+graph_matches_the_cpu_with_and_without_card_features
+a_mix_of_weight_types_matches_the_cpu
+small_passes_beside_kernels_for_nvidia_cards
+linear::linear_attention_matches_the_cpu
+gated::a_cut_leaves_no_trace_in_layers_of_both_kinds
+small_passes_with_narrow_vectors'
+  list=$(grep -Fxf <(echo "$list") <<<"$slow" || true; grep -vFxf <(echo "$slow") <<<"$list")
   mapfile -t mine < <(awk -v part="$part" -v parts="$parts" 'NR % parts == part % parts' <<<"$list")
   # Without a name, the test program would run everything or nothing.
   [ -n "${mine[0]:-}" ] || { echo "part $PART has no tests" >&2; exit 1; }
