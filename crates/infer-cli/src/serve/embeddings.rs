@@ -2,7 +2,7 @@
 
 use super::api::{self, field, invalid, text, unsupported, whole, Answer, Refusal};
 use super::worker::{stopping, Queue, Waits};
-use super::{begin, http, say, Incoming, ServeArgs, Server};
+use super::{http, say, Incoming, ServeArgs, Server};
 use infer_core::embed::Embedder;
 use infer_core::{Code, Error, Result};
 use serde::Serialize;
@@ -141,7 +141,7 @@ impl Embeddings {
             match (Incoming { events, client }).next()? {
                 Ok(vectors) => {
                     let reply = form.write(&vectors, tokens)?;
-                    begin(client.begun);
+                    client.talk.begin();
                     http::reply(sock, 200, &reply).map(Ok)
                 }
                 Err(e) => Ok(Err(e.into())),

@@ -1205,7 +1205,8 @@ fn a_client_that_is_done_sending_still_gets_its_reply() {
     };
     let mut first = done("loop", json!({ "stream": true }));
     wait_for_text(&mut first);
-    // These two wait behind the first one. Only one of them stays.
+    // These wait behind the first one. One of the two that are done sending leaves.
+    let mut usual = s.open_chat("hello", json!({}));
     let (mut stays, leaves) = (done("hello", json!({})), done("hello", json!({})));
     let mut sign = [0; GO_ON.len()];
     stays.read_exact(&mut sign).unwrap();
@@ -1218,10 +1219,14 @@ fn a_client_that_is_done_sending_still_gets_its_reply() {
     std::thread::sleep(Duration::from_secs(5));
     drop(first);
     assert_eq!(content(&reply(stays).1), "Hello world");
+    // Some clients take an interim reply that they didn't ask for as an error.
+    let mut whole = Vec::new();
+    usual.read_to_end(&mut whole).unwrap();
+    assert!(whole.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&whole));
     // This one comes after the client that left, which got none.
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
-    s.until("logged", || s.log().matches("generated 5 tokens").count() == 2);
-    assert_eq!(s.log().matches("prompt ").count(), 3, "{}", s.log());
+    s.until("logged", || s.log().matches("generated 5 tokens").count() == 3);
+    assert_eq!(s.log().matches("prompt ").count(), 4, "{}", s.log());
 }
 
 #[test]
@@ -1278,6 +1283,29 @@ fn a_client_that_reads_nothing_holds_nobody_up() {
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
     assert!(asked.elapsed() < Duration::from_secs(100), "{:?}", asked.elapsed());
     drop(slow);
+}
+
+/// Nothing is written while the prompt is read, so only the closed connection shows that nobody waits any more.
+#[test]
+fn a_client_that_leaves_during_the_prompt_of_a_stream_stops_it() {
+    let s = Server::start(LONG);
+    let body = chat_body(&format!("{} loop", "x".repeat(LONG - 1000)), json!({ "stream": true })).to_string();
+    for (i, version) in ["1.1", "1.0"].into_iter().enumerate() {
+        let host = format!("{}:{}", s.host, s.port);
+        let head = format!("POST /v1/chat/completions HTTP/{version}\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n", body.len());
+        let mut leaves = s.send((head + &body).as_bytes());
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            leaves.read_exact(&mut byte).unwrap();
+            seen.extend(byte);
+        }
+        drop(leaves);
+        assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+        // It never came to the first token.
+        s.until("logged", || s.log().matches("generated 5 tokens").count() == i + 1);
+        assert_eq!(s.log().matches("cancelled after 0 tokens").count(), i + 1, "HTTP/{version}: {}", s.log());
+    }
 }
 
 /// A reply that nobody can cancel must not start, so everything that can fail comes before it is in the queue.

@@ -24,7 +24,7 @@ use infer_core::model::{KvType, Model};
 use infer_core::reasoning::Part;
 use infer_core::sampler::SamplerParams;
 use infer_core::{Code, Error, Result};
-use lobby::Lobby;
+use lobby::{Guest, Lobby};
 use room::Room;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -46,8 +46,6 @@ const MAX_SERVED: usize = 64;
 const MAX_CONNECTIONS: usize = 4 * MAX_SERVED;
 /// How long a request waits for room to read its body into.
 const ROOM_TIME: Duration = Duration::from_secs(30);
-/// How long a client that sent its end is left alone, until it is asked for a sign that it is still there.
-const FIRST_SIGN: Duration = Duration::from_secs(1);
 /// Another name for `--api-key`, the same as in llama-server.
 const KEY_VARIABLE: &str = "LLAMA_API_KEY";
 /// How long running replies get to end when the server stops.
@@ -386,8 +384,8 @@ impl Server {
 
     fn connection(&self, mut sock: TcpStream) -> io::Result<()> {
         http::prepare(&sock)?;
-        let guest = self.lobby.enter();
-        let mut read = http::read_head(&mut sock, self.address, &self.keys, &|| guest.may_stay())?;
+        let mut guest = Some(self.lobby.enter());
+        let mut read = http::read_head(&mut sock, self.address, &self.keys, &|| guest.as_ref().is_none_or(Guest::may_stay))?;
         if let Ok(head) = &mut read {
             // Other names that llama-server has for these, which its clients may use.
             let other = match head.path.as_str() {
@@ -406,7 +404,7 @@ impl Server {
             },
             Ok(head) => match self.place() {
                 Some(_place) => {
-                    drop(guest);
+                    guest = None;
                     self.route(&mut sock, head)?
                 }
                 None => Err(Error::new(Code::Busy, "too many connections; try again in a moment").into()),
@@ -415,7 +413,7 @@ impl Server {
         };
         if let Err(refusal) = outcome {
             http::reply(&mut sock, refusal.status, &refusal.body().to_string())?;
-            let guest = self.lobby.enter();
+            let guest = guest.unwrap_or_else(|| self.lobby.enter());
             http::close_after_refusal(&mut sock, &|| guest.may_stay());
         }
         Ok(())
@@ -423,8 +421,14 @@ impl Server {
 
     /// A place among the requests that are served, if one is free.
     fn place(&self) -> Option<Place<'_>> {
-        let more = |n| (n < MAX_SERVED).then_some(n + 1);
-        self.served.fetch_update(Ordering::SeqCst, Ordering::SeqCst, more).ok().map(|_| Place(&self.served))
+        let mut served = self.served.load(Ordering::SeqCst);
+        while served < MAX_SERVED {
+            match self.served.compare_exchange_weak(served, served + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Place(&self.served)),
+                Err(now) => served = now,
+            }
+        }
+        None
     }
 
     /// Reads the body of a request once there is room for it.
@@ -518,17 +522,17 @@ impl Server {
         // shutdown at the end does not wake a read.
         sock.set_read_timeout(Some(Duration::from_millis(250)))?;
         let ear = sock.try_clone()?;
-        let (gone, begun) = (cancel.clone(), Arc::new(Mutex::new(false)));
-        let answered = begun.clone();
-        let listener = std::thread::Builder::new().name("client".into()).spawn(move || listen(ear, http11, &gone, &answered));
+        let (gone, talk) = (cancel.clone(), Arc::new(Talk::default()));
+        let heard = talk.clone();
+        let listener = std::thread::Builder::new().name("client".into()).spawn(move || listen(ear, http11, &gone, &heard));
         let Ok(listener) = listener else {
             return Ok(Err(Error::new(Code::Busy, "too many threads are running").into()));
         };
         let leave = Leave(&cancel);
-        let outcome = answer(sock, Client { cancel: &cancel, begun: &begun });
+        let outcome = answer(sock, Client { cancel: &cancel, talk: &talk });
         drop(leave);
         if matches!(outcome, Ok(Err(_))) {
-            begin(&begun);
+            talk.begin();
             // The refusal is still to be written, and the listener leaves when the client does.
             return outcome;
         }
@@ -584,44 +588,48 @@ struct Body<'a> {
 struct Client<'a> {
     /// The client left, or the reply is over.
     cancel: &'a Arc<AtomicBool>,
-    /// The reply has begun, so nothing may be written in between.
-    begun: &'a Mutex<bool>,
+    talk: &'a Talk,
 }
 
-fn begin(begun: &Mutex<bool>) {
-    *begun.lock().unwrap_or_else(PoisonError::into_inner) = true;
+/// How far the two sides of a connection are.
+#[derive(Default)]
+struct Talk {
+    /// The reply has begun, so only the reply itself may write.
+    begun: Mutex<bool>,
+    /// The client sends nothing more. It still waits for the reply, or it is gone.
+    ended: AtomicBool,
 }
 
-/// Finds out when the client leaves. One that only closed its sending side still waits for the reply. The two look the
-/// same until something is written, so from then on it gets interim replies, more and more rarely. HTTP/1.0 has none, and
-/// there the end counts as leaving, as in llama-server.
-fn listen(mut sock: TcpStream, http11: bool, gone: &AtomicBool, begun: &Mutex<bool>) {
+impl Talk {
+    fn begin(&self) {
+        *self.begun.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+}
+
+/// Finds out when the client leaves. One that only closed its sending side still waits for the reply, and gets signs until
+/// the reply begins. HTTP/1.0 has no interim replies, and there the end counts as leaving, as in llama-server.
+fn listen(mut sock: TcpStream, http11: bool, gone: &AtomicBool, talk: &Talk) {
     let mut rest = [0; 1024];
-    let mut ended = None;
+    let mut signs = None;
     while !gone.load(Ordering::Relaxed) {
-        let left = match &mut ended {
+        let left = match &mut signs {
             None => match sock.read(&mut rest) {
                 Ok(0) if http11 => {
-                    ended = Some((Instant::now() + FIRST_SIGN, FIRST_SIGN));
+                    talk.ended.store(true, Ordering::Relaxed);
+                    signs = Some(http::Signs::new());
                     false
                 }
                 Ok(n) => n == 0,
                 Err(e) => !http::is_wait(&e),
             },
-            Some((next, pause)) => {
+            Some(signs) => {
                 std::thread::sleep(Duration::from_millis(50));
-                let mut left = !matches!(sock.take_error(), Ok(None));
-                if !left && Instant::now() >= *next {
-                    let begun = begun.lock().unwrap_or_else(PoisonError::into_inner);
-                    if *begun {
-                        // Now the reply itself finds out.
-                        return;
-                    }
-                    left = http::go_on(&mut sock).is_err();
-                    *pause = (*pause * 2).min(30 * FIRST_SIGN);
-                    *next = Instant::now() + *pause;
+                let begun = talk.begun.lock().unwrap_or_else(PoisonError::into_inner);
+                if *begun {
+                    // Now the reply itself finds out.
+                    return;
                 }
-                left
+                signs.before_reply(&mut sock).is_err()
             }
         };
         if left {
@@ -638,7 +646,13 @@ struct Incoming<'a, E = Event> {
 
 impl<E> Incoming<'_, E> {
     fn next(&self) -> io::Result<E> {
+        self.next_while(|| Ok(()))
+    }
+
+    /// Runs `check` before each short wait, and at least once.
+    fn next_while(&self, mut check: impl FnMut() -> io::Result<()>) -> io::Result<E> {
         loop {
+            check()?;
             match self.events.recv_timeout(Duration::from_millis(100)) {
                 Ok(event) => return Ok(event),
                 Err(RecvTimeoutError::Timeout) if !self.client.cancel.load(Ordering::Relaxed) => {}
@@ -687,7 +701,7 @@ fn whole(
                     if form.legacy { labels.text(&content, Some(finish)) } else { labels.whole_chat(&reasoning, &content, calls, finish) };
                 body["usage"] = api::usage(&stats);
                 body["timings"] = api::timings(&stats);
-                begin(events.client.begun);
+                events.client.talk.begin();
                 return http::reply(sock, 200, &body.to_string()).map(Ok);
             }
         }
@@ -706,12 +720,13 @@ fn stream(
     if let Event::Failed(e) = event {
         return Ok(Err(e.into()));
     }
-    begin(events.client.begun);
+    events.client.talk.begin();
     let mut out = http::Events::start(sock, chunked)?;
-    let mut send = |v: &Value| out.send(&v.to_string());
+    let mut signs = None;
     let mut begun = form.legacy;
     let mut calls = 0;
     loop {
+        let mut send = |v: &Value| out.send(&v.to_string());
         if !begun && !matches!(event, Event::Prompt { .. } | Event::Failed(_)) {
             send(&labels.role_event())?;
             begun = true;
@@ -756,7 +771,11 @@ fn stream(
                 break;
             }
         }
-        event = events.next()?;
+        // Many events write nothing, such as those of the prompt.
+        event = events.next_while(|| match events.client.talk.ended.load(Ordering::Relaxed) {
+            true => out.sign(signs.get_or_insert_with(http::Signs::new)),
+            false => Ok(()),
+        })?;
     }
     out.finish().map(Ok)
 }
@@ -1017,20 +1036,85 @@ mod tests {
     #[test]
     fn a_sign_never_goes_into_a_reply() {
         let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        for (answered, sent) in [(false, "HTTP/1.1 100 Continue\r\n\r\n"), (true, "")] {
+        // A usual client, which keeps its side open, gets none either.
+        for (answered, ends, sent) in [(false, true, "HTTP/1.1 100 Continue\r\n\r\n"), (true, true, ""), (false, false, "")] {
             let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
             let sock = door.accept().unwrap().0;
-            client.shutdown(Shutdown::Write).unwrap();
-            let gone = AtomicBool::new(false);
+            sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            if ends {
+                client.shutdown(Shutdown::Write).unwrap();
+            }
+            let (gone, talk) = (AtomicBool::new(false), Talk { begun: Mutex::new(answered), ended: AtomicBool::new(false) });
             std::thread::scope(|s| {
-                s.spawn(|| listen(sock, true, &gone, &Mutex::new(answered)));
-                std::thread::sleep(FIRST_SIGN + FIRST_SIGN / 2);
+                s.spawn(|| listen(sock, true, &gone, &talk));
+                std::thread::sleep(http::FIRST_SIGN + http::FIRST_SIGN / 2);
                 assert!(!gone.swap(true, Ordering::Relaxed), "the client is still there");
             });
             let mut got = String::new();
             client.read_to_string(&mut got).unwrap();
             assert_eq!(got, sent);
         }
+    }
+
+    /// The model reads a long prompt, or it writes something that is held back.
+    #[test]
+    fn a_silent_stream_finds_out_whether_its_client_is_there() {
+        let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
+        let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let labels = Labels { id: String::new(), created: 0, model: String::new() };
+        let form = Form { legacy: false, stream: true, usage: false, progress: false };
+        let prompt = || Event::Prompt { total: 9, cached: 0, processed: 0, ms: 0 };
+        for (stays, busy) in [(true, true), (false, true), (false, false)] {
+            let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            let mut sock = door.accept().unwrap().0;
+            let (tx, events) = channel();
+            tx.send(prompt()).unwrap();
+            std::thread::scope(|s| {
+                let reply = s.spawn(|| {
+                    server.while_there(&mut sock, true, |sock, client| stream(sock, &labels, &form, &Incoming { events, client }, true))
+                });
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(0);
+                    client.read_exact(head.last_mut().map(std::slice::from_mut).unwrap()).unwrap();
+                }
+                client.shutdown(Shutdown::Write).unwrap();
+                let client = stays.then_some(client);
+                let start = Instant::now();
+                while !reply.is_finished() && start.elapsed() < if stays { http::FIRST_SIGN * 2 } else { Duration::from_secs(20) } {
+                    if busy {
+                        let _ = tx.send(prompt());
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let left = reply.is_finished();
+                let _ = tx.send(Event::Failed(Error::new(Code::Busy, "made up")));
+                let outcome = reply.join().unwrap();
+                assert_eq!((left, outcome.is_ok()), (!stays, stays), "busy: {busy}");
+                if let Some(mut client) = client {
+                    let mut got = String::new();
+                    client.read_to_string(&mut got).unwrap();
+                    let rest = got.strip_prefix("3\r\n:\n\n\r\n").expect("a comment");
+                    assert!(!rest.contains("\n:") && rest.contains("made up") && rest.ends_with("\r\n0\r\n\r\n"), "{got}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_refused_request_takes_one_place_in_the_lobby() {
+        let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
+        server.served.store(MAX_SERVED, Ordering::SeqCst);
+        let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let guests: Vec<_> = (1..MAX_SERVED).map(|_| server.lobby.enter()).collect();
+        let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        client.write_all(b"GET /props HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        server.connection(door.accept().unwrap().0).unwrap();
+        let mut got = String::new();
+        client.read_to_string(&mut got).unwrap();
+        assert!(got.starts_with("HTTP/1.1 503"), "{got}");
+        assert!(guests.iter().all(Guest::may_stay));
     }
 
     #[test]

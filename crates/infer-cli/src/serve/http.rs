@@ -11,6 +11,8 @@ const MAX_HEAD: usize = 16 << 10;
 const MAX_HEADERS: usize = 64;
 /// Far more text than any context window holds.
 pub const MAX_BODY: usize = 16 << 20;
+/// How long a client that has ended its side is left alone, until it gets a sign that shows whether it is still there.
+pub const FIRST_SIGN: Duration = Duration::from_secs(1);
 /// Programs on the same computer send a head at once, so a silent connection is not kept for long.
 const HEAD_TIME: Duration = Duration::from_secs(5);
 /// A body has to arrive whole within this time, because others may wait for the room it takes.
@@ -192,7 +194,7 @@ pub fn read_head(sock: &mut TcpStream, address: SocketAddr, keys: &[String], sta
 /// Reads the body, once there is room for it.
 pub fn read_body(sock: &mut TcpStream, head: &mut Head) -> io::Result<Vec<u8>> {
     if head.expects_continue {
-        go_on(sock)?;
+        sock.write_all(GO_ON)?;
     }
     let end = Instant::now() + BODY_TIME;
     let mut part = vec![0; 64 << 10];
@@ -206,9 +208,44 @@ pub fn read_body(sock: &mut TcpStream, head: &mut Head) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-/// An interim reply, which says that the request is all right so far. Clients skip as many as come.
-pub fn go_on(sock: &mut TcpStream) -> io::Result<()> {
-    sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+/// An interim reply, which says that the request is all right so far.
+///
+/// It may only go to a client that asked for it with `Expect`, or that has ended its side. Others can take it for a broken
+/// reply and drop the request, as `fetch` of Node.js does. Those never end their side while they wait.
+const GO_ON: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// A line that clients of a stream skip.
+const COMMENT: &str = ":\n\n";
+
+/// Finds out whether a client that has ended its side is still there. One that waits and one that is gone look the same
+/// until something is written, so it gets signs, more and more rarely.
+pub struct Signs {
+    next: Instant,
+    pause: Duration,
+}
+
+impl Signs {
+    pub fn new() -> Signs {
+        Signs { next: Instant::now() + FIRST_SIGN, pause: FIRST_SIGN }
+    }
+
+    /// Before a reply has begun. An error means that the client left.
+    pub fn before_reply(&mut self, sock: &mut TcpStream) -> io::Result<()> {
+        self.send(sock, GO_ON)
+    }
+
+    /// Sends a sign when it is time for one. The answer to an earlier one shows as an error of the socket.
+    fn send(&mut self, sock: &mut TcpStream, sign: &[u8]) -> io::Result<()> {
+        if let Some(e) = sock.take_error()? {
+            return Err(e);
+        }
+        if Instant::now() < self.next {
+            return Ok(());
+        }
+        self.pause = (self.pause * 2).min(30 * FIRST_SIGN);
+        self.next = Instant::now() + self.pause;
+        sock.write_all(sign)
+    }
 }
 
 pub fn prepare(sock: &TcpStream) -> io::Result<()> {
@@ -277,9 +314,20 @@ impl<'a> Events<'a> {
     }
 
     pub fn send(&mut self, data: &str) -> io::Result<()> {
-        let event = format!("data: {data}\n\n");
-        let framed = if self.chunked { format!("{:x}\r\n{event}\r\n", event.len()) } else { event };
-        self.sock.write_all(framed.as_bytes())
+        self.sock.write_all(self.framed(format!("data: {data}\n\n")).as_bytes())
+    }
+
+    /// Sends a comment when it is time for a sign. An error means that the client left.
+    pub fn sign(&mut self, signs: &mut Signs) -> io::Result<()> {
+        signs.send(self.sock, self.framed(COMMENT.into()).as_bytes())
+    }
+
+    fn framed(&self, event: String) -> String {
+        if self.chunked {
+            format!("{:x}\r\n{event}\r\n", event.len())
+        } else {
+            event
+        }
     }
 
     pub fn finish(self) -> io::Result<()> {
