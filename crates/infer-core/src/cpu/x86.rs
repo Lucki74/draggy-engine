@@ -648,3 +648,42 @@ pub unsafe fn add_rows_avx512(out: *mut f32, rows: *const f32, width: usize, wei
         at += 16;
     }
 }
+
+/// Dot product of a Q4_1, Q5_0 or Q5_1 row with a Q8_0 row. `FIRST` is where the 16 bytes of low halves begin in a block
+/// of `SIZE` bytes. The five-bit types have the fifth bit of all 32 weights in the four bytes before them.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `nb` blocks of `SIZE` bytes and `a` holds `nb` of 34.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_split<const SIZE: usize, const FIRST: usize, const FIVE: bool, const MIN: bool>(
+    w: *const u8,
+    a: *const u8,
+    nb: usize,
+) -> f32 {
+    let (low, ones) = (_mm_set1_epi8(15), _mm256_set1_epi16(1));
+    let scale = |p: *const u8| _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned()))));
+    // Byte i of a register takes byte i / 8 of the fifth bits and keeps bit i % 8 of it.
+    let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let mut acc = _mm256_setzero_ps();
+    for i in 0..nb {
+        let (wb, ab) = (w.add(i * SIZE), a.add(i * 34));
+        let packed = _mm_loadu_si128(wb.add(FIRST).cast());
+        let mut x = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(packed), low), _mm_and_si128(packed, low));
+        if FIVE {
+            let high = _mm256_set1_epi32(wb.add(FIRST - 4).cast::<i32>().read_unaligned());
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(high, spread), bits), bits);
+            x = _mm256_or_si256(x, _mm256_and_si256(set, _mm256_set1_epi8(16)));
+        }
+        let y = _mm256_loadu_si256(ab.add(2).cast());
+        // A weight is at most 31, so two products fit 16 bits.
+        let products = _mm256_madd_epi16(_mm256_maddubs_epi16(x, y), ones);
+        let activations = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), y), ones);
+        let (d, da) = (scale(wb), scale(ab));
+        // Without a minimum the five-bit weights are centred on 16.
+        let min = if MIN { scale(wb.add(2)) } else { -16.0 * d };
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(products), _mm256_set1_ps(d * da), acc);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(activations), _mm256_set1_ps(min * da), acc);
+    }
+    sum(acc)
+}
