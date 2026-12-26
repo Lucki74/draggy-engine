@@ -18,6 +18,7 @@ use embeddings::Embeddings;
 use format::Format;
 use infer_core::gguf::Gguf;
 use infer_core::hardware;
+use infer_core::loading;
 use infer_core::model::{KvType, Model};
 use infer_core::reasoning::Part;
 use infer_core::sampler::SamplerParams;
@@ -428,15 +429,21 @@ impl Server {
         }
     }
 
-    /// Reports the load as it happens and ends with it. The loader cannot tell how far it is, so there is only a start
-    /// and an end.
+    /// Reports the load as it happens, in steps of at least a hundredth while weights are copied to a device, and ends
+    /// with it.
     fn follow_load(&self, sock: &mut TcpStream, chunked: bool) -> io::Result<()> {
         let mut events = http::Events::start(sock, chunked)?;
         if self.loaded.get().is_none() {
-            events.send(&api::load_event(&self.path, Some(0.0)).to_string())?;
+            let mut told = loading::share();
+            events.send(&api::load_event(&self.path, Some(told)).to_string())?;
             while self.loaded.get().is_none() {
                 if self.stopping.load(Ordering::SeqCst) {
                     return Ok(());
+                }
+                let share = loading::share();
+                if share - told >= 0.01 {
+                    told = share;
+                    events.send(&api::load_event(&self.path, Some(told)).to_string())?;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -812,6 +819,28 @@ mod tests {
         let end = rx.recv_timeout(Duration::from_secs(120));
         let _ = std::fs::remove_file(&path);
         end.expect("it goes on without a session").expect_err("the device is broken")
+    }
+
+    #[test]
+    fn the_load_feed_says_how_far_the_weights_are() {
+        use std::io::BufRead;
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let following = server.clone();
+        let feed = std::thread::spawn(move || following.follow_load(&mut sock, false));
+        let mut lines = io::BufReader::new(client).lines().map(|l| l.unwrap());
+        let mut next = || lines.find(|l| l.starts_with("data: ")).unwrap();
+        assert!(next().contains(r#""value":0.0"#));
+        loading::expect(4);
+        loading::add(1);
+        assert!(next().contains(r#""value":0.25"#));
+        loading::add(2);
+        assert!(next().contains(r#""value":0.75"#));
+        server.stopping.store(true, Ordering::SeqCst);
+        feed.join().unwrap().unwrap();
     }
 
     #[test]
