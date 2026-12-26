@@ -57,6 +57,10 @@ pub fn not_here(message: &str) -> Refusal {
 }
 
 impl Embeddings {
+    pub fn ready(&self) -> bool {
+        self.loaded.get().is_some()
+    }
+
     /// Loads the model and answers jobs until the program ends.
     pub fn work(&self, args: &ServeArgs) -> Result<()> {
         let start = Instant::now();
@@ -101,6 +105,10 @@ impl Embeddings {
     }
 
     pub fn route(&self, server: &Server, sock: &mut TcpStream, r: http::Request) -> io::Result<Answer<()>> {
+        // The feed is for the time before the model is there, so it comes before the check for that.
+        if r.method == "GET" && r.path == "/models/sse" {
+            return server.while_there(sock, |sock, gone| server.follow_load(sock, r.chunked, gone).map(Ok));
+        }
         match (r.method.as_str(), r.path.as_str()) {
             ("GET", "/health" | "/v1/models") | ("POST", PATH) => {}
             ("POST", "/v1/chat/completions" | "/v1/completions") => {

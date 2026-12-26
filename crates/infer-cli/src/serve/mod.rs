@@ -440,10 +440,10 @@ impl Server {
     /// with it.
     fn follow_load(&self, sock: &mut TcpStream, chunked: bool, gone: &AtomicBool) -> io::Result<()> {
         let mut events = http::Events::start(sock, chunked)?;
-        if self.loaded.get().is_none() {
+        if !self.ready() {
             let mut told = loading::share();
             events.send(&api::load_event(&self.path, Some(told)).to_string())?;
-            while self.loaded.get().is_none() {
+            while !self.ready() {
                 if self.stopping.load(Ordering::SeqCst) || gone.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -457,6 +457,11 @@ impl Server {
         }
         events.send(&api::load_event(&self.path, None).to_string())?;
         events.finish()
+    }
+
+    /// Whether the model the server was started with is loaded, of either kind.
+    fn ready(&self) -> bool {
+        self.embeddings.as_ref().map_or_else(|| self.loaded.get().is_some(), |e| e.ready())
     }
 
     /// Writes a reply for as long as the client is there. `answer` gets a flag that is set once the client is gone.
