@@ -103,7 +103,11 @@ fn a_table_that_stays_in_the_file_is_not_waited_for() {
 
     // Weights that do not fit in memory are not read ahead, so nothing says how far they are.
     loading::reset();
-    through_file(&nomic(), |p| Ok(assert!(Gguf::open(p)?.read_ahead(|_| true, 0).is_none()))).unwrap();
+    through_file(&nomic(), |p| {
+        assert!(Gguf::open(p)?.read_ahead(|_| true, 0).is_none());
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(loading::known_share(), None);
     loading::reset();
     assert_eq!(loading::known_share(), Some(0.0));
