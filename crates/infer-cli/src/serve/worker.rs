@@ -6,6 +6,7 @@ use super::text::{Marks, Split, Stops};
 use super::tools::{Out, Reader};
 use infer_core::generate::{generate_steered, GenStats, Steer, Stop};
 use infer_core::grammar::{Grammar, Matcher, Meter, Vocab};
+use infer_core::hardware;
 use infer_core::model::{KvType, Model, Session};
 use infer_core::reasoning::Part;
 use infer_core::sampler::{Sampler, SamplerParams};
@@ -324,10 +325,61 @@ pub fn session(model: &Arc<Model>, n_ctx: usize, kv: KvType) -> Result<Session> 
     Ok(sess)
 }
 
+/// The most conversations that stay in the cache, as many as llama-server has slots.
+const SLOTS: usize = 4;
+
+/// Tokens at the end of a prompt that the next turn of a chat may have in another form, where the template opens the answer.
+const OPENING: usize = 16;
+
+/// A session and the length of the last prompt it was given.
+struct Slot {
+    sess: Session,
+    asked: usize,
+}
+
+fn shared(held: &[u32], prompt: &[u32]) -> usize {
+    held.iter().zip(prompt).take_while(|(a, b)| a == b).count()
+}
+
+/// Whether `prompt` can go on in a session that holds `held` without much being lost: it goes on where the last prompt
+/// of the session ended, or it keeps at least half of what the session holds.
+fn goes_on(held: &[u32], asked: usize, prompt: &[u32]) -> bool {
+    let shared = shared(held, prompt);
+    shared * 2 >= held.len() || (shared * 2 >= asked && shared + OPENING >= asked)
+}
+
+/// Whether there is memory for one more session, with as much again left over. A session on the graph backend has its
+/// cache on the card, where only one fits.
+fn room_for_more(model: &Model, sess: &Session) -> bool {
+    let cache = (model.kv_bytes_per_token() * sess.n_ctx as u64).saturating_add(model.memory_bytes());
+    sess.graph_stats().is_none() && hardware::ram_available() >= cache.saturating_mul(2)
+}
+
+/// Puts the session that `prompt` should go on in at the end of `slots`, which are in the order of their last use. A
+/// prompt that would overwrite a conversation gets a session of its own while there is memory, and after that the one
+/// that was not used for the longest.
+fn choose(slots: &mut Vec<Slot>, model: &Arc<Model>, kv: KvType, prompt: &[u32]) {
+    let best = (0..slots.len())
+        .filter(|&i| goes_on(&slots[i].sess.tokens, slots[i].asked, prompt))
+        .max_by_key(|&i| shared(&slots[i].sess.tokens, prompt));
+    let slot = match best {
+        Some(i) => slots.remove(i),
+        None => {
+            let more = slots.len() < SLOTS && room_for_more(model, &slots[0].sess);
+            match more.then(|| session(model, slots[0].sess.n_ctx, kv)) {
+                Some(Ok(sess)) => Slot { sess, asked: 0 },
+                _ => slots.remove(0),
+            }
+        }
+    };
+    slots.push(slot);
+}
+
 /// Answers jobs until a session fails and no other can be made.
-pub fn run(model: Arc<Model>, mut sess: Session, kv: KvType, format: Option<&Format>, marks: &'static Marks, queue: &Queue) -> Result<()> {
+pub fn run(model: Arc<Model>, sess: Session, kv: KvType, format: Option<&Format>, marks: &'static Marks, queue: &Queue) -> Result<()> {
     let n_ctx = sess.n_ctx;
     let vocab = OnceCell::new();
+    let mut slots = vec![Slot { sess, asked: 0 }];
     loop {
         let job = queue.pop();
         if job.cancel.load(Ordering::Relaxed) {
@@ -335,7 +387,11 @@ pub fn run(model: Arc<Model>, mut sess: Session, kv: KvType, format: Option<&For
         }
         let events = job.events.clone();
         let started = Instant::now();
-        let (error, broken) = match catch_unwind(AssertUnwindSafe(|| answer(&mut sess, &model, &vocab, format, marks, job))) {
+        choose(&mut slots, &model, kv, &job.task.prompt);
+        let Some(slot) = slots.last_mut() else { continue };
+        slot.asked = job.task.prompt.len();
+        let sess = &mut slot.sess;
+        let (error, broken) = match catch_unwind(AssertUnwindSafe(|| answer(sess, &model, &vocab, format, marks, job))) {
             Ok(Ok(Ok(stats))) => {
                 let what = if stats.stop == Stop::Cancelled { "cancelled after" } else { "generated" };
                 super::say(format_args!(
@@ -359,8 +415,10 @@ pub fn run(model: Arc<Model>, mut sess: Session, kv: KvType, format: Option<&For
         let _ = events.send(Event::Failed(error.logged()));
         if broken {
             // What the cache holds now is unknown. The old one goes first, because there may be no room for two.
-            drop(sess);
-            sess = session(&model, n_ctx, kv)?;
+            slots.pop();
+            if slots.is_empty() {
+                slots.push(Slot { sess: session(&model, n_ctx, kv)?, asked: 0 });
+            }
         }
     }
 }
@@ -444,6 +502,23 @@ fn finish(mut reply: Reply, mut stats: GenStats) -> Result<GenStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_is_kept_for_the_next_turn_of_its_chat() {
+        let held: Vec<u32> = (0..100).collect();
+        let next = |shared: u32| (0..shared).chain(500..600).collect::<Vec<u32>>();
+        assert!(goes_on(&[], 0, &held));
+        assert!(goes_on(&held, 40, &held));
+        // Most of the answer was reasoning, which the next turn leaves out.
+        assert!(goes_on(&held, 30, &next(30)));
+        assert!(goes_on(&held, 30, &next(20)));
+        // The last message was changed.
+        assert!(goes_on(&held, 90, &next(60)));
+        // Another request, with or without the same instructions at its start.
+        assert!(!goes_on(&held, 90, &next(0)));
+        assert!(!goes_on(&held, 90, &next(30)));
+        assert!(!goes_on(&held, 10, &next(1)));
+    }
 
     #[test]
     fn text_outside_the_grammar_is_an_error() {
