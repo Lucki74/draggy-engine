@@ -4,7 +4,7 @@
 use crate::error::{Code, Error, Result};
 use fancy_regex::{Captures, Regex};
 use minijinja::syntax::SyntaxConfig;
-use minijinja::value::{Rest, Serde, Value as JVal};
+use minijinja::value::{Rest, Serde, Value as JVal, ValueOrKwargs};
 use minijinja::{context, filters, Environment, ErrorKind, State};
 use serde::{Deserialize, Serialize};
 use serde_json::ser::{Formatter, PrettyFormatter, Serializer};
@@ -192,11 +192,11 @@ impl ChatTemplate {
             ("unique", JVal::from_function(filters::unique)),
             ("upper", JVal::from_function(filters::upper)),
         ] {
-            env.add_filter(name, move |state: &mut State, args: Rest<JVal>| {
+            env.add_filter(name, move |state: &mut State, args: Rest<ValueOrKwargs>| {
                 if Instant::now() > end {
                     return Err(ErrorKind::OutOfFuel.into());
                 }
-                filter.call(state, &args)
+                filter.call(state, &args.into_values())
             });
         }
         let fail = |why: String| Error::new(Code::Template, "chat template does not parse").with_detail(why);
