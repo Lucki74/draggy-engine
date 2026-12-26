@@ -1514,6 +1514,20 @@ impl Model {
         (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
     }
 
+    /// Cache bytes needed per token position when the cache is of type `kv`. Q8_0 makes the keys and values smaller,
+    /// but not the keys of a block index.
+    pub fn cache_bytes_per_token(&self, kv: KvType) -> u64 {
+        let all = self.kv_bytes_per_token();
+        if self.kv_type(kv) == KvType::F16 {
+            return all;
+        }
+        let index = match &self.nemochonk {
+            Some(nemo) => nemo.index_bytes_per_token(),
+            None => self.indexes().flatten().map(|i| i.bytes_per_token()).sum(),
+        };
+        (all - index) * 34 / 64 + index
+    }
+
     /// Bytes of the file that have to be in memory while the model runs.
     pub fn bytes_to_load(&self) -> u64 {
         self.file_bytes - self.bytes_read_as_needed()
