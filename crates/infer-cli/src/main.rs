@@ -5,6 +5,7 @@ mod models;
 mod offload;
 mod parity;
 mod plain;
+mod progress;
 mod renderer;
 mod serve;
 mod store;
@@ -21,6 +22,7 @@ use infer_core::sampler::{Sampler, SamplerParams};
 use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
+use progress::STDERR;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -269,10 +271,10 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
         let mut m = m?;
         match dev.map_err(LoadError::from).and_then(|d| m.use_graph(d.as_ref())) {
             Ok(name) => {
-                eprintln!("backend: {name} (vulkan-graph)");
+                STDERR.say(format_args!("backend: {name} (vulkan-graph)"));
                 return Ok(Arc::new(m));
             }
-            Err(LoadError::Unsupported(e)) => eprintln!("vulkan-graph cannot run this model: {e}. Using vulkan."),
+            Err(LoadError::Unsupported(e)) => STDERR.say(format_args!("vulkan-graph cannot run this model: {e}. Using vulkan.")),
             // The vulkan backend would start more work on the same card.
             Err(LoadError::Lost(e)) => {
                 return Err(Error::new(Code::Backend, "the GPU stopped working while the model loaded").with_detail(e))
@@ -282,15 +284,15 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
     if acc.is_none() && kind == "auto" {
         NO_GPU.store(true, Ordering::Relaxed);
-        eprintln!("backend: cpu, as no GPU could be opened");
+        STDERR.say(format_args!("backend: cpu, as no GPU could be opened"));
     }
     let model = match acc {
         Some(a) => {
-            eprintln!("backend: {}", a.name());
+            STDERR.say(format_args!("backend: {}", a.name()));
             let counted = offload::Counted::new(a);
             let model = Model::load_with(p, Some(counted.clone()));
             if model.is_ok() {
-                eprintln!("backend: {}", counted.summary());
+                STDERR.say(format_args!("backend: {}", counted.summary()));
             }
             model
         }
@@ -601,7 +603,10 @@ fn run() -> Result<()> {
                         .ok_or_else(|| Error::new(Code::NotFound, "no models found; pass a model file or run `models pull`"))?
                 }
             };
-            let m = load_model(&path)?;
+            let m = match std::io::stderr().is_terminal() {
+                true => STDERR.while_loading(infer_core::loading::share, || load_model(&path)),
+                false => load_model(&path),
+            }?;
             let dir = config::data_dir();
             config::ensure_dir(&dir)?;
             let store = store::Store::open(&dir.join("chats.db"))?;
