@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "graph/gated.rs"]
 mod gated;
+#[path = "graph/gemma.rs"]
+mod gemma;
 #[path = "graph/growth.rs"]
 mod growth;
 #[path = "graph/linear.rs"]
@@ -50,6 +52,8 @@ struct Shape {
     used: usize,
     /// How much the queries grow every 50 tokens, which makes it a Mistral 3.
     growth: Option<f32>,
+    /// Norms on what the attention and the feed-forward network add.
+    post_norms: bool,
 }
 
 const SHAPE: Shape = Shape {
@@ -62,6 +66,7 @@ const SHAPE: Shape = Shape {
     experts: 0,
     used: 0,
     growth: None,
+    post_norms: false,
 };
 /// A token uses all experts, as rounding could turn the choice between two that are almost equal.
 const EXPERTS: Shape = Shape { experts: 4, used: 4, ..SHAPE };
@@ -164,7 +169,8 @@ fn model_file(shape: Shape) -> Vec<u8> {
     }
     tensors.push(("output_norm.weight".into(), vec![N_EMBD], 0, ones(&mut rng)));
     for (i, types) in shape.types.into_iter().enumerate() {
-        for norm in ["attn_norm", "ffn_norm"] {
+        let post = if shape.post_norms { vec!["post_attention_norm", "post_ffw_norm"] } else { vec![] };
+        for norm in ["attn_norm", "ffn_norm"].into_iter().chain(post) {
             tensors.push((format!("blk.{i}.{norm}.weight"), vec![N_EMBD], 0, ones(&mut rng)));
         }
         let (q, kv) = (shape.heads * shape.head_dim, shape.heads_kv * shape.head_dim);

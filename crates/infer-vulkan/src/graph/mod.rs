@@ -303,10 +303,15 @@ struct Extras {
     gated: bool,
     /// Sizes of linear attention, when a layer has it.
     linear: Option<LinearShape>,
+    /// Some layers norm what they add to the text.
+    post_norms: bool,
+    gelu: bool,
 }
 
 struct Kernels {
     norm: Arc<Pipeline>,
+    /// The same, with something added to the result.
+    norm_add: Option<Arc<Pipeline>>,
     quantize: Arc<Pipeline>,
     /// Rounds floats to 16 bits.
     halve: Arc<Pipeline>,
@@ -321,7 +326,8 @@ struct Kernels {
     head_norm: Option<Arc<Pipeline>>,
     attention_gate: Option<Arc<Pipeline>>,
     linear: Option<linear::Kernels>,
-    swiglu: Arc<Pipeline>,
+    /// Multiplies by the SiLU or the GELU of the gate.
+    glu: Arc<Pipeline>,
     add: Arc<Pipeline>,
     tiles: Tiles,
     vectors: HashMap<VectorKind, Vector>,
@@ -369,6 +375,10 @@ impl Kernels {
         }
         let made = Kernels {
             norm: make(spv!("rms_norm"), 3, 29, sub, &[0, 1, 0, 512, 1])?,
+            norm_add: match extras.post_norms {
+                true => Some(make(spv!("rms_norm_add"), 5, 29, sub, &[0, 1, 0, 512, 1])?),
+                false => None,
+            },
             quantize: make(spv!("quantize"), 2, 2, sub, &[sub])?,
             halve: make(spv!("halve"), 2, 30, 0, &[])?,
             rope: make(if extras.halves { spv!("rope_halves") } else { spv!("rope") }, 5, 32, 0, &[])?,
@@ -383,7 +393,7 @@ impl Kernels {
             },
             attention_gate: if extras.gated { Some(make(spv!("attention_gate"), 2, 1, 0, &[head_dim])?) } else { None },
             linear: extras.linear.map(|s| linear::Kernels::new(s, sub, make)).transpose()?,
-            swiglu: make(spv!("swiglu"), 3, 27, 0, &[])?,
+            glu: make(if extras.gelu { spv!("geglu") } else { spv!("swiglu") }, 3, 27, 0, &[])?,
             add: make(spv!("add"), 3, 29, 0, &[1])?,
             tiles: Tiles::listed(&list, &types(mats))?,
             vectors,
@@ -506,8 +516,10 @@ struct Mat {
 struct Layer {
     attn_norm: Slice,
     mixer: Mixer,
+    attn_post_norm: Option<Slice>,
     ffn_norm: Slice,
     ffn: Ffn,
+    ffn_post_norm: Option<Slice>,
 }
 
 /// See `DecoderAttention`.
@@ -777,6 +789,8 @@ impl Net {
             head_norms: full().any(|a| a.q_norm.is_some() || a.k_norm.is_some()),
             gated: full().any(|a| a.gated),
             linear,
+            post_norms: d.layers.iter().any(|l| l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()),
+            gelu: d.gelu,
         };
         let start = Instant::now();
         let special =
@@ -791,7 +805,8 @@ impl Net {
                 DecoderMixer::Linear(l) => linear::vectors(l).to_vec(),
                 DecoderMixer::Attention(a) => [a.q_norm, a.k_norm].into_iter().flatten().map(|v| v.len()).collect(),
             };
-            let floats = more.into_iter().chain([d.n_embd; 2]).map(|n| n * 4);
+            let post = [l.attn_post_norm, l.ffn_post_norm].into_iter().flatten().map(|v| v.len());
+            let floats = more.into_iter().chain([d.n_embd; 2]).chain(post).map(|n| n * 4);
             weights(l).into_iter().map(|w| w.data.len()).chain(floats)
         });
         p.left = sizes.chain([d.out.data.len(), d.n_embd * 4, d.inv_freq.len() * 4]).map(|n| p.padded(n)).sum();
@@ -803,7 +818,9 @@ impl Net {
                     DecoderMixer::Attention(a) => Mixer::Attention(Attention::load(&mut p, a)?),
                     DecoderMixer::Linear(l) => Mixer::Linear(Linear::load(&mut p, l)?),
                 },
+                attn_post_norm: l.attn_post_norm.map(|v| p.floats(v)).transpose()?,
                 ffn_norm: p.floats(l.ffn_norm)?,
+                ffn_post_norm: l.ffn_post_norm.map(|v| p.floats(v)).transpose()?,
                 ffn: match &l.ffn {
                     DecoderFfn::Dense { gate, up, down } => Ffn::Dense { gate: p.mat(gate)?, up: p.mat(up)?, down: p.mat(down)? },
                     DecoderFfn::Experts => Ffn::Experts,
@@ -1125,6 +1142,9 @@ impl State {
             let xq = acts(xn, n);
             let left = self.row_of(&x, n - m, m);
             let to = self.x.at(0, m as u64 * row);
+            // A norm on what a layer adds needs room first. Nothing reads the normalized inputs of the layer any more by then.
+            let branch = self.xn.at(0, m as u64 * row);
+            let out = if l.attn_post_norm.is_some() { Out::Plain(&branch) } else { Out::Add(&to, &left) };
             match &l.mixer {
                 Mixer::Attention(a) => {
                     let (kc, vc) = cache.next().expect("one for each layer with full attention");
@@ -1142,15 +1162,18 @@ impl State {
                         b.attention_gate(asked, &heads.out, m);
                     }
 
-                    let out = acts(self.attn.all(), m);
-                    b.convert(&out, &[(&a.wo, m)]);
-                    b.mat(&a.wo, &out, m, Out::Add(&to, &left));
+                    let seen = acts(self.attn.all(), m);
+                    b.convert(&seen, &[(&a.wo, m)]);
+                    b.mat(&a.wo, &seen, m, out);
                 }
                 Mixer::Linear(l) => {
                     let (rooms, memory) = self.linear.as_ref().expect("made for models with linear attention");
                     let past = memories.next().map(|i| [before, after].map(|which| memory.layer(which, i, l.rest.shape))).expect("endless");
-                    b.linear(l, &xq, rooms, &past, m, acts, Out::Add(&to, &left));
+                    b.linear(l, &xq, rooms, &past, m, acts, out);
                 }
+            }
+            if let Some(w) = &l.attn_post_norm {
+                b.norm_add(&branch, w, &left, &to, m);
             }
 
             let xn = self.xn.at(0, m as u64 * row);
@@ -1161,16 +1184,23 @@ impl State {
                     b.convert(&xq, &[(gate, m), (up, m)]);
                     b.mat(gate, &xq, m, Out::Plain(&self.gate.all()));
                     b.mat(up, &xq, m, Out::Plain(&self.up.all()));
-                    b.swiglu(&self.gate.all(), &self.up.all(), m * net.n_ff);
+                    b.glu(&self.gate.all(), &self.up.all(), m * net.n_ff);
                     let g = acts(self.gate.all(), m);
                     b.convert(&g, &[(down, m)]);
-                    b.mat(down, &g, m, Out::Add(&to, &to));
+                    b.mat(down, &g, m, if l.ffn_post_norm.is_some() { Out::Plain(&branch) } else { Out::Add(&to, &to) });
+                    if let Some(w) = &l.ffn_post_norm {
+                        b.norm_add(&branch, w, &to, &to, m);
+                    }
                 }
                 Ffn::Experts => {
                     let e = self.experts.as_ref().expect("made for models with experts");
                     let copy = Some((xn, e.down.at(0, m as u64 * row)));
                     legs.push(Leg { steps: std::mem::take(&mut b.steps), copy });
-                    b.add(&to, &e.up.all().part(0, m as u64 * row), m * net.n_embd);
+                    let sums = e.up.all().part(0, m as u64 * row);
+                    match &l.ffn_post_norm {
+                        Some(w) => b.norm_add(&sums, w, &to, &to, m),
+                        None => b.add(&to, &sums, m * net.n_embd),
+                    }
                 }
             }
             x = to;
@@ -1369,6 +1399,20 @@ impl Builder<'_> {
     }
 
     fn norm(&mut self, x: &Slice, w: &Slice, out: &Slice, n: usize) {
+        let bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write)];
+        self.push("norm", &self.net.kernels.norm, bind, self.norm_push(n), [n as u32, 1, 1]);
+    }
+
+    /// Norms `n` rows of `x` and adds `residual`.
+    fn norm_add(&mut self, x: &Slice, w: &Slice, residual: &Slice, out: &Slice, n: usize) {
+        let mut bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write), (residual.clone(), Use::Read)];
+        // The kernel can also scale the sum, which nothing here asks for.
+        bind.push((w.clone(), Use::Read));
+        let pipe = self.net.kernels.norm_add.as_ref().expect("made for models that norm what they add");
+        self.push("norm plus residual", pipe, bind, self.norm_push(n), [n as u32, 1, 1]);
+    }
+
+    fn norm_push(&self, n: usize) -> Vec<u32> {
         let (d, t) = (self.net.n_embd as u32, n as u32);
         let full = [d, t, 1, 1, 1, d, d * t, d * t];
         let mut p = vec![d * t];
@@ -1376,9 +1420,7 @@ impl Builder<'_> {
         p.extend([d, 1, 1, 1, 1, d, d, d]); // src1, one row for all tokens
         p.extend(full); // dst
         p.extend([0, self.net.eps.to_bits(), 0, 0]); // misalign_offsets, param1 to param3
-        let bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write)];
-        let pipe = &self.net.kernels.norm;
-        self.push("norm", pipe, bind, p, [t, 1, 1]);
+        p
     }
 
     /// Whether products with `m` tokens use the kernels for vectors.
@@ -1609,8 +1651,8 @@ impl Builder<'_> {
         self.push("add", &self.net.kernels.add, bind, p, by_512(n));
     }
 
-    /// `gate = silu(gate) * up` over `n` values.
-    fn swiglu(&mut self, gate: &Slice, up: &Slice, n: usize) {
+    /// `gate = act(gate) * up` over `n` values, with SiLU or GELU.
+    fn glu(&mut self, gate: &Slice, up: &Slice, n: usize) {
         let t = n as u32;
         let mut p = vec![t, t, t, 2, 0, 0]; // N ne00 ne20, mode 2 is separate inputs, alpha limit
         p.extend([1, t, t, t].repeat(3)); // strides of both inputs and the output
@@ -1618,8 +1660,7 @@ impl Builder<'_> {
         p.extend([0, 31].repeat(3)); // division by shifting out every bit: one row holds everything
         let bind = vec![(gate.clone(), Use::Read), (up.clone(), Use::Read), (gate.clone(), Use::Write)];
         let groups = by_512(n);
-        let pipe = &self.net.kernels.swiglu;
-        self.push("swiglu", pipe, bind, p, groups);
+        self.push(if self.net.extras.gelu { "geglu" } else { "swiglu" }, &self.net.kernels.glu, bind, p, groups);
     }
 }
 
