@@ -289,6 +289,8 @@ fn limits_and_stop_strings_end_a_reply() {
         (content(&v).to_string(), v["choices"][0]["finish_reason"].as_str().unwrap().to_string())
     };
     let is = |text: &str, reason: &str| (text.to_string(), reason.to_string());
+    // No tokens at all only reads the prompt into the cache.
+    assert_eq!(end(json!({ "max_tokens": 0 })), is("", "length"));
     assert_eq!(end(json!({ "max_tokens": 2 })), is("Hello", "length"));
     assert_eq!(end(json!({ "max_completion_tokens": 1, "max_tokens": 3 })), is("Hel", "length"));
     assert_eq!(end(json!({ "stop": "o w" })), is("Hell", "stop"));
@@ -352,6 +354,22 @@ fn keeps_what_two_turns_share() {
     let (again, cached, _) = ask(turns.clone(), json!({}));
     assert_eq!((again, cached), (more, more - 1));
     assert_eq!(ask(turns, json!({ "cache_prompt": false })).1, 0);
+}
+
+#[test]
+fn a_request_in_between_leaves_a_chat_in_the_cache() {
+    let s = Server::start(2048);
+    let cached = |role: &str, text: &str| {
+        let body = json!({ "messages": [{ "role": role, "content": text }], "temperature": 0, "max_tokens": 1 });
+        let (_, v) = s.post("/v1/chat/completions", body);
+        let n = |v: &Value| v.as_u64().unwrap();
+        (n(&v["usage"]["prompt_tokens"]), n(&v["usage"]["prompt_tokens_details"]["cached_tokens"]))
+    };
+    let chat = "say hello ".repeat(20);
+    let (total, first) = cached("user", &chat);
+    assert_eq!(first, 0);
+    cached("system", &"coin ".repeat(20));
+    assert_eq!(cached("user", &chat), (total, total - 1));
 }
 
 #[test]
@@ -979,7 +997,8 @@ fn a_model_that_shows_no_format_for_calls_answers_in_text() {
     let s = Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c);
     let (status, v) = s.chat("hello", json!({ "tools": light() }));
     assert_eq!((status, content(&v)), (200, "Hello world"), "{v}");
-    assert!(s.log().contains("nothing shows how this model writes tool calls"));
+    // The log is read on another thread, so it can be behind the reply.
+    s.until("logged", || s.log().contains("nothing shows how this model writes tool calls"));
     refused(s.chat("hello", json!({ "tools": light(), "tool_choice": "required" })), 400, "E7003");
 }
 
@@ -1111,7 +1130,11 @@ fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
         let s = Server::start_model(256, &file(penalty), "127.0.0.1", |c| c);
         let (status, v) = s.chat("hello", json!({}));
         assert_eq!(status, 200, "{v}");
-        assert_eq!(s.log().contains("'penalty_repeat', which is out of range"), !used, "{}", s.log());
+        let warned = || s.log().contains("'penalty_repeat', which is out of range");
+        if !used {
+            s.until("warned", warned);
+        }
+        assert_eq!(warned(), !used, "{}", s.log());
     }
 }
 
@@ -1219,4 +1242,18 @@ fn a_stop_signal_ends_replies_and_the_program() {
     let _ = running.read_to_string(&mut rest);
     assert!(rest.contains("the server is stopping") && !rest.contains("[DONE]"), "{}", &rest[rest.len().saturating_sub(300)..]);
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn answers_at_the_other_names_of_llama_server() {
+    let s = Server::start_with(256, "127.0.0.1", |mut c| {
+        c.env("LLAMA_API_KEY", "k");
+        c
+    });
+    assert_eq!(s.get("/v1/health"), (200, json!({ "status": "ok" })));
+    // The others still need the key.
+    assert_eq!(s.get("/models").0, 401);
+    let s = Server::start(256);
+    assert_eq!(s.get("/models").0, 200);
+    assert_eq!(s.post("/chat/completions", chat_body("hello", json!({}))).0, 200);
 }

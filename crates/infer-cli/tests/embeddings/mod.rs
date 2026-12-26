@@ -98,6 +98,17 @@ fn an_embedding_server_does_nothing_else() {
 }
 
 #[test]
+fn the_model_is_listed_with_its_context() {
+    let s = start(&DRAGGY);
+    let (status, v) = s.get("/v1/models");
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["models"][0]["capabilities"], json!(["embedding"]));
+    let meta = &v["data"][0]["meta"];
+    assert_eq!(meta["n_embd"], 64);
+    assert!(meta["n_ctx"].as_u64().unwrap() > 0, "{v}");
+}
+
+#[test]
 fn the_context_limits_the_length_of_a_text() {
     let ids = |n| json!({ "input": vec![5; n] });
     let s = start(&["--embeddings", "-c", "1024", "-np", "4", "--pooling", "cls"]);

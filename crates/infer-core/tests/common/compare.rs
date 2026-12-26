@@ -59,7 +59,9 @@ pub const LIMIT: f64 = 1e-5;
 
 pub fn largest_gap(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    // `f32::max` skips NaN, so a NaN has to become a gap of its own. Equal infinities are no gap.
+    let gap = |(a, b): (&f32, &f32)| if a == b { 0.0 } else { Some((a - b).abs()).filter(|d| !d.is_nan()).unwrap_or(f32::INFINITY) };
+    a.iter().zip(b).map(gap).fold(0.0, f32::max)
 }
 
 /// The kernels may add in another order for one token than for many.

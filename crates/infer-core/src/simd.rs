@@ -5,7 +5,7 @@
 
 #[cfg(target_arch = "aarch64")]
 use crate::cpu::neon;
-use half::f16;
+use half::{bf16, f16};
 #[cfg(target_arch = "aarch64")]
 use std::arch::is_aarch64_feature_detected;
 
@@ -21,6 +21,13 @@ pub fn dot_f16_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {
             // SAFETY: features checked above; bounds asserted above.
             return unsafe { x86::dot_f16_f32(w.as_ptr(), act.as_ptr(), n) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if is_aarch64_feature_detected!("neon") {
+            // SAFETY: feature checked above; bounds asserted above.
+            return unsafe { neon::dot_f16_f32(w.as_ptr(), act.as_ptr(), n) };
         }
     }
     let mut s = 0f32;
@@ -39,7 +46,35 @@ pub fn dot_f32_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
             return unsafe { neon::dot_f32(w.as_ptr(), act.as_ptr(), n) };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: features checked above; bounds asserted above.
+            return unsafe { x86::dot_f32_f32(w.as_ptr(), act.as_ptr(), n) };
+        }
+    }
     plain_f32(w, act, n)
+}
+
+pub fn dot_bf16_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
+    assert!(w.len() >= n * 2 && act.len() >= n * 4);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: features checked above; bounds asserted above.
+            return unsafe { x86::dot_bf16_f32(w.as_ptr(), act.as_ptr(), n) };
+        }
+    }
+    plain_bf16(w, act, n)
+}
+
+fn plain_bf16(w: &[u8], act: &[u8], n: usize) -> f32 {
+    let mut s = 0f32;
+    for i in 0..n {
+        s += bf16::from_bits(u16::from_le_bytes([w[i * 2], w[i * 2 + 1]])).to_f32()
+            * f32::from_le_bytes([act[i * 4], act[i * 4 + 1], act[i * 4 + 2], act[i * 4 + 3]]);
+    }
+    s
 }
 
 pub(crate) fn plain_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
@@ -155,6 +190,59 @@ mod x86 {
         s
     }
 
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_f32_f32(w: *const u8, a: *const u8, n: usize) -> f32 {
+        let (w, a) = (w as *const f32, a as *const f32);
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut i = 0;
+        while i + 32 <= n {
+            for (k, acc) in acc.iter_mut().enumerate() {
+                let at = i + k * 8;
+                *acc = _mm256_fmadd_ps(_mm256_loadu_ps(w.add(at)), _mm256_loadu_ps(a.add(at)), *acc);
+            }
+            i += 32;
+        }
+        while i + 8 <= n {
+            acc[0] = _mm256_fmadd_ps(_mm256_loadu_ps(w.add(i)), _mm256_loadu_ps(a.add(i)), acc[0]);
+            i += 8;
+        }
+        let mut s = hsum(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3])));
+        while i < n {
+            s += w.add(i).read_unaligned() * a.add(i).read_unaligned();
+            i += 1;
+        }
+        s
+    }
+
+    /// A BF16 value is the upper half of an f32.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_bf16_f32(w: *const u8, a: *const u8, n: usize) -> f32 {
+        let (w, a) = (w as *const u16, a as *const f32);
+        let load = |at: usize| {
+            let halves = _mm_loadu_si128(w.add(at) as *const __m128i);
+            _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(halves)))
+        };
+        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut i = 0;
+        while i + 32 <= n {
+            for (k, acc) in acc.iter_mut().enumerate() {
+                let at = i + k * 8;
+                *acc = _mm256_fmadd_ps(load(at), _mm256_loadu_ps(a.add(at)), *acc);
+            }
+            i += 32;
+        }
+        while i + 8 <= n {
+            acc[0] = _mm256_fmadd_ps(load(i), _mm256_loadu_ps(a.add(i)), acc[0]);
+            i += 8;
+        }
+        let mut s = hsum(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3])));
+        while i < n {
+            s += super::bf16::from_bits(w.add(i).read_unaligned()).to_f32() * a.add(i).read_unaligned();
+            i += 1;
+        }
+        s
+    }
+
     #[target_feature(enable = "avx2")]
     unsafe fn hsum(v: __m256) -> f32 {
         let lo = _mm256_castps256_ps128(v);
@@ -214,6 +302,19 @@ mod tests {
             want += si as f32 * f16_at(&w, b * 34) * f16_at(&a, b * 34);
         }
         assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "{got} {want}");
+    }
+
+    /// Every value and every partial sum is a small multiple of 1/4, so any order of adding gives the same bits.
+    #[test]
+    fn float_dots_match_plain_bit_for_bit() {
+        for n in (0..100).chain([255, 256, 4096]) {
+            let w: Vec<f32> = (0..n).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.5).collect();
+            let a: Vec<u8> = (0..n).flat_map(|i| (((i * 5 % 11) as f32 - 5.0) * 0.5).to_le_bytes()).collect();
+            let full: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let half: Vec<u8> = w.iter().flat_map(|v| bf16::from_f32(*v).to_le_bytes()).collect();
+            assert_eq!(dot_f32_f32(&full, &a, n).to_bits(), plain_f32(&full, &a, n).to_bits(), "F32 {n}");
+            assert_eq!(dot_bf16_f32(&half, &a, n).to_bits(), plain_bf16(&half, &a, n).to_bits(), "BF16 {n}");
+        }
     }
 
     #[test]

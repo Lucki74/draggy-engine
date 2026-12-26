@@ -2,6 +2,7 @@
 
 mod chat;
 mod models;
+mod offload;
 mod parity;
 mod plain;
 mod renderer;
@@ -32,8 +33,9 @@ struct Cli {
     /// Compute backend: cpu, cuda, vulkan (metal on macOS), cuda:N or vulkan:N (device index), or auto.
     /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest. It takes a number
     /// too, or a part of the GPU's name: vulkan-graph:4070
-    #[arg(long, global = true, env = "DRAGGY_BACKEND", default_value = "cpu")]
-    backend: String,
+    /// The default is cpu, and for chat `default_backend` of config.json
+    #[arg(long, global = true, env = "DRAGGY_BACKEND")]
+    backend: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -45,6 +47,11 @@ struct Common {
     /// Worker threads (default, and with 0: physical cores)
     #[arg(long)]
     threads: Option<usize>,
+}
+
+/// For a count where 0 would leave nothing to measure or compare.
+fn at_least_one() -> clap::builder::RangedU64ValueParser<usize> {
+    clap::builder::RangedU64ValueParser::new().range(1..)
 }
 
 #[derive(Subcommand)]
@@ -105,7 +112,7 @@ enum Cmd {
     Bench {
         #[command(flatten)]
         c: Common,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, default_value_t = 128, value_parser = at_least_one())]
         prompt_len: usize,
         #[arg(short = 'n', long, default_value_t = 64)]
         gen: usize,
@@ -126,15 +133,15 @@ enum Cmd {
         /// Folder containing llama-server
         #[arg(long)]
         llama_dir: PathBuf,
-        #[arg(short, long, default_value = "The capital of France is")]
+        #[arg(short, long, default_value = "The capital of France is", conflicts_with = "text")]
         prompt: String,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 16, value_parser = at_least_one(), conflicts_with = "text")]
         steps: usize,
         /// Compare over this text file instead of continuing the prompt
         #[arg(long)]
         text: Option<PathBuf>,
         /// Pieces of 512 tokens to take from the text; 255 tokens of each are compared
-        #[arg(long, default_value_t = 9)]
+        #[arg(long, default_value_t = 9, value_parser = at_least_one(), requires = "text")]
         pieces: usize,
         /// Fail when mean KL exceeds this
         #[arg(long, default_value_t = 0.02)]
@@ -228,7 +235,7 @@ pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>
         "vulkan" | "metal" | "gpu" => infer_vulkan::open(arg).map(Some).map_err(|e| Error::new(Code::Io, e)),
         "cuda" => infer_cuda::open(arg).map(Some).map_err(|e| Error::new(Code::Io, e)),
         "auto" => Ok(infer_cuda::open("auto").or_else(|_| infer_vulkan::open("auto")).ok()),
-        o => Err(Error::new(Code::Io, format!("unknown backend '{o}' (cpu, cuda, vulkan, metal, vulkan:N, auto)"))),
+        o => Err(Error::new(Code::Io, format!("unknown backend '{o}' (cpu, cuda, cuda:N, vulkan, vulkan:N, vulkan-graph, metal, auto)"))),
     }
 }
 
@@ -275,7 +282,12 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     let model = match acc {
         Some(a) => {
             eprintln!("backend: {}", a.name());
-            Model::load_with(p, Some(a))
+            let counted = offload::Counted::new(a);
+            let model = Model::load_with(p, Some(counted.clone()));
+            if model.is_ok() {
+                eprintln!("backend: {}", counted.summary());
+            }
+            model
         }
         None => Model::load_for_cpu(p),
     };
@@ -291,6 +303,12 @@ fn open_graph(arg: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
 #[cfg(target_os = "macos")]
 fn open_graph(_: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
     Err("macOS has no Vulkan driver".into())
+}
+
+/// Made-up token ids for `bench`, from id 1000 on where the vocabulary reaches that far.
+fn bench_ids(len: usize, n_vocab: u32) -> Vec<u32> {
+    let span = n_vocab.saturating_sub(1000).max(1);
+    (0..len as u32).map(|i| (1000 + (i.wrapping_mul(7919)) % span) % n_vocab.max(1)).collect()
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -368,8 +386,14 @@ fn run() -> Result<()> {
     config::init_logging();
     mark("the log is open");
     let cli = Cli::parse_from(serve::long_names(std::env::args_os()));
-    let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(cli.backend.as_str(), "" | "cpu");
-    let _ = BACKEND.set(if on_cpu { "cpu".into() } else { cli.backend.clone() });
+    // Only chat reads the settings, so that a broken config.json stops no other command.
+    let backend = match (cli.backend, &cli.cmd) {
+        (Some(b), _) => b,
+        (None, Cmd::Chat { .. }) => config::Config::load()?.default_backend,
+        (None, _) => "cpu".into(),
+    };
+    let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(backend.as_str(), "" | "cpu");
+    let _ = BACKEND.set(if on_cpu { "cpu".into() } else { backend });
     match cli.cmd {
         Cmd::Serve(args) => {
             setup_threads(args.threads);
@@ -508,7 +532,7 @@ fn run() -> Result<()> {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let n_vocab = m.hp.n_vocab as u32;
-            let ids: Vec<u32> = (0..prompt_len as u32).map(|i| 1000 + (i * 7919) % (n_vocab - 1000).max(1)).collect();
+            let ids: Vec<u32> = bench_ids(prompt_len, n_vocab);
             let mut s = Session::whole(m.clone(), prompt_len + gen + 1);
             mark("the session has its memory");
             let mut sampler = Sampler::new(SamplerParams::greedy());
@@ -566,9 +590,7 @@ fn run() -> Result<()> {
                 None => {
                     let lib = models::library(&cfg.models_dir());
                     lib.iter()
-                        .find(|m| {
-                            infer_core::gguf::Gguf::open(&m.path).map(|g| g.get_str("tokenizer.chat_template").is_some()).unwrap_or(false)
-                        })
+                        .find(|m| m.chat)
                         .or_else(|| lib.first())
                         .map(|m| m.path.clone())
                         .ok_or_else(|| Error::new(Code::NotFound, "no models found; pass a model file or run `models pull`"))?
@@ -587,7 +609,7 @@ fn run() -> Result<()> {
                 let terminals = [std::io::stdout().is_terminal(), std::io::stderr().is_terminal()];
                 plain::run(&mut chat, std::io::stdin().lock(), std::io::stdout(), std::io::stderr(), terminals)?;
             } else {
-                tui::run(chat)?;
+                tui::run(chat, path)?;
             }
         }
         Cmd::Models { action } => {
@@ -610,12 +632,8 @@ fn run() -> Result<()> {
                 }
                 ModelsCmd::Pull { repo, file } => {
                     let files = models::repo_files(models::HF_BASE, &repo)?;
-                    let f = files
-                        .iter()
-                        .find(|f| f.path == file)
-                        .ok_or_else(|| Error::new(Code::NotFound, "that file is not in the repository"))?;
                     let mut shown = 0;
-                    let dest = models::pull(models::HF_BASE, &repo, f, &dir, |done, total| {
+                    let dest = models::pull(models::HF_BASE, &repo, &files, &file, &dir, |done, total| {
                         let pct = (done * 100).checked_div(total).unwrap_or(0);
                         if pct != shown {
                             shown = pct;
@@ -679,6 +697,31 @@ mod tests {
     fn long_values_are_cut_between_two_characters() {
         assert_eq!(shortened(&"é".repeat(120)), "é".repeat(120));
         assert_eq!(shortened(&format!("a{}", "é".repeat(120))), format!("a{}…", "é".repeat(119)));
+    }
+
+    #[test]
+    fn flags_that_would_check_nothing_are_refused() {
+        let parse = |args: &str| Cli::try_parse_from(args.split(' ')).map(|_| ()).map_err(|e| e.kind());
+        let parity = "draggy-engine parity m.gguf --llama-dir bin";
+        for wrong in ["--steps 0", "--text t.txt --pieces 0"] {
+            assert_eq!(parse(&format!("{parity} {wrong}")), Err(clap::error::ErrorKind::ValueValidation), "{wrong}");
+        }
+        for wrong in ["--text t.txt --steps 4", "--text t.txt --prompt hi"] {
+            assert_eq!(parse(&format!("{parity} {wrong}")), Err(clap::error::ErrorKind::ArgumentConflict), "{wrong}");
+        }
+        assert_eq!(parse(&format!("{parity} --pieces 3")), Err(clap::error::ErrorKind::MissingRequiredArgument));
+        for right in ["", " --steps 4 --prompt hi", " --text t.txt --pieces 3", " --text t.txt"] {
+            assert_eq!(parse(&format!("{parity}{right}")), Ok(()), "{right}");
+        }
+        assert_eq!(parse("draggy-engine bench m.gguf --prompt-len 0"), Err(clap::error::ErrorKind::ValueValidation));
+    }
+
+    #[test]
+    fn bench_ids_stay_inside_the_vocabulary() {
+        assert_eq!(bench_ids(3, 32000), [1000, 8919, 16838]);
+        for n_vocab in [1, 300, 1000, 1001] {
+            assert!(bench_ids(64, n_vocab).iter().all(|id| *id < n_vocab), "{n_vocab}");
+        }
     }
 
     #[test]

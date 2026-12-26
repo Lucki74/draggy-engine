@@ -36,9 +36,10 @@ pub fn run(chat: &mut Chat, input: impl BufRead, mut out: impl Write, mut err: i
             }
             _ => {}
         }
-        if let Some(s) = t.strip_prefix("/system ") {
+        // Alone, it takes the system prompt away, as in the full-screen chat.
+        if let Some(s) = t.strip_prefix("/system").filter(|s| s.is_empty() || s.starts_with(' ')) {
             chat.set_system(s.trim())?;
-            writeln!(err, "system prompt set")?;
+            writeln!(err, "system prompt {}", if s.is_empty() { "cleared" } else { "set" })?;
             continue;
         }
         let st = chat.send(t, |p, s| match p {
