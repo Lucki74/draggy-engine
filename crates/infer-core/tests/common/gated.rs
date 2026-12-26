@@ -244,3 +244,95 @@ fn lfm(m: &Lfm) -> Gguf {
     }
     g
 }
+
+/// What differs between the Muse Glimmer models.
+struct Muse {
+    /// Which layers stay within the sliding window, as a flag for each or as a period.
+    pattern: Meta,
+    /// Base of the rotary positions in those layers, if it isn't the usual one.
+    window_base: Option<f32>,
+    logit_scale: f32,
+    softcap: Option<f32>,
+    /// Writes `attn_qkv` instead of three matrices.
+    joined: bool,
+}
+
+/// Built like Muse Glimmer 1.5 30B.
+pub fn muse() -> Gguf {
+    let pattern = Meta::Bools(vec![true, true, false, true]);
+    muse_glimmer(&Muse { pattern, window_base: None, logit_scale: 0.4, softcap: Some(6.0), joined: false })
+}
+
+/// The same with matrices in Q8_0.
+pub fn muse_q8() -> Gguf {
+    Gguf { q8: true, ..muse() }
+}
+
+/// The settings that the real model doesn't use.
+pub fn muse_plain() -> Gguf {
+    muse_glimmer(&Muse { pattern: Meta::U32(2), window_base: Some(300.0), logit_scale: 1.7, softcap: None, joined: true })
+}
+
+fn muse_glimmer(m: &Muse) -> Gguf {
+    const LAYERS: usize = 4;
+    let (mut g, vocab) = words("muse-glimmer", "inkling2");
+    let mut set = |key: &str, v: Meta| g.set(&format!("muse-glimmer.{key}"), v);
+    for (key, v) in [
+        ("embedding_length", EMBD),
+        ("feed_forward_length", FF),
+        ("block_count", LAYERS),
+        ("context_length", 4096),
+        ("attention.head_count", HEADS),
+        ("attention.head_count_kv", KV_HEADS),
+        ("attention.key_length", HEAD_DIM),
+        ("attention.value_length", HEAD_DIM),
+        ("attention.sliding_window", 12),
+    ] {
+        set(key, Meta::U32(v as u32));
+    }
+    set("attention.sliding_window_pattern", m.pattern.clone());
+    set("rope.freq_base", Meta::F32(500_000.0));
+    // Large, so that the norms with another epsilon show.
+    set("attention.layer_norm_rms_epsilon", Meta::F32(1e-3));
+    set("logit_scale", Meta::F32(m.logit_scale));
+    if let Some(base) = m.window_base {
+        set("rope.freq_base_swa", Meta::F32(base));
+    }
+    if let Some(cap) = m.softcap {
+        set("final_logit_softcapping", Meta::F32(cap));
+    }
+
+    let mut rng = Rng(0x7a11_90cd_42e6_035b);
+    let mut add = |name: &str, dims: &[usize], value: &mut dyn FnMut(&mut Rng) -> f32| {
+        let data = (0..dims.iter().product()).map(|_| value(&mut rng)).collect();
+        g.tensors.push(Tensor { name: format!("{name}.weight"), dims: dims.to_vec(), data });
+    };
+    let (q, kv) = (HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM);
+    // Small, so that the epsilon of the norm after the embeddings shows as well.
+    add("token_embd", &[EMBD, vocab], &mut |r| 0.05 * r.bell());
+    add("output_norm", &[EMBD], &mut norm);
+    add("output", &[EMBD, vocab], &mut mat(4.0, EMBD));
+    for i in 0..LAYERS {
+        let mut add = |name: &str, dims: &[usize], value: &mut dyn FnMut(&mut Rng) -> f32| add(&format!("blk.{i}.{name}"), dims, value);
+        for name in ["attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm"] {
+            add(name, &[EMBD], &mut norm);
+        }
+        if m.joined {
+            add("attn_qkv", &[EMBD, q + 2 * kv], &mut mat(1.5, EMBD));
+        } else {
+            add("attn_q", &[EMBD, q], &mut mat(1.5, EMBD));
+            add("attn_k", &[EMBD, kv], &mut mat(1.5, EMBD));
+            add("attn_v", &[EMBD, kv], &mut mat(1.0, EMBD));
+        }
+        // The real model has the same number everywhere in the first and ones in the second.
+        add("attn_q_norm", &[HEAD_DIM], &mut |_| 2.5);
+        add("attn_k_norm", &[HEAD_DIM], &mut |_| 1.0);
+        add("attn_gate", &[EMBD, q], &mut mat(2.0, EMBD));
+        // The outputs of the blocks are small too.
+        add("attn_output", &[q, EMBD], &mut mat(0.05, q));
+        add("ffn_gate", &[EMBD, FF], &mut mat(1.0, EMBD));
+        add("ffn_up", &[EMBD, FF], &mut mat(1.0, EMBD));
+        add("ffn_down", &[FF, EMBD], &mut mat(0.05, FF));
+    }
+    g
+}

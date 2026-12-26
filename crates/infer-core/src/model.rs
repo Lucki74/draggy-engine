@@ -1,5 +1,5 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, lfm3, nemochonk,
-//! mistral) on the CPU.
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, lfm3,
+//! muse-glimmer, nemochonk, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
@@ -18,12 +18,13 @@ use crate::graph::{
     QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
-use crate::known;
+use crate::known::{self, all_but_each};
 use crate::lfm3;
 use crate::loading;
 use crate::memory::{Memory, Sizes};
 use crate::minicpm5;
 use crate::mmap::Bytes;
+use crate::muse_glimmer;
 use crate::nemochonk::{self, NemoChonk};
 use crate::ngram::{self, Ngrams};
 use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
@@ -60,11 +61,15 @@ pub struct Hparams {
     pub n_ctx_train: usize,
     pub n_vocab: usize,
     pub eps: f32,
+    /// Epsilon of the norms on the outputs of the blocks, where a type has those.
+    pub output_eps: f32,
     pub rope_base: f32,
     pub rope_scale: f32,
     pub rope_style: RopeStyle,
     /// Multiplier applied to token embeddings (sqrt(n_embd) for Gemma).
     pub embd_scale: f32,
+    /// A norm without weights follows the embeddings.
+    pub embd_norm: bool,
     /// GELU (tanh) gate instead of SiLU.
     pub gelu: bool,
     /// Sliding window length, 0 without one, and whether each layer stays within it.
@@ -74,7 +79,7 @@ pub struct Hparams {
     /// tanh soft cap on attention scores and on final logits (0 disables).
     pub attn_softcap: f32,
     pub final_softcap: f32,
-    /// Granite: scale on each residual branch and divisor on the logits.
+    /// Factors on the output of each block and on the logits, before their soft cap.
     pub residual_scale: f32,
     pub logit_scale: f32,
     /// Mixture of experts: 0 for dense models.
@@ -87,11 +92,6 @@ impl Hparams {
     pub fn layer_is_local(&self, i: usize) -> bool {
         self.sliding_window > 0 && self.windowed.get(i) == Some(&true)
     }
-}
-
-/// Marks `n` layers except each `period`-th one.
-fn all_but_each(period: usize, n: usize) -> Vec<bool> {
-    (1..=n).map(|i| i % period != 0).collect()
 }
 
 /// A weight matrix that stays in the mapped file.
@@ -591,6 +591,9 @@ struct Meta {
 struct Extra {
     attn_factor: f32,
     embd_scale: f32,
+    embd_norm: bool,
+    /// Epsilon of the norms on the outputs of the blocks, if it isn't that of the other norms.
+    output_eps: Option<f32>,
     gelu: bool,
     sliding_window: usize,
     windowed: Vec<bool>,
@@ -631,6 +634,8 @@ impl Default for Extra {
         Extra {
             attn_factor: 1.0,
             embd_scale: 1.0,
+            embd_norm: false,
+            output_eps: None,
             gelu: false,
             sliding_window: 0,
             windowed: Vec::new(),
@@ -699,7 +704,7 @@ fn still_pairs(g: &Gguf, key: &str, n_rot: usize, head_dim: usize) -> Result<Opt
 impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
-            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" => RopeStyle::Norm,
+            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "muse-glimmer" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
             | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
@@ -828,7 +833,8 @@ impl Meta {
                 x.embd_scale = f("embedding_scale").unwrap_or(1.0);
                 x.attn_scale = f("attention.scale");
                 x.residual_scale = f("residual_scale").unwrap_or(1.0);
-                x.logit_scale = f("logit_scale").unwrap_or(1.0);
+                // Granite divides by it.
+                x.logit_scale = 1.0 / f("logit_scale").unwrap_or(1.0);
             }
             "mistral3" => {
                 let length = x.orig_ctx.unwrap_or(n_ctx_train);
@@ -852,6 +858,17 @@ impl Meta {
                 (x.convolves, x.reach) = (plan.convolves, plan.reach);
                 (x.windowed, x.sliding_window) = (plan.windowed, plan.window);
                 x.local_base = Some(plan.window_base);
+            }
+            "muse-glimmer" => {
+                let plan = muse_glimmer::Plan::from_gguf(g, arch, n_layer)?;
+                x.embd_norm = true;
+                x.output_eps = Some(muse_glimmer::OUTPUT_EPS);
+                x.own_gate = Some(n_head * head_dim);
+                (x.windowed, x.sliding_window) = (plan.windowed, plan.window);
+                x.local_base = Some(plan.window_base);
+                // The position turns nothing in the layers that see the whole text.
+                freq_factors = Some(vec![f32::INFINITY; n_rot / 2]);
+                (x.logit_scale, x.final_softcap) = (plan.logit_scale, plan.softcap);
             }
             _ => {}
         }
@@ -1124,10 +1141,12 @@ impl Model {
             n_ctx_train,
             n_vocab,
             eps,
+            output_eps: x.output_eps.unwrap_or(eps),
             rope_base,
             rope_scale,
             rope_style: style,
             embd_scale: x.embd_scale,
+            embd_norm: x.embd_norm,
             gelu: x.gelu,
             sliding_window: x.sliding_window,
             windowed: x.windowed,
@@ -1380,6 +1399,7 @@ impl Model {
             (self.gemma4.is_some(), "layers that share keys and values"),
             (self.nemochonk.is_some(), "the layers of NemoChonk"),
             (self.long_rope.is_some(), "LongRoPE"),
+            (hp.embd_norm, "a norm after the embeddings"),
             (hp.gelu, "a GELU gate"),
             (hp.sliding_window > 0, "a sliding attention window"),
             (hp.attn_softcap > 0.0 || hp.final_softcap > 0.0, "soft caps"),
@@ -1591,7 +1611,7 @@ impl Worker {
     fn add_branch(&self, x: &mut [f32], y: &mut [f32], norm: Option<&[f32]>, hp: &Hparams) {
         let d = hp.n_embd;
         if let Some(norm) = norm {
-            self.tokens(y, d, |cpu, _, y| math::rmsnorm(cpu, y, norm, hp.eps));
+            self.tokens(y, d, |cpu, _, y| math::rmsnorm(cpu, y, norm, hp.output_eps));
         }
         self.tokens(x, d, |cpu, t, x| math::add_scaled(cpu, x, &y[t * d..(t + 1) * d], hp.residual_scale));
     }
@@ -1936,6 +1956,10 @@ impl Session {
         let mut lines = String::new();
         let mut x = vec![0f32; n * d];
         m.embed(toks, &mut x);
+        if hp.embd_norm {
+            let plain = vec![1.0; d];
+            w.tokens(&mut x, d, |cpu, _, row| math::rmsnorm(cpu, row, &plain, hp.eps));
+        }
         // Every stream starts with the embedding.
         let streams = m.out_norm.streams();
         if streams > 1 {
@@ -2059,7 +2083,7 @@ impl Session {
         logits.resize(nout * hp.n_vocab, 0.0);
         w.mul(vec![Job { mat: &m.out, x: last, out: &mut logits[..] }]);
         if hp.logit_scale != 1.0 {
-            logits.iter_mut().for_each(|v| *v /= hp.logit_scale);
+            logits.iter_mut().for_each(|v| *v *= hp.logit_scale);
         }
         if hp.final_softcap > 0.0 {
             logits.iter_mut().for_each(|v| *v = hp.final_softcap * (*v / hp.final_softcap).tanh());
@@ -2258,10 +2282,12 @@ mod tests {
             n_ctx_train: 8,
             n_vocab: 4,
             eps: 1e-6,
+            output_eps: 1e-6,
             rope_base: 1e4,
             rope_scale: 1.0,
             rope_style: RopeStyle::Norm,
             embd_scale: 1.0,
+            embd_norm: false,
             gelu: false,
             sliding_window: 0,
             windowed: Vec::new(),
@@ -2374,10 +2400,12 @@ mod tests {
             n_ctx_train: 8,
             n_vocab: 4,
             eps: 1e-6,
+            output_eps: 1e-6,
             rope_base: 1e4,
             rope_scale: 1.0,
             rope_style: RopeStyle::Norm,
             embd_scale: 1.0,
+            embd_norm: false,
             gelu: false,
             sliding_window: 0,
             windowed: Vec::new(),
@@ -2425,10 +2453,12 @@ mod tests {
             n_ctx_train: 128,
             n_vocab: 10,
             eps: 1e-6,
+            output_eps: 1e-6,
             rope_base: 1e6,
             rope_scale: 1.0,
             rope_style: RopeStyle::Neox,
             embd_scale: 1.0,
+            embd_norm: false,
             gelu: true,
             sliding_window: 4,
             windowed: all_but_each(6, 12),

@@ -4,10 +4,10 @@
 //! Follows llama.cpp at commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f (src/models/lfm3.cpp).
 //! MIT License, Copyright (c) 2023-2026 The ggml authors. The license text is in NOTICE.
 
-use crate::delta_net::{corrupt, MAX_STATE};
+use crate::delta_net::MAX_STATE;
 use crate::error::{Code, Error, Result};
-use crate::gguf::{Gguf, Value};
-use crate::known;
+use crate::gguf::Gguf;
+use crate::known::{self, Settings};
 
 /// Every setting that is read here or in `Meta::from_gguf`.
 const SETTINGS: [&str; 16] = [
@@ -52,42 +52,28 @@ impl Plan {
     /// change the answers unnoticed.
     pub fn from_gguf(g: &Gguf, arch: &str, n_layer: usize) -> Result<Plan> {
         known::settings(g, arch, &SETTINGS)?;
-        let key = |s: &str| format!("{arch}.{s}");
-        let bad = |s: &str| corrupt(format!("{} is missing or invalid", key(s)));
-        let whole = |v: &Value| v.as_u64().and_then(|v| usize::try_from(v).ok());
-        let count = |s: &str| g.get(&key(s)).and_then(whole).filter(|v| *v > 0).ok_or_else(|| bad(s));
-        let number = |s: &str| {
-            let v = g.get_f64(&key(s)).map(|v| v as f32);
-            v.filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| bad(s))
-        };
-        let each_layer = |s: &str| g.get(&key(s)).and_then(|v| v.as_arr()).filter(|a| a.len() == n_layer).ok_or_else(|| bad(s));
-
-        // These have a default in other types, which a value of another kind would silently turn into.
-        for s in ["context_length", "rope.dimension_count"] {
-            if g.get(&key(s)).is_some() {
-                count(s)?;
-            }
+        let s = Settings { g, arch };
+        for key in ["context_length", "rope.dimension_count"] {
+            s.or(key, 1, Settings::count)?;
         }
-        for s in ["rope.freq_base", "attention.layer_norm_rms_epsilon"] {
-            number(s)?;
+        for key in ["rope.freq_base", "attention.layer_norm_rms_epsilon"] {
+            s.number(key)?;
         }
-        if count("attention.key_length")? != count("attention.value_length")? {
+        if s.count("attention.key_length")? != s.count("attention.value_length")? {
             return Err(Error::new(Code::UnsupportedArch, "keys and values of different lengths are not supported"));
         }
 
-        let heads = "attention.head_count_kv";
-        let heads = each_layer(heads)?.iter().map(|v| whole(v).ok_or_else(|| bad(heads))).collect::<Result<Vec<_>>>()?;
+        let heads = s.each_layer("attention.head_count_kv", n_layer, |v| v.as_u64().and_then(|v| usize::try_from(v).ok()))?;
         let convolves: Vec<bool> = heads.iter().map(|n| *n == 0).collect();
         let mut others = heads.into_iter().filter(|n| *n > 0);
         let n_head_kv = others.next().ok_or_else(|| Error::new(Code::UnsupportedArch, "a model without any attention is not supported"))?;
         if others.any(|n| n != n_head_kv) {
             return Err(Error::new(Code::UnsupportedArch, "layers with different numbers of key and value heads are not supported"));
         }
-        let pattern = "attention.sliding_window_pattern";
-        let windowed = each_layer(pattern)?.iter().map(|v| v.as_bool().ok_or_else(|| bad(pattern))).collect::<Result<Vec<_>>>()?;
-        let reach = count("shortconv.l_cache")?;
-        if reach < 2 || reach.checked_mul(count("embedding_length")?).is_none_or(|v| v > MAX_STATE) {
-            return Err(bad("shortconv.l_cache"));
+        let windowed = s.flags("attention.sliding_window_pattern", n_layer)?;
+        let reach = s.count("shortconv.l_cache")?;
+        if reach < 2 || reach.checked_mul(s.count("embedding_length")?).is_none_or(|v| v > MAX_STATE) {
+            return Err(s.bad("shortconv.l_cache"));
         }
 
         known::without(g, &OTHERS)?;
@@ -108,7 +94,7 @@ impl Plan {
                 need("attn_k_norm.weight")?;
             }
         }
-        let window = count("attention.sliding_window")?;
-        Ok(Plan { convolves, reach, windowed, window, window_base: number("rope.freq_base_swa")?, n_head_kv })
+        let (window, window_base) = (s.count("attention.sliding_window")?, s.number("rope.freq_base_swa")?);
+        Ok(Plan { convolves, reach, windowed, window, window_base, n_head_kv })
     }
 }
