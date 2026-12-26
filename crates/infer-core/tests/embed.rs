@@ -45,7 +45,15 @@ fn recorded(name: &str) -> Vec<Recorded> {
 fn gap(m: &Embedder, want: &[Recorded]) -> f32 {
     let tokens: Vec<Vec<u32>> = want.iter().map(|r| r.tokens.clone()).collect();
     let got = m.embed(&tokens).unwrap();
+    assert_eq!(got.len(), want.len());
     got.iter().zip(want).map(|(got, want)| largest_gap(got, &want.vector)).fold(0.0, f32::max)
+}
+
+#[test]
+fn a_nan_is_not_close_to_anything() {
+    assert_eq!(largest_gap(&[f32::NAN], &[1.0]), f32::INFINITY);
+    assert_eq!(largest_gap(&[f32::NAN], &[f32::NAN]), f32::INFINITY);
+    assert_eq!(largest_gap(&[f32::NEG_INFINITY, 1.0], &[f32::NEG_INFINITY, 1.5]), 0.5);
 }
 
 #[test]

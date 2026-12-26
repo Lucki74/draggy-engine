@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::compare::WholeTokens;
+use common::compare::{largest_gap, WholeTokens};
 use common::*;
 use infer_core::accel::Accel;
 use infer_core::generate::generate_with;
@@ -78,11 +78,6 @@ fn divergence(m: &Arc<Model>, want: &serde_json::Value) -> f64 {
         theirs.iter().zip(&ours).map(|(p, q)| p.exp() * (p - (*q as f64 - sum.ln()))).sum::<f64>()
     };
     rows.iter().map(one).sum::<f64>() / rows.len() as f64
-}
-
-fn largest_gap(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
 }
 
 #[test]
