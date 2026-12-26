@@ -1,0 +1,121 @@
+name: Labels
+
+# Adds area, platform and AI labels to PRs from the files they change, and to issues from their form answers.
+# It only adds labels, so ones set by hand stay. Priority and status labels stay manual.
+# GitHub blocks pull_request_target on public repositories, so PRs are labelled when CI starts on them,
+# and every 30 minutes for PR description edits such as ticking the AI box.
+on:
+  # Fork PRs get a read-only token in CI, so the labels come from this run of the main branch's file.
+  # The job never checks out or runs PR code: it reads the file list and the body through the API.
+  workflow_run: # zizmor: ignore[dangerous-triggers] no checkout, reads the PR through the API only
+    workflows: [ci]
+    types: [requested]
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      closed:
+        description: Also label this many of the most recently closed PRs
+        default: '0'
+  issues:
+    types: [opened, edited]
+
+permissions: {}
+
+jobs:
+  pull-request:
+    if: github.event_name != 'issues' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CLOSED: ${{ inputs.closed }}
+        with:
+          script: |
+            let prs = await github.paginate(github.rest.pulls.list, { ...context.repo, state: 'open', per_page: 100 });
+            if (context.eventName === 'workflow_run') {
+              const sha = context.payload.workflow_run.head_sha;
+              prs = prs.filter((pr) => pr.head.sha === sha);
+            }
+            const closed = Number(process.env.CLOSED || 0);
+            if (closed > 0) {
+              const { data } = await github.rest.pulls.list({ ...context.repo, state: 'closed', sort: 'updated', direction: 'desc', per_page: Math.min(closed, 100) });
+              prs = prs.concat(data);
+            }
+            for (const pr of prs) {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                ...context.repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const core = (...names) => names.map((name) => `crates/infer-core/src/${name}`);
+              const areas = [
+                ['cpu', core('cpu/', 'simd.rs', 'threads.rs')],
+                ['cuda', ['crates/infer-cuda/']],
+                ['vulkan', ['crates/infer-vulkan/', ...core('graph.rs')]],
+                ['models', [...core('model.rs', 'gguf.rs', 'safetensors.rs', 'hyper.rs', 'known.rs', 'embed.rs',
+                  'template.rs', 'tokenizer.rs', 'wordpiece.rs', 'word_chars.rs', 'gemma4.rs', 'minicpm5.rs', 'nemochonk.rs',
+                  'delta_', 'gate.rs', 'ngram.rs', 'block_index.rs', 'token_index.rs'), 'crates/infer-cli/src/models.rs']],
+                ['server', ['crates/infer-cli/src/serve/']],
+                ['ci', ['.github/']],
+                ['docs', ['README.md', 'PLAN.md', 'AGENTS.md', 'CONTRIBUTING.md']],
+              ];
+              const platforms = [
+                ['windows', /windows|win32|\.ps1$/i],
+                ['macos', /macos|darwin|metal/i],
+                ['linux', /linux/i],
+              ];
+              const labels = new Set();
+              let engineCode = false;
+              for (const { filename } of files) {
+                for (const [label, prefixes] of areas) {
+                  if (prefixes.some((prefix) => filename.startsWith(prefix))) labels.add(label);
+                }
+                if (filename.startsWith('crates/')) {
+                  engineCode = true;
+                  for (const [label, pattern] of platforms) {
+                    if (pattern.test(filename)) labels.add(label);
+                  }
+                }
+              }
+              if (engineCode && !platforms.some(([label]) => labels.has(label))) labels.add('all platforms');
+              if (/^\s*-\s*\[x\]\s*Made with AI/im.test(pr.body ?? '')) labels.add('ai assisted');
+              if (labels.size) {
+                await github.rest.issues.addLabels({ ...context.repo, issue_number: pr.number, labels: [...labels] });
+              }
+            }
+
+  issue:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // The body is read from the event payload here, never put into a shell line.
+            const issue = context.payload.issue;
+            const answer = (heading) => {
+              const match = (issue.body ?? '').match(new RegExp(`^### ${heading}\\s*\\n+([^#]*)`, 'm'));
+              return match ? match[1].trim().toLowerCase() : '';
+            };
+            const labels = new Set();
+            const area = answer('Area');
+            if (['cpu', 'cuda', 'vulkan', 'models', 'server', 'speed'].includes(area)) labels.add(area);
+            const backend = answer('Backend');
+            for (const name of ['cpu', 'cuda', 'vulkan']) {
+              if (backend.includes(name)) labels.add(name);
+            }
+            const platform = `${answer('Platform')} ${answer('Platforms')}`;
+            if (platform.includes('all platforms')) labels.add('all platforms');
+            for (const name of ['windows', 'macos', 'linux']) {
+              if (platform.includes(name)) labels.add(name);
+            }
+            if (labels.size) {
+              await github.rest.issues.addLabels({ ...context.repo, issue_number: issue.number, labels: [...labels] });
+            }

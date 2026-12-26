@@ -1,0 +1,140 @@
+name: Bug report
+description: Something in draggy-engine isn't working as expected.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or API request
+      description: The full command line, or the request you sent to `serve`. Remove any API key.
+      render: shell
+      placeholder: draggy-engine run model.gguf -p "Hello" -n 32
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+
+  - type: input
+    id: version
+    attributes:
+      label: Commit or build
+      description: The output of `git rev-parse --short HEAD`, or the b-n build.
+    validations:
+      required: true
+
+  - type: input
+    id: earlier-version
+    attributes:
+      label: Did this work in an earlier version?
+      description: The last commit or build where it worked, if you know it.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: The operating system and CPU architecture. Pick every one where you saw it. macOS is not supported yet.
+      multiple: true
+      options:
+        - Windows x86-64
+        - Windows ARM64
+        - Linux x86-64
+        - Linux ARM64
+        - macOS
+    validations:
+      required: true
+
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version
+      placeholder: e.g. Windows 11 25H2 or Ubuntu 26.04
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      description: What you passed to `--backend` or set in `DRAGGY_BACKEND`. The default is cpu.
+      multiple: true
+      options:
+        - cpu
+        - cuda
+        - vulkan
+        - vulkan-graph
+        - auto
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU and memory
+      description: '`draggy-engine probe` prints these.'
+      placeholder: e.g. Ryzen 9 PRO 8945HS, 32 GB
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      description: Needed for the cuda and vulkan backends.
+      placeholder: e.g. RTX 4070 Laptop 8 GB, driver 581.57
+
+  - type: input
+    id: model
+    attributes:
+      label: Model and quantization
+      description: The file name, or the Hugging Face repository and file.
+      placeholder: e.g. bartowski/Llama-3.2-1B-Instruct-GGUF, Q4_K_M
+    validations:
+      required: true
+
+  - type: dropdown
+    id: format
+    attributes:
+      label: File format
+      options:
+        - GGUF
+        - safetensors
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CPU
+        - CUDA
+        - Vulkan
+        - Models
+        - Server
+        - Speed
+        - CLI and chat
+        - Other
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and error output
+      description: The full `E####` error line, and the lines from `logs/engine.log` in the folder that `draggy-engine data path` prints. Check them for your user name before you paste.
+      render: text
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues
+          required: true
+        - label: I'm on the latest commit of main or the latest build
+          required: true
