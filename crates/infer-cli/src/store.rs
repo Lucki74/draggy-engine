@@ -56,7 +56,8 @@ pub struct StoredMessage {
 }
 
 /// How long to wait for another program that uses the database.
-const PATIENCE: Duration = Duration::from_secs(5);
+// Tests run many at once, and on a loaded machine one commit can take seconds.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 
 pub struct Store {
     db: Connection,
@@ -98,6 +99,11 @@ impl Store {
     #[cfg(test)]
     pub fn memory() -> Result<Store> {
         Self::from_connection(Connection::open_in_memory().map_err(db_err)?)
+    }
+
+    #[cfg(test)]
+    pub fn refuse_writes(&self) {
+        self.db.execute_batch("PRAGMA query_only = ON").unwrap();
     }
 
     fn from_connection(db: Connection) -> Result<Store> {

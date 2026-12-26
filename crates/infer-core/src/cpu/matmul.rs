@@ -25,32 +25,100 @@ pub const PACK_FROM: usize = 3;
 const PANEL_ROWS: usize = 64;
 const PANEL_BYTES: usize = 384 << 10;
 
-/// The x86-64 kernel for weights of four bits with a scale per 32: the values they stand for. Only `new` makes one, and
-/// only when the processor has AVX2.
+/// The x86-64 kernels for blocks of 32 weights other than Q8_0. Only `new` makes one, and only when the processor has
+/// AVX2.
 #[derive(Clone, Copy)]
-struct FourBit(&'static [i8; 16]);
+enum Small {
+    /// Four bits that stand for one of these values.
+    Table(&'static [i8; 16]),
+    Q4_1,
+    Q5_0,
+    Q5_1,
+}
 
-impl FourBit {
-    fn new(cpu: Cpu, ty: GgmlType) -> Option<FourBit> {
+impl Small {
+    fn new(cpu: Cpu, ty: GgmlType) -> Option<Small> {
         if !cfg!(target_arch = "x86_64") || cpu.level() == Level::Plain {
             return None;
         }
         match ty {
-            GgmlType::Q4_0 => Some(FourBit(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7])),
-            GgmlType::Iq4Nl => Some(FourBit(&KVALUES_IQ4NL)),
+            GgmlType::Q4_0 => Some(Small::Table(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7])),
+            GgmlType::Iq4Nl => Some(Small::Table(&KVALUES_IQ4NL)),
+            GgmlType::Q4_1 => Some(Small::Q4_1),
+            GgmlType::Q5_0 => Some(Small::Q5_0),
+            GgmlType::Q5_1 => Some(Small::Q5_1),
             _ => None,
         }
     }
 
     /// Dot product of a weight row with an activation row.
     fn dot(self, w: &[u8], act: &[u8]) -> f32 {
-        let blocks = w.len() / 18;
-        assert!(act.len() >= blocks * 34);
+        let blocks = act.len() / 34;
+        let size = match self {
+            // A scale and half a byte for each of its two weights per table value.
+            Small::Table(table) => 2 + table.len(),
+            Small::Q4_1 => 20,
+            Small::Q5_0 => 22,
+            Small::Q5_1 => 24,
+        };
+        assert!(w.len() >= blocks * size);
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: `new` saw that the processor has the features, and both slices hold `blocks` blocks.
-        return unsafe { super::x86::dot_4bit(self.0, w.as_ptr(), act.as_ptr(), blocks) };
+        {
+            use super::x86::{dot_4bit, dot_split};
+            let (w, a) = (w.as_ptr(), act.as_ptr());
+            // SAFETY: `new` saw that the processor has the features, and both slices hold `blocks` blocks.
+            unsafe {
+                match self {
+                    Small::Table(table) => dot_4bit(table, w, a, blocks),
+                    Small::Q4_1 => dot_split::<20, 4, false, true>(w, a, blocks),
+                    Small::Q5_0 => dot_split::<22, 6, true, false>(w, a, blocks),
+                    Small::Q5_1 => dot_split::<24, 8, true, true>(w, a, blocks),
+                }
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
-        unreachable!("`new` makes none here, not even for {:?}", self.0)
+        unreachable!("`new` makes none here")
+    }
+}
+
+/// The x86-64 kernel for a row of Q8_0 weights, or of four bits with a scale per 32, times `FourRows::N` activation
+/// rows at once, which reads and unpacks the weights a single time. Its results are the same to the bit as one row at a
+/// time. Holds the values the four bits stand for. Only `new` makes one, and only when the processor has AVX2.
+#[derive(Clone, Copy)]
+struct FourRows(Option<&'static [i8; 16]>);
+
+impl FourRows {
+    const N: usize = 4;
+
+    fn new(cpu: Cpu, ty: GgmlType) -> Option<FourRows> {
+        if !cfg!(target_arch = "x86_64") || cpu.level() == Level::Plain {
+            return None;
+        }
+        match ty {
+            GgmlType::Q8_0 => Some(FourRows(None)),
+            GgmlType::Q4_0 => Some(FourRows(Some(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7]))),
+            GgmlType::Iq4Nl => Some(FourRows(Some(&KVALUES_IQ4NL))),
+            _ => None,
+        }
+    }
+
+    /// Dot products of a weight row with the `N` activation rows that fill `acts`.
+    fn dot(self, w: &[u8], acts: &[u8]) -> [f32; FourRows::N] {
+        let blocks = w.len() / if self.0.is_some() { 18 } else { 34 };
+        let row = acts.len() / FourRows::N;
+        assert!(row >= blocks * 34);
+        #[cfg(target_arch = "x86_64")]
+        let a = std::array::from_fn(|i| acts[i * row..][..row].as_ptr());
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `new` saw that the processor has the features, and every slice holds `blocks` blocks.
+        return unsafe {
+            match self.0 {
+                Some(table) => super::x86::dot_rows::<true>(table, w.as_ptr(), a, blocks),
+                None => super::x86::dot_rows::<false>(&[0; 16], w.as_ptr(), a, blocks),
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("`new` makes none here")
     }
 }
 
@@ -60,7 +128,7 @@ struct Cut<'a> {
     kernel: Option<Kernel>,
     /// The kernel unpacks the weights into panels.
     panels: bool,
-    four_bit: Option<FourBit>,
+    small: Option<Small>,
     cols: usize,
     row_bytes: usize,
     weights: &'a [u8],
@@ -71,6 +139,7 @@ struct Cut<'a> {
     out: Parts<'a, f32>,
     /// Number of the first task.
     first: usize,
+    four_rows: Option<FourRows>,
 }
 
 /// Computes all products on the threads of `pool`.
@@ -110,7 +179,7 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
         ty: p.ty,
         kernel,
         panels,
-        four_bit: FourBit::new(cpu, p.ty),
+        small: Small::new(cpu, p.ty),
         cols: p.cols,
         row_bytes,
         weights: p.weights,
@@ -120,6 +189,7 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
         step,
         out: Parts::new(p.out),
         first,
+        four_rows: FourRows::new(cpu, p.ty),
     }
 }
 
@@ -134,10 +204,11 @@ impl Cut<'_> {
             _ => {
                 for r in from..to {
                     let w = &self.weights[r * self.row_bytes..(r + 1) * self.row_bytes];
-                    for (t, a) in self.act.chunks_exact(self.act_bytes).enumerate() {
+                    let done = self.run_four_rows(r, w);
+                    for (t, a) in self.act.chunks_exact(self.act_bytes).enumerate().skip(done) {
                         let v = match self.kernel {
                             Some(k) => k.dot(w, a),
-                            None => match self.four_bit {
+                            None => match self.small {
                                 Some(k) => k.dot(w, a),
                                 None => vec_dot(self.ty, w, a, self.cols),
                             },
@@ -148,6 +219,20 @@ impl Cut<'_> {
                 }
             }
         }
+    }
+
+    /// Computes row `r` for the activation rows that fill groups of `FourRows::N`, and says how many those were.
+    fn run_four_rows(&self, r: usize, w: &[u8]) -> usize {
+        let Some(k) = self.four_rows else { return 0 };
+        let mut done = 0;
+        for acts in self.act.chunks_exact(self.act_bytes * FourRows::N) {
+            for (i, v) in k.dot(w, acts).into_iter().enumerate() {
+                // SAFETY: only the task that has row `r` writes to it.
+                unsafe { self.out.slice((done + i) * self.rows + r, 1)[0] = v };
+            }
+            done += FourRows::N;
+        }
+        done
     }
 
     fn run_panels(&self, k: Kernel, panels: &mut Vec<Panel>, from: usize, to: usize) {
@@ -191,7 +276,7 @@ mod tests {
         };
         let mut w: Vec<u8> = (0..rows * ty.row_bytes(cols)).map(|_| next()).collect();
         let scales: &[usize] = match ty {
-            GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
+            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
             GgmlType::Q6K => &[208],
             _ => &[0],
         };
@@ -227,6 +312,35 @@ mod tests {
                             let near = (got - want).abs() <= 1e-4 * want.abs().max(1.0);
                             assert!(near, "{} {} {rows}x{cols}x{n} row {r} token {t}: {got} {want}", cpu.name(), ty.name());
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_rows_at_once_equal_one_at_a_time() {
+        let pool = Pool::new(2);
+        for ty in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Iq4Nl] {
+            // 32 weights to a block, and activation rows that do and don't fill groups of four.
+            for (rows, cols, n) in [(1, 32, 4), (9, 96, 5), (20, 288, 7), (3, 64, 3), (11, 2048, 13)] {
+                let (mut w, x) = data(ty, rows, cols, n);
+                // A first row of the largest weights.
+                for b in w[..ty.row_bytes(cols)].chunks_exact_mut(ty.type_size()) {
+                    b[2..].fill(if ty == GgmlType::Q8_0 { 0x80 } else { 0 });
+                }
+                let fmt = act_format(ty);
+                let mut act = vec![0u8; n * fmt.row_bytes(cols)];
+                quantize(Cpu::all()[0], fmt, &x, &mut act);
+                for cpu in Cpu::all() {
+                    let mut out = vec![f32::NAN; n * rows];
+                    products(cpu, &pool, vec![Product { ty, cols, weights: &w, act: &act, out: &mut out }]);
+                    for (t, a) in act.chunks_exact(fmt.row_bytes(cols)).enumerate() {
+                        let mut one = vec![f32::NAN; rows];
+                        products(cpu, &pool, vec![Product { ty, cols, weights: &w, act: a, out: &mut one }]);
+                        let got: Vec<u32> = out[t * rows..][..rows].iter().map(|v| v.to_bits()).collect();
+                        let want: Vec<u32> = one.iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(got, want, "{} {} {rows}x{cols}x{n} token {t}", cpu.name(), ty.name());
                     }
                 }
             }
@@ -272,13 +386,19 @@ mod tests {
 
     /// Random blocks hold every value of a table, and activations of all 127 are the ones that would not fit 16 bits.
     #[test]
-    fn four_bit_kernels_match_the_plain_code() {
+    fn small_block_kernels_match_the_plain_code() {
+        use GgmlType::*;
         let pool = Pool::new(2);
-        let (rows, cols) = (5, 288);
-        for ty in [GgmlType::Q4_0, GgmlType::Iq4Nl] {
+        let rows = 5;
+        for (ty, cols) in [Q4_0, Iq4Nl, Q4_1, Q5_0, Q5_1].into_iter().flat_map(|ty| [32, 96, 288].map(|cols| (ty, cols))) {
             let (mut w, x) = data(ty, rows, cols, 3);
-            // The first row holds only the value furthest from zero.
-            w[..ty.row_bytes(cols)].chunks_exact_mut(18).for_each(|b| b[2..].fill(0));
+            // The first row holds only one value, the one furthest from zero: all bits clear, or all set for the types
+            // whose values start at zero.
+            let (scales, bits) = match ty {
+                Q4_1 | Q5_1 => (4, 0xff),
+                _ => (2, 0),
+            };
+            w[..ty.row_bytes(cols)].chunks_exact_mut(ty.type_size()).for_each(|b| b[scales..].fill(bits));
             for x in [x, vec![1.0; 3 * cols], vec![-1.0; 3 * cols]] {
                 let mut act = vec![0u8; 3 * act_format(ty).row_bytes(cols)];
                 quantize(Cpu::all()[0], act_format(ty), &x, &mut act);
