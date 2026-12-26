@@ -176,7 +176,7 @@ fn add_scaled_body<const F: bool>(x: &mut [f32], y: &[f32], s: f32) {
     }
 }
 
-/// `quantize_act` with a faster Q8_K encoder where the processor has one.
+/// `quantize_act` with faster Q8_0 and Q8_K encoders where the processor has them.
 pub fn quantize(cpu: Cpu, fmt: ActFmt, x: &[f32], out: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     if fmt == ActFmt::Q8K && cpu.level() != Level::Plain {
@@ -185,6 +185,14 @@ pub fn quantize(cpu: Cpu, fmt: ActFmt, x: &[f32], out: &mut [u8]) {
             if !unsafe { super::x86::quantize_q8k(x.as_ptr(), o.as_mut_ptr()) } {
                 o.fill(0);
             }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if fmt == ActFmt::Q8_0 && cpu.level() != Level::Plain {
+        for (x, o) in x.chunks_exact(32).zip(out.chunks_exact_mut(34)) {
+            // SAFETY: every level above plain has AVX2 and F16C, and the chunks have the sizes asked for.
+            unsafe { super::x86::quantize_q8_0(x.as_ptr(), o.as_mut_ptr()) };
         }
         return;
     }
@@ -296,6 +304,25 @@ mod tests {
             let (mut a, mut b) = (vec![1u8; 4 * 292], vec![2u8; 4 * 292]);
             quantize(cpu, ActFmt::Q8K, &x, &mut a);
             quantize(plain, ActFmt::Q8K, &x, &mut b);
+            assert_eq!(a, b, "{}", cpu.name());
+
+            // Halves between two steps, both zeros, NaN, infinity, and values so small that 127 / max overflows.
+            let mut x: Vec<f32> = (0..8 * 32).map(|i| (i % 255) as f32 * 0.5 - 63.5).collect();
+            x[0] = 127.0;
+            x[32..64].fill(0.0);
+            x[33] = -0.0;
+            x[70] = f32::NAN;
+            x[100] = f32::INFINITY;
+            x[101] = -1.0;
+            x[128..160].fill(f32::NAN);
+            x[160..192].fill(1e-44);
+            x[161] = -1e-44;
+            x[162] = 0.0;
+            x[192..224].fill(f32::MAX);
+            x[193] = f32::MIN;
+            let (mut a, mut b) = (vec![1u8; 8 * 34], vec![2u8; 8 * 34]);
+            quantize(cpu, ActFmt::Q8_0, &x, &mut a);
+            quantize(plain, ActFmt::Q8_0, &x, &mut b);
             assert_eq!(a, b, "{}", cpu.name());
         }
     }
