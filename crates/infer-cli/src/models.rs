@@ -6,7 +6,7 @@ use infer_core::{Code, Error, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -130,7 +130,7 @@ pub struct RepoFile {
 
 /// Model files of a repository with sizes and the SHA-256 Hugging Face stores for large files.
 pub fn repo_files(base: &str, repo: &str) -> Result<Vec<RepoFile>> {
-    let url = format!("{base}/api/models/{repo}/tree/main?recursive=1");
+    let url = format!("{base}/api/models/{}/tree/main?recursive=1", escaped(repo));
     let v: Value = agent().get(&url).call().map_err(net_err)?.into_json().map_err(net_err)?;
     let mut out = Vec::new();
     for f in v.as_array().ok_or_else(|| Error::new(Code::Download, "unexpected reply from the model hub"))? {
@@ -145,6 +145,12 @@ pub fn repo_files(base: &str, repo: &str) -> Result<Vec<RepoFile>> {
         out.push(RepoFile { path: path.to_string(), size: f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0), sha256: sha });
     }
     Ok(out)
+}
+
+/// A path for an address. A `#` or `?` in a name would end the path there, and a `%` would change the name.
+fn escaped(path: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-._~".contains(&b);
+    path.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// Strips anything that could write outside the destination folder.
@@ -173,6 +179,19 @@ fn sha256_file(f: &mut File) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn busy() -> Error {
+    Error::new(Code::Busy, "this file is already being downloaded")
+}
+
+/// Keeps other downloads away from a partial file for as long as it is open.
+fn lock(file: File) -> Result<File> {
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => Err(busy()),
+        // Some file systems have no locks.
+        Ok(()) | Err(TryLockError::Error(_)) => Ok(file),
+    }
+}
+
 /// Downloads `url` to `dest` with resume support, then checks `size` and `sha256` when known.
 /// Data goes to `dest.part` and is renamed only after verification. Only a hash can show that the start of a file and its
 /// rest belong together, so without one the download starts over. `progress(done, total)` is called as bytes arrive.
@@ -181,14 +200,12 @@ pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut pro
         std::fs::create_dir_all(dir)?;
     }
     let part = PathBuf::from(format!("{}.part", dest.display()));
-    let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&part)?;
-    match file.try_lock() {
-        Err(TryLockError::WouldBlock) => return Err(Error::new(Code::Busy, "this file is already being downloaded")),
-        // Some file systems have no locks.
-        Ok(()) | Err(TryLockError::Error(_)) => {}
-    }
+    let begun = match OpenOptions::new().read(true).write(true).open(&part) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        file => Some(lock(file?)?),
+    };
     // Asked by name, as another download may just have given the file its final one.
-    let have = std::fs::metadata(&part)?.len();
+    let have = if begun.is_some() { std::fs::metadata(&part)?.len() } else { 0 };
     // More than the whole file has can only be left of another version.
     let have = if sha256.is_none() || size > 0 && have > size { 0 } else { have };
     if size > 0 {
@@ -202,23 +219,25 @@ pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut pro
             }
         }
     }
-    let mut start = have;
     let mut req = agent().get(url);
     if have > 0 {
         req = req.set("Range", &format!("bytes={have}-"));
     }
-    let resp = match req.call() {
-        Ok(r) => r,
+    let (resp, mut file) = match (req.call(), begun) {
+        (Ok(r), Some(file)) => (r, file),
+        // Only now, so that a download that never began leaves no file.
+        (Ok(r), None) => match OpenOptions::new().read(true).write(true).create_new(true).open(&part) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(busy()),
+            file => (r, lock(file?)?),
+        },
         // the partial file is already complete, so the server refuses a range past the end
-        Err(ureq::Error::Status(416, _)) if have > 0 => {
+        (Err(ureq::Error::Status(416, _)), Some(file)) if have > 0 => {
             return finish(file, &part, dest, size, sha256, have, &mut progress);
         }
-        Err(e) => return Err(net_err(e)),
+        (Err(e), _) => return Err(net_err(e)),
     };
-    if resp.status() != 206 {
-        // the server ignored the range, so start over
-        start = 0;
-    }
+    // Any other status means that the server ignored the range, so start over.
+    let start = if resp.status() == 206 { have } else { 0 };
     file.set_len(start)?;
     file.seek(SeekFrom::Start(start))?;
     let total = if size > 0 { size } else { start + resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) };
@@ -277,7 +296,7 @@ fn finish(
 pub fn pull(base: &str, repo: &str, file: &RepoFile, models_dir: &Path, progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
     let rel = safe_name(&file.path)?;
     let dest = models_dir.join(repo.replace('/', "__")).join(rel);
-    let url = format!("{base}/{repo}/resolve/main/{}", file.path);
+    let url = format!("{base}/{}/resolve/main/{}", escaped(repo), escaped(&file.path));
     download(&url, &dest, file.size, file.sha256.as_deref(), progress)?;
     Ok(dest)
 }
@@ -289,26 +308,27 @@ mod tests {
     use std::net::TcpListener;
 
     /// Serves `data` once per connection, honouring `Range: bytes=N-`; `cut` drops the connection early.
-    fn serve(data: Vec<u8>, honour_range: bool, cut: Option<usize>) -> (String, std::thread::JoinHandle<()>) {
+    /// The thread returns the first line of the request.
+    fn serve(data: Vec<u8>, honour_range: bool, cut: Option<usize>) -> (String, std::thread::JoinHandle<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/f", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
             // skip connections that close before sending a request
-            let (mut s, mut rd, start) = loop {
+            let (mut s, mut rd, start, first) = loop {
                 let (s, _) = l.accept().unwrap();
                 let mut rd = BufReader::new(s.try_clone().unwrap());
                 let mut start = 0usize;
                 let mut line = String::new();
-                let mut got = false;
+                let mut first = None;
                 while rd.read_line(&mut line).unwrap_or(0) > 2 {
-                    got = true;
+                    first.get_or_insert_with(|| line.trim().to_string());
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
                         start = v.trim().trim_end_matches('-').parse().unwrap();
                     }
                     line.clear();
                 }
-                if got {
-                    break (s, rd, start);
+                if let Some(first) = first {
+                    break (s, rd, start, first);
                 }
             };
             let _ = s.set_nodelay(true);
@@ -339,6 +359,7 @@ mod tests {
             // set on the handle that reads: Windows doesn't share it between clones
             let _ = rd.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let _ = rd.read(&mut [0u8; 1]);
+            first
         });
         (url, h)
     }
@@ -445,6 +466,59 @@ mod tests {
         assert!(e.code == Code::Busy, "{e}");
         first.unwrap();
         assert!(std::fs::read(dir.join("m.gguf")).unwrap() == d);
+    }
+
+    #[test]
+    fn asks_for_a_file_by_its_whole_name() {
+        let d = payload();
+        let dir = tmp("name");
+        let names = [
+            ("sub dir/m-1.2_Q4.gguf", "sub%20dir/m-1.2_Q4.gguf"),
+            ("a#1.gguf", "a%231.gguf"),
+            ("50%25.gguf", "50%2525.gguf"),
+            ("é+&.gguf", "%C3%A9%2B%26.gguf"),
+            // Windows has no such names.
+            #[cfg(not(windows))]
+            ("what?.gguf", "what%3F.gguf"),
+        ];
+        for (name, asked) in names {
+            let (url, h) = serve(d.clone(), true, None);
+            let file = RepoFile { path: name.into(), size: d.len() as u64, sha256: Some(sha(&d)) };
+            let dest = pull(url.trim_end_matches("/f"), "some/repo", &file, &dir, |_, _| {}).unwrap();
+            assert_eq!(h.join().unwrap(), format!("GET /some/repo/resolve/main/{asked} HTTP/1.1"));
+            assert!(dest == dir.join("some__repo").join(name) && std::fs::read(&dest).unwrap() == d, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_download_that_never_began_leaves_nothing() {
+        let dir = tmp("nothing");
+        for (size, code) in [(5, Code::Download), (u64::MAX / 2, Code::DiskFull)] {
+            let e = download("http://127.0.0.1:1/f", &dir.join("m.gguf"), size, None, |_, _| {}).unwrap_err();
+            assert_eq!(e.code, code);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_download_that_began_first_goes_on() {
+        let dir = tmp("first");
+        let part = dir.join("m.gguf.part");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/f", l.local_addr().unwrap());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (mut s, _) = l.accept().unwrap();
+                let mut head = BufReader::new(s.try_clone().unwrap()).lines();
+                while head.next().is_some_and(|l| !l.unwrap().is_empty()) {}
+                // Another download starts while this one waits for its answer.
+                std::fs::write(&part, b"theirs").unwrap();
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nours");
+            });
+            let e = download(&url, &dir.join("m.gguf"), 4, None, |_, _| {}).unwrap_err();
+            assert!(e.code == Code::Busy, "{e}");
+        });
+        assert_eq!(std::fs::read(&part).unwrap(), b"theirs");
     }
 
     #[test]
