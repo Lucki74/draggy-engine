@@ -68,7 +68,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             models_dir: None,
-            default_backend: "auto".into(),
+            default_backend: "cpu".into(),
             context: 4096,
             temperature: 0.7,
             top_p: 0.95,

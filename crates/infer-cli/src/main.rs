@@ -32,8 +32,9 @@ struct Cli {
     /// Compute backend: cpu, cuda, vulkan (metal on macOS), cuda:N or vulkan:N (device index), or auto.
     /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest. It takes a number
     /// too, or a part of the GPU's name: vulkan-graph:4070
-    #[arg(long, global = true, env = "DRAGGY_BACKEND", default_value = "cpu")]
-    backend: String,
+    /// The default is cpu, and for chat `default_backend` of config.json
+    #[arg(long, global = true, env = "DRAGGY_BACKEND")]
+    backend: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -373,8 +374,14 @@ fn run() -> Result<()> {
     config::init_logging();
     mark("the log is open");
     let cli = Cli::parse_from(serve::long_names(std::env::args_os()));
-    let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(cli.backend.as_str(), "" | "cpu");
-    let _ = BACKEND.set(if on_cpu { "cpu".into() } else { cli.backend.clone() });
+    // Only chat reads the settings, so that a broken config.json stops no other command.
+    let backend = match (cli.backend, &cli.cmd) {
+        (Some(b), _) => b,
+        (None, Cmd::Chat { .. }) => config::Config::load()?.default_backend,
+        (None, _) => "cpu".into(),
+    };
+    let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(backend.as_str(), "" | "cpu");
+    let _ = BACKEND.set(if on_cpu { "cpu".into() } else { backend });
     match cli.cmd {
         Cmd::Serve(args) => {
             setup_threads(args.threads);
