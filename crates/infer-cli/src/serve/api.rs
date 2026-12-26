@@ -1,12 +1,12 @@
 //! Reads the JSON of requests and writes the JSON of replies, in the shape llama-server uses.
 
-use super::format::Format;
 use super::text::{Marks, Split, MARKS};
 use super::tools::{schema_grammar, Choice, Reader, Tool};
+use super::worker::Task;
+use super::Loaded;
 use crate::renderer::Renderer;
 use infer_core::generate::GenStats;
 use infer_core::grammar::{Grammar, Meter};
-use infer_core::model::Model;
 use infer_core::sampler::SamplerParams;
 use infer_core::{Code, Error};
 use serde_json::{json, Map, Value};
@@ -245,14 +245,7 @@ pub struct Form {
 /// A request to generate text, ready for the model.
 pub struct Generation {
     pub form: Form,
-    pub prompt: Vec<u32>,
-    pub sampling: SamplerParams,
-    pub max_new: usize,
-    pub stops: Vec<String>,
-    pub reuse: bool,
-    pub split: Split,
-    pub budget: Option<usize>,
-    pub limits: Limits,
+    pub task: Task,
     /// The start of the reply that the client wrote itself: reasoning and answer.
     pub begun: (String, String),
 }
@@ -268,16 +261,8 @@ pub struct Limits {
     pub meter: Meter,
 }
 
-/// What requests are checked against.
-pub struct Served<'a> {
-    pub model: &'a Model,
-    pub n_ctx: usize,
-    pub defaults: &'a SamplerParams,
-    pub renderer: Option<&'a Renderer>,
-    pub format: Option<&'a Arc<Format>>,
-}
-
-impl Served<'_> {
+/// What requests are checked against, and what they are answered with.
+impl Loaded {
     /// Stops early once `cancel` is set.
     pub fn chat(&self, body: &Map<String, Value>, cancel: &Arc<AtomicBool>) -> Answer<Generation> {
         refuse_what_we_cannot(body)?;
@@ -290,7 +275,7 @@ impl Served<'_> {
         let options = field(body, "stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool);
         let mut generation = self.generation(body, tokens, prompt.split, false, options.unwrap_or(false))?;
         generation.begun = prompt.begun;
-        generation.limits = limits;
+        generation.task.limits = limits;
         Ok(generation)
     }
 
@@ -303,7 +288,7 @@ impl Served<'_> {
         let tokens = self.encode(prompt)?;
         let limits = self.limits(body, &mut Split::off(), cancel)?;
         let mut generation = self.generation(body, tokens, Split::off(), true, false)?;
-        generation.limits = limits;
+        generation.task.limits = limits;
         Ok(generation)
     }
 
@@ -321,15 +306,17 @@ impl Served<'_> {
                 usage,
                 progress: flag(body, "return_progress")?.unwrap_or(false),
             },
-            prompt,
-            sampling: sampling(body, self.defaults)?,
-            max_new,
-            stops: stops(body)?,
-            reuse: flag(body, "cache_prompt")?.unwrap_or(true),
-            split,
-            // A negative budget is no budget.
-            budget: whole(body, "thinking_budget_tokens")?.and_then(|n| usize::try_from(n).ok()),
-            limits: Limits::default(),
+            task: Task {
+                prompt,
+                sampling: sampling(body, &self.defaults)?,
+                max_new,
+                stops: stops(body)?,
+                reuse: flag(body, "cache_prompt")?.unwrap_or(true),
+                split,
+                // A negative budget is no budget.
+                budget: whole(body, "thinking_budget_tokens")?.and_then(|n| usize::try_from(n).ok()),
+                limits: Limits::default(),
+            },
             begun: Default::default(),
         })
     }
@@ -350,7 +337,7 @@ impl Served<'_> {
         }
         if let Some((tools, choice)) = tools {
             let several = flag(body, "parallel_tool_calls")?;
-            let Some(format) = self.format else {
+            let Some(format) = &self.format else {
                 if choice == Choice::Must {
                     return Err(unsupported("nothing shows how this model writes tool calls, so it can't be made to write one"));
                 }
@@ -410,7 +397,7 @@ impl Served<'_> {
     }
 
     fn prompt(&self, body: &Map<String, Value>) -> Answer<Prompt> {
-        let renderer = self.renderer.ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
+        let renderer = self.renderer.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let template = renderer.template();
         let mut prompt = render(renderer, body)?;
         // The tokenizer adds the first token itself.
@@ -727,8 +714,8 @@ pub fn timings(s: &GenStats) -> Value {
     })
 }
 
-pub fn props(served: &Served, path: &str) -> Value {
-    let p = served.defaults;
+pub fn props(served: &Loaded, path: &str) -> Value {
+    let p = &served.defaults;
     let template = served.model.template.as_ref();
     json!({
         "default_generation_settings": {
@@ -759,7 +746,7 @@ pub fn props(served: &Served, path: &str) -> Value {
     })
 }
 
-pub fn models(served: &Served, path: &str, created: u64) -> Value {
+pub fn models(served: &Loaded, path: &str, created: u64) -> Value {
     let hp = &served.model.hp;
     let meta = json!({
         "n_vocab": hp.n_vocab,
