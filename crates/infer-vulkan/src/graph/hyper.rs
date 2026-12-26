@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 /// How a block reads the text and adds to it.
 pub enum Entry {
-    /// Scales of a norm. The output is added as it is.
+    /// Scales of a norm. The output is added to the text.
     Norm(Slice),
     Hyper(Hyper),
 }

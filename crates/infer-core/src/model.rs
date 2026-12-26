@@ -92,6 +92,15 @@ impl Hparams {
     pub fn layer_is_local(&self, i: usize) -> bool {
         self.sliding_window > 0 && self.windowed.get(i) == Some(&true)
     }
+
+    /// Bends the scores of the tokens towards plus and minus the soft cap, if the model has one.
+    fn cap(&self, logits: &mut [f32]) {
+        let cap = self.final_softcap;
+        if cap > 0.0 {
+            // A vocabulary of 262,144 tokens takes milliseconds on one thread.
+            crate::cpu::pool().chunks(logits, 8192, |_, part| part.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh()));
+        }
+    }
 }
 
 /// A weight matrix that stays in the mapped file.
@@ -1415,9 +1424,9 @@ impl Model {
             (self.nemochonk.is_some(), "the layers of NemoChonk"),
             (self.long_rope.is_some(), "LongRoPE"),
             (hp.embd_norm, "a norm after the embeddings"),
-            (hp.gelu, "a GELU gate"),
+            (hp.output_eps != hp.eps, "output norms with an epsilon of their own"),
             (hp.sliding_window > 0, "a sliding attention window"),
-            (hp.attn_softcap > 0.0 || hp.final_softcap > 0.0, "soft caps"),
+            (hp.attn_softcap > 0.0, "a soft cap on the scores of the attention"),
             (hp.residual_scale != 1.0 || hp.logit_scale != 1.0, "residual or logit scales"),
         ];
         let unsupported = |what: &str| format!("the model uses {what}, which the whole-token graph does not support");
@@ -1435,9 +1444,6 @@ impl Model {
         };
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
-            if l.attn_post_norm.is_some() || l.ffn_post_norm.is_some() {
-                return Err(unsupported("extra norms"));
-            }
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     attention(a)?;
@@ -1463,7 +1469,17 @@ impl Model {
                 Ffn::Moe(moe) if moe.shared.is_some() => return Err(unsupported("shared experts")),
                 Ffn::Moe(_) => DecoderFfn::Experts,
             };
-            layers.push(DecoderLayer { mixer_entry: l.attn_norm.weights(), mixer, ffn_entry: l.ffn_norm.weights(), ffn });
+            if l.attn_norm.streams() > 1 && (l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()) {
+                return Err(unsupported("output norms with hyper-connections"));
+            }
+            layers.push(DecoderLayer {
+                mixer_entry: l.attn_norm.weights(),
+                mixer,
+                attn_post_norm: l.attn_post_norm.as_deref(),
+                ffn_entry: l.ffn_norm.weights(),
+                ffn,
+                ffn_post_norm: l.ffn_post_norm.as_deref(),
+            });
         }
         Ok(Decoder {
             n_embd: hp.n_embd,
@@ -1479,6 +1495,7 @@ impl Model {
             rope_mscale: self.rope_mscale,
             query_growth: self.query_growth,
             streams: self.out_norm.streams(),
+            gelu: hp.gelu,
             layers,
             out_entry: self.out_norm.weights(),
             out: self.out.weight(),
@@ -1976,6 +1993,9 @@ impl Session {
                 done.map_err(|e| failed(&e))?;
             }
             self.write_experts(&lines);
+            self.times.lap(None);
+            hp.cap(logits);
+            self.times.lap(Some(part::LOGITS));
             return Ok(());
         }
         let mut w = Worker::new();
@@ -2112,9 +2132,7 @@ impl Session {
         if hp.logit_scale != 1.0 {
             logits.iter_mut().for_each(|v| *v *= hp.logit_scale);
         }
-        if hp.final_softcap > 0.0 {
-            logits.iter_mut().for_each(|v| *v = hp.final_softcap * (*v / hp.final_softcap).tanh());
-        }
+        hp.cap(logits);
         Ok(())
     }
 }

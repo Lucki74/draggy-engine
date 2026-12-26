@@ -68,13 +68,17 @@ pub struct DecoderLinear<'a> {
 pub struct DecoderLayer<'a> {
     pub mixer_entry: DecoderEntry<'a>,
     pub mixer: DecoderMixer<'a>,
+    /// Scales of an RMS norm over what the mixer returns, before it is added to the text.
+    pub attn_post_norm: Option<&'a [f32]>,
     pub ffn_entry: DecoderEntry<'a>,
     pub ffn: DecoderFfn<'a>,
+    /// The same for the feed-forward network or the experts.
+    pub ffn_post_norm: Option<&'a [f32]>,
 }
 
 /// How a block of a layer reads the text and adds its output to it.
 pub enum DecoderEntry<'a> {
-    /// Scales of an RMS norm. The output is added as it is.
+    /// Scales of an RMS norm. The output is added to the text.
     Norm(&'a [f32]),
     Hyper(DecoderHyper<'a>),
 }
@@ -150,7 +154,7 @@ impl QueryGrowth {
 }
 
 /// A decoder like that of Llama: pre-norm, rotary positions, grouped-query attention over the whole context or linear
-/// attention, and a SiLU-gated feed-forward network or a mixture of them, without biases.
+/// attention, and a gated feed-forward network or a mixture of them, without biases.
 pub struct Decoder<'a> {
     pub n_embd: usize,
     pub n_ff: usize,
@@ -169,6 +173,8 @@ pub struct Decoder<'a> {
     /// Vectors that a token has between the layers. More than one take hyper-connections in all layers and at the output,
     /// and all of them begin as the token's embedding.
     pub streams: usize,
+    /// The gate of the feed-forward networks is GELU in its tanh form. Otherwise it is SiLU.
+    pub gelu: bool,
     pub layers: Vec<DecoderLayer<'a>>,
     pub out_entry: DecoderEntry<'a>,
     pub out: Weight<'a>,
