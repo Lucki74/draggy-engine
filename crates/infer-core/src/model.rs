@@ -14,7 +14,7 @@ use crate::delta_net::{self, DeltaNet};
 use crate::error::{Code, Error, Result};
 use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
-use crate::gguf::{Gguf, ReadAhead};
+use crate::gguf::{Gguf, ReadAhead, Value};
 use crate::graph::{
     part, Decoder, DecoderAttention, DecoderEntry, DecoderFfn, DecoderLayer, DecoderMixer, DecoderView, GraphDevice, GraphModel,
     GraphSession, GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
@@ -36,6 +36,7 @@ use crate::short_conv::ShortConv;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
 use crate::windows::Windows;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -360,6 +361,8 @@ pub struct Model {
     pub tool_template: Option<ChatTemplate>,
     pub name: String,
     pub file_bytes: u64,
+    /// What a GGUF file recommends for sampling, by its keys without `general.sampling.`.
+    pub recommended: HashMap<String, Value>,
     embd: Mat,
     out_norm: Entry,
     out: Mat,
@@ -1109,7 +1112,9 @@ impl Model {
             .get_str("general.name")
             .map(String::from)
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        let model = Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)?;
+        let sampling = |(k, v): (&String, &Value)| Some((k.strip_prefix("general.sampling.")?.to_string(), v.clone()));
+        let recommended = g.meta.iter().filter_map(sampling).collect();
+        let model = Model { recommended, ..Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)? };
         if let Some(reading) = reading {
             reading.finish();
         }
@@ -1433,6 +1438,7 @@ impl Model {
             template,
             tool_template,
             name,
+            recommended: HashMap::new(),
             file_bytes,
             embd,
             out_norm,
