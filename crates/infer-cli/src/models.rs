@@ -5,7 +5,8 @@ use infer_core::gguf::{split_files, Gguf};
 use infer_core::{Code, Error, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,6 +38,8 @@ pub fn library(dir: &Path) -> Vec<LocalModel> {
             match ext.as_str() {
                 "gguf" => {
                     let (quant, arch, size) = match Gguf::open(&p) {
+                        // Only a vocabulary, which can't run.
+                        Ok(g) if g.tensors.is_empty() => continue,
                         Ok(g) => {
                             let mut counts = std::collections::HashMap::new();
                             for t in &g.tensors {
@@ -129,7 +132,7 @@ pub struct RepoFile {
 
 /// Model files of a repository with sizes and the SHA-256 Hugging Face stores for large files.
 pub fn repo_files(base: &str, repo: &str) -> Result<Vec<RepoFile>> {
-    let url = format!("{base}/api/models/{repo}/tree/main?recursive=1");
+    let url = format!("{base}/api/models/{}/tree/main?recursive=1", escaped(repo));
     let v: Value = agent().get(&url).call().map_err(net_err)?.into_json().map_err(net_err)?;
     let mut out = Vec::new();
     for f in v.as_array().ok_or_else(|| Error::new(Code::Download, "unexpected reply from the model hub"))? {
@@ -146,6 +149,12 @@ pub fn repo_files(base: &str, repo: &str) -> Result<Vec<RepoFile>> {
     Ok(out)
 }
 
+/// A path for an address. A `#` or `?` in a name would end the path there, and a `%` would change the name.
+fn escaped(path: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-._~".contains(&b);
+    path.bytes().map(|b| if plain(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 /// Strips anything that could write outside the destination folder.
 fn safe_name(p: &str) -> Result<PathBuf> {
     let mut out = PathBuf::new();
@@ -158,8 +167,8 @@ fn safe_name(p: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-pub fn sha256_file(p: &Path) -> Result<String> {
-    let mut f = std::fs::File::open(p)?;
+fn sha256_file(f: &mut File) -> Result<String> {
+    f.seek(SeekFrom::Start(0))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -172,14 +181,35 @@ pub fn sha256_file(p: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn busy() -> Error {
+    Error::new(Code::Busy, "this file is already being downloaded")
+}
+
+/// Keeps other downloads away from a partial file for as long as it is open.
+fn lock(file: File) -> Result<File> {
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => Err(busy()),
+        // Some file systems have no locks.
+        Ok(()) | Err(TryLockError::Error(_)) => Ok(file),
+    }
+}
+
 /// Downloads `url` to `dest` with resume support, then checks `size` and `sha256` when known.
-/// Data goes to `dest.part` and is renamed only after verification. `progress(done, total)` is called as bytes arrive.
+/// Data goes to `dest.part` and is renamed only after verification. Only a hash can show that the start of a file and its
+/// rest belong together, so without one the download starts over. `progress(done, total)` is called as bytes arrive.
 pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut progress: impl FnMut(u64, u64)) -> Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let part = PathBuf::from(format!("{}.part", dest.display()));
-    let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let begun = match OpenOptions::new().read(true).write(true).open(&part) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        file => Some(lock(file?)?),
+    };
+    // Asked by name, as another download may just have given the file its final one.
+    let have = if begun.is_some() { std::fs::metadata(&part)?.len() } else { 0 };
+    // More than the whole file has can only be left of another version.
+    let have = if sha256.is_none() || size > 0 && have > size { 0 } else { have };
     if size > 0 {
         let need = size.saturating_sub(have);
         if let Some(free) = infer_core::hardware::free_disk(dest.parent().unwrap_or(Path::new("."))) {
@@ -191,28 +221,27 @@ pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut pro
             }
         }
     }
-    let mut start = have;
     let mut req = agent().get(url);
     if have > 0 {
         req = req.set("Range", &format!("bytes={have}-"));
     }
-    let resp = match req.call() {
-        Ok(r) => r,
+    let (resp, mut file) = match (req.call(), begun) {
+        (Ok(r), Some(file)) => (r, file),
+        // Only now, so that a download that never began leaves no file.
+        (Ok(r), None) => match OpenOptions::new().read(true).write(true).create_new(true).open(&part) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(busy()),
+            file => (r, lock(file?)?),
+        },
         // the partial file is already complete, so the server refuses a range past the end
-        Err(ureq::Error::Status(416, _)) => {
-            start = have;
-            return finish(&part, dest, size, sha256, start, &mut progress);
+        (Err(ureq::Error::Status(416, _)), Some(file)) if have > 0 => {
+            return finish(file, &part, dest, size, sha256, have, &mut progress);
         }
-        Err(e) => return Err(net_err(e)),
+        (Err(e), _) => return Err(net_err(e)),
     };
-    let mut file;
-    if resp.status() == 206 {
-        file = std::fs::OpenOptions::new().append(true).open(&part)?;
-    } else {
-        // the server ignored the range, so start over
-        start = 0;
-        file = std::fs::File::create(&part)?;
-    }
+    // Any other status means that the server ignored the range, so start over.
+    let start = if resp.status() == 206 { have } else { 0 };
+    file.set_len(start)?;
+    file.seek(SeekFrom::Start(start))?;
     let total = if size > 0 { size } else { start + resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) };
     // One byte more than expected is enough to see that it is the wrong file.
     let most = if size > 0 { (size - start.min(size)).saturating_add(1) } else { u64::MAX };
@@ -229,23 +258,31 @@ pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut pro
         progress(done, total);
     }
     file.sync_all()?;
-    drop(file);
-    finish(&part, dest, size, sha256, done, &mut progress)
+    finish(file, &part, dest, size, sha256, done, &mut progress)
 }
 
-fn finish(part: &Path, dest: &Path, size: u64, sha256: Option<&str>, done: u64, progress: &mut impl FnMut(u64, u64)) -> Result<()> {
-    let len = std::fs::metadata(part)?.len();
+fn finish(
+    mut file: File,
+    part: &Path,
+    dest: &Path,
+    size: u64,
+    sha256: Option<&str>,
+    done: u64,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<()> {
+    let len = file.metadata()?.len();
     if size > 0 && len > size {
         std::fs::remove_file(part)?;
         return Err(Error::new(Code::Download, "the server sent more than the file should have, so it was deleted")
             .with_detail(format!("expected {size} bytes")));
     }
     if size > 0 && len != size {
-        return Err(Error::new(Code::Download, "download ended early, run the same command again to resume")
-            .with_detail(format!("{len} of {size} bytes")));
+        return Err(
+            Error::new(Code::Download, "download ended early, run the same command again").with_detail(format!("{len} of {size} bytes"))
+        );
     }
     if let Some(want) = sha256 {
-        let got = sha256_file(part)?;
+        let got = sha256_file(&mut file)?;
         if !got.eq_ignore_ascii_case(want) {
             let _ = std::fs::remove_file(part);
             return Err(Error::new(Code::Checksum, "downloaded file failed its checksum and was deleted")
@@ -261,7 +298,7 @@ fn finish(part: &Path, dest: &Path, size: u64, sha256: Option<&str>, done: u64, 
 pub fn pull(base: &str, repo: &str, file: &RepoFile, models_dir: &Path, progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
     let rel = safe_name(&file.path)?;
     let dest = models_dir.join(repo.replace('/', "__")).join(rel);
-    let url = format!("{base}/{repo}/resolve/main/{}", file.path);
+    let url = format!("{base}/{}/resolve/main/{}", escaped(repo), escaped(&file.path));
     download(&url, &dest, file.size, file.sha256.as_deref(), progress)?;
     Ok(dest)
 }
@@ -273,32 +310,35 @@ mod tests {
     use std::net::TcpListener;
 
     /// Serves `data` once per connection, honouring `Range: bytes=N-`; `cut` drops the connection early.
-    fn serve(data: Vec<u8>, honour_range: bool, cut: Option<usize>) -> (String, std::thread::JoinHandle<()>) {
+    /// The thread returns the first line of the request.
+    fn serve(data: Vec<u8>, honour_range: bool, cut: Option<usize>) -> (String, std::thread::JoinHandle<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/f", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
             // skip connections that close before sending a request
-            let (mut s, mut rd, start) = loop {
+            let (mut s, mut rd, start, first) = loop {
                 let (s, _) = l.accept().unwrap();
                 let mut rd = BufReader::new(s.try_clone().unwrap());
                 let mut start = 0usize;
                 let mut line = String::new();
-                let mut got = false;
+                let mut first = None;
                 while rd.read_line(&mut line).unwrap_or(0) > 2 {
-                    got = true;
+                    first.get_or_insert_with(|| line.trim().to_string());
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
                         start = v.trim().trim_end_matches('-').parse().unwrap();
                     }
                     line.clear();
                 }
-                if got {
-                    break (s, rd, start);
+                if let Some(first) = first {
+                    break (s, rd, start, first);
                 }
             };
             let _ = s.set_nodelay(true);
             // one write: head and body together
             let mut out = Vec::new();
-            if start > 0 && honour_range {
+            if start >= data.len() && honour_range {
+                out.extend_from_slice(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if start > 0 && honour_range {
                 let body = &data[start..];
                 out.extend_from_slice(
                     format!(
@@ -321,6 +361,7 @@ mod tests {
             // set on the handle that reads: Windows doesn't share it between clones
             let _ = rd.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let _ = rd.read(&mut [0u8; 1]);
+            first
         });
         (url, h)
     }
@@ -383,6 +424,106 @@ mod tests {
     }
 
     #[test]
+    fn never_joins_two_versions_of_a_file() {
+        let d = payload();
+        let dir = tmp("versions");
+        // The start of an older version without a hash that would show it, then an older version that was longer.
+        for (old, hash) in [(1000, None), (d.len() + 10, Some(sha(&d)))] {
+            std::fs::write(dir.join("m.gguf.part"), vec![7; old]).unwrap();
+            let (url, h) = serve(d.clone(), true, None);
+            download(&url, &dir.join("m.gguf"), d.len() as u64, hash.as_deref(), |_, _| {}).unwrap();
+            h.join().unwrap();
+            assert!(std::fs::read(dir.join("m.gguf")).unwrap() == d, "{old} old bytes");
+        }
+    }
+
+    #[test]
+    fn a_complete_partial_file_is_only_checked() {
+        let d = payload();
+        let dir = tmp("complete");
+        std::fs::write(dir.join("m.gguf.part"), &d).unwrap();
+        let (url, h) = serve(d.clone(), true, None);
+        download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |_, _| {}).unwrap();
+        h.join().unwrap();
+        assert!(std::fs::read(dir.join("m.gguf")).unwrap() == d);
+    }
+
+    #[test]
+    fn two_downloads_of_a_file_do_not_mix() {
+        let d = payload();
+        let dir = tmp("two");
+        let get =
+            |url: &str, progress: &mut dyn FnMut(u64, u64)| download(url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), progress);
+        let (url, h) = serve(d.clone(), true, None);
+        let mut other = None;
+        // The second one starts while the first one runs.
+        let first = get(&url, &mut |_, _| {
+            other.get_or_insert_with(|| {
+                let (url, _) = serve(d.clone(), true, None);
+                get(&url, &mut |_, _| {})
+            });
+        });
+        h.join().unwrap();
+        let e = other.unwrap().expect_err("both ran");
+        assert!(e.code == Code::Busy, "{e}");
+        first.unwrap();
+        assert!(std::fs::read(dir.join("m.gguf")).unwrap() == d);
+    }
+
+    #[test]
+    fn asks_for_a_file_by_its_whole_name() {
+        let d = payload();
+        let dir = tmp("name");
+        let names = [
+            ("sub dir/m-1.2_Q4.gguf", "sub%20dir/m-1.2_Q4.gguf"),
+            ("a#1.gguf", "a%231.gguf"),
+            ("50%25.gguf", "50%2525.gguf"),
+            ("é+&.gguf", "%C3%A9%2B%26.gguf"),
+            // Windows has no such names.
+            #[cfg(not(windows))]
+            ("what?.gguf", "what%3F.gguf"),
+        ];
+        for (name, asked) in names {
+            let (url, h) = serve(d.clone(), true, None);
+            let file = RepoFile { path: name.into(), size: d.len() as u64, sha256: Some(sha(&d)) };
+            let dest = pull(url.trim_end_matches("/f"), "some/repo", &file, &dir, |_, _| {}).unwrap();
+            assert_eq!(h.join().unwrap(), format!("GET /some/repo/resolve/main/{asked} HTTP/1.1"));
+            assert!(dest == dir.join("some__repo").join(name) && std::fs::read(&dest).unwrap() == d, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_download_that_never_began_leaves_nothing() {
+        let dir = tmp("nothing");
+        for (size, code) in [(5, Code::Download), (u64::MAX / 2, Code::DiskFull)] {
+            let e = download("http://127.0.0.1:1/f", &dir.join("m.gguf"), size, None, |_, _| {}).unwrap_err();
+            assert_eq!(e.code, code);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_download_that_began_first_goes_on() {
+        let dir = tmp("first");
+        let part = dir.join("m.gguf.part");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/f", l.local_addr().unwrap());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (mut s, _) = l.accept().unwrap();
+                let mut head = BufReader::new(s.try_clone().unwrap()).lines();
+                while head.next().is_some_and(|l| !l.unwrap().is_empty()) {}
+                // Another download starts while this one waits for its answer.
+                std::fs::write(&part, b"theirs").unwrap();
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nours");
+            });
+            let e = download(&url, &dir.join("m.gguf"), 4, None, |_, _| {}).unwrap_err();
+            assert!(e.code == Code::Busy, "{e}");
+        });
+        assert_eq!(std::fs::read(&part).unwrap(), b"theirs");
+    }
+
+    #[test]
     fn bad_checksum_deletes_file() {
         let d = payload();
         let dir = tmp("bad");
@@ -432,6 +573,8 @@ mod tests {
         let dir = tmp("lib");
         std::fs::write(dir.join("a.safetensors"), b"x").unwrap();
         std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        // Version 3 with neither tensors nor settings.
+        std::fs::write(dir.join("vocabulary.gguf"), [&b"GGUF\x03\0\0\0"[..], &[0; 16]].concat()).unwrap();
         let l = library(&dir);
         assert_eq!(l.len(), 1);
         let outside = tmp("outside").join("o.gguf");

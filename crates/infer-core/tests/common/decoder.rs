@@ -30,6 +30,11 @@ pub fn gemma3() -> Gguf {
     decoder("gemma3", &[window, base], &Parts { layers: 7, post_norms: true, head_norms: true, ..Parts::default() })
 }
 
+/// Norms on queries and keys and nothing else besides the usual parts.
+pub fn qwen3() -> Gguf {
+    decoder("qwen3", &[], &Parts { layers: 3, head_norms: true, ..Parts::default() })
+}
+
 /// Soft caps on the scores of the attention and of the tokens, and a window in every second layer.
 pub fn gemma2() -> Gguf {
     let options = [
@@ -63,6 +68,18 @@ pub fn granite() -> Gguf {
         ("rope.scaling.original_context_length", Meta::U32(1024)),
     ];
     decoder("granite", &options, &Parts { layers: 3, biases: true, ..Parts::default() })
+}
+
+/// Queries that grow with every 16 tokens, and stretched angles without the factor that usually comes with them.
+pub fn mistral3() -> Gguf {
+    let options = [
+        ("attention.temperature_scale", Meta::F32(0.1)),
+        ("rope.scaling.type", Meta::Str("yarn".into())),
+        ("rope.scaling.factor", Meta::F32(4.0)),
+        ("rope.scaling.original_context_length", Meta::U32(16)),
+        ("rope.scaling.yarn_log_multiplier", Meta::F32(1.0)),
+    ];
+    decoder("mistral3", &options, &Parts { layers: 3, ..Parts::default() })
 }
 
 /// A plain Llama with the way of splitting text called `tekken-num3`.

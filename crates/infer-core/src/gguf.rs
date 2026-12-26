@@ -257,6 +257,15 @@ impl Gguf {
         }
     }
 
+    /// Like `open`, for a model that has to run. Files that hold only a vocabulary can be opened, but not run.
+    pub(crate) fn open_with_weights(path: &Path) -> Result<Gguf> {
+        let g = Self::open(path)?;
+        if g.tensors.is_empty() {
+            return Err(Error::new(Code::MissingTensor, "the file has no model weights in it, only a vocabulary or settings"));
+        }
+        Ok(g)
+    }
+
     /// Adds the tensors of another file. Its metadata says nothing that the first file doesn't.
     fn add(&mut self, other: Gguf) -> Result<()> {
         let part = self.parts.len();
@@ -341,10 +350,11 @@ impl Gguf {
         }
         let data_start = (c.p as u64).div_ceil(alignment) * alignment;
         let data_start = usize::try_from(data_start).map_err(|_| gguf_err("data offset overflow"))?;
-        if data_start > b.len() {
+        // A file without tensors may end right after its metadata.
+        if data_start > b.len() && !tensors.is_empty() {
             return Err(gguf_err("data section starts past end of file"));
         }
-        let data_len = (b.len() - data_start) as u64;
+        let data_len = b.len().saturating_sub(data_start) as u64;
         for t in &tensors {
             let end = t.offset.checked_add(t.nbytes).ok_or_else(|| gguf_err("tensor extent overflow"))?;
             if end > data_len {
@@ -369,6 +379,22 @@ impl Gguf {
     /// Bytes in all files of the model.
     pub fn size(&self) -> u64 {
         self.parts.iter().map(|p| p.bytes.len() as u64).sum()
+    }
+
+    /// Reads the weights of all files into memory on a thread of its own, in the order they are stored.
+    pub fn read_ahead(&self) {
+        let parts: Vec<_> = self.parts.iter().map(|p| (p.bytes.clone(), p.data_start)).collect();
+        // In pieces, because the OS can make the rest of the load wait for as long as one request takes.
+        const PIECE: usize = 64 << 20;
+        let read = move || {
+            let start = std::time::Instant::now();
+            for (bytes, from) in &parts {
+                (*from..bytes.as_slice().len()).step_by(PIECE).for_each(|at| bytes.read_ahead(at, PIECE));
+            }
+            log::debug!("load: {} ms to read the weights ahead", start.elapsed().as_millis());
+        };
+        // Without the thread the weights are read when they are first used.
+        let _ = std::thread::Builder::new().name("read-ahead".into()).spawn(read);
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {

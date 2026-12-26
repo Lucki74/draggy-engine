@@ -12,6 +12,7 @@ use crate::gguf::{Gguf, Value};
 use crate::known;
 use crate::model::{checked, rope_frequencies, Job, Mat, RopeScaling, RopeStyle, Src, Turns, Worker, MAX_SIZE};
 use crate::quant::dequantize_row;
+use crate::windows::{self, Windows};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn corrupt(what: impl Into<String>) -> Error {
@@ -312,18 +313,38 @@ impl Gemma4 {
         })
     }
 
-    /// Room for the keys and values of `rows` tokens. Layers that share those of others get none.
-    pub fn caches(&self, kind: KvType, rows: usize) -> Vec<Cache> {
+    /// Room for the keys and values of `rows` tokens, and in layers with a window for those that `windows` asks for. Layers
+    /// that share those of others get none.
+    pub fn caches(&self, kind: KvType, rows: usize, windows: Option<&Windows>) -> Vec<Cache> {
         let cache = |l: &Layer| {
             let kind = if l.shape.head_dim % 32 == 0 { kind } else { KvType::F16 };
-            Cache::new(kind, if l.own.is_some() { rows } else { 0 }, l.shape.kv_heads, l.shape.head_dim)
+            match windows.filter(|_| l.shape.local && l.own.is_some()) {
+                Some(w) => Cache::wrapping(kind, w.rows(), l.shape.kv_heads, l.shape.head_dim),
+                None => Cache::new(kind, if l.own.is_some() { rows } else { 0 }, l.shape.kv_heads, l.shape.head_dim),
+            }
         };
         self.layers.iter().map(cache).collect()
     }
 
-    /// Cache bytes for each token (f16).
-    pub fn kv_bytes_per_token(&self) -> u64 {
-        self.layers.iter().filter(|l| l.own.is_some()).map(|l| 4 * (l.shape.kv_heads * l.shape.head_dim) as u64).sum()
+    /// What the layers with a window keep of a text of up to `n_ctx` tokens, if that isn't all of it.
+    pub fn windows(&self, n_ctx: usize) -> Option<Windows> {
+        self.layers.iter().any(|l| l.shape.local && l.own.is_some()).then(|| Windows::new(self.window, n_ctx))?
+    }
+
+    /// Bytes of a row in the caches of all layers with a window, or in those of all others (f16).
+    fn row_bytes(&self, local: bool) -> u64 {
+        let layers = self.layers.iter().filter(|l| l.own.is_some() && l.shape.local == local);
+        layers.map(|l| 4 * (l.shape.kv_heads * l.shape.head_dim) as u64).sum()
+    }
+
+    /// Cache bytes for each token of a text of up to `n_ctx` tokens, and those that it needs whatever its length: the
+    /// caches of the layers with a window and the copies of them (f16).
+    pub fn cache_bytes(&self, n_ctx: usize) -> (u64, u64) {
+        let (all, some) = (self.row_bytes(false), self.row_bytes(true));
+        match windows::wraps(self.window, n_ctx) {
+            true => (all, some * windows::rows_in_all(self.window) as u64),
+            false => (all + some, 0),
+        }
     }
 
     /// Bytes of the table that gives each layer its vectors. A token needs one row of it.

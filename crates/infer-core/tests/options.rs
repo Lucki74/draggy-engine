@@ -2,14 +2,22 @@
 
 mod common;
 
-use common::compare::{divergence, largest_gap, load, prompt, read, LIMIT, SAME};
-use common::decoder::{gemma2, gemma2_bare, gemma3, granite, numbers, HEADS, HEAD_DIM};
+use common::compare::{divergence, largest_gap, load, prompt, read, try_load, LIMIT, SAME};
+use common::decoder::{gemma2, gemma2_bare, gemma3, granite, mistral3, numbers, HEADS, HEAD_DIM};
 use common::{Gguf, Meta, Tensor};
+use infer_core::error::Code;
 use infer_core::model::{KvType, Session};
 use std::path::PathBuf;
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 5] = [("gemma3", gemma3), ("gemma2", gemma2), ("gemma2_bare", gemma2_bare), ("granite", granite), ("numbers", numbers)];
+const ALL: [Named; 6] = [
+    ("gemma3", gemma3),
+    ("gemma2", gemma2),
+    ("gemma2_bare", gemma2_bare),
+    ("granite", granite),
+    ("mistral3", mistral3),
+    ("numbers", numbers),
+];
 
 /// Writes the models for `scripts/record-llama.py`.
 #[test]
@@ -66,6 +74,10 @@ fn every_option_counts() {
         ("granite", "logit_scale", 1.0),
         ("granite", "rope.scaling.factor", 2.0),
         ("granite", "rope.scaling.attn_factor", 1.2),
+        ("mistral3", "attention.temperature_scale", 0.0),
+        ("mistral3", "attention.temperature_scale", 0.13),
+        ("mistral3", "rope.scaling.factor", 2.0),
+        ("mistral3", "rope.scaling.yarn_log_multiplier", 0.0),
     ] {
         far(name, key, &|g| g.set(&format!("{name}.{key}"), Meta::F32(v)));
     }
@@ -75,6 +87,7 @@ fn every_option_counts() {
     for (name, tokens) in [("gemma3", 19), ("gemma3", 21), ("gemma2", 19), ("gemma2", 21)] {
         far(name, &format!("a window of {tokens}"), &|g| g.set(&format!("{name}.attention.sliding_window"), Meta::U32(tokens)));
     }
+    far("mistral3", "steps of 32", &|g| g.set("mistral3.rope.scaling.original_context_length", Meta::U32(32)));
     for (name, end, v) in [
         ("gemma3", "post_attention_norm.weight", 1.0),
         ("gemma3", "post_ffw_norm.weight", 1.0),
@@ -124,6 +137,19 @@ fn a_quantized_cache_changes_little() {
         // The plain Llama has the largest, as nothing in it makes the attention or the scores smaller.
         assert!(gap > 0.0 && gap < 0.5, "{name}: {gap}");
     }
+}
+
+/// Without a length in the file it is that of the context, as in llama.cpp.
+#[test]
+fn queries_of_mistral3_need_a_length_to_grow_by() {
+    let mut g = mistral3();
+    g.remove("mistral3.rope.scaling.original_context_length");
+    g.set("mistral3.context_length", Meta::U32(16));
+    let kl = divergence(&load(&g), &recorded("mistral3"));
+    assert!(kl.abs() < LIMIT, "{kl}");
+    g.set("mistral3.rope.scaling.original_context_length", Meta::U32(0));
+    let e = try_load(&g).err().expect("a length of 0 has no steps");
+    assert_eq!(e.code, Code::GgufCorrupt);
 }
 
 /// A sink takes a share of the attention and gives nothing for it. No type that llama.cpp and the engine both run has

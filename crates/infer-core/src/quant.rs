@@ -210,7 +210,7 @@ fn rd_f32(b: &[u8]) -> f32 {
 }
 
 #[inline(always)]
-fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+pub(crate) fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
@@ -726,13 +726,7 @@ pub fn quantize_act(fmt: ActFmt, x: &[f32], out: &mut [u8]) {
 pub fn vec_dot(ty: GgmlType, w: &[u8], act: &[u8], n: usize) -> f32 {
     use GgmlType::*;
     match ty {
-        F32 => {
-            let mut s = 0f32;
-            for i in 0..n {
-                s += rd_f32(&w[i * 4..]) * rd_f32(&act[i * 4..]);
-            }
-            s
-        }
+        F32 => crate::simd::dot_f32_f32(w, act, n),
         F16 => crate::simd::dot_f16_f32(w, act, n),
         Bf16 => {
             let mut s = 0f32;
@@ -742,18 +736,7 @@ pub fn vec_dot(ty: GgmlType, w: &[u8], act: &[u8], n: usize) -> f32 {
             s
         }
         Q8_0 => crate::simd::dot_q8_0_q8_0(w, act, n),
-        Q4_0 => {
-            let mut s = 0f32;
-            for (wb, ab) in w.chunks_exact(18).zip(act.chunks_exact(34)).take(n / 32) {
-                let mut sumi = 0i32;
-                for j in 0..16 {
-                    sumi += ((wb[2 + j] & 0xF) as i32 - 8) * (ab[2 + j] as i8 as i32);
-                    sumi += ((wb[2 + j] >> 4) as i32 - 8) * (ab[18 + j] as i8 as i32);
-                }
-                s += sumi as f32 * h(wb) * h(ab);
-            }
-            s
-        }
+        Q4_0 => crate::simd::dot_q4_0_q8_0(w, act, n),
         Q5_0 => {
             let mut s = 0f32;
             for (wb, ab) in w.chunks_exact(22).zip(act.chunks_exact(34)).take(n / 32) {
