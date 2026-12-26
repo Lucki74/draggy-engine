@@ -74,3 +74,10 @@ fn reasoning_stays_out_of_the_answer() {
         assert_eq!(text(&run.stdout).trim(), answer, "{}", text(&run.stderr));
     }
 }
+
+/// A template without marks. A reply that writes about a tag keeps it.
+#[test]
+fn a_tag_in_an_answer_stays() {
+    let run = &chat_with("<|{{ messages[-1].content }}|>", "about", &["about\n"])[0];
+    assert_eq!(text(&run.stdout).trim(), "Type <|end|> now", "{}", text(&run.stderr));
+}

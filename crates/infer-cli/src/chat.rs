@@ -2,7 +2,7 @@
 //! builds prompts from the stored branch and saves every message.
 
 use crate::renderer::Renderer;
-use crate::serve::{Marks, Split};
+use crate::serve::{Marks, Split, MARKS};
 use crate::store::{Store, StoredMessage};
 use infer_core::config::Config;
 use infer_core::generate::{generate, GenStats, Stop};
@@ -257,8 +257,11 @@ impl Splitter {
             Some(m) if end.ends_with(m.end) => Splitter::Marked(Split::after(m)),
             Some(m) if end.ends_with(m.open) => Splitter::Marked(Split::inside(m)),
             Some(m) => Splitter::Marked(Split::maybe(m)),
-            None if end.ends_with("<think>") => Splitter::Unmarked(ReasoningParser::starting_in_reasoning()),
-            None => Splitter::Unmarked(ReasoningParser::new()),
+            // Harmony, whose channels can follow each other.
+            None if prompt.contains("<|start|>") => Splitter::Unmarked(ReasoningParser::new()),
+            // Any other reply is the answer, unless it thinks first. It can write about tags.
+            None if end.ends_with("<think>") => Splitter::Marked(Split::inside(&MARKS[0])),
+            None => Splitter::Marked(Split::maybe(&MARKS[0])),
         }
     }
 
