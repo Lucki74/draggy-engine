@@ -4,7 +4,7 @@
 use crate::accel::Accel;
 use crate::block_index::{self, Index, Keys};
 pub use crate::cpu::attention::KvType;
-use crate::cpu::attention::{Attention, Cache};
+use crate::cpu::attention::{Attention, Cache, BLOCK};
 use crate::cpu::matmul::{products, Product};
 use crate::cpu::{math, Cpu, Pool};
 use crate::delta_net::{self, DeltaNet, Memory};
@@ -13,11 +13,12 @@ use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
 use crate::gguf::Gguf;
 use crate::graph::{
-    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Times,
-    Timing, Weight,
+    part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
+    QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known;
+use crate::loading;
 use crate::minicpm5;
 use crate::mmap::Bytes;
 use crate::nemochonk::{self, NemoChonk};
@@ -26,6 +27,7 @@ use crate::quant::{act_format, dequantize_row, ActFmt, GgmlType};
 use crate::safetensors::{Checkpoint, Dtype};
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
+use crate::windows::Windows;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -134,6 +136,7 @@ impl Mat {
             if let Some(id) = a.upload(self.ty, self.rows, self.cols, self.data()) {
                 self.gpu = Some(GpuRef { acc: a.clone(), id, row0: 0 });
             }
+            loading::add(self.bytes());
         }
         self
     }
@@ -309,6 +312,7 @@ pub struct Model {
     inv_freq_local: Vec<f32>,
     /// Cos/sin scale from YaRN or the attention factor (1.0 otherwise).
     rope_mscale: f32,
+    query_growth: Option<QueryGrowth>,
     /// LongRoPE: original context length and the long-context frequencies, used when the
     /// session context exceeds it (`inv_freq` then holds the short ones).
     long_rope: Option<(usize, Vec<f32>)>,
@@ -573,6 +577,7 @@ struct Extra {
     /// Original training context (LongRoPE switches to the long factors beyond it).
     orig_ctx: Option<usize>,
     attn_scale: Option<f32>,
+    query_growth: Option<QueryGrowth>,
     attn_softcap: f32,
     final_softcap: f32,
     residual_scale: f32,
@@ -608,6 +613,7 @@ impl Default for Extra {
             local_base: None,
             orig_ctx: None,
             attn_scale: None,
+            query_growth: None,
             attn_softcap: 0.0,
             final_softcap: 0.0,
             residual_scale: 1.0,
@@ -798,6 +804,15 @@ impl Meta {
                 x.residual_scale = f("residual_scale").unwrap_or(1.0);
                 x.logit_scale = f("logit_scale").unwrap_or(1.0);
             }
+            "mistral3" => {
+                let length = x.orig_ctx.unwrap_or(n_ctx_train);
+                if let Some(by) = f("attention.temperature_scale").filter(|v| *v != 0.0) {
+                    if length == 0 {
+                        return Err(Error::new(Code::GgufCorrupt, format!("{} is 0", k("rope.scaling.original_context_length"))));
+                    }
+                    x.query_growth = Some(QueryGrowth { length, by });
+                }
+            }
             "minicpm5_moe" => {
                 let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
                 x.own_gate = true;
@@ -932,22 +947,36 @@ impl Model {
 
     /// Like `load`, but moves the weight matrices the accelerator accepts into its memory.
     pub fn load_with(path: &Path, acc: Option<Arc<dyn Accel>>) -> Result<Model> {
+        Self::load_from(path, acc, false)
+    }
+
+    /// Like `load`, for a model that the CPU is going to compute. The weights of a GGUF file are read from the disk
+    /// while the rest loads, instead of a page at a time on the first token.
+    pub fn load_for_cpu(path: &Path) -> Result<Model> {
+        Self::load_from(path, None, true)
+    }
+
+    fn load_from(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
         if path.is_dir() || matches!(ext.as_deref(), Some("safetensors") | Some("json")) {
             Self::load_hf(path, acc)
         } else {
-            Self::load_gguf(path, acc)
+            Self::load_gguf(path, acc, read_ahead)
         }
     }
 
-    fn load_gguf(path: &Path, acc: Option<Arc<dyn Accel>>) -> Result<Model> {
+    fn load_gguf(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let start = Instant::now();
-        let g = Gguf::open(path)?;
+        let g = Gguf::open_with_weights(path)?;
         log::debug!("load: {} ms for the file's header", start.elapsed().as_millis());
         let file_bytes = g.size();
         let arch =
             g.get_str("general.architecture").ok_or_else(|| Error::new(Code::GgufCorrupt, "general.architecture missing"))?.to_string();
         let meta = Meta::from_gguf(&g, &arch)?;
+        // The experts of a mixture are read as they are chosen, and a file that does not fit would push itself out.
+        if read_ahead && meta.x.n_expert == 0 && file_bytes < crate::hardware::ram_available() {
+            g.read_ahead();
+        }
         let start = Instant::now();
         let tok = Tokenizer::from_gguf(&g)?;
         log::debug!("load: {} ms for the tokenizer", start.elapsed().as_millis());
@@ -1015,6 +1044,14 @@ impl Model {
         file_bytes: u64,
         acc: Option<Arc<dyn Accel>>,
     ) -> Result<Model> {
+        if acc.is_some() {
+            // The table with vectors for each token stays in the file, so no card ever gets it.
+            let table = match &src {
+                Src::Gguf(g) => g.tensor("per_layer_token_embd.weight").map_or(0, |t| t.nbytes),
+                Src::St(_) => 0,
+            };
+            loading::expect(file_bytes - table);
+        }
         let off = |m: Mat| m.offload(acc.as_ref());
         let Meta {
             arch,
@@ -1265,6 +1302,7 @@ impl Model {
             inv_freq,
             inv_freq_local,
             rope_mscale,
+            query_growth: x.query_growth,
             long_rope,
             graph: None,
         })
@@ -1303,12 +1341,9 @@ impl Model {
     /// The model as a plain Llama decoder, or what it has that such a decoder lacks.
     fn decoder(&self) -> std::result::Result<Decoder<'_>, String> {
         let hp = &self.hp;
-        let rotary = self.linear_layers().any(|l| l.is_none());
         let extras = [
             (self.gemma4.is_some(), "layers that share keys and values"),
             (self.nemochonk.is_some(), "the layers of NemoChonk"),
-            (rotary && hp.rope_style != RopeStyle::Norm, "rotary positions on split halves"),
-            (rotary && hp.n_rot != hp.head_dim, "partial rotary positions"),
             (self.long_rope.is_some(), "LongRoPE"),
             (hp.gelu, "a GELU gate"),
             (hp.sliding_window > 0, "a sliding attention window"),
@@ -1319,17 +1354,14 @@ impl Model {
         if let Some((_, what)) = extras.iter().find(|(has, _)| *has) {
             return Err(unsupported(what));
         }
-        let attention = |a: &FullAttention| -> std::result::Result<(), String> {
-            let biased = a.bq.is_some() || a.bk.is_some() || a.bv.is_some();
-            let normed = a.q_norm.is_some() || a.k_norm.is_some();
-            match (biased, normed, a.sinks.is_some()) {
-                (true, _, _) => Err(unsupported("attention biases")),
-                (_, true, _) => Err(unsupported("extra norms")),
-                (_, _, true) => Err(unsupported("attention sinks")),
-                _ if a.gate.is_some() => Err(unsupported("a gate on the attention output")),
-                _ if a.index.is_some() => Err(unsupported("sparse attention")),
-                _ => Ok(()),
-            }
+        let attention = |a: &'_ FullAttention| -> std::result::Result<(), String> {
+            let extras = [
+                (a.bq.is_some() || a.bk.is_some() || a.bv.is_some(), "attention biases"),
+                (a.sinks.is_some(), "attention sinks"),
+                (matches!(a.gate, Some(Gate::Own(_))), "a matrix for the gate on the attention output"),
+                (a.index.is_some(), "sparse attention"),
+            ];
+            extras.iter().find(|(has, _)| *has).map_or(Ok(()), |(_, what)| Err(unsupported(what)))
         };
         let hyper = || unsupported("hyper-connections");
         let mut layers = Vec::with_capacity(self.layers.len());
@@ -1340,7 +1372,15 @@ impl Model {
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     attention(a)?;
-                    DecoderMixer::Attention { wq: a.wq.weight(), wk: a.wk.weight(), wv: a.wv.weight(), wo: a.wo.weight() }
+                    DecoderMixer::Attention(DecoderAttention {
+                        wq: a.wq.weight(),
+                        wk: a.wk.weight(),
+                        wv: a.wv.weight(),
+                        wo: a.wo.weight(),
+                        gated: a.gate.is_some(),
+                        q_norm: a.q_norm.as_deref(),
+                        k_norm: a.k_norm.as_deref(),
+                    })
                 }
                 Mixer::Linear(net) if net.ngrams.is_some() => return Err(unsupported("an n-gram table")),
                 Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
@@ -1367,7 +1407,9 @@ impl Model {
             eps: hp.eps,
             attn_scale: hp.attn_scale,
             inv_freq: &self.inv_freq,
+            halves: hp.rope_style == RopeStyle::Neox,
             rope_mscale: self.rope_mscale,
+            query_growth: self.query_growth,
             layers,
             out_norm: self.out_norm.scales().ok_or_else(hyper)?,
             out: self.out.weight(),
@@ -1402,7 +1444,7 @@ impl Model {
     /// Cache bytes needed per token position across all layers (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
         if let Some(g) = &self.gemma4 {
-            return g.kv_bytes_per_token();
+            return g.cache_bytes(self.hp.n_ctx_train).0;
         }
         if let Some(nemo) = &self.nemochonk {
             return nemo.kv_bytes_per_token();
@@ -1423,9 +1465,10 @@ impl Model {
         ngrams.sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
-    /// Bytes that a session needs whatever the length of its text.
+    /// Bytes that a session needs whatever the length of its text: what linear attention remembers, and the caches of
+    /// the layers of Gemma 4 that see a window, with the copies of them.
     pub fn memory_bytes(&self) -> u64 {
-        Memory::bytes(&self.state_sizes())
+        Memory::bytes(&self.state_sizes()) + self.gemma4.as_ref().map_or(0, |g| g.cache_bytes(self.hp.n_ctx_train).1)
     }
 
     /// Lengths of what the linear attention of each layer remembers, all 0 for other layers.
@@ -1562,6 +1605,13 @@ fn finite(logits: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// Tokens at the end of a prompt that the next prompt of the same chat may have in another form. A template opens the
+/// answer there, for example with an empty block of reasoning, and leaves that out once the answer is known.
+pub(crate) const OPENING: usize = 16;
+
+/// Prompt tokens that the CPU evaluates per `forward` call.
+const SLICE: usize = 256;
+
 pub struct Session {
     pub model: Arc<Model>,
     pub n_ctx: usize,
@@ -1574,6 +1624,8 @@ pub struct Session {
     graph: Option<std::result::Result<Box<dyn GraphSession>, String>>,
     /// What the layers with linear attention remember, when the model has any.
     memory: Option<Memory>,
+    /// Which part of the text the caches of the layers with a window hold, when that isn't all of it.
+    windows: Option<Windows>,
     /// What the CPU does around the graph.
     times: Times,
     /// Gets a line for each token and layer with experts: the position, the layer and the chosen experts.
@@ -1584,8 +1636,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(model: Arc<Model>, n_ctx: usize) -> Session {
-        let kv = std::env::var("DRAGGY_KV").ok().and_then(|s| KvType::parse(&s)).unwrap_or_default();
-        let mut session = Session::with_kv(model, n_ctx, kv);
+        let mut session = Session::with_kv(model, n_ctx, KvType::from_env());
         if let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") {
             match File::options().create(true).append(true).open(&path) {
                 Ok(f) => session.log_experts(f),
@@ -1602,15 +1653,32 @@ impl Session {
 
     /// Like `new` with a chosen cache type, if the model can have it.
     pub fn with_kv(model: Arc<Model>, n_ctx: usize, kv: KvType) -> Session {
+        Session::build(model, n_ctx, kv, false)
+    }
+
+    /// Like `new` for a text that is evaluated in long batches, and that `truncate` can cut anywhere. Other sessions keep
+    /// only the last tokens in the layers of Gemma 4 with a window, and take batches of up to 512 tokens there.
+    pub fn whole(model: Arc<Model>, n_ctx: usize) -> Session {
+        Session::build(model, n_ctx, KvType::from_env(), true)
+    }
+
+    fn build(model: Arc<Model>, n_ctx: usize, kv: KvType, whole: bool) -> Session {
         let hp = &model.hp;
         let kv = model.kv_type(kv);
         let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
         let on_card = graph.is_some();
+        let windows = model.gemma4.as_ref().filter(|_| !on_card && !whole).and_then(|g| g.windows(n_ctx));
         let rows = |linear: bool| if linear || on_card { 0 } else { n_ctx };
         Session {
             n_ctx,
             cache: match (&model.gemma4, &model.nemochonk) {
-                (Some(g), _) => g.caches(kv, rows(false)),
+                (Some(g), _) => {
+                    let caches = g.caches(kv, rows(false), windows.as_ref());
+                    let took = caches.iter().map(|c| c.bytes() as u64).sum::<u64>();
+                    let text = model.kv_bytes_per_token() * n_ctx.next_multiple_of(BLOCK) as u64;
+                    debug_assert!(whole || took <= text + model.memory_bytes(), "the plan knows less than the caches take");
+                    caches
+                }
                 (_, Some(nemo)) => nemo.caches(kv, rows(false)),
                 _ => model.linear_layers().map(|l| Cache::new(kv, rows(l.is_some()), hp.n_head_kv, hp.head_dim)).collect(),
             },
@@ -1620,6 +1688,7 @@ impl Session {
             },
             graph,
             memory: if on_card { None } else { Memory::new(&model.state_sizes()) },
+            windows,
             times: Times::default(),
             expert_log: None,
             tokens: Vec::new(),
@@ -1671,16 +1740,17 @@ impl Session {
 
     /// Prompt tokens to evaluate per `forward` call, small enough that cancelling stays responsive.
     pub fn prefill_slice(&self) -> usize {
-        self.on_graph().map_or(256, |g| g.max_batch(false))
+        self.on_graph().map_or(SLICE, |g| g.max_batch(false))
     }
 
-    /// Whether `truncate` keeps exactly as many tokens as it is asked to.
-    pub fn cuts_anywhere(&self) -> bool {
-        self.model.memory_bytes() == 0
+    /// Whether `truncate` can always drop the tokens of the last `forward` and keep all others.
+    pub fn cuts_ends(&self) -> bool {
+        Memory::bytes(&self.model.state_sizes()) == 0
     }
 
     /// Drops the tokens after the first `n` and returns how many are left. Linear attention can only go back to a
-    /// checkpoint or to the start, so that may be fewer than `n`, and the tokens in between have to be read again.
+    /// checkpoint or to the start, and so can layers of Gemma 4 with a window if `n` is far back. So that may be fewer than
+    /// `n`, and the tokens in between have to be read again.
     #[must_use = "fewer tokens than asked for may be left"]
     pub fn truncate(&mut self, n: usize) -> usize {
         if n < self.len() {
@@ -1692,15 +1762,19 @@ impl Session {
                 }),
                 _ => n,
             };
+            let n = self.windows.as_mut().map_or(n, |w| w.rewind(n, &mut self.cache));
             self.tokens.truncate(n);
         }
         self.len()
     }
 
-    /// Marks the current position as one that `truncate` can go back to. Only the latest few are kept, and models
-    /// that can be cut anywhere need none.
+    /// Marks a position near the end as one that `truncate` can go back to: with linear attention the current one, and
+    /// with windows the one `OPENING` tokens before. Only the latest few are kept, and other models need none.
     pub fn checkpoint(&mut self) {
         let n = self.len();
+        if let Some(w) = &mut self.windows {
+            w.save(n.saturating_sub(OPENING), &self.cache);
+        }
         if let Some(m) = &mut self.memory {
             m.save(n);
         }
@@ -1767,6 +1841,13 @@ impl Session {
             return Err(Error::new(Code::OutOfMemory, "the conversation no longer fits in the context window")
                 .with_detail(format!("{} + {n} > {}", pos0, self.n_ctx)));
         }
+        if let Some(w) = &mut self.windows {
+            if n > w.most() {
+                return Err(Error::new(Code::OutOfMemory, "more tokens at once than this session has room for")
+                    .with_detail(format!("{n} > {}", w.most())));
+            }
+            w.write(pos0 + n);
+        }
         let d = hp.n_embd;
         let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
         let (qd, kvd) = (nh * hd, nkv * hd);
@@ -1780,7 +1861,12 @@ impl Session {
             let mut w = Worker::new();
             w.chosen = self.expert_log.is_some().then(Vec::new);
             let mut lines = String::new();
-            for (i, some) in toks.chunks(g.max_batch(all)).enumerate() {
+            let mut left = toks;
+            while !left.is_empty() {
+                let pos = pos0 + n - left.len();
+                let most = m.query_growth.map_or(usize::MAX, |q| q.same(pos)).min(g.max_batch(all));
+                let some;
+                (some, left) = left.split_at(most.min(left.len()));
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err(Error::new(Code::Cancelled, "cancelled"));
                 }
@@ -1790,7 +1876,6 @@ impl Session {
                 self.times.lap(None);
                 m.embed(some, g.input(some.len()));
                 self.times.lap(Some(part::EMBED));
-                let pos = pos0 + i * g.max_batch(all);
                 let mut experts = |layer: usize, xn: &[f32], out: &mut [f32]| {
                     let Ffn::Moe(moe) = &m.layers[layer].ffn else { unreachable!("the device was told which layers have experts") };
                     if self.cancel.load(Ordering::Relaxed) {
@@ -1887,6 +1972,12 @@ impl Session {
                         }
                         turns.turn(cpu, t, head);
                     }
+                });
+            }
+            if let Some(growth) = m.query_growth.filter(|g| pos0 + n > g.length) {
+                w.tokens(&mut q, qd, |_, t, row| {
+                    let by = growth.at(pos0 + t);
+                    row.iter_mut().for_each(|v| *v *= by);
                 });
             }
             let choice = a.index.as_ref().map(|index| {

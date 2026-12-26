@@ -8,10 +8,15 @@ use infer_core::graph::{GraphDevice, Timing};
 use infer_core::model::{Model, Session};
 use infer_vulkan::graph::{open_without, Without};
 use sha2::{Digest, Sha256};
+use std::panic::catch_unwind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "graph/gated.rs"]
+mod gated;
+#[path = "graph/growth.rs"]
+mod growth;
 #[path = "graph/linear.rs"]
 mod linear;
 
@@ -41,6 +46,8 @@ struct Shape {
     /// Experts in each layer, and how many of them a token uses. Without any, the layers have a dense network.
     experts: usize,
     used: usize,
+    /// How much the queries grow every 50 tokens, which makes it a Mistral 3.
+    growth: Option<f32>,
 }
 
 const SHAPE: Shape = Shape {
@@ -52,6 +59,7 @@ const SHAPE: Shape = Shape {
     types: [[Q4_K, Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K], [Q4_K; 7]],
     experts: 0,
     used: 0,
+    growth: None,
 };
 /// A token uses all experts, as rounding could turn the choice between two that are almost equal.
 const EXPERTS: Shape = Shape { experts: 4, used: 4, ..SHAPE };
@@ -194,21 +202,26 @@ fn model_file(shape: Shape) -> Vec<u8> {
         ("context_length", 2048),
         ("expert_count", shape.experts),
         ("expert_used_count", shape.used),
+        ("rope.scaling.original_context_length", 50),
     ];
+    let arch = if shape.growth.is_some() { "mistral3" } else { "llama" };
     let mut v = b"GGUF".to_vec();
     v.extend(3u32.to_le_bytes());
     v.extend((tensors.len() as u64).to_le_bytes());
-    v.extend((numbers.len() as u64 + 3).to_le_bytes());
-    for (key, value) in [("general.architecture", "llama"), ("tokenizer.ggml.model", "llama")] {
+    v.extend((numbers.len() as u64 + 4).to_le_bytes());
+    for (key, value) in [("general.architecture", arch), ("tokenizer.ggml.model", "llama")] {
         text(&mut v, key);
         v.extend(8u32.to_le_bytes());
         text(&mut v, value);
     }
     for (key, n) in numbers {
-        text(&mut v, &format!("llama.{key}"));
+        text(&mut v, &format!("{arch}.{key}"));
         v.extend(4u32.to_le_bytes());
         v.extend((n as u32).to_le_bytes());
     }
+    text(&mut v, &format!("{arch}.attention.temperature_scale"));
+    v.extend(6u32.to_le_bytes());
+    v.extend(shape.growth.unwrap_or(0.0).to_le_bytes());
     text(&mut v, "tokenizer.ggml.tokens");
     v.extend(9u32.to_le_bytes());
     v.extend(8u32.to_le_bytes());
@@ -318,12 +331,21 @@ fn tokens(seed: u64, n: usize, vocab: usize) -> Vec<u32> {
 /// Compares lists of logits. The largest gap measured is 0.046, from the different rounding of activations. A wrong
 /// mask or position gives more than 1.
 fn assert_close(what: &str, ours: &[Vec<f32>], theirs: &[Vec<f32>]) {
-    assert_eq!(ours.len(), theirs.len());
-    for (i, (a, b)) in ours.iter().zip(theirs).enumerate() {
-        let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|e| (e * e) as f64).sum::<f64>().sqrt();
-        let off = norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied());
-        assert!(off < 0.1, "{what}: result {i} is {off:.3} away from the CPU");
+    assert_within(0.1, what, ours, theirs);
+}
+
+fn assert_within(most: f64, what: &str, ours: &[Vec<f32>], theirs: &[Vec<f32>]) {
+    for (i, off) in distances(ours, theirs).into_iter().enumerate() {
+        assert!(off < most, "{what}: result {i} is {off:.4} away from the CPU");
     }
+}
+
+/// How far each list is from the other, relative to the length of the other as a vector.
+fn distances(ours: &[Vec<f32>], theirs: &[Vec<f32>]) -> Vec<f64> {
+    assert_eq!(ours.len(), theirs.len());
+    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|e| (e * e) as f64).sum::<f64>().sqrt();
+    let one = |(a, b): (&Vec<f32>, &Vec<f32>)| norm(&mut a.iter().zip(b).map(|(a, b)| a - b)) / norm(&mut b.iter().copied());
+    ours.iter().zip(theirs).map(one).collect()
 }
 
 /// Logits after each of several batch sizes, then of every token of a last batch.
@@ -353,6 +375,24 @@ fn graph_matches_the_cpu_with_and_without_card_features() {
         let (m, name) = file.gpu(without).unwrap();
         assert_close(&name, &logits(m), &cpu);
     }
+}
+
+/// The batches of `logits` start and end inside the steps, and one of them reaches over four.
+#[test]
+fn queries_that_grow_with_the_position() {
+    if no_gpu() {
+        return;
+    }
+    // Larger queries make the rounding of quantized products count for more, so this model has none.
+    let floats = Shape { types: [[F32; 7]; N_LAYER], output: Some(F32), ..SHAPE };
+    let plain = logits(TestModel::new("no-growth", floats).cpu());
+    let file = TestModel::new("growth", Shape { growth: Some(1.0), ..floats });
+    let cpu = logits(file.cpu());
+    let (m, name) = file.gpu(Without::default()).unwrap();
+    assert_close(&name, &logits(m), &cpu);
+    // The first three batches end in the first step.
+    assert_close("no growth", &plain[..3], &cpu[..3]);
+    assert!(catch_unwind(|| assert_close("no growth", &plain[3..], &cpu[3..])).is_err(), "the growth is too small to notice");
 }
 
 /// Compares a model with the CPU, with and without some features of the card.

@@ -2,7 +2,8 @@
 //! at the start of a feed-forward layer, or those of any set of experts.
 
 use super::kquant::{Kernel, Panel, PANEL, STRIP};
-use super::{Cpu, Parts, Pool};
+use super::{Cpu, Level, Parts, Pool};
+use crate::iq_tables::KVALUES_IQ4NL;
 use crate::quant::{act_format, vec_dot, GgmlType};
 use std::cell::RefCell;
 
@@ -24,12 +25,42 @@ pub const PACK_FROM: usize = 3;
 const PANEL_ROWS: usize = 64;
 const PANEL_BYTES: usize = 384 << 10;
 
+/// The x86-64 kernel for weights of four bits with a scale per 32: the values they stand for. Only `new` makes one, and
+/// only when the processor has AVX2.
+#[derive(Clone, Copy)]
+struct FourBit(&'static [i8; 16]);
+
+impl FourBit {
+    fn new(cpu: Cpu, ty: GgmlType) -> Option<FourBit> {
+        if !cfg!(target_arch = "x86_64") || cpu.level() == Level::Plain {
+            return None;
+        }
+        match ty {
+            GgmlType::Q4_0 => Some(FourBit(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7])),
+            GgmlType::Iq4Nl => Some(FourBit(&KVALUES_IQ4NL)),
+            _ => None,
+        }
+    }
+
+    /// Dot product of a weight row with an activation row.
+    fn dot(self, w: &[u8], act: &[u8]) -> f32 {
+        let blocks = w.len() / 18;
+        assert!(act.len() >= blocks * 34);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `new` saw that the processor has the features, and both slices hold `blocks` blocks.
+        return unsafe { super::x86::dot_4bit(self.0, w.as_ptr(), act.as_ptr(), blocks) };
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("`new` makes none here, not even for {:?}", self.0)
+    }
+}
+
 /// A `Product` cut into tasks of `step` rows.
 struct Cut<'a> {
     ty: GgmlType,
     kernel: Option<Kernel>,
     /// The kernel unpacks the weights into panels.
     panels: bool,
+    four_bit: Option<FourBit>,
     cols: usize,
     row_bytes: usize,
     weights: &'a [u8],
@@ -79,6 +110,7 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
         ty: p.ty,
         kernel,
         panels,
+        four_bit: FourBit::new(cpu, p.ty),
         cols: p.cols,
         row_bytes,
         weights: p.weights,
@@ -105,7 +137,10 @@ impl Cut<'_> {
                     for (t, a) in self.act.chunks_exact(self.act_bytes).enumerate() {
                         let v = match self.kernel {
                             Some(k) => k.dot(w, a),
-                            None => vec_dot(self.ty, w, a, self.cols),
+                            None => match self.four_bit {
+                                Some(k) => k.dot(w, a),
+                                None => vec_dot(self.ty, w, a, self.cols),
+                            },
                         };
                         // SAFETY: only the task that has row `r` writes to it.
                         unsafe { self.out.slice(t * self.rows + r, 1)[0] = v };
@@ -230,6 +265,32 @@ mod tests {
                     products(cpu, &pool, vec![Product { ty, cols, weights: &w, act: &act, out: &mut out }]);
                     let want = vec_dot(ty, &w[..ty.row_bytes(cols)], &act[..584], cols);
                     assert!(out.iter().all(|v| (v - want).abs() <= 1e-5 * want.abs()), "{} {}: {want} {out:?}", cpu.name(), ty.name());
+                }
+            }
+        }
+    }
+
+    /// Random blocks hold every value of a table, and activations of all 127 are the ones that would not fit 16 bits.
+    #[test]
+    fn four_bit_kernels_match_the_plain_code() {
+        let pool = Pool::new(2);
+        let (rows, cols) = (5, 288);
+        for ty in [GgmlType::Q4_0, GgmlType::Iq4Nl] {
+            let (mut w, x) = data(ty, rows, cols, 3);
+            // The first row holds only the value furthest from zero.
+            w[..ty.row_bytes(cols)].chunks_exact_mut(18).for_each(|b| b[2..].fill(0));
+            for x in [x, vec![1.0; 3 * cols], vec![-1.0; 3 * cols]] {
+                let mut act = vec![0u8; 3 * act_format(ty).row_bytes(cols)];
+                quantize(Cpu::all()[0], act_format(ty), &x, &mut act);
+                for cpu in Cpu::all() {
+                    let mut out = vec![0f32; 3 * rows];
+                    products(cpu, &pool, vec![Product { ty, cols, weights: &w, act: &act, out: &mut out }]);
+                    for (t, a) in act.chunks_exact(act.len() / 3).enumerate() {
+                        for (r, row) in w.chunks_exact(ty.row_bytes(cols)).enumerate() {
+                            let (got, want) = (out[t * rows + r], vec_dot(ty, row, a, cols));
+                            assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{} {}: {got} {want}", cpu.name(), ty.name());
+                        }
+                    }
                 }
             }
         }

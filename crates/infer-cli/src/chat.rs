@@ -25,6 +25,8 @@ pub struct Chat {
     pub cfg: Config,
     pub system: String,
     pub model_name: String,
+    /// The question that began the history of the last prompt.
+    oldest: Option<i64>,
 }
 
 pub fn sampler_params(cfg: &Config) -> SamplerParams {
@@ -74,6 +76,24 @@ fn fitting<P>(turns: usize, mut build: impl FnMut(usize) -> Result<P>, fits: imp
     best.map_or_else(|| build(turns), Ok)
 }
 
+/// Like [`fitting`] for the next message of a chat whose last prompt left out the first `before` turns. While it fits
+/// `room`, this one leaves out the same ones, so the cache holds its start. When more have to go, a quarter of the room is
+/// freed at once, so that the next messages can leave out the same again.
+fn keeping<P>(turns: usize, before: usize, room: usize, mut build: impl FnMut(usize) -> Result<P>, len: impl Fn(&P) -> usize) -> Result<P> {
+    let same = build(before)?;
+    if len(&same) <= room {
+        return Ok(same);
+    }
+    let mut shorten = |most| fitting(turns - before, |more| build(before + more), |p| len(p) <= most);
+    let low = room - room / 4;
+    let short = shorten(low)?;
+    if len(&short) <= low {
+        Ok(short)
+    } else {
+        shorten(room)
+    }
+}
+
 fn session(model: &Arc<Model>, cfg: &Config) -> Session {
     Session::new(model.clone(), cfg.context.clamp(256, model.hp.n_ctx_train.max(256)))
 }
@@ -84,7 +104,7 @@ impl Chat {
         let system = cfg.system_prompt.clone();
         let model_name = model.name.clone();
         let renderer = model.template.clone().map(Renderer::new);
-        let mut c = Chat { model, sess, renderer, store, conv: 0, leaf: None, cfg, system, model_name };
+        let mut c = Chat { model, sess, renderer, store, conv: 0, leaf: None, cfg, system, model_name, oldest: None };
         c.new_chat()?;
         Ok(c)
     }
@@ -110,6 +130,7 @@ impl Chat {
     pub fn new_chat(&mut self) -> Result<()> {
         self.conv = self.store.new_conversation(&self.model_name, &self.system)?;
         self.leaf = None;
+        self.oldest = None;
         Ok(())
     }
 
@@ -119,11 +140,14 @@ impl Chat {
         self.conv = id;
         self.system = c.system;
         self.leaf = self.store.last_leaf(id)?;
+        self.oldest = None;
         Ok(())
     }
 
     pub fn set_system(&mut self, text: &str) -> Result<()> {
         self.system = text.to_string();
+        // The new one is read from the start anyway, and it may leave room for older turns.
+        self.oldest = None;
         self.store.set_system(self.conv, text)
     }
 
@@ -135,8 +159,8 @@ impl Chat {
     }
 
     /// The prompt for `text` after the answered questions in `hist`, without the oldest of them if they don't fit the
-    /// context, as tokens and as text.
-    fn prompt(&self, hist: &[StoredMessage], text: &str, max_new: usize) -> Result<(Vec<u32>, String)> {
+    /// context, as tokens and as text. With them comes how many were left out.
+    fn prompt(&self, hist: &[StoredMessage], text: &str, max_new: usize) -> Result<(Vec<u32>, String, usize)> {
         let renderer = self.renderer.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let turns = answered(hist);
         let build = |left_out: usize| {
@@ -148,9 +172,10 @@ impl Chat {
             messages.push(json!({ "role": "user", "content": text }));
             let vars = json!({ "messages": messages, "add_generation_prompt": true, "enable_thinking": self.cfg.thinking });
             let text = renderer.render(vars)?;
-            Ok((self.model.tok.encode(&text, true, true), text))
+            Ok((self.model.tok.encode(&text, true, true), text, left_out))
         };
-        fitting(turns.len(), build, |(ids, _)| ids.len() + max_new <= self.sess.n_ctx)
+        let before = turns.iter().position(|t| Some(t[0].id) == self.oldest).unwrap_or(0);
+        keeping(turns.len(), before, self.sess.n_ctx.saturating_sub(max_new), build, |(ids, ..)| ids.len())
     }
 
     /// Sends a user message and streams the reply through `on`. Both messages are saved, or none of them after an error, so
@@ -158,7 +183,8 @@ impl Chat {
     pub fn send(&mut self, text: &str, mut on: impl FnMut(Part, &str)) -> Result<GenStats> {
         let stopped = || Error::new(Code::Cancelled, "stopped before the answer began");
         let max_new = (self.sess.n_ctx / 2).clamp(64, 4096);
-        let (ids, prompt) = self.prompt(&self.history()?, text, max_new)?;
+        let hist = self.history()?;
+        let (ids, prompt, left_out) = self.prompt(&hist, text, max_new)?;
         if ids.len() >= self.sess.n_ctx {
             return Err(Error::new(Code::Invalid, "the message is longer than the context window"));
         }
@@ -212,6 +238,7 @@ impl Chat {
             stats.decode_tps(),
         )?;
         self.leaf = Some(reply);
+        self.oldest = Some(answered(&hist).get(left_out).map_or(user, |t| t[0].id));
         Ok(stats)
     }
 }
@@ -277,6 +304,46 @@ pub mod tests {
         assert!(chat.sess.forward(&[5], false).is_ok());
         stop.store(true, Ordering::Relaxed);
         assert_eq!(chat.sess.forward(&[5], false).unwrap_err().code, Code::Cancelled);
+    }
+
+    #[test]
+    fn a_full_context_keeps_its_start_for_a_while() {
+        let model = model("full", TEMPLATE);
+        let answer = |sess: &mut Session, prompt: &[u32]| {
+            let mut reply = Vec::new();
+            let mut sampler = Sampler::new(SamplerParams::default());
+            let stats = generate(sess, prompt, &mut sampler, 16, |id| {
+                reply.push(id);
+                true
+            });
+            (reply, prompt.len() - stats.unwrap().reused_tokens)
+        };
+        // A chat of 30 messages with room for 512 tokens. Returns how many tokens it reads.
+        let chat = |keeps: bool| {
+            let mut sess = Session::new(model.clone(), 1024);
+            let (mut before, mut read) = (0, 0);
+            for turns in 0..30 {
+                let build = |left_out: usize| {
+                    let history: String = (left_out..turns).map(|i| format!("{i} hello\nHello world\n")).collect();
+                    Ok((left_out, model.tok.encode(&format!("be kind\n{history}{turns} <|hello|>"), true, true)))
+                };
+                let (left_out, prompt) = match keeps {
+                    true => keeping(turns, before, 512, build, |(_, ids)| ids.len()),
+                    false => fitting(turns, build, |(_, ids)| ids.len() <= 512),
+                }
+                .unwrap();
+                before = left_out;
+                let (reply, new) = answer(&mut sess, &prompt);
+                let (from_nothing, all) = answer(&mut Session::new(model.clone(), 1024), &prompt);
+                assert_eq!((&reply, all), (&from_nothing, prompt.len()));
+                assert!(!reply.is_empty() && prompt.len() <= 512);
+                read += new;
+            }
+            assert!(before > 0, "the chat never got too long");
+            read
+        };
+        let (kept, moved) = (chat(true), chat(false));
+        assert!(kept * 2 < moved, "{kept} {moved}");
     }
 
     #[test]

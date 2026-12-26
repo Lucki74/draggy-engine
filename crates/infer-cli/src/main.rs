@@ -233,6 +233,7 @@ pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>
 
 pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     let start = Instant::now();
+    infer_core::loading::reset();
     let m = load_on_backend(p)?;
     log::debug!("load: {} ms for the whole model", start.elapsed().as_millis());
     mark("the model is loaded");
@@ -259,10 +260,14 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
         }
     }
     let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
-    if let Some(a) = &acc {
-        eprintln!("backend: {}", a.name());
-    }
-    Ok(Arc::new(Model::load_with(p, acc)?))
+    let model = match acc {
+        Some(a) => {
+            eprintln!("backend: {}", a.name());
+            Model::load_with(p, Some(a))
+        }
+        None => Model::load_for_cpu(p),
+    };
+    Ok(Arc::new(model?))
 }
 
 /// Opens a GPU that runs whole tokens.
@@ -457,7 +462,7 @@ fn run() -> Result<()> {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let ids = m.tok.encode(&prompt, true, true);
-            let mut s = Session::new(m.clone(), ids.len() + 1);
+            let mut s = Session::whole(m.clone(), ids.len() + 1);
             let l = s.forward(&ids, false)?;
             let mut idx: Vec<usize> = (0..l.len()).collect();
             idx.sort_by(|a, b| l[*b].partial_cmp(&l[*a]).unwrap());
@@ -492,7 +497,7 @@ fn run() -> Result<()> {
             let m = load_model(&c.model)?;
             let n_vocab = m.hp.n_vocab as u32;
             let ids: Vec<u32> = (0..prompt_len as u32).map(|i| 1000 + (i * 7919) % (n_vocab - 1000).max(1)).collect();
-            let mut s = Session::new(m.clone(), prompt_len + gen + 1);
+            let mut s = Session::whole(m.clone(), prompt_len + gen + 1);
             mark("the session has its memory");
             let mut sampler = Sampler::new(SamplerParams::greedy());
             println!("model {} ({:.2} GiB)", m.name, m.file_bytes as f64 / 1073741824.0);

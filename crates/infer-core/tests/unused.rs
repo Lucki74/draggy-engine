@@ -9,6 +9,7 @@ use common::nemochonk::{nemochonk, nemochonk_plain};
 use common::*;
 use infer_core::embed::Embedder;
 use infer_core::model::{Model, Session};
+use infer_core::tokenizer::Tokenizer;
 use infer_core::{Code, Error};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -207,5 +208,21 @@ fn every_weight_of_a_checkpoint_is_used_or_refused() {
     for name in ["model.layers.0.mlp.down_proj.bias", "model.layers.1.input_layernorm.weight", "new"] {
         let e = load_checkpoint(name).err().unwrap();
         assert!(e.code == Code::UnsupportedArch && e.message.ends_with(&format!(": {name}")), "{e}");
+    }
+}
+
+/// Such files exist to test tokenizers. They end right after their settings.
+#[test]
+fn a_file_without_weights_says_so_and_still_splits_text() {
+    for whole in [gemma3(), nomic()] {
+        let mut g = whole.clone();
+        g.tensors.clear();
+        assert_ne!(g.bytes().len() % 32, 0, "a file that ends where weights could begin shows nothing");
+        for e in [on_disk(&g, Model::load).err(), on_disk(&g, Embedder::load).err()] {
+            let e = e.expect("a model without weights can't run");
+            assert!(e.code == Code::MissingTensor && e.message.contains("no model weights"), "{e}");
+        }
+        let ids = |g: &Gguf| on_disk(g, Tokenizer::open).unwrap().encode("The cat sat.", true, true);
+        assert_eq!(ids(&g), ids(&whole));
     }
 }
