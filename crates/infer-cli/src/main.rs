@@ -46,6 +46,11 @@ struct Common {
     threads: Option<usize>,
 }
 
+/// For a count where 0 would leave nothing to measure or compare.
+fn at_least_one() -> clap::builder::RangedU64ValueParser<usize> {
+    clap::builder::RangedU64ValueParser::new().range(1..)
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Show CPU, memory and OS details
@@ -104,7 +109,7 @@ enum Cmd {
     Bench {
         #[command(flatten)]
         c: Common,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, default_value_t = 128, value_parser = at_least_one())]
         prompt_len: usize,
         #[arg(short = 'n', long, default_value_t = 64)]
         gen: usize,
@@ -125,15 +130,15 @@ enum Cmd {
         /// Folder containing llama-server
         #[arg(long)]
         llama_dir: PathBuf,
-        #[arg(short, long, default_value = "The capital of France is")]
+        #[arg(short, long, default_value = "The capital of France is", conflicts_with = "text")]
         prompt: String,
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 16, value_parser = at_least_one(), conflicts_with = "text")]
         steps: usize,
         /// Compare over this text file instead of continuing the prompt
         #[arg(long)]
         text: Option<PathBuf>,
         /// Pieces of 512 tokens to take from the text; 255 tokens of each are compared
-        #[arg(long, default_value_t = 9)]
+        #[arg(long, default_value_t = 9, value_parser = at_least_one(), requires = "text")]
         pieces: usize,
         /// Fail when mean KL exceeds this
         #[arg(long, default_value_t = 0.02)]
@@ -227,7 +232,7 @@ pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>
         "vulkan" | "metal" | "gpu" => infer_vulkan::open(arg).map(Some).map_err(|e| Error::new(Code::Io, e)),
         "cuda" => infer_cuda::open(arg).map(Some).map_err(|e| Error::new(Code::Io, e)),
         "auto" => Ok(infer_cuda::open("auto").or_else(|_| infer_vulkan::open("auto")).ok()),
-        o => Err(Error::new(Code::Io, format!("unknown backend '{o}' (cpu, cuda, vulkan, metal, vulkan:N, auto)"))),
+        o => Err(Error::new(Code::Io, format!("unknown backend '{o}' (cpu, cuda, cuda:N, vulkan, vulkan:N, vulkan-graph, metal, auto)"))),
     }
 }
 
@@ -279,6 +284,12 @@ fn open_graph(arg: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
 #[cfg(target_os = "macos")]
 fn open_graph(_: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
     Err("macOS has no Vulkan driver".into())
+}
+
+/// Made-up token ids for `bench`, from id 1000 on where the vocabulary reaches that far.
+fn bench_ids(len: usize, n_vocab: u32) -> Vec<u32> {
+    let span = n_vocab.saturating_sub(1000).max(1);
+    (0..len as u32).map(|i| (1000 + (i.wrapping_mul(7919)) % span) % n_vocab.max(1)).collect()
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -496,7 +507,7 @@ fn run() -> Result<()> {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let n_vocab = m.hp.n_vocab as u32;
-            let ids: Vec<u32> = (0..prompt_len as u32).map(|i| 1000 + (i * 7919) % (n_vocab - 1000).max(1)).collect();
+            let ids: Vec<u32> = bench_ids(prompt_len, n_vocab);
             let mut s = Session::whole(m.clone(), prompt_len + gen + 1);
             mark("the session has its memory");
             let mut sampler = Sampler::new(SamplerParams::greedy());
@@ -667,6 +678,31 @@ mod tests {
     fn long_values_are_cut_between_two_characters() {
         assert_eq!(shortened(&"é".repeat(120)), "é".repeat(120));
         assert_eq!(shortened(&format!("a{}", "é".repeat(120))), format!("a{}…", "é".repeat(119)));
+    }
+
+    #[test]
+    fn flags_that_would_check_nothing_are_refused() {
+        let parse = |args: &str| Cli::try_parse_from(args.split(' ')).map(|_| ()).map_err(|e| e.kind());
+        let parity = "draggy-engine parity m.gguf --llama-dir bin";
+        for wrong in ["--steps 0", "--text t.txt --pieces 0"] {
+            assert_eq!(parse(&format!("{parity} {wrong}")), Err(clap::error::ErrorKind::ValueValidation), "{wrong}");
+        }
+        for wrong in ["--text t.txt --steps 4", "--text t.txt --prompt hi"] {
+            assert_eq!(parse(&format!("{parity} {wrong}")), Err(clap::error::ErrorKind::ArgumentConflict), "{wrong}");
+        }
+        assert_eq!(parse(&format!("{parity} --pieces 3")), Err(clap::error::ErrorKind::MissingRequiredArgument));
+        for right in ["", " --steps 4 --prompt hi", " --text t.txt --pieces 3", " --text t.txt"] {
+            assert_eq!(parse(&format!("{parity}{right}")), Ok(()), "{right}");
+        }
+        assert_eq!(parse("draggy-engine bench m.gguf --prompt-len 0"), Err(clap::error::ErrorKind::ValueValidation));
+    }
+
+    #[test]
+    fn bench_ids_stay_inside_the_vocabulary() {
+        assert_eq!(bench_ids(3, 32000), [1000, 8919, 16838]);
+        for n_vocab in [1, 300, 1000, 1001] {
+            assert!(bench_ids(64, n_vocab).iter().all(|id| *id < n_vocab), "{n_vocab}");
+        }
     }
 
     #[test]
