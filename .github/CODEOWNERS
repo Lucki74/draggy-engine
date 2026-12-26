@@ -1,0 +1,10 @@
+# Who reviews what.
+# Co-maintainers go on the `*` line next to the owner, e.g. `*  @Lucki74 @someone`.
+# The paths below stay owner-only, so adding someone to `*` does not give them
+# the workflows, the release process or the dependency lockfiles.
+*                       @Lucki74 @Starwaves1
+
+/.github/               @Lucki74
+/SECURITY.md            @Lucki74
+/Cargo.toml             @Lucki74
+/Cargo.lock             @Lucki74

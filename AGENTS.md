@@ -26,7 +26,7 @@ cargo test --release --workspace -q
 When code that only Windows builds has changed, run `scripts/check-windows.sh` on Linux before pushing. It runs clippy for Windows.
 It needs `rustup target add x86_64-pc-windows-msvc` once (115 MB) and no Windows compiler. It links and runs nothing, so CI still has to pass.
 
-The CPU backend picks its kernels when it starts: AVX-512, AVX-VNNI, AVX2 or plain code. `DRAGGY_CPU=avx512`, `avx-vnni`, `avx2` or `plain` picks one the processor has, and `probe` prints the choice. The tests in `src/cpu` run every level the processor has and compare it with the plain code.
+The CPU backend picks its kernels when it starts: AVX-512, AVX-VNNI or AVX2 on x86-64, NEON with or without SDOT on 64-bit ARM, or plain code. `DRAGGY_CPU=avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain` picks one the processor has, and `probe` prints the choice. The tests in `src/cpu` run every level the processor has and compare it with the plain code.
 
 Model tests read `DRAGGY_TEST_MODEL` (a small Llama-family GGUF, for example `.local/models/smollm2-Q8_0.gguf`). Without it they skip and print a note.
 
@@ -56,7 +56,7 @@ GLSL lives in `crates/infer-vulkan/shaders/ggml`. After changing it run `crates/
 
 ## Code rules
 
-- `infer-core` is `#![deny(unsafe_code)]`. `unsafe` is allowed only in `mmap.rs`, `simd.rs` and `cpu/`, in `infer-cuda` for the driver FFI, and in `infer-vulkan/src/graph/vk.rs` for the Vulkan calls.
+- `infer-core` is `#![deny(unsafe_code)]`. `unsafe` is allowed only in `mmap.rs`, `simd.rs` and `cpu/`, in `infer-cuda` for the driver FFI, and in `infer-vulkan/src/graph/vk/` for the Vulkan calls.
 - Parsers (GGUF, safetensors, template) take untrusted input. Bounds-check everything, return `Error`, never panic. Keep the robustness tests and fuzz targets passing.
 - Errors carry a code (`E####`) and a plain message. The CLI prints `E####: msg` to stderr and exits 1.
 - Quant layouts and rounding follow ggml (MIT) so results match llama.cpp. Legacy blocks pair with Q8_0 activations, K-quants and IQ with Q8_K, F16/BF16/F32 with F32.

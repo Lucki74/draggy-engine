@@ -145,7 +145,9 @@ impl Gguf {
                 t.data.iter().for_each(|v| data.extend(v.to_le_bytes()));
             }
         }
-        out.resize(out.len().next_multiple_of(32), 0);
+        if !data.is_empty() {
+            out.resize(out.len().next_multiple_of(32), 0);
+        }
         out.extend(data);
         out
     }

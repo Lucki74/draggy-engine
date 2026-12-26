@@ -12,7 +12,7 @@ mod tools;
 mod worker;
 
 use crate::renderer::Renderer;
-use api::{Form, Labels, Refusal, Served};
+use api::{Form, Labels, Refusal};
 use clap::Args;
 use embeddings::Embeddings;
 use format::Format;
@@ -271,6 +271,16 @@ fn no_room(need: u64, free: u64) -> Error {
     Error::new(Code::OutOfMemory, message)
 }
 
+/// Tells the thread that listens to a client to end, even when the reply ends in a panic. Its handle of the socket
+/// would keep the connection open and the client waiting.
+struct Leave<'a>(&'a AtomicBool);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Counts a connection for as long as it lives.
 struct Place<'a>(&'a AtomicUsize);
 
@@ -396,23 +406,16 @@ impl Server {
         if !known {
             return Ok(Err(Refusal::not_found()));
         }
-        let Some(loaded) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
-        let served = Served {
-            model: &loaded.model,
-            n_ctx: loaded.n_ctx,
-            defaults: &loaded.defaults,
-            renderer: loaded.renderer.as_ref(),
-            format: loaded.format.as_ref(),
-        };
+        let Some(served) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
         if REPLIES.contains(&r.path.as_str()) {
-            return self.while_there(sock, |sock, cancel| self.write(sock, &served, r, cancel));
+            return self.while_there(sock, |sock, cancel| self.write(sock, served, r, cancel));
         }
         // What a body turns into can take 90 times its size.
         let room = self.room.take(r.body.len());
         let body = match r.path.as_str() {
             "/health" => Ok(json!({ "status": "ok" })),
-            "/props" => Ok(api::props(&served, &self.path)),
-            "/v1/models" => Ok(api::models(&served, &self.path, now())),
+            "/props" => Ok(api::props(served, &self.path)),
+            "/v1/models" => Ok(api::models(served, &self.path, now())),
             "/tokenize" => api::parse_body(&r.body).and_then(|b| served.tokenize(&b)),
             _ => api::parse_body(&r.body).and_then(|b| served.apply_template(&b)),
         };
@@ -468,8 +471,9 @@ impl Server {
         let Ok(listener) = listener else {
             return Ok(Err(Error::new(Code::Busy, "too many threads are running").into()));
         };
+        let leave = Leave(&cancel);
         let outcome = answer(sock, &cancel);
-        cancel.store(true, Ordering::Relaxed);
+        drop(leave);
         if matches!(outcome, Ok(Err(_))) {
             // The refusal is still to be written, and the listener leaves when the client does.
             return outcome;
@@ -482,7 +486,7 @@ impl Server {
     fn write(
         &self,
         sock: &mut TcpStream,
-        served: &Served,
+        served: &Loaded,
         r: http::Request,
         cancel: &Arc<AtomicBool>,
     ) -> io::Result<std::result::Result<(), Refusal>> {
@@ -505,18 +509,7 @@ impl Server {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let (tx, events) = channel();
-        let job = Job {
-            prompt: g.prompt,
-            sampling: g.sampling,
-            max_new: g.max_new,
-            stops: g.stops,
-            reuse: g.reuse,
-            split: g.split,
-            budget: g.budget,
-            limits: g.limits,
-            events: tx,
-            cancel: cancel.clone(),
-        };
+        let job = Job { task: g.task, events: tx, cancel: cancel.clone() };
         if let Err(e) = self.queue.push(job) {
             return Ok(Err(e.into()));
         }
@@ -680,6 +673,7 @@ pub mod tiny;
 #[cfg(test)]
 mod tests {
     use super::text::Split;
+    use super::worker::Task;
     use super::*;
     use clap::Parser;
     use infer_core::graph::{Decoder, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, StepTime, Timing};
@@ -849,14 +843,16 @@ mod tests {
         let (events, replies) = channel();
         for _ in 0..3 {
             let job = Job {
-                prompt: vec![1, 2],
-                sampling: SamplerParams::greedy(),
-                max_new: 1,
-                stops: Vec::new(),
-                reuse: true,
-                split: Split::off(),
-                budget: None,
-                limits: Default::default(),
+                task: Task {
+                    prompt: vec![1, 2],
+                    sampling: SamplerParams::greedy(),
+                    max_new: 1,
+                    stops: Vec::new(),
+                    reuse: true,
+                    split: Split::off(),
+                    budget: None,
+                    limits: Default::default(),
+                },
                 events: events.clone(),
                 cancel: Arc::default(),
             };
@@ -866,5 +862,19 @@ mod tests {
         assert_eq!((e.code, e.detail.as_str()), (Code::Backend, "no room"));
         let failures = replies.try_iter().filter(|e| matches!(e, Event::Failed(e) if e.detail == "lost")).count();
         assert_eq!(failures, 3, "each job had a session of its own");
+    }
+
+    #[test]
+    fn a_reply_that_panics_closes_its_connection() {
+        let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let answer = std::thread::spawn(move || {
+            let _ = server.while_there(&mut sock, |_, _| panic!("made up"));
+        });
+        assert!(answer.join().is_err());
+        assert_eq!(client.read(&mut [0]).expect("the server closes the connection"), 0);
     }
 }
