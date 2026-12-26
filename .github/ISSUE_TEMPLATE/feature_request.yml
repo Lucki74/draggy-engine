@@ -1,0 +1,60 @@
+name: Feature request
+description: Suggest an idea or improvement for draggy-engine.
+title: "[Feature]: "
+labels: ["feature"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem it solves
+      description: What problem or limitation does this feature address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How would you like it to work? For a model, name its architecture and link a file.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you've thought about.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - CPU
+        - CUDA
+        - Vulkan
+        - Models
+        - Server
+        - Speed
+        - CLI and chat
+        - Other
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platforms
+      description: Pick one only if the request is about that platform.
+      options:
+        - All platforms
+        - Windows
+        - Linux
+        - macOS
+      default: 0
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues
+          required: true

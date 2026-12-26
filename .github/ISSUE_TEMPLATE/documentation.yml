@@ -1,0 +1,49 @@
+name: Documentation
+description: Something in the README, another Markdown file or the command help is wrong, missing or out of date.
+title: "[Docs]: "
+labels: ["docs"]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Where is it?
+      description: The file and its section, or the command whose help text it is.
+      placeholder: README.md, Backends
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is wrong with it?
+      options:
+        - Out of date
+        - Incorrect
+        - Missing
+        - Unclear
+        - Broken link or image
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: What does it say now, and what should it say? If the engine behaves differently from the text, describe what you see.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Commit or build
+      description: Helps tell whether the text is behind the code.
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues
+          required: true

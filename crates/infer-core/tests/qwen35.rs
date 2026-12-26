@@ -287,7 +287,7 @@ fn a_cut_never_leaves_the_memory_of_dropped_tokens() {
         let m = load(&model(&s()));
         let toks = ids(&recorded(name)["prompt"]);
         let mut s = Session::new(m.clone(), 128);
-        assert!(!s.cuts_anywhere());
+        assert!(!s.cuts_ends());
         for (upto, n) in [(10, 10), (20, 20), (30, 30)] {
             s.forward(&toks[s.len()..upto], false).unwrap();
             s.checkpoint();
@@ -463,27 +463,29 @@ fn a_cancelled_run_leaves_the_memory_alone() {
 }
 
 #[test]
-fn whole_token_backends_never_get_the_model() {
-    for (name, s) in MEMORIES {
-        let mut m = open(&model(&s()).bytes(), None).unwrap();
+fn whole_token_backends_never_get_what_they_lack() {
+    let refused = |s: &Sizes, says: &str| {
+        let mut m = open(&model(s).bytes(), None).unwrap();
         let Err(LoadError::Unsupported(why)) = m.use_graph(&WholeTokens) else { panic!("no refusal") };
-        assert!(why.contains("rotary positions on split halves"), "{why}");
+        assert!(why.contains(says), "{why}");
+        m
+    };
+    for (name, s, says) in [
+        ("experts", experts(), "shared experts"),
+        ("sparse", sparse(), "shared experts"),
+        ("joined_sparse", joined_sparse(), "an n-gram table"),
+    ] {
+        let m = refused(&s, says);
         // It still runs on the CPU.
-        assert!(divergence(&Arc::new(m), &recorded(name)).abs() < LIMIT_F32);
+        let most = if s.q8 { LIMIT_Q8 } else { LIMIT_F32 };
+        assert!(divergence(&Arc::new(m), &recorded(name)).abs() < most, "{name}");
     }
-    // Linear attention alone could run there, but not with a table of n-grams.
-    let mut s = sparse();
-    s.layers.fill(true);
-    s.qwen4.as_mut().unwrap().table.as_mut().unwrap().layer = 0;
-    let mut m = open(&model(&s).bytes(), None).unwrap();
-    let Err(LoadError::Unsupported(why)) = m.use_graph(&WholeTokens) else { panic!("no refusal") };
-    assert!(why.contains("n-gram table"), "{why}");
-    // A model that only has the streams and the index of Qwen4 is refused as well.
-    let mut s = sparse();
-    s.layers.fill(false);
+    // The other parts of Qwen4.
+    let mut s = Sizes { list_layers: true, ..joined_sparse() };
     s.qwen4.as_mut().unwrap().table = None;
-    let mut m = open(&model(&s).bytes(), None).unwrap();
-    assert!(matches!(m.use_graph(&WholeTokens), Err(LoadError::Unsupported(_))));
+    refused(&s, "hyper-connections");
+    s.layers.fill(false);
+    refused(&s, "sparse attention");
 }
 
 #[test]

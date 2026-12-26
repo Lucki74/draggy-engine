@@ -176,7 +176,7 @@ Each model is a spec file: `model_type` and `architectures` select a composition
 
 | Backend | Approach | Notes |
 | --- | --- | --- |
-| CPU | `std::arch` intrinsics with runtime dispatch (AVX2, AVX-VNNI and AVX-512 today, NEON and i8mm later), own threads, products in blocks of rows and tokens | Reference for the parity suite. `gemm` crate only for float GEMM. |
+| CPU | `std::arch` intrinsics with runtime dispatch (AVX2, AVX-VNNI, AVX-512, NEON and SDOT today, i8mm later), own threads, products in blocks of rows and tokens | Reference for the parity suite. `gemm` crate only for float GEMM. |
 | Vulkan | `ash`, GLSL to SPIR-V at build time, cooperative matrix when profitable | The portable GPU path for AMD, Intel and NVIDIA on Windows and Linux. |
 | Metal | `objc2-metal`, MSL compiled at build time on macOS, simdgroup matrices | Whether `objc2-metal` exposes simdgroup matrices is unverified (U). |
 | CUDA | `cudarc` with dynamic loading, NVRTC or prebuilt cubin | No toolkit needed at build time. Never bundle `libcuda`; load the user's driver. Check the EULA's redistribution list before shipping NVRTC. |

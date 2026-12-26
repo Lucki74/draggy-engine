@@ -44,6 +44,10 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   follow src/models/nemochonk.cpp, src/llama-graph.cpp and
   ggml/src/ggml-cpu/ops.cpp at the same commit, and the scores in
   crates/infer-core/tests/data/nemochonk.json were computed with llama.cpp.
+  The queries of Mistral 3 that grow with their position (model.rs and graph.rs)
+  follow src/models/mistral3.cpp and src/llama-graph.cpp at the same commit, and
+  the scores in crates/infer-core/tests/data/options.json were computed with
+  llama.cpp.
   llama.cpp also serves as the comparison oracle in the parity tests; its
   binaries are not distributed with this project.
   The Vulkan shaders in crates/infer-vulkan/shaders/ggml, and the compiled

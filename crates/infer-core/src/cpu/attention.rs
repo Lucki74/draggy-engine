@@ -21,6 +21,11 @@ pub enum KvType {
 }
 
 impl KvType {
+    /// The type that `DRAGGY_KV` names.
+    pub fn from_env() -> KvType {
+        std::env::var("DRAGGY_KV").ok().and_then(|s| KvType::parse(&s)).unwrap_or_default()
+    }
+
     pub fn parse(s: &str) -> Option<KvType> {
         match s.to_ascii_lowercase().as_str() {
             "f16" => Some(KvType::F16),
@@ -50,6 +55,24 @@ impl Data {
         }
     }
 
+    /// Copies `n` values of `from` as they are stored, all counted in values. Both ends are ends of blocks in Q8_0.
+    fn copy(&mut self, to: usize, from: &Data, at: usize, n: usize) {
+        match (self, from) {
+            (Data::F16(d), Data::F16(s)) => d[to..to + n].copy_from_slice(&s[at..at + n]),
+            (Data::Q8_0(d), Data::Q8_0(s)) => {
+                d[q8_bytes(to)..q8_bytes(to + n)].copy_from_slice(&s[q8_bytes(at)..q8_bytes(at + n)]);
+            }
+            _ => unreachable!("a copy has the type of its cache"),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Data::F16(d) => size_of_val(&d[..]),
+            Data::Q8_0(d) => d.len(),
+        }
+    }
+
     /// Values from `at` on.
     fn read(&self, cpu: Cpu, at: usize, out: &mut [f32]) {
         match self {
@@ -72,8 +95,12 @@ enum DataParts<'a> {
 ///
 /// Values lie row after row, and so do keys in Q8_0, whose blocks run along a row. Keys in F16 lie block after
 /// block, and in a block the 64 rows of the first dimension come first, then those of the second.
+///
+/// A cache that wraps holds the last rows of a text of any length: position `p` lies in row `p % rows`. As `rows` is a
+/// multiple of `BLOCK`, a position has the same place in its block as without that.
 pub struct Cache {
     rows: usize,
+    wraps: bool,
     heads: usize,
     dim: usize,
     keys: Data,
@@ -83,27 +110,82 @@ pub struct Cache {
 impl Cache {
     /// Room for `rows` tokens with `heads` heads of `dim` values, which must be a multiple of 32 for Q8_0.
     pub fn new(kind: KvType, rows: usize, heads: usize, dim: usize) -> Cache {
+        Cache::with(kind, rows, heads, dim, false)
+    }
+
+    /// Room for the last `rows` tokens of a text.
+    pub fn wrapping(kind: KvType, rows: usize, heads: usize, dim: usize) -> Cache {
+        Cache::with(kind, rows, heads, dim, true)
+    }
+
+    pub fn wraps(&self) -> bool {
+        self.wraps
+    }
+
+    fn with(kind: KvType, rows: usize, heads: usize, dim: usize, wraps: bool) -> Cache {
         assert!(kind == KvType::F16 || dim % 32 == 0);
         let rows = rows.next_multiple_of(BLOCK);
         let data = || Data::new(kind, rows * heads * dim);
-        Cache { rows, heads, dim, keys: data(), values: data() }
+        Cache { rows, wraps, heads, dim, keys: data(), values: data() }
     }
 
-    /// Writes the keys and values of consecutive tokens, the first at row `row`.
+    /// Where in a head the block of rows from position `block * BLOCK` on begins.
+    fn place(&self, block: usize) -> usize {
+        block * BLOCK % self.rows
+    }
+
+    /// The blocks that hold these positions, as they are stored.
+    pub fn copy(&self, positions: Range<usize>) -> Rows {
+        let blocks = positions.start / BLOCK..positions.end.div_ceil(BLOCK);
+        let n = blocks.len() * BLOCK * self.dim;
+        let empty = |of: &Data| match of {
+            Data::F16(_) => Data::new(KvType::F16, n * self.heads),
+            Data::Q8_0(_) => Data::new(KvType::Q8_0, n * self.heads),
+        };
+        let mut rows = Rows { keys: empty(&self.keys), values: empty(&self.values), blocks };
+        for (at, place) in self.places(rows.blocks.clone()) {
+            rows.keys.copy(at, &self.keys, place, BLOCK * self.dim);
+            rows.values.copy(at, &self.values, place, BLOCK * self.dim);
+        }
+        rows
+    }
+
+    /// Writes what `copy` took from this cache to its place again.
+    pub fn put_back(&mut self, rows: &Rows) {
+        for (at, place) in self.places(rows.blocks.clone()) {
+            self.keys.copy(place, &rows.keys, at, BLOCK * self.dim);
+            self.values.copy(place, &rows.values, at, BLOCK * self.dim);
+        }
+    }
+
+    /// For each head and block, where it begins in a copy of these blocks and where it does here, counted in values.
+    fn places(&self, blocks: Range<usize>) -> Vec<(usize, usize)> {
+        let all = (0..self.heads).flat_map(|head| blocks.clone().map(move |block| (head, block)));
+        all.enumerate().map(|(i, (head, block))| (i * BLOCK * self.dim, (head * self.rows + self.place(block)) * self.dim)).collect()
+    }
+
+    /// Bytes of the keys and values.
+    pub fn bytes(&self) -> usize {
+        self.keys.bytes() + self.values.bytes()
+    }
+
+    /// Writes the keys and values of consecutive tokens, the first at position `row`.
     pub fn store(&mut self, cpu: Cpu, pool: &Pool, row: usize, keys: &[f32], values: &[f32]) {
         let (heads, dim, rows) = (self.heads, self.dim, self.rows);
         let n = keys.len() / (heads * dim);
-        assert!(keys.len() == n * heads * dim && values.len() == keys.len() && row + n <= rows);
+        assert!(keys.len() == n * heads * dim && values.len() == keys.len());
+        assert!(if self.wraps { n <= rows } else { row + n <= rows });
         let (to_keys, to_values) = (self.keys.parts(), self.values.parts());
         let head = |head: usize| {
             let mut half = vec![0u16; dim];
             for i in 0..n {
                 let from = (i * heads + head) * dim;
                 let (key, value) = (&keys[from..from + dim], &values[from..from + dim]);
-                let at = (head * rows + row + i) * dim;
+                let row = (row + i) % rows;
+                let at = (head * rows + row) * dim;
                 if let DataParts::F16(k) = &to_keys {
                     to_f16(cpu, key, &mut half);
-                    let (block, lane) = ((row + i) / BLOCK, (row + i) % BLOCK);
+                    let (block, lane) = (row / BLOCK, row % BLOCK);
                     // SAFETY: a head is one task, and its blocks belong to no other head.
                     let block = unsafe { k.slice((head * rows + block * BLOCK) * dim, BLOCK * dim) };
                     for (to, h) in block[lane..].iter_mut().step_by(BLOCK).zip(&half) {
@@ -132,7 +214,7 @@ impl Cache {
 
     /// The keys of a block of rows, for each dimension the 64 rows side by side.
     fn read_keys(&self, cpu: Cpu, head: usize, block: usize, out: &mut [f32]) {
-        let at = (head * self.rows + block * BLOCK) * self.dim;
+        let at = (head * self.rows + self.place(block)) * self.dim;
         if let Data::F16(_) = self.keys {
             return self.keys.read(cpu, at, out);
         }
@@ -144,6 +226,13 @@ impl Cache {
             }
         }
     }
+}
+
+/// Some blocks of rows of a cache.
+pub struct Rows {
+    blocks: Range<usize>,
+    keys: Data,
+    values: Data,
 }
 
 /// How a layer attends.
@@ -197,7 +286,8 @@ impl Attention<'_> {
         let (heads, dim, cached) = (self.heads, self.cache.dim, self.cache.heads);
         let n = q.len() / (heads * dim);
         assert!(q.len() == n * heads * dim && out.len() == q.len() && heads % cached == 0);
-        assert!((0..n).all(|token| rows(token).end <= self.cache.rows));
+        let there = |r: Range<usize>| if self.cache.wraps { r.len() <= self.cache.rows } else { r.end <= self.cache.rows };
+        assert!((0..n).all(|token| there(rows(token))));
         // Queries `head * per_head ..` read cached head `head`.
         let group = heads / cached;
         let per_head = n * group;
@@ -245,7 +335,7 @@ fn answer_body<const F: bool>(cpu: Cpu, a: &Attention, head: usize, queries: &mu
     for block in from / BLOCK..to.div_ceil(BLOCK) {
         let start = block * BLOCK;
         a.cache.read_keys(cpu, head, block, keys);
-        a.cache.values.read(cpu, (head * a.cache.rows + start) * dim, values);
+        a.cache.values.read(cpu, (head * a.cache.rows + a.cache.place(block)) * dim, values);
         for q in queries.iter_mut() {
             // The rows of the block that this query sees.
             let (from, to) = (q.from.max(start), q.to.min(start + BLOCK));
@@ -482,6 +572,50 @@ mod tests {
                     cache.values.read(plain, (head * cache.rows + row) * DIM, &mut value);
                     assert_eq!(value, values[from..from + DIM], "{kind:?} {} value of head {head} row {row}", cpu.name());
                 }
+            }
+        }
+    }
+
+    /// A cache that wraps gives the bits of one that holds the whole text, wherever the window lies in it.
+    #[test]
+    fn a_cache_that_wraps_changes_no_bit() {
+        const DIM: usize = 64;
+        const HEADS: usize = 2;
+        const ROWS: usize = 256;
+        let pool = Pool::new(3);
+        for (kind, window) in [(KvType::F16, 70), (KvType::Q8_0, 70), (KvType::F16, 1), (KvType::F16, 129)] {
+            for cpu in Cpu::all() {
+                let mut whole = Cache::new(kind, 2000, HEADS, DIM);
+                let mut ring = Cache::wrapping(kind, ROWS, HEADS, DIM);
+                let (mut row, mut kept) = (0usize, None);
+                let step = |whole: &mut Cache, ring: &mut Cache, row: usize, n: usize| {
+                    let size = n * HEADS * DIM;
+                    let (keys, values) = (noise(size, row as u32 + 1, 4.0), noise(size, row as u32 + 2, 2.0));
+                    let q = noise(2 * size, row as u32 + 3, 4.0);
+                    let [a, b] = [whole, ring].map(|cache| {
+                        cache.store(cpu, &pool, row, &keys, &values);
+                        let heads = 2 * HEADS;
+                        let a = Attention { cache, heads, scale: 0.7, softcap: 0.0, window, sinks: None, sees: None };
+                        let mut out = vec![f32::NAN; q.len()];
+                        a.run(cpu, &pool, &q, row, &mut out);
+                        out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    });
+                    assert!(a == b, "{kind:?} {} window {window}: {n} rows from {row} on", cpu.name());
+                };
+                // The longest batch that fits, single tokens over a border of the cache, and all kinds between.
+                let longest = ROWS + 1 - window;
+                for n in [1, longest, 63, 1, 1, 1, 100, longest, 64, 1, 7, longest, 90].iter().chain(&[1; 200]) {
+                    if row > 700 && kept.is_none() {
+                        kept = Some((row, ring.copy((row + 1).saturating_sub(window)..row)));
+                    }
+                    step(&mut whole, &mut ring, row, *n);
+                    row += n;
+                }
+                assert!(row > 3 * ROWS);
+                let (row, rows) = kept.unwrap();
+                ring.put_back(&rows);
+                step(&mut whole, &mut ring, row, 5);
+                step(&mut whole, &mut ring, row + 5, longest);
             }
         }
     }

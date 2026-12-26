@@ -3,11 +3,13 @@
 
 mod common;
 
+use common::compare::WholeTokens;
 use common::gated::*;
 use common::{Gguf, Meta, Tensor};
 use infer_core::accel::Accel;
 use infer_core::error::{Code, Error};
 use infer_core::generate::generate_with;
+use infer_core::graph::LoadError;
 use infer_core::model::{Model, Session};
 use infer_core::quant::GgmlType;
 use infer_core::sampler::{Sampler, SamplerParams};
@@ -36,6 +38,21 @@ fn write_models() {
     let dir = PathBuf::from(std::env::var("DRAGGY_WRITE_MODELS").expect("DRAGGY_WRITE_MODELS names a folder"));
     for (name, g) in ALL {
         std::fs::write(dir.join(format!("{name}.gguf")), g().bytes()).unwrap();
+    }
+}
+
+/// The graph has gates that come with the queries, but not those of a matrix of their own, no sliding window and no
+/// norm after the embeddings.
+#[test]
+fn whole_token_backends_never_get_the_model() {
+    for (name, g) in ALL {
+        let Err(LoadError::Unsupported(why)) = open(&g()).unwrap().use_graph(&WholeTokens) else { panic!("no refusal") };
+        let lacks = match name.split('_').next() {
+            Some("lfm3") => "a sliding attention window",
+            Some("muse") => "a norm after the embeddings",
+            _ => "a matrix for the gate",
+        };
+        assert!(why.contains(lacks), "{name}: {why}");
     }
 }
 
@@ -218,7 +235,7 @@ fn pieces_and_cuts_give_the_same_answers() {
         }
         let vocab = want.len() / toks.len();
         let mut s = Session::new(m, 128);
-        if !s.cuts_anywhere() {
+        if !s.cuts_ends() {
             continue;
         }
         for cut in [70, 30] {
@@ -242,7 +259,7 @@ fn a_cut_never_leaves_the_memory_of_dropped_tokens() {
         let m = load(&g());
         let toks = ids(&recorded(name)["prompt"]);
         let mut s = Session::new(m.clone(), 128);
-        assert!(!s.cuts_anywhere());
+        assert!(!s.cuts_ends());
         for upto in [10, 20, 30] {
             s.forward(&toks[s.len()..upto], false).unwrap();
             s.checkpoint();

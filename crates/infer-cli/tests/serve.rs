@@ -481,6 +481,46 @@ fn refuses_what_it_cannot_do() {
 }
 
 #[test]
+fn takes_a_prompt_in_the_forms_of_llama_server() {
+    let s = Server::start(256);
+    let id = s.post("/tokenize", json!({ "content": "<|hello|>" })).1["tokens"][0].as_u64().unwrap();
+    let ask = |prompt: Value| s.post("/v1/completions", json!({ "prompt": prompt, "temperature": 0 }));
+    // Only a text at the start gets the token that begins one, and tokens are taken as they are.
+    for (prompt, read) in [
+        (json!("<|hello|>"), 2),
+        (json!(["<|hello|>"]), 2),
+        (json!([id]), 1),
+        (json!([[id]]), 1),
+        (json!([1, id]), 2),
+        (json!(["abc", id]), 5),
+        (json!([id, "<|hello|>"]), 2),
+    ] {
+        let (_, v) = ask(prompt.clone());
+        assert_eq!((v["choices"][0]["text"].as_str(), v["usage"]["prompt_tokens"].as_u64()), (Some("Hello world"), Some(read)), "{prompt}");
+    }
+    for prompt in [json!(["a", "b"]), json!([[id], [id]])] {
+        refused(ask(prompt), 400, "E7003");
+    }
+    let texts: Vec<Value> = std::iter::repeat_n(json!("a"), 65).chain([json!(id)]).collect();
+    for prompt in
+        [json!(5), json!([]), json!([[]]), json!([true]), json!([-1]), json!([1.5]), json!([1_000_000]), json!([[["a"]]]), json!(texts)]
+    {
+        refused(ask(prompt), 400, "E7002");
+    }
+    refused(ask(json!(vec![id; 300])), 400, "E2202");
+}
+
+#[test]
+fn an_earlier_turn_may_have_said_nothing() {
+    let s = Server::start(256);
+    let turns =
+        json!([{ "role": "user", "content": "x" }, { "role": "assistant", "content": null }, { "role": "user", "content": "say hello" }]);
+    let (_, v) = s.post("/apply-template", json!({ "messages": turns }));
+    assert_eq!(v["prompt"], "user: x\nassistant: \nuser: say hello\n<|hello|>");
+    refused(s.chat("hello", json!({ "messages": [{ "role": "assistant" }] })), 400, "E7002");
+}
+
+#[test]
 fn keeps_tool_calls_of_earlier_turns_as_they_were() {
     let s = Server::start(2048);
     let call = |arguments: Value| json!([{ "id": "1", "type": "function", "function": { "name": "f", "arguments": arguments } }]);

@@ -55,6 +55,15 @@ fn scores(path: &Path) -> Vec<f32> {
 }
 
 #[test]
+fn reading_ahead_for_the_cpu_changes_no_answer() {
+    let dir = Folder::new("ahead");
+    // No experts, so the weights of every file are read ahead.
+    let first = dir.write(&parts(&model(&split()), &[10, 10, 0]));
+    let ahead = Arc::new(Model::load_for_cpu(&first).unwrap());
+    assert_eq!(Session::new(ahead, 64).forward(&(5..40).collect::<Vec<_>>(), true).unwrap(), scores(&first));
+}
+
+#[test]
 fn the_answers_are_those_of_one_file() {
     let dir = Folder::new("same");
     let whole = model(&joined_experts());

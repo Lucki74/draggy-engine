@@ -21,6 +21,7 @@ mod hyper;
 mod iq_tables;
 mod known;
 mod lfm3;
+pub mod loading;
 mod memory;
 mod minicpm5;
 pub mod mmap;
@@ -40,6 +41,7 @@ pub mod template;
 pub mod threads;
 mod token_index;
 pub mod tokenizer;
+mod windows;
 #[rustfmt::skip]
 mod word_chars;
 mod wordpiece;

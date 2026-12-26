@@ -72,9 +72,24 @@ pub struct DecoderLayer<'a> {
     pub ffn: DecoderFfn<'a>,
 }
 
+/// The weights of a layer with full attention.
+pub struct DecoderAttention<'a> {
+    pub wq: Weight<'a>,
+    pub wk: Weight<'a>,
+    pub wv: Weight<'a>,
+    pub wo: Weight<'a>,
+    /// `wq` has twice the rows: for each head its query, then a gate for each value that the head gives. The sigmoid of
+    /// the gate multiplies the value before `wo`.
+    pub gated: bool,
+    /// Scales of an RMS norm over each query, before it is rotated.
+    pub q_norm: Option<&'a [f32]>,
+    /// The same for the keys.
+    pub k_norm: Option<&'a [f32]>,
+}
+
 /// What follows the first norm of a layer.
 pub enum DecoderMixer<'a> {
-    Attention { wq: Weight<'a>, wk: Weight<'a>, wv: Weight<'a>, wo: Weight<'a> },
+    Attention(DecoderAttention<'a>),
     Linear(DecoderLinear<'a>),
 }
 
@@ -94,8 +109,28 @@ pub enum DecoderFfn<'a> {
 /// fills the last slice with the sum of the experts for each of them. After an error the device stops the batch.
 pub type Experts<'a> = dyn FnMut(usize, &[f32], &mut [f32]) -> Result<(), String> + 'a;
 
-/// A plain Llama decoder: pre-norm, rotary positions on adjacent pairs, grouped-query attention
-/// over the whole context and a SiLU-gated feed-forward network or a mixture of them, without biases.
+/// Makes the queries of attention larger the further into a text they are, in steps of `length` positions. Mistral 3 does
+/// that so that attention stays sharp over more tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueryGrowth {
+    pub length: usize,
+    pub by: f32,
+}
+
+impl QueryGrowth {
+    /// The factor on the query at `pos`, computed like llama.cpp.
+    pub fn at(self, pos: usize) -> f32 {
+        (((pos / self.length) as f64 + 1.0).ln() * self.by as f64 + 1.0) as f32
+    }
+
+    /// How many positions from `pos` on have the same factor.
+    pub fn same(self, pos: usize) -> usize {
+        self.length - pos % self.length
+    }
+}
+
+/// A decoder like that of Llama: pre-norm, rotary positions, grouped-query attention over the whole context or linear
+/// attention, and a SiLU-gated feed-forward network or a mixture of them, without biases.
 pub struct Decoder<'a> {
     pub n_embd: usize,
     pub n_ff: usize,
@@ -105,8 +140,12 @@ pub struct Decoder<'a> {
     pub n_vocab: usize,
     pub eps: f32,
     pub attn_scale: f32,
+    /// One for each pair of values that is rotated. The values of a head after these pairs stay as they are.
     pub inv_freq: &'a [f32],
+    /// Pair `i` of `n` is made of the values `i` and `i + n`. Otherwise it is made of neighbours.
+    pub halves: bool,
     pub rope_mscale: f32,
+    pub query_growth: Option<QueryGrowth>,
     pub layers: Vec<DecoderLayer<'a>>,
     pub out_norm: &'a [f32],
     pub out: Weight<'a>,
@@ -233,7 +272,8 @@ pub trait GraphSession: Send {
     fn input(&mut self, n: usize) -> &mut [f32];
     /// Runs the `n` tokens in `input` at the positions from `pos` and appends the logits of the last
     /// token, or of every token with `all`, to `logits`. Cache rows from `pos` on are overwritten, so
-    /// cutting a conversation short needs no call. `experts` runs once for each layer that has them, in order.
+    /// cutting a conversation short needs no call. The queries of all the tokens have the same factor by
+    /// `QueryGrowth`. `experts` runs once for each layer that has them, in order.
     fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String>;
     /// The session holds `n` tokens now, those of the runs since the last call included. What linear attention remembers
     /// can't be cut like the cache: until this call, a `forward` at the old position starts from the old memory, as

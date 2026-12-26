@@ -26,7 +26,7 @@ pub fn kernels(net: &Net) -> Result<Vec<StepTime>, String> {
 
     let mut times: Vec<(String, Vec<f64>)> = Vec::new();
     for mat in mats {
-        let mut b = Builder { net, tiles: net.tiles(), steps: Vec::new(), tile: None };
+        let mut b = Builder { net, tiles: net.tiles(), few: None, steps: Vec::new(), tile: None };
         let acts = Acts { f: f.clone(), q: q.clone(), h: h.clone(), n: BATCH };
         b.convert(&acts, &[(mat, BATCH)]);
         let tiles = &b.tiles.by_type[&mat.ty];
