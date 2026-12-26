@@ -201,6 +201,13 @@ pub fn download(url: &str, dest: &Path, size: u64, sha256: Option<&str>, mut pro
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Nothing to fetch when the file is there and its hash shows that it is this version.
+    if let Some(want) = sha256.filter(|_| size > 0 && std::fs::metadata(dest).is_ok_and(|m| m.len() == size)) {
+        if sha256_file(&mut File::open(dest)?)?.eq_ignore_ascii_case(want) {
+            progress(size, size);
+            return Ok(());
+        }
+    }
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let begun = match OpenOptions::new().read(true).write(true).open(&part) {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -521,6 +528,23 @@ mod tests {
             assert!(e.code == Code::Busy, "{e}");
         });
         assert_eq!(std::fs::read(&part).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn a_file_that_is_there_is_not_fetched_again() {
+        let d = payload();
+        let dir = tmp("there");
+        std::fs::write(dir.join("m.gguf"), &d).unwrap();
+        let mut last = 0;
+        // Nothing listens at this address.
+        download("http://127.0.0.1:1/f", &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |done, _| last = done).unwrap();
+        assert_eq!(last, d.len() as u64);
+        // Another version of the same size is fetched.
+        std::fs::write(dir.join("m.gguf"), vec![7; d.len()]).unwrap();
+        let (url, h) = serve(d.clone(), true, None);
+        download(&url, &dir.join("m.gguf"), d.len() as u64, Some(&sha(&d)), |_, _| {}).unwrap();
+        h.join().unwrap();
+        assert!(std::fs::read(dir.join("m.gguf")).unwrap() == d);
     }
 
     #[test]
