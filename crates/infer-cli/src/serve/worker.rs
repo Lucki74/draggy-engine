@@ -348,11 +348,17 @@ fn goes_on(held: &[u32], asked: usize, prompt: &[u32]) -> bool {
     shared * 2 >= held.len() || (shared * 2 >= asked && shared + OPENING >= asked)
 }
 
-/// Whether there is memory for one more session, with as much again left over. A session on the graph backend has its
-/// cache on the card, where only one fits.
-fn room_for_more(model: &Model, sess: &Session) -> bool {
+/// Whether there is memory for one more session when there are `held`. A session on the graph backend has its cache on
+/// the card, where only one fits.
+fn room_for_more(model: &Model, sess: &Session, held: usize) -> bool {
     let cache = (model.kv_bytes_per_token() * sess.n_ctx as u64).saturating_add(model.memory_bytes());
-    sess.graph_stats().is_none() && hardware::ram_available() >= cache.saturating_mul(2)
+    sess.graph_stats().is_none() && fits(hardware::ram_available(), cache, held)
+}
+
+/// A cache takes its memory as it fills, so what is free may not count the sessions there are. There has to be room for
+/// all of them when full, and for the new one.
+fn fits(free: u64, cache: u64, held: usize) -> bool {
+    free >= cache.saturating_mul(held as u64 + 1)
 }
 
 /// Puts the session that `prompt` should go on in at the end of `slots`, which are in the order of their last use. A
@@ -365,7 +371,7 @@ fn choose(slots: &mut Vec<Slot>, model: &Arc<Model>, kv: KvType, prompt: &[u32])
     let slot = match best {
         Some(i) => slots.remove(i),
         None => {
-            let more = slots.len() < SLOTS && room_for_more(model, &slots[0].sess);
+            let more = slots.len() < SLOTS && room_for_more(model, &slots[0].sess, slots.len());
             match more.then(|| session(model, slots[0].sess.n_ctx, kv)) {
                 Some(Ok(sess)) => Slot { sess, asked: 0 },
                 _ => slots.remove(0),
@@ -518,6 +524,14 @@ mod tests {
         assert!(!goes_on(&held, 90, &next(0)));
         assert!(!goes_on(&held, 90, &next(30)));
         assert!(!goes_on(&held, 10, &next(1)));
+    }
+
+    #[test]
+    fn another_session_needs_room_for_the_ones_that_have_not_filled_yet() {
+        assert!(fits(200, 100, 1));
+        assert!(!fits(199, 100, 1));
+        assert!(!fits(200, 100, 3));
+        assert!(fits(400, 100, 3));
     }
 
     #[test]
