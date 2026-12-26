@@ -278,6 +278,8 @@ mod tests {
         let scales: &[usize] = match ty {
             GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
             GgmlType::Q6K => &[208],
+            GgmlType::Q3K => &[108],
+            GgmlType::Q2K => &[80, 82],
             _ => &[0],
         };
         // The other numbers in an IQ4_XS weight reach 127 and 32, so this keeps the weights as small as the others.
@@ -294,7 +296,8 @@ mod tests {
     #[test]
     fn every_level_agrees_with_plain() {
         let pool = Pool::new(3);
-        for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Xs, GgmlType::Q8_0] {
+        use GgmlType::*;
+        for ty in [Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Xs, Iq3Xxs, Iq3S, Iq2Xxs, Iq2Xs, Iq2S, Q8_0] {
             // With 45 rows, a task has full panels and then a part of one.
             for (rows, cols, n) in [(1, 256, 1), (37, 512, 1), (70, 768, 2), (16, 256, 3), (45, 256, 4), (131, 512, 15), (65, 2048, 22)] {
                 let (w, x) = data(ty, rows, cols, n);
@@ -352,17 +355,28 @@ mod tests {
     fn extreme_values_do_not_overflow() {
         let pool = Pool::new(1);
         // In IQ4_XS the bits 0 stand for the largest weight and scale, both negative.
-        for (ty, bits) in [(GgmlType::Q4K, 0xff), (GgmlType::Q5K, 0xff), (GgmlType::Q6K, 0xff), (GgmlType::Iq4Xs, 0)] {
+        use GgmlType::*;
+        let types = [Q2K, Q3K, Q4K, Q5K, Q6K, Iq3Xxs, Iq3S, Iq2Xxs, Iq2Xs, Iq2S].map(|ty| (ty, 0xff));
+        for (ty, bits) in types.into_iter().chain([(Iq4Xs, 0)]) {
             let (rows, cols) = (16, 512);
             let mut w = vec![bits; rows * ty.row_bytes(cols)];
             let one = half::f16::from_f32(1e-3).to_le_bytes();
             for b in w.chunks_exact_mut(ty.type_size()) {
                 match ty {
+                    // The bits 0 in the scales stand for the largest one.
+                    GgmlType::Q3K => {
+                        b[96..108].fill(0);
+                        b[108..].copy_from_slice(&one);
+                    }
                     GgmlType::Q6K => {
                         b[192..208].fill(0x7f);
                         b[208..].copy_from_slice(&one);
                     }
-                    GgmlType::Iq4Xs => b[..2].copy_from_slice(&one),
+                    GgmlType::Q2K => {
+                        b[80..82].copy_from_slice(&one);
+                        b[82..84].copy_from_slice(&one);
+                    }
+                    Iq4Xs | Iq3Xxs | Iq3S | Iq2Xxs | Iq2Xs | Iq2S => b[..2].copy_from_slice(&one),
                     _ => {
                         b[..2].copy_from_slice(&one);
                         b[2..4].copy_from_slice(&one);
