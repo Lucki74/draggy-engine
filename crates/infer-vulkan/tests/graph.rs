@@ -482,7 +482,8 @@ fn few_as_vectors(s: &mut Session, n: usize) -> bool {
 }
 
 /// Compares every token of passes of these sizes with the CPU: across a step in the cache length, then with each pass
-/// ending at the last row of the context. `few` are the sizes that use the kernels for one token.
+/// ending at the last row of the context. `few` are the sizes that use the kernels for one token on cards without the
+/// kernels for NVIDIA cards, beside which those end at four.
 fn small_passes_match_the_cpu(what: &str, shape: Shape, without: Without, sizes: &[usize], few: &[usize]) {
     if no_gpu() {
         return;
@@ -507,6 +508,8 @@ fn small_passes_match_the_cpu(what: &str, shape: Shape, without: Without, sizes:
     let (m, name) = file.gpu(Without { background: true, ..without }).unwrap();
     let mut s = Session::new(m.clone(), 256);
     let used: Vec<_> = sizes.iter().copied().filter(|n| few_as_vectors(&mut s, *n)).collect();
+    let most = if name.contains("workgroup matrices") { 4 } else { 8 };
+    let few: Vec<_> = few.iter().copied().filter(|n| *n <= most).collect();
     assert_eq!(used, few, "{name}");
     assert_close(&format!("{name}, small passes"), &run(m), &run(file.cpu()));
 }
@@ -580,11 +583,11 @@ fn kernels_for_few_tokens_take_over_later() {
     }
     let file = TestModel::new("few-late", SHAPE);
     let without = Without::default();
-    let (prompt, start) = (tokens(4, 5, SHAPE.vocab), Instant::now());
+    let (prompt, start) = (tokens(4, 4, SHAPE.vocab), Instant::now());
     let cpu = [Session::new(file.cpu(), 64).forward(&prompt, false).unwrap()];
     let mut s = Session::new(file.gpu(without).unwrap().0, 64);
     let mut rounds = 0;
-    while !few_as_vectors(&mut s, 5) {
+    while !few_as_vectors(&mut s, 4) {
         let _ = s.truncate(0);
         assert_close("before the kernels take over", &[s.forward(&prompt, false).unwrap()], &cpu);
         let _ = s.truncate(0);
