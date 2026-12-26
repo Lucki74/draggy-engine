@@ -3,20 +3,21 @@
 mod common;
 
 use common::compare::{divergence, largest_gap, load, prompt, read, try_load, LIMIT, SAME};
-use common::decoder::{gemma2, gemma2_bare, gemma3, granite, mistral3, numbers, HEADS, HEAD_DIM};
+use common::decoder::{gemma2, gemma2_bare, gemma3, granite, mistral3, numbers, pieces, HEADS, HEAD_DIM};
 use common::{Gguf, Meta, Tensor};
 use infer_core::error::Code;
 use infer_core::model::{KvType, Session};
 use std::path::PathBuf;
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 6] = [
+const ALL: [Named; 7] = [
     ("gemma3", gemma3),
     ("gemma2", gemma2),
     ("gemma2_bare", gemma2_bare),
     ("granite", granite),
     ("mistral3", mistral3),
     ("numbers", numbers),
+    ("pieces", pieces),
 ];
 
 /// Writes the models for `scripts/record-llama.py`.

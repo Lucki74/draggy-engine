@@ -380,8 +380,7 @@ impl Tokenizer {
             let mut s: Vec<(String, u32)> = tokens
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| !t.is_empty())
-                .filter(|(i, _)| matches!(kinds[*i], TokKind::Control | TokKind::UserDefined) || gemma4 && kinds[*i] == TokKind::Unknown)
+                .filter(|(i, t)| !t.is_empty() && matches!(kinds[*i], TokKind::Control | TokKind::UserDefined | TokKind::Unknown))
                 .map(|(i, t)| (t.clone(), i as u32))
                 .collect();
             s.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
@@ -683,20 +682,20 @@ impl Tokenizer {
         }
         // Added tokens that aren't control tokens are found in any text, as in llama.cpp.
         let specials = find_specials(&self.specials, text, |id| parse_special || self.kinds[id as usize] == TokKind::UserDefined);
-        let (mut first_text, mut at) = (true, 0);
+        let mut at = 0;
         for (start, end, special) in specials.into_iter().map(|(start, end, id)| (start, end, Some(id))).chain([(text.len(), 0, None)]) {
             let part = &text[at..start];
             if !part.is_empty() {
                 match self.model {
                     Model::Bpe => self.encode_bpe(part, &mut out),
-                    Model::Spm if first_text && self.add_space_prefix => self.encode_spm(&format!(" {part}"), &mut out),
+                    // Each part gets the space, not only the first one.
+                    Model::Spm if self.add_space_prefix => self.encode_spm(&format!(" {part}"), &mut out),
                     Model::Spm => self.encode_spm(part, &mut out),
                     Model::Gemma4 => self.encode_gemma4(part, &mut out),
                     Model::WordPiece(longest) => {
                         wordpiece::encode(part, &self.ids, longest, self.unknown.expect("set with the model"), &mut out)
                     }
                 }
-                first_text = false;
             }
             out.extend(special);
             at = end;
@@ -1182,6 +1181,22 @@ mod tests {
         assert_eq!(tk.encode("a<think>a", false, false), [0, 1, 0]);
         assert_eq!(tk.encode("a<|end|>", false, true), [0, 2]);
         assert!(!tk.encode("a<|end|>", false, false).contains(&2));
+    }
+
+    /// As in llama.cpp, where a text after a special token gets its space like the first one.
+    #[test]
+    fn a_space_goes_in_front_of_every_text() {
+        let mut tk = tokenizer(["\u{2581}", "a", "\u{2581}a", "<s>", "  "].map(String::from).to_vec());
+        tk.model = Model::Spm;
+        (tk.kinds[3], tk.kinds[4]) = (TokKind::Control, TokKind::UserDefined);
+        tk.specials = vec![("<s>".into(), 3), ("  ".into(), 4)];
+        for (space, with_specials, plain) in
+            [(true, vec![2, 3, 2, 4, 2, 3, 3], vec![2, 4, 2]), (false, vec![1, 3, 1, 4, 1, 3, 3], vec![1, 4, 1])]
+        {
+            tk.add_space_prefix = space;
+            assert_eq!(tk.encode("a<s>a  a<s><s>", false, true), with_specials);
+            assert_eq!(tk.encode("a  a", false, false), plain);
+        }
     }
 
     #[test]
