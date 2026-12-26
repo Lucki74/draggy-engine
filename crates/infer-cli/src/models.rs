@@ -19,6 +19,8 @@ pub struct LocalModel {
     /// Dominant tensor type for GGUF files, "safetensors" otherwise.
     pub quant: String,
     pub arch: String,
+    /// Whether the file has a chat template.
+    pub chat: bool,
 }
 
 /// Lists models directly inside `dir` and one level below. One that is split into several files counts once.
@@ -37,7 +39,7 @@ pub fn library(dir: &Path) -> Vec<LocalModel> {
             let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
             match ext.as_str() {
                 "gguf" => {
-                    let (quant, arch, size) = match Gguf::open(&p) {
+                    let (quant, arch, size, chat) = match Gguf::open(&p) {
                         // Only a vocabulary, which can't run.
                         Ok(g) if g.tensors.is_empty() => continue,
                         Ok(g) => {
@@ -46,13 +48,16 @@ pub fn library(dir: &Path) -> Vec<LocalModel> {
                                 *counts.entry(t.ty.name()).or_insert(0usize) += t.n_elements() as usize;
                             }
                             let q = counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k.to_string()).unwrap_or_default();
-                            (q, g.get_str("general.architecture").unwrap_or("").to_string(), g.size())
+                            let arch = g.get_str("general.architecture").unwrap_or("").to_string();
+                            (q, arch, g.size(), g.get_str("tokenizer.chat_template").is_some())
                         }
-                        Err(_) => ("unreadable".into(), String::new(), md.len()),
+                        Err(_) => ("unreadable".into(), String::new(), md.len(), false),
                     };
-                    out.push(LocalModel { path: p, size, quant, arch });
+                    out.push(LocalModel { path: p, size, quant, arch, chat });
                 }
-                "safetensors" => out.push(LocalModel { path: p, size: md.len(), quant: "safetensors".into(), arch: String::new() }),
+                "safetensors" => {
+                    out.push(LocalModel { path: p, size: md.len(), quant: "safetensors".into(), arch: String::new(), chat: false })
+                }
                 _ => {}
             }
         }
@@ -676,6 +681,30 @@ mod tests {
         assert!(remove(&dir, &dir.join("repo")).is_err(), "nothing would be deleted");
         remove(&dir, &dir.join("a.safetensors")).unwrap();
         assert!(library(&dir).is_empty());
+    }
+
+    #[test]
+    fn library_says_which_models_can_chat() {
+        let dir = tmp("chat");
+        let text = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+        let write = |name: &str, key: &str| {
+            let mut b = b"GGUF\x03\0\0\0".to_vec();
+            b.extend([1u64, 1].map(u64::to_le_bytes).concat());
+            // One string setting, then one F32 tensor of one element.
+            b.extend(text(key));
+            b.extend(8u32.to_le_bytes());
+            b.extend(text("x"));
+            b.extend(text("t"));
+            b.extend(1u32.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            b.extend([0; 4 + 8]);
+            b.resize(b.len().next_multiple_of(32) + 4, 0);
+            std::fs::write(dir.join(name), b).unwrap();
+        };
+        write("a.gguf", "general.name");
+        write("b.gguf", "tokenizer.chat_template");
+        assert_eq!(library(&dir).iter().map(|m| m.chat).collect::<Vec<_>>(), [false, true]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -578,9 +578,7 @@ fn run() -> Result<()> {
                 None => {
                     let lib = models::library(&cfg.models_dir());
                     lib.iter()
-                        .find(|m| {
-                            infer_core::gguf::Gguf::open(&m.path).map(|g| g.get_str("tokenizer.chat_template").is_some()).unwrap_or(false)
-                        })
+                        .find(|m| m.chat)
                         .or_else(|| lib.first())
                         .map(|m| m.path.clone())
                         .ok_or_else(|| Error::new(Code::NotFound, "no models found; pass a model file or run `models pull`"))?
