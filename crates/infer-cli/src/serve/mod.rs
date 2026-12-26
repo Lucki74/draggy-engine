@@ -133,6 +133,7 @@ struct Loaded {
     n_ctx: usize,
     defaults: SamplerParams,
     renderer: Option<Renderer>,
+    tool_renderer: Option<Renderer>,
     /// How the model writes tool calls.
     format: Option<Arc<Format>>,
 }
@@ -313,13 +314,15 @@ impl Server {
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let sess = worker::session(&model, n_ctx, kv)?;
         let renderer = model.template.clone().map(Renderer::new);
-        let format = renderer.as_ref().and_then(|r| {
+        let tool_renderer = model.tool_template.clone().map(Renderer::new);
+        let format = tool_renderer.as_ref().or(renderer.as_ref()).and_then(|r| {
             let ends: Vec<&str> =
                 (0..model.tok.tokens.len()).filter(|id| model.tok.is_eog(*id as u32)).map(|id| &*model.tok.tokens[id]).collect();
             Format::of(r.template().source(), &|vars| r.render(vars).ok(), &ends, &model.tok.tokens).map(Arc::new)
         });
-        let marks = renderer.as_ref().and_then(|r| Marks::of(r.template().source())).unwrap_or(&MARKS[0]);
-        let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, format: format.clone() };
+        // One model marks its reasoning in one way, whichever template a request uses.
+        let marks = [&renderer, &tool_renderer].into_iter().flatten().find_map(|r| Marks::of(r.template().source())).unwrap_or(&MARKS[0]);
+        let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, tool_renderer, format: format.clone() };
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
         worker::run(model, sess, kv, format.as_deref(), marks, &self.queue)
