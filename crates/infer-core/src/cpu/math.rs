@@ -5,6 +5,7 @@ use super::Cpu;
 #[cfg(target_arch = "x86_64")]
 use super::Level;
 use crate::quant::{quantize_act, ActFmt};
+use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 
 /// `a * b + c`, fused where the level has the instruction. Without it `mul_add` is a slow call.
 #[inline(always)]
@@ -210,9 +211,8 @@ pub fn from_f16(cpu: Cpu, x: &[u16], out: &mut [f32]) {
         return;
     }
     let _ = cpu;
-    for (o, v) in out.iter_mut().zip(x) {
-        *o = half::f16::from_bits(*v).to_f32();
-    }
+    // Where the processor can, as on 64-bit ARM, this converts four values with one instruction.
+    x.reinterpret_cast::<half::f16>().convert_to_f32_slice(out);
 }
 
 /// Converts f32 to f16 bits, rounding to the nearest.
@@ -225,9 +225,7 @@ pub fn to_f16(cpu: Cpu, x: &[f32], out: &mut [u16]) {
         return;
     }
     let _ = cpu;
-    for (o, v) in out.iter_mut().zip(x) {
-        *o = half::f16::from_f32(*v).to_bits();
-    }
+    out.reinterpret_cast_mut::<half::f16>().convert_from_f32_slice(x);
 }
 
 #[cfg(test)]
@@ -248,6 +246,29 @@ mod tests {
             }
         }
         assert_eq!(exp::<false>(f32::NEG_INFINITY), 0.0);
+    }
+
+    /// Every half float, and floats that need rounding, in lengths that leave each size of rest behind a group of four.
+    #[test]
+    fn half_floats_convert_as_one_at_a_time() {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let floats: Vec<f32> = (0..4099).map(|i| (i as f32 - 2049.0) * 1.000_244_1 * [1e-8, 1e-4, 1.0, 40.0][i % 4]).collect();
+        for cpu in Cpu::all() {
+            for rest in 0..9 {
+                let x = &all[..all.len() - rest];
+                let mut wide = vec![0f32; x.len()];
+                from_f16(cpu, x, &mut wide);
+                for (got, v) in wide.iter().zip(x) {
+                    assert_eq!(got.to_bits(), half::f16::from_bits(*v).to_f32().to_bits(), "{} {v:#06x}", cpu.name());
+                }
+                let x = &floats[..floats.len() - rest];
+                let mut half = vec![0u16; x.len()];
+                to_f16(cpu, x, &mut half);
+                for (got, v) in half.iter().zip(x) {
+                    assert_eq!(*got, half::f16::from_f32(*v).to_bits(), "{} {v}", cpu.name());
+                }
+            }
+        }
     }
 
     #[test]
