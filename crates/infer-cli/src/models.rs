@@ -436,6 +436,7 @@ mod tests {
         let dir = tmp("versions");
         // The start of an older version without a hash that would show it, then an older version that was longer.
         for (old, hash) in [(1000, None), (d.len() + 10, Some(sha(&d)))] {
+            let _ = std::fs::remove_file(dir.join("m.gguf"));
             std::fs::write(dir.join("m.gguf.part"), vec![7; old]).unwrap();
             let (url, h) = serve(d.clone(), true, None);
             download(&url, &dir.join("m.gguf"), d.len() as u64, hash.as_deref(), |_, _| {}).unwrap();
