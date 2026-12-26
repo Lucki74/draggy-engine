@@ -3,7 +3,8 @@
 
 use crate::error::{Code, Error, Result};
 use fancy_regex::{Captures, Regex};
-use minijinja::value::{Rest, Value as JVal};
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::{Rest, Serde, Value as JVal};
 use minijinja::{context, filters, Environment, ErrorKind, State};
 use serde::{Deserialize, Serialize};
 use serde_json::ser::{Formatter, PrettyFormatter, Serializer};
@@ -156,8 +157,8 @@ impl ChatTemplate {
 
     fn env(&self, end: Instant) -> Result<Environment<'static>> {
         let mut env = Environment::new();
-        env.set_trim_blocks(true);
-        env.set_lstrip_blocks(true);
+        let syntax = SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build();
+        env.set_syntax(syntax.expect("the delimiters are those of Jinja"));
         env.set_fuel(Some(self.max_steps));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function("raise_exception", |msg: String| -> std::result::Result<JVal, minijinja::Error> {
@@ -191,7 +192,7 @@ impl ChatTemplate {
             ("unique", JVal::from_function(filters::unique)),
             ("upper", JVal::from_function(filters::upper)),
         ] {
-            env.add_filter(name, move |state: &State, args: Rest<JVal>| {
+            env.add_filter(name, move |state: &mut State, args: Rest<JVal>| {
                 if Instant::now() > end {
                     return Err(ErrorKind::OutOfFuel.into());
                 }
@@ -215,7 +216,7 @@ impl ChatTemplate {
     /// `enable_thinking` for templates that read it.
     pub fn render(&self, messages: &[Message], add_generation_prompt: bool, thinking: Option<bool>) -> Result<String> {
         self.render_with(context! {
-            messages => messages,
+            messages => Serde(messages),
             add_generation_prompt => add_generation_prompt,
             enable_thinking => thinking.unwrap_or(true),
         })
@@ -226,7 +227,7 @@ impl ChatTemplate {
         let end = Instant::now() + self.max_time;
         let env = self.env(end)?;
         let tpl = env.get_template("chat").map_err(|e| Error::new(Code::Template, e.to_string()))?;
-        let ctx = context! { bos_token => self.bos_token, eos_token => self.eos_token, ..vars };
+        let ctx = context! { bos_token => self.bos_token.as_str(), eos_token => self.eos_token.as_str(), ..vars };
         let mut page = Page::until(end);
         let done = tpl.render_captured_to(ctx, &mut page).map(drop);
         if let Some(why) = page.stopped {
