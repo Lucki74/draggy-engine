@@ -2,6 +2,7 @@
 //! builds prompts from the stored branch and saves every message.
 
 use crate::renderer::Renderer;
+use crate::serve::{Marks, Split};
 use crate::store::{Store, StoredMessage};
 use infer_core::config::Config;
 use infer_core::generate::{generate, GenStats, Stop};
@@ -158,8 +159,8 @@ impl Chat {
     }
 
     /// The prompt for `text` after the answered questions in `hist`, without the oldest of them if they don't fit the
-    /// context. With it come whether the template has opened the reasoning and how many were left out.
-    fn prompt(&self, hist: &[StoredMessage], text: &str, max_new: usize) -> Result<(Vec<u32>, bool, usize)> {
+    /// context, as tokens and as text. With them comes how many were left out.
+    fn prompt(&self, hist: &[StoredMessage], text: &str, max_new: usize) -> Result<(Vec<u32>, String, usize)> {
         let renderer = self.renderer.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let turns = answered(hist);
         let build = |left_out: usize| {
@@ -171,7 +172,7 @@ impl Chat {
             messages.push(json!({ "role": "user", "content": text }));
             let vars = json!({ "messages": messages, "add_generation_prompt": true, "enable_thinking": self.cfg.thinking });
             let text = renderer.render(vars)?;
-            Ok((self.model.tok.encode(&text, true, true), text.trim_end().ends_with("<think>"), left_out))
+            Ok((self.model.tok.encode(&text, true, true), text, left_out))
         };
         let before = turns.iter().position(|t| Some(t[0].id) == self.oldest).unwrap_or(0);
         keeping(turns.len(), before, self.sess.n_ctx.saturating_sub(max_new), build, |(ids, ..)| ids.len())
@@ -183,7 +184,7 @@ impl Chat {
         let stopped = || Error::new(Code::Cancelled, "stopped before the answer began");
         let max_new = (self.sess.n_ctx / 2).clamp(64, 4096);
         let hist = self.history()?;
-        let (ids, open, left_out) = self.prompt(&hist, text, max_new)?;
+        let (ids, prompt, left_out) = self.prompt(&hist, text, max_new)?;
         if ids.len() >= self.sess.n_ctx {
             return Err(Error::new(Code::Invalid, "the message is longer than the context window"));
         }
@@ -194,7 +195,8 @@ impl Chat {
         let mut sampler = Sampler::new(sampler_params(&self.cfg));
         sampler.prime(&ids);
         let mut det = Detok::new();
-        let mut parser = if open { ReasoningParser::starting_in_reasoning() } else { ReasoningParser::new() };
+        let marks = self.renderer.as_ref().and_then(|r| Marks::of(r.template().source()));
+        let mut parser = Splitter::new(marks, &prompt);
         let (mut reasoning, mut answer) = (String::new(), String::new());
         let model = self.model.clone();
         let mut sink = |parts: Vec<(Part, String)>, on: &mut dyn FnMut(Part, &str)| {
@@ -207,7 +209,9 @@ impl Chat {
             }
         };
         let stats = generate(&mut self.sess, &ids, &mut sampler, max_new, |id| {
-            let piece = det.push(&model.tok, id, false);
+            // Some files mark the tags of the reasoning as control tokens, which are otherwise no part of the text.
+            let tag = marks.zip(model.tok.tokens.get(id as usize)).is_some_and(|(m, t)| m.writes(t));
+            let piece = det.push(&model.tok, id, tag);
             if !piece.is_empty() {
                 sink(parser.push(&piece), &mut on);
             }
@@ -236,6 +240,40 @@ impl Chat {
         self.leaf = Some(reply);
         self.oldest = Some(answered(&hist).get(left_out).map_or(user, |t| t[0].id));
         Ok(stats)
+    }
+}
+
+/// Splits a reply into reasoning and answer. A template that shows how it marks them is read as the server reads it.
+enum Splitter {
+    Marked(Split),
+    Unmarked(ReasoningParser),
+}
+
+impl Splitter {
+    /// For the reply to `prompt`.
+    fn new(marks: Option<&'static Marks>, prompt: &str) -> Splitter {
+        let end = prompt.trim_end();
+        match marks {
+            Some(m) if end.ends_with(m.end) => Splitter::Marked(Split::after(m)),
+            Some(m) if end.ends_with(m.open) => Splitter::Marked(Split::inside(m)),
+            Some(m) => Splitter::Marked(Split::maybe(m)),
+            None if end.ends_with("<think>") => Splitter::Unmarked(ReasoningParser::starting_in_reasoning()),
+            None => Splitter::Unmarked(ReasoningParser::new()),
+        }
+    }
+
+    fn push(&mut self, piece: &str) -> Vec<(Part, String)> {
+        match self {
+            Splitter::Marked(s) => s.push(piece),
+            Splitter::Unmarked(p) => p.push(piece),
+        }
+    }
+
+    fn finish(&mut self) -> Vec<(Part, String)> {
+        match self {
+            Splitter::Marked(s) => s.finish(),
+            Splitter::Unmarked(p) => p.finish(),
+        }
     }
 }
 

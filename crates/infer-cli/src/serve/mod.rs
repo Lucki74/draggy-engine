@@ -34,7 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use text::{Marks, MARKS};
+use text::MARKS;
+pub(crate) use text::{Marks, Split};
 use worker::{Event, Job, Queue};
 
 /// Connections served at once. As many again are told that the server is busy, and the rest are dropped.
