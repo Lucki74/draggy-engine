@@ -920,13 +920,17 @@ impl Meta {
         let n_embd = u("hidden_size")?.ok_or_else(|| bad("hidden_size missing"))?;
         let n_head = u("num_attention_heads")?.ok_or_else(|| bad("num_attention_heads missing"))?;
         let head_dim = u("head_dim")?.unwrap_or(n_embd / n_head);
-        let partial = f("partial_rotary_factor").unwrap_or(1.0);
+        // transformers 5 keeps every setting of the positions in `rope_parameters`, and earlier versions keep the
+        // base next to `rope_scaling`.
+        let rope = cfg.get("rope_parameters").or_else(|| cfg.get("rope_scaling")).filter(|v| !v.is_null());
+        let in_rope = |k: &str| rope.and_then(|r| r.get(k)).and_then(|v| v.as_f64());
+        let partial = f("partial_rotary_factor").or_else(|| in_rope("partial_rotary_factor")).unwrap_or(1.0);
         let n_rot = ((head_dim as f64 * partial) as usize).min(head_dim) & !1;
         let n_ctx_train = size("max_position_embeddings", MAX_TRAINED)?.unwrap_or(4096);
-        let rope_base = f("rope_theta").unwrap_or(10000.0) as f32;
+        let rope_base = in_rope("rope_theta").or_else(|| f("rope_theta")).unwrap_or(10000.0) as f32;
         let mut scaling = RopeScaling::None;
         let mut freq_factors = None;
-        if let Some(rs) = cfg.get("rope_scaling").filter(|v| !v.is_null()) {
+        if let Some(rs) = rope {
             let ty = rs.get("rope_type").or_else(|| rs.get("type")).and_then(|v| v.as_str()).unwrap_or("default");
             let g = |k: &str| rs.get(k).and_then(|v| v.as_f64());
             let factor = g("factor").unwrap_or(1.0) as f32;
@@ -941,7 +945,9 @@ impl Meta {
                             .and_then(|v| v.as_u64())
                             .map(|v| v as usize)
                             .unwrap_or(n_ctx_train),
-                        attn_factor: g("attention_factor").unwrap_or(1.0) as f32,
+                        // The config gives the whole factor on cos and sin, which `rope_frequencies` multiplies by the one
+                        // of YaRN.
+                        attn_factor: g("attention_factor").map_or(1.0, |a| a as f32 / yarn_scale(factor, 1.0)),
                         beta_fast: g("beta_fast").unwrap_or(32.0) as f32,
                         beta_slow: g("beta_slow").unwrap_or(1.0) as f32,
                     }
@@ -1522,6 +1528,20 @@ impl Model {
         }
         let cached = self.cached().filter(|c| *c).count();
         (cached * 2 * self.hp.n_head_kv * self.hp.head_dim * 2) as u64 + self.indexes().flatten().map(|i| i.bytes_per_token()).sum::<u64>()
+    }
+
+    /// Cache bytes needed per token position when the cache is of type `kv`. Q8_0 makes the keys and values smaller,
+    /// but not the keys of a block index.
+    pub fn cache_bytes_per_token(&self, kv: KvType) -> u64 {
+        let all = self.kv_bytes_per_token();
+        if self.kv_type(kv) == KvType::F16 {
+            return all;
+        }
+        let index = match &self.nemochonk {
+            Some(nemo) => nemo.index_bytes_per_token(),
+            None => self.indexes().flatten().map(|i| i.bytes_per_token()).sum(),
+        };
+        (all - index) * 34 / 64 + index
     }
 
     /// Bytes of the file that have to be in memory while the model runs.
@@ -2440,6 +2460,27 @@ mod tests {
         assert!((y[0] - plain[0]).abs() < 1e-6);
         assert!((y[31] - plain[31] / 4.0).abs() < 1e-9);
         assert!(y.iter().zip(&plain).all(|(a, b)| *a <= *b + 1e-9 && *a >= b / 4.0 - 1e-9));
+    }
+
+    #[test]
+    fn a_config_gives_its_rope_settings_in_either_form() {
+        let base = |extra: serde_json::Value| {
+            let mut cfg = serde_json::json!({
+                "model_type": "qwen3", "hidden_size": 8, "num_attention_heads": 1, "num_hidden_layers": 1,
+                "intermediate_size": 8
+            });
+            cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            Meta::from_hf(&cfg).unwrap()
+        };
+        let old = base(serde_json::json!({ "rope_theta": 1e6, "rope_scaling": null }));
+        let new = base(serde_json::json!({ "rope_parameters": { "rope_theta": 1e6, "rope_type": "default" } }));
+        assert_eq!((old.rope_base, new.rope_base), (1e6, 1e6));
+        let yarn = base(serde_json::json!({ "rope_parameters": {
+            "rope_theta": 1e6, "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64,
+            "attention_factor": 1.25
+        } }));
+        let (_, mscale) = rope_frequencies(yarn.rope_base, yarn.n_rot, None, yarn.scaling);
+        assert!((mscale - 1.25).abs() < 1e-6, "{mscale}");
     }
 
     #[test]

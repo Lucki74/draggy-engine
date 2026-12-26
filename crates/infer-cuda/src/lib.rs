@@ -24,6 +24,7 @@ struct Api {
     device_get_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> Res,
     ctx_create: unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> Res,
     ctx_set_current: unsafe extern "C" fn(*mut c_void) -> Res,
+    ctx_destroy: unsafe extern "C" fn(*mut c_void) -> Res,
     mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> Res,
     mem_alloc: unsafe extern "C" fn(*mut DevPtr, usize) -> Res,
     mem_free: unsafe extern "C" fn(DevPtr) -> Res,
@@ -69,6 +70,7 @@ impl Api {
                 device_get_name: sym!(lib, b"cuDeviceGetName\0"),
                 ctx_create: sym!(lib, b"cuCtxCreate_v2\0"),
                 ctx_set_current: sym!(lib, b"cuCtxSetCurrent\0"),
+                ctx_destroy: sym!(lib, b"cuCtxDestroy_v2\0"),
                 mem_get_info: sym!(lib, b"cuMemGetInfo_v2\0"),
                 mem_alloc: sym!(lib, b"cuMemAlloc_v2\0"),
                 mem_free: sym!(lib, b"cuMemFree_v2\0"),
@@ -118,6 +120,17 @@ pub struct Cuda {
 unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
 
+impl Drop for Cuda {
+    /// Destroying the context frees its allocations and modules, so a program that loads
+    /// another model gets the memory back.
+    fn drop(&mut self) {
+        // SAFETY: `ctx` came from cuCtxCreate and nothing can use it after this.
+        unsafe {
+            (self.api.ctx_destroy)(self.ctx);
+        }
+    }
+}
+
 fn check(r: Res) -> Option<()> {
     (r == 0).then_some(())
 }
@@ -154,7 +167,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn Accel>, String> {
         "" | "auto" => 0,
         s => s.parse().map_err(|_| format!("no CUDA device '{s}'"))?,
     };
-    // SAFETY: driver calls with valid out-pointers; the context stays alive for the process.
+    // SAFETY: driver calls with valid out-pointers; `Cuda` destroys the context when dropped.
     unsafe {
         check((api.init)(0)).ok_or("cuInit failed")?;
         let mut n = 0;
@@ -167,14 +180,16 @@ pub fn open(sel: &str) -> Result<Arc<dyn Accel>, String> {
         check((api.device_get)(&mut dev, ord)).ok_or("cuDeviceGet failed")?;
         let mut ctx = std::ptr::null_mut();
         check((api.ctx_create)(&mut ctx, 0, dev)).ok_or("cuCtxCreate failed")?;
+        // Built before the next call, so that an error from it destroys the context.
+        let mut cuda = Cuda { api, ctx, name, budget: 0, state: Mutex::new(State::default()) };
         let (mut free, mut total) = (0usize, 0usize);
-        check((api.mem_get_info)(&mut free, &mut total)).ok_or("cuMemGetInfo failed")?;
-        let budget = std::env::var("DRAGGY_VRAM_MB")
+        check((cuda.api.mem_get_info)(&mut free, &mut total)).ok_or("cuMemGetInfo failed")?;
+        cuda.budget = std::env::var("DRAGGY_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|mb| mb << 20)
             .unwrap_or(free.saturating_sub(256 << 20));
-        Ok(Arc::new(Cuda { api, ctx, name, budget, state: Mutex::new(State::default()) }))
+        Ok(Arc::new(cuda))
     }
 }
 
@@ -256,6 +271,10 @@ impl Accel for Cuda {
         let (ty, wptr, trows, cols, rb) = (t.ty, t.ptr, t.rows, t.cols, t.row_bytes);
         if row0 + rows > trows || x.len() < n * cols || out.len() < n * rows || n * rows >= u32::MAX as usize {
             return false;
+        }
+        // Nothing to compute. The driver refuses an empty grid, which would turn the backend off.
+        if rows == 0 {
+            return true;
         }
         let Some(k) = ptx::kernel(ty) else { return false };
         // SAFETY: the context is current; device buffers are sized for `n * cols` and

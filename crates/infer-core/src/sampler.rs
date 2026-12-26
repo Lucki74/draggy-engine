@@ -209,7 +209,8 @@ impl Sampler {
         for (t, len) in best {
             if len >= p.dry_allowed_length {
                 if let Some(l) = logits.get_mut(t as usize) {
-                    *l -= p.dry_multiplier * p.dry_base.powi((len - p.dry_allowed_length) as i32);
+                    // A long repeat overflows the power. The token must stay possible: a grammar may allow no other.
+                    *l -= (p.dry_multiplier * p.dry_base.powi((len - p.dry_allowed_length) as i32)).min(f32::MAX);
                 }
             }
         }
@@ -470,6 +471,16 @@ mod tests {
         l[9] = 3.0;
         l[4] = 2.0;
         assert_eq!(s.sample(&mut l), 4);
+    }
+
+    #[test]
+    fn dry_leaves_the_only_token_of_a_long_repeat_possible() {
+        let mut s = Sampler::new(SamplerParams { temperature: 0.0, dry_multiplier: 1.0, ..Default::default() });
+        s.prime(&[7; 400]);
+        // A grammar allows token 7 and no other.
+        let mut l = vec![f32::NEG_INFINITY; 10];
+        l[7] = 1.0;
+        assert_eq!(s.sample(&mut l), 7);
     }
 
     #[test]

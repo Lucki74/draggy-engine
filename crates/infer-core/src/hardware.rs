@@ -53,21 +53,37 @@ pub fn probe() -> HardwareInfo {
         cpu_features: cpu_features(),
         cpu_kernels: crate::cpu::Cpu::get().name(),
         ram_total: sys.total_memory(),
-        ram_available: sys.available_memory(),
+        ram_available: available(&sys),
     }
 }
 
-/// Cores of the processor. Two threads that share a core count once.
+/// Cores of the processor that this program may use. Two threads that share a core count once.
 pub fn physical_cores() -> usize {
-    let logical = || std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    System::new().physical_core_count().unwrap_or_else(logical).max(1)
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    // A container or an affinity mask can leave fewer than the computer has.
+    System::new().physical_core_count().unwrap_or(logical).min(logical).max(1)
 }
 
 /// Bytes of memory that programs can still get.
 pub fn ram_available() -> u64 {
     let mut sys = System::new();
     sys.refresh_memory();
-    sys.available_memory()
+    available(&sys)
+}
+
+/// What the computer has free, or what is left under the memory limit of a Linux container if that is less.
+fn available(sys: &System) -> u64 {
+    let limit = sys.cgroup_limits().map(|c| (c.total_memory, c.rss));
+    within_limit(sys.available_memory(), sys.total_memory(), limit)
+}
+
+/// `limit` is the most that the container may take and what its programs hold now. The pages of files don't count,
+/// as the system can drop them. A limit of all the memory of the computer is no limit.
+fn within_limit(free: u64, total: u64, limit: Option<(u64, u64)>) -> u64 {
+    match limit {
+        Some((most, held)) if most < total => free.min(most.saturating_sub(held)),
+        _ => free,
+    }
 }
 
 /// Bytes of memory this program takes up now, or 0 if nobody can say.
@@ -103,6 +119,15 @@ pub fn free_disk(path: &std::path::Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_limit_caps_the_free_memory() {
+        assert_eq!(within_limit(50, 64, None), 50);
+        assert_eq!(within_limit(50, 64, Some((64, 10))), 50);
+        assert_eq!(within_limit(50, 64, Some((8, 3))), 5);
+        assert_eq!(within_limit(2, 64, Some((8, 3))), 2);
+        assert_eq!(within_limit(50, 64, Some((8, 9))), 0);
+    }
 
     #[test]
     fn the_short_ways_agree_with_the_whole_probe() {

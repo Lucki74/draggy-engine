@@ -2,6 +2,9 @@
 //! GGUF (the repo's CI downloads SmolLM2-135M). Without it these tests print a
 //! note and return, so a plain `cargo test` stays offline.
 
+mod common;
+
+use common::compare::largest_gap;
 use infer_core::generate::generate;
 use infer_core::model::{Model, Session};
 use infer_core::sampler::{Sampler, SamplerParams};
@@ -58,7 +61,7 @@ fn prefix_reuse_matches_fresh_run() {
     let warm = s.forward(&b[reused..], false).unwrap();
     let mut fresh = Session::new(m.clone(), 128);
     let cold = fresh.forward(&b, false).unwrap();
-    let max_diff = warm.iter().zip(&cold).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let max_diff = largest_gap(&warm, &cold);
     assert!(max_diff < 1e-2, "diff {max_diff}");
 }
 
@@ -106,7 +109,7 @@ fn safetensors_matches_gguf() {
     let lb = Session::new(b, 64).forward(&ids, false).unwrap();
     let top = |l: &[f32]| l.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
     assert_eq!(top(&la), top(&lb));
-    let d = la.iter().zip(&lb).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let d = largest_gap(&la, &lb);
     assert!(d < 0.1, "max logit diff {d}");
 }
 
