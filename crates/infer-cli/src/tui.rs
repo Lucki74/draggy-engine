@@ -232,6 +232,8 @@ const PALETTE: &[PaletteEntry] = &[
 ];
 
 const STILL_ANSWERING: &str = "still answering, press Esc to stop";
+// Esc can't stop this one.
+const STILL_LOADING: &str = "still loading the model";
 
 impl App {
     fn new(tx: Sender<Cmd>, cancel: Arc<AtomicBool>, cfg: &Config) -> App {
@@ -282,7 +284,7 @@ impl App {
             return;
         }
         if self.busy {
-            self.status = STILL_ANSWERING.into();
+            self.status = self.why_busy().into();
             return;
         }
         self.pending_user = Some(t.clone());
@@ -293,6 +295,13 @@ impl App {
         self.status = "thinking…".into();
         self.cancel.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Send(t));
+    }
+
+    fn why_busy(&self) -> &'static str {
+        match self.pending_user {
+            Some(_) => STILL_ANSWERING,
+            None => STILL_LOADING,
+        }
     }
 
     fn slash(&mut self, cmd: &str) {
@@ -319,7 +328,7 @@ impl App {
             }
             "model" if !arg.is_empty() => {
                 if self.busy {
-                    self.status = STILL_ANSWERING.into();
+                    self.status = self.why_busy().into();
                     return;
                 }
                 // Nothing else may start until the model is there, or its reply would be taken for over.
@@ -341,7 +350,7 @@ impl App {
         match action {
             Action::New => {
                 if self.busy {
-                    self.status = STILL_ANSWERING.into();
+                    self.status = self.why_busy().into();
                 } else {
                     let _ = self.tx.send(Cmd::New);
                 }
@@ -908,7 +917,7 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(Cmd::Model(_))) && app.busy);
         app.send_text("hello".into());
         app.send_text("/model third.gguf".into());
-        assert!(commands.try_recv().is_err() && app.status == STILL_ANSWERING);
+        assert!(commands.try_recv().is_err() && app.status == STILL_LOADING);
         app.on_event(Ev::Loaded { history: Vec::new(), title: String::new(), model: "other".into() });
         assert!(!app.busy);
     }
@@ -942,6 +951,7 @@ mod tests {
         app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.show_reasoning && app.mode == Mode::Chat);
         app.busy = true;
+        app.pending_user = Some("hello".into());
         app.send_text("/clear".into());
         assert_eq!(app.status, STILL_ANSWERING);
         assert!(commands.try_recv().is_err());
