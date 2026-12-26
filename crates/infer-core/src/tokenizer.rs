@@ -1185,7 +1185,6 @@ mod tests {
         assert_eq!(d.push(&tk, 2, false), "€");
     }
 
-    /// Knows these tokens and nothing about how they are joined.
     #[test]
     fn a_word_that_comes_again_gets_the_same_tokens() {
         let mut tk = tokenizer(["a", "b", "c", "ab", "\u{120}"].map(String::from).to_vec());
@@ -1194,6 +1193,7 @@ mod tests {
         assert_eq!(tk.encode("abc ab abc ab abc", false, false), [3, 2, 4, 3, 4, 3, 2, 4, 3, 4, 3, 2]);
     }
 
+    /// Knows these tokens and nothing about how they are joined.
     fn tokenizer(tokens: Vec<String>) -> Tokenizer {
         let (enc, dec) = byte_tables();
         Tokenizer {
