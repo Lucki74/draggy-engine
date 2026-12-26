@@ -74,3 +74,11 @@ fn reasoning_stays_out_of_the_answer() {
         assert_eq!(text(&run.stdout).trim(), answer, "{}", text(&run.stderr));
     }
 }
+
+#[test]
+fn a_system_line_with_nothing_after_it_is_no_message() {
+    let runs = chat("system", &["/system Be brief\n/system\n"]);
+    let (out, err) = (text(&runs[0].stdout), text(&runs[0].stderr));
+    assert_eq!(out, "", "{err}");
+    assert!(err.contains("system prompt cleared"), "{err}");
+}
