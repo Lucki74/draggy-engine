@@ -30,7 +30,7 @@ A local LLM engine written in Rust from scratch. It loads GGUF and safetensors m
 | **CPU** | Works, and is the default |
 | **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
 | **Windows and Linux on x86-64** | Built and tested in CI |
-| **Linux on ARM** | Built and tested in CI. The fast CPU kernels are for x86-64, so it runs plain code |
+| **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q8_0, Q4_0 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
 
 The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server). [PLAN.md](PLAN.md) has the full scope.
@@ -112,7 +112,7 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`.
 
 | Backend | Weights it takes | Notes |
 | --- | --- | --- |
-| `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2, whichever the processor has |
+| `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2 on x86-64 and NEON, with SDOT if present, on ARM |
 | `cuda` | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 | Loads the NVIDIA driver at run time, so you don't need the CUDA toolkit |
 | `vulkan` | The same, plus BF16 and Q5_0 | Uses Vulkan through [wgpu](https://github.com/gfx-rs/wgpu) |
 | `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Llama models only | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
@@ -173,7 +173,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | Variable | Effect |
 | --- | --- |
 | `DRAGGY_BACKEND` | Same as `--backend` |
-| `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2` or `plain`. Without it the engine uses the fastest the processor has |
+| `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain`. Without it the engine uses the fastest the processor has |
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
 | `DRAGGY_VRAM_MB` | Most GPU memory to use for weights, in MiB |
 | `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16 |

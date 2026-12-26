@@ -1,9 +1,13 @@
 //! Hand-vectorized dot products with runtime feature dispatch.
 //! Every `unsafe` block is reached only after the matching
-//! `is_x86_feature_detected!` check and reads inside slice bounds.
+//! feature check and reads inside slice bounds. The kernels for ARM are in `cpu/neon.rs`.
 #![allow(unsafe_code)]
 
+#[cfg(target_arch = "aarch64")]
+use crate::cpu::neon;
 use half::f16;
+#[cfg(target_arch = "aarch64")]
+use std::arch::is_aarch64_feature_detected;
 
 #[inline(always)]
 fn f16_at(b: &[u8], o: usize) -> f32 {
@@ -26,6 +30,59 @@ pub fn dot_f16_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
     s
 }
 
+pub fn dot_f32_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
+    assert!(w.len() >= n * 4 && act.len() >= n * 4);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if is_aarch64_feature_detected!("neon") {
+            // SAFETY: feature checked above; bounds asserted above.
+            return unsafe { neon::dot_f32(w.as_ptr(), act.as_ptr(), n) };
+        }
+    }
+    plain_f32(w, act, n)
+}
+
+pub(crate) fn plain_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
+    let at = |b: &[u8], i: usize| f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+    let mut s = 0f32;
+    for i in 0..n {
+        s += at(w, i) * at(act, i);
+    }
+    s
+}
+
+pub fn dot_q4_0_q8_0(w: &[u8], act: &[u8], n: usize) -> f32 {
+    let nb = (n / 32).min(w.len() / 18).min(act.len() / 34);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if is_aarch64_feature_detected!("neon") {
+            let (w, a) = (w.as_ptr(), act.as_ptr());
+            // SAFETY: features checked here; both slices hold `nb` blocks.
+            return unsafe {
+                if neon::has_dotprod() {
+                    neon::dotprod::dot_q4_0(w, a, nb)
+                } else {
+                    neon::base::dot_q4_0(w, a, nb)
+                }
+            };
+        }
+    }
+    plain_q4_0(w, act, nb)
+}
+
+pub(crate) fn plain_q4_0(w: &[u8], act: &[u8], nb: usize) -> f32 {
+    let mut s = 0f32;
+    for (wb, ab) in w.chunks_exact(18).zip(act.chunks_exact(34)).take(nb) {
+        let mut sumi = 0i32;
+        for j in 0..16 {
+            sumi += ((wb[2 + j] & 0xF) as i32 - 8) * (ab[2 + j] as i8 as i32);
+            sumi += ((wb[2 + j] >> 4) as i32 - 8) * (ab[18 + j] as i8 as i32);
+        }
+        s += sumi as f32 * f16_at(wb, 0) * f16_at(ab, 0);
+    }
+    s
+}
+
 pub fn dot_q8_0_q8_0(w: &[u8], act: &[u8], n: usize) -> f32 {
     let nb = n / 32;
     assert!(w.len() >= nb * 34 && act.len() >= nb * 34);
@@ -36,6 +93,24 @@ pub fn dot_q8_0_q8_0(w: &[u8], act: &[u8], n: usize) -> f32 {
             return unsafe { x86::dot_q8_0(w.as_ptr(), act.as_ptr(), nb) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if is_aarch64_feature_detected!("neon") {
+            let (w, a) = (w.as_ptr(), act.as_ptr());
+            // SAFETY: features checked here; bounds asserted above.
+            return unsafe {
+                if neon::has_dotprod() {
+                    neon::dotprod::dot_q8_0(w, a, nb)
+                } else {
+                    neon::base::dot_q8_0(w, a, nb)
+                }
+            };
+        }
+    }
+    plain_q8_0(w, act, nb)
+}
+
+pub(crate) fn plain_q8_0(w: &[u8], act: &[u8], nb: usize) -> f32 {
     let mut s = 0f32;
     for b in 0..nb {
         let (wb, ab) = (&w[b * 34..], &act[b * 34..]);
