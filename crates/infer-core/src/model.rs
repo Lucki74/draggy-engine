@@ -14,8 +14,8 @@ use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
 use crate::gguf::{Gguf, ReadAhead};
 use crate::graph::{
-    part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
-    QueryGrowth, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, DecoderView, GraphDevice, GraphModel, GraphSession,
+    GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known::{self, all_but_each};
@@ -1426,8 +1426,6 @@ impl Model {
             (self.long_rope.is_some(), "LongRoPE"),
             (hp.embd_norm, "a norm after the embeddings"),
             (hp.output_eps != hp.eps, "output norms with an epsilon of their own"),
-            (hp.sliding_window > 0, "a sliding attention window"),
-            (hp.attn_softcap > 0.0, "a soft cap on the scores of the attention"),
             (hp.residual_scale != 1.0 || hp.logit_scale != 1.0, "residual or logit scales"),
         ];
         let unsupported = |what: &str| format!("the model uses {what}, which the whole-token graph does not support");
@@ -1445,7 +1443,7 @@ impl Model {
         };
         let hyper = || unsupported("hyper-connections");
         let mut layers = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
+        for (i, l) in self.layers.iter().enumerate() {
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     attention(a)?;
@@ -1455,6 +1453,7 @@ impl Model {
                         wv: a.wv.weight(),
                         wo: a.wo.weight(),
                         gated: a.gate.is_some(),
+                        view: hp.layer_is_local(i) as usize,
                         q_norm: a.q_norm.as_deref(),
                         k_norm: a.k_norm.as_deref(),
                     })
@@ -1477,6 +1476,10 @@ impl Model {
                 ffn_post_norm: l.ffn_post_norm.as_deref(),
             });
         }
+        let mut views = vec![DecoderView { window: None, inv_freq: &self.inv_freq, rope_mscale: self.rope_mscale }];
+        if (0..self.layers.len()).any(|i| hp.layer_is_local(i)) {
+            views.push(DecoderView { window: Some(hp.sliding_window), inv_freq: &self.inv_freq_local, rope_mscale: 1.0 });
+        }
         Ok(Decoder {
             n_embd: hp.n_embd,
             n_ff: hp.n_ff,
@@ -1486,9 +1489,9 @@ impl Model {
             n_vocab: hp.n_vocab,
             eps: hp.eps,
             attn_scale: hp.attn_scale,
-            inv_freq: &self.inv_freq,
+            attn_softcap: hp.attn_softcap,
+            views,
             halves: hp.rope_style == RopeStyle::Neox,
-            rope_mscale: self.rope_mscale,
             query_growth: self.query_growth,
             gelu: hp.gelu,
             layers,
