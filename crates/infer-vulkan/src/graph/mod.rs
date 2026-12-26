@@ -445,7 +445,8 @@ impl Kernels {
             vec![vec![32, 32, 32, 16, 32, 32, 2, 2, 2, 1, 32, 0], vec![128, 64, 64, 16, 32, 32, 2, 4, 2, 1, 32, 0]]
         } else if t.int_matrix {
             let order = if t.wrong_order { 5 } else { 0 };
-            [(16, 16, 16), (64, 32, 16), (64, 64, 32), (if q6 { 64 } else { 128 }, 128, 32)]
+            let rows = if q6 { 64 } else { 128 };
+            [(16, 16, 16), (64, 32, 16), (64, 64, 32), (rows, 128, 32), (rows, 256, 32)]
                 .iter()
                 .map(|&(rows, tokens, part)| {
                     let size = rows / part * (tokens / part) * 32;
@@ -468,10 +469,22 @@ impl Kernels {
             _ => (144, 144),
         };
         let (reads, push) = if floats { (Reads::Floats, 30) } else { (Reads::Bytes, 18) };
-        let fits = |c: &&Vec<u32>| c[0] <= t.invocations && c[1] * per_row + c[2] * per_token + 64 <= t.shared_bytes;
+        // The integer matrices for 256 tokens keep half as many columns in shared memory at once, so that these fit.
+        let short = match ty {
+            _ if !t.int_matrix => None,
+            GgmlType::Q4K => Some([spv!("mat_mul_q4_k_short"), spv!("mat_mul_q4_k_short_add"), spv!("mat_mul_q4_k_short_kv")]),
+            GgmlType::Q5K => Some([spv!("mat_mul_q5_k_short"), spv!("mat_mul_q5_k_short_add"), spv!("mat_mul_q5_k_short_kv")]),
+            GgmlType::Q8_0 => Some([spv!("mat_mul_q8_0_short"), spv!("mat_mul_q8_0_short_add"), spv!("mat_mul_q8_0_short_kv")]),
+            _ => None,
+        };
+        let short = |c: &Vec<u32>| short.filter(|_| c[2] == 256);
+        let fits = |c: &&Vec<u32>| {
+            let (per_row, per_token) = if short(c).is_some() { (96, 96) } else { (per_row, per_token) };
+            c[0] <= t.invocations && c[1] * per_row + c[2] * per_token + 64 <= t.shared_bytes
+        };
         let sub = t.subgroup.min(32);
         let tile = |c: &Vec<u32>| {
-            let [mul, mul_add, mul_kv] = spv;
+            let [mul, mul_add, mul_kv] = short(c).unwrap_or(spv);
             Ok(Tile {
                 rows: c[1] as usize,
                 tokens: c[2] as usize,
