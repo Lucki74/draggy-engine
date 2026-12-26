@@ -750,6 +750,13 @@ fn wrap_input(app: &App, width: usize) -> (Vec<Line<'static>>, (u16, u16)) {
         cx = w;
         cy = rows.len() - 1;
     }
+    // Behind a full row the cursor belongs on the next one, not on the border.
+    if width > 0 && cx >= width {
+        (cx, cy) = (0, cy + 1);
+        if cy == rows.len() {
+            rows.push(Vec::new());
+        }
+    }
     let lines = rows.into_iter().map(|r| Line::styled(r.into_iter().collect::<String>(), plain)).collect();
     (lines, (cx as u16, cy as u16))
 }
@@ -939,6 +946,19 @@ mod tests {
         assert!(commands.try_recv().is_err());
         app.send_text("/exit".into());
         assert!(app.quit);
+    }
+
+    #[test]
+    fn the_cursor_stays_inside_a_full_row() {
+        let (tx, _rx) = channel();
+        let mut app = app(tx);
+        for (text, cursor, at) in [("ab漢字", 4, (0, 1)), ("abcdef\ng", 6, (0, 1)), ("abc", 3, (3, 0))] {
+            app.input = text.chars().collect();
+            app.cursor = cursor;
+            let (rows, got) = wrap_input(&app, 6);
+            assert_eq!(got, at, "{text}");
+            assert!(usize::from(got.1) < rows.len());
+        }
     }
 
     #[test]
