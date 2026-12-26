@@ -261,6 +261,8 @@ const PALETTE: &[PaletteEntry] = &[
 ];
 
 const STILL_ANSWERING: &str = "still answering, press Esc to stop";
+// Esc can't stop this one.
+const STILL_LOADING: &str = "still loading the model";
 
 impl App {
     fn new(tx: Sender<Cmd>, cancel: Arc<AtomicBool>, cfg: &Config) -> App {
@@ -311,7 +313,7 @@ impl App {
             return;
         }
         if self.busy {
-            self.status = STILL_ANSWERING.into();
+            self.status = self.why_busy().into();
             return;
         }
         self.pending_user = Some(t.clone());
@@ -322,6 +324,13 @@ impl App {
         self.status = "thinking…".into();
         self.cancel.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Send(t));
+    }
+
+    fn why_busy(&self) -> &'static str {
+        match self.pending_user {
+            Some(_) => STILL_ANSWERING,
+            None => STILL_LOADING,
+        }
     }
 
     fn slash(&mut self, cmd: &str) {
@@ -351,6 +360,12 @@ impl App {
                 let _ = self.tx.send(Cmd::Export(if arg.is_empty() { None } else { Some(PathBuf::from(arg)) }));
             }
             "model" if !arg.is_empty() => {
+                if self.busy {
+                    self.status = self.why_busy().into();
+                    return;
+                }
+                // Nothing else may start until the model is there, or its reply would be taken for over.
+                self.busy = true;
                 self.status = "loading model…".into();
                 let _ = self.tx.send(Cmd::Model(PathBuf::from(arg)));
             }
@@ -368,7 +383,7 @@ impl App {
         match action {
             Action::New => {
                 if self.busy {
-                    self.status = STILL_ANSWERING.into();
+                    self.status = self.why_busy().into();
                 } else {
                     let _ = self.tx.send(Cmd::New);
                 }
@@ -540,7 +555,8 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => {
-                if self.busy {
+                // Only a reply can be stopped.
+                if self.busy && self.pending_user.is_some() {
                     self.cancel.store(true, Ordering::Relaxed);
                     self.status = "stopping…".into();
                 }
@@ -746,7 +762,7 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     if let Some(u) = &app.pending_user {
         push_msg("user", "", u, None, &mut lines);
     }
-    if app.busy {
+    if app.busy && app.pending_user.is_some() {
         push_msg("assistant", app.live_reasoning.trim(), &app.live_answer, None, &mut lines);
     }
     if lines.is_empty() {
@@ -884,6 +900,10 @@ pub fn run(chat: Chat, path: PathBuf) -> Result<()> {
     let mut term = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     while !app.quit {
         while let Ok(ev) = erx.try_recv() {
+            // Loading a model writes to stderr, over the screen. Draw all of it again.
+            if matches!(&ev, Ev::Loaded { model, .. } if *model != app.model) || matches!(ev, Ev::Error(_)) {
+                term.clear()?;
+            }
             app.on_event(ev);
         }
         term.draw(|f| draw(f, &mut app))?;
@@ -958,6 +978,19 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_sent_while_a_model_loads() {
+        let (tx, commands) = channel();
+        let mut app = app(tx);
+        app.send_text("/model other.gguf".into());
+        assert!(matches!(commands.try_recv(), Ok(Cmd::Model(_))) && app.busy);
+        app.send_text("hello".into());
+        app.send_text("/model third.gguf".into());
+        assert!(commands.try_recv().is_err() && app.status == STILL_LOADING);
+        app.on_event(Ev::Loaded { history: Vec::new(), title: String::new(), model: "other".into() });
+        assert!(!app.busy);
+    }
+
+    #[test]
     fn a_message_without_a_reply_comes_back_to_the_input() {
         let mut model = Arc::into_inner(crate::chat::tests::model("none", "")).unwrap();
         model.template = None;
@@ -998,6 +1031,7 @@ mod tests {
         app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.show_reasoning && app.mode == Mode::Chat);
         app.busy = true;
+        app.pending_user = Some("hello".into());
         app.send_text("/clear".into());
         assert_eq!(app.status, STILL_ANSWERING);
         assert!(commands.try_recv().is_err());
