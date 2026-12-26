@@ -40,4 +40,13 @@ fn a_table_that_stays_in_the_file_is_not_waited_for() {
     let share = |of: u64| (sent * 1000 / of).min(1000) as f64 / 1000.0;
     assert!(share(m.bytes_to_load()) > share(m.file_bytes), "the table is large enough to tell");
     assert_eq!(loading::share(), share(m.bytes_to_load()));
+
+    // The same test, because there is one share for the whole process.
+    let path = std::env::temp_dir().join(format!("draggy-loading-cpu-{}.gguf", std::process::id()));
+    std::fs::write(&path, model(&joined_sparse()).bytes()).unwrap();
+    loading::reset();
+    let m = Model::load_for_cpu(&path).unwrap();
+    assert_eq!(loading::share(), 1.0, "the weights of a CPU load are read when it ends");
+    drop(m);
+    let _ = std::fs::remove_file(&path);
 }
