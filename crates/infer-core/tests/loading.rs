@@ -2,8 +2,11 @@
 
 mod common;
 
+use common::compare::through_file;
+use common::encoder::nomic;
 use common::*;
 use infer_core::accel::Accel;
+use infer_core::embed::Embedder;
 use infer_core::loading;
 use infer_core::model::Model;
 use infer_core::quant::GgmlType;
@@ -91,4 +94,9 @@ fn a_table_that_stays_in_the_file_is_not_waited_for() {
     assert_eq!(loading::share(), 1.0, "a checkpoint reports its CPU load too");
     drop(m);
     let _ = std::fs::remove_dir_all(&dir);
+
+    // An embedding model.
+    loading::reset();
+    through_file(&nomic(), Embedder::load).unwrap();
+    assert_eq!(loading::share(), 1.0, "an embedding model reports its load too");
 }

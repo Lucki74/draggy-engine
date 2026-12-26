@@ -137,6 +137,8 @@ impl Embedder {
         let tok = Tokenizer::from_gguf(&g)?;
         let name = g.get_str("general.name").unwrap_or(ARCH).to_string();
         let kinds = g.get_u64("tokenizer.ggml.token_type_count").unwrap_or(0) as usize;
+        // Brings the weights into memory, and tells `loading::share` how far that is.
+        let reading = g.read_ahead(|_| true, crate::hardware::ram_available());
         let src = Src::Gguf(g);
         // Now `dim` is known to fit in the file. Before this, a damaged one could ask for any amount of memory.
         let tokens = src.mat("token_embd.weight", dim, tok.n_vocab())?;
@@ -177,6 +179,9 @@ impl Embedder {
         }
         let norm = norm(&src, "token_embd_norm", dim)?;
         known::weights(&src, blocks)?;
+        if let Some(reading) = reading {
+            reading.finish();
+        }
         Ok(Embedder { tok, name, dim, heads, max_tokens, eps, pooling, freqs, tokens, kind, norm, layers })
     }
 
