@@ -165,6 +165,12 @@ pub fn key_is(key: &KeyEvent, spec: &str) -> bool {
     got == code && key.modifiers.difference(KeyModifiers::SHIFT) == mods.difference(KeyModifiers::SHIFT)
 }
 
+/// Whether a key writes its character. Windows reports AltGr, which many keyboards need for `@` or `{`, as Ctrl and Alt.
+fn typed(c: char, mods: KeyModifiers) -> bool {
+    let (ctrl, alt) = (mods.contains(KeyModifiers::CONTROL), mods.contains(KeyModifiers::ALT));
+    !ctrl && !alt || cfg!(windows) && ctrl && alt && !c.is_ascii_alphanumeric()
+}
+
 #[derive(PartialEq)]
 enum Mode {
     Chat,
@@ -478,7 +484,7 @@ impl App {
                 }
                 self.filter.clear();
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c) if typed(c, key.modifiers) => {
                 self.filter.push(c);
                 self.list.select(Some(0));
             }
@@ -553,7 +559,7 @@ impl App {
                 self.input.drain(i..self.cursor);
                 self.cursor = i;
             }
-            KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => self.insert(c),
+            KeyCode::Char(c) if typed(c, key.modifiers) => self.insert(c),
             _ => {}
         }
     }
@@ -865,6 +871,16 @@ mod tests {
         assert!(key_is(&key(KeyCode::F(2), KeyModifiers::NONE), "f2"));
         assert!(key_is(&key(KeyCode::Esc, KeyModifiers::NONE), "esc"));
         assert!(!key_is(&key(KeyCode::Char('x'), KeyModifiers::NONE), "bogus-combo"));
+    }
+
+    #[test]
+    fn altgr_characters_are_typed() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut a = app(channel().0);
+        for c in ['@', '{', '€', 'q'] {
+            a.on_key(key(KeyCode::Char(c), altgr));
+        }
+        assert_eq!(a.input.iter().collect::<String>(), if cfg!(windows) { "@{€" } else { "" });
     }
 
     #[test]
