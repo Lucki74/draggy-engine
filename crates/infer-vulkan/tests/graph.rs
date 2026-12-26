@@ -483,7 +483,7 @@ fn few_as_vectors(s: &mut Session, n: usize) -> bool {
 
 /// Compares every token of passes of these sizes with the CPU: across a step in the cache length, then with each pass
 /// ending at the last row of the context. `few` are the sizes that use the kernels for one token on cards without the
-/// kernels for NVIDIA cards, beside which those end at four.
+/// kernels for NVIDIA cards, beside which those end at four in models as narrow as these.
 fn small_passes_match_the_cpu(what: &str, shape: Shape, without: Without, sizes: &[usize], few: &[usize]) {
     if no_gpu() {
         return;

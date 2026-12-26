@@ -15,6 +15,18 @@ use std::time::Instant;
 const MOST: usize = 8;
 /// The same beside the kernels for NVIDIA cards, whose smallest ones llama.cpp prefers from five tokens on.
 const MOST_NV: usize = 4;
+/// On an RTX 4070, models at least `WIDE` values wide still gain at five and six tokens, and narrower ones do not.
+const MOST_NV_WIDE: usize = 6;
+const WIDE: usize = 3072;
+
+/// The most tokens for a model of this width, with or without the kernels for NVIDIA cards.
+fn most(nv: bool, n_embd: usize) -> usize {
+    match nv {
+        true if n_embd >= WIDE => MOST_NV_WIDE,
+        true => MOST_NV,
+        false => MOST,
+    }
+}
 
 /// A plain product or one plus the residual, and one that goes to the cache.
 type Pair = (Arc<Pipeline>, Arc<Pipeline>);
@@ -61,8 +73,7 @@ pub struct Maker {
 impl Maker {
     /// The kernels for a pass of `n` tokens if they are ready and better than `tiles`. Starts making them if nothing has.
     pub fn get(&self, net: &Arc<Net>, tiles: &Tiles, n: usize) -> Option<&Few> {
-        let most = if tiles.traits.nv_matrix { MOST_NV } else { MOST };
-        if !(2..=most).contains(&n) || !net.traits.few_tokens {
+        if !(2..=most(tiles.traits.nv_matrix, net.n_embd)).contains(&n) || !net.traits.few_tokens {
             return None;
         }
         let size = &self.sizes[n - 2];
@@ -108,5 +119,14 @@ fn make(ready: &OnceLock<Few>, stop: &AtomicBool, net: &Net, n: usize) {
         }
         Ok(Some(wrong)) => log::warn!("{name} computes {} wrongly in a pass of {n}; using other kernels", wrong.what()),
         Err(e) => log::error!("the check of the kernels for {n} tokens failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_wide_models_take_more_tokens_beside_the_kernels_for_nvidia_cards() {
+        assert_eq!([2048, 3072, 4096].map(|width| super::most(true, width)), [4, 6, 6]);
+        assert_eq!([2048, 4096].map(|width| super::most(false, width)), [8, 8]);
     }
 }
