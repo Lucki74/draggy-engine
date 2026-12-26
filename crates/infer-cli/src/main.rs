@@ -2,6 +2,7 @@
 
 mod chat;
 mod models;
+mod offload;
 mod parity;
 mod plain;
 mod renderer;
@@ -268,7 +269,12 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     let model = match acc {
         Some(a) => {
             eprintln!("backend: {}", a.name());
-            Model::load_with(p, Some(a))
+            let counted = offload::Counted::new(a);
+            let model = Model::load_with(p, Some(counted.clone()));
+            if model.is_ok() {
+                eprintln!("backend: {}", counted.summary());
+            }
+            model
         }
         None => Model::load_for_cpu(p),
     };
