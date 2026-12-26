@@ -38,6 +38,37 @@ pub unsafe fn dot_4bit(table: &[i8; 16], w: *const u8, a: *const u8, nb: usize) 
     _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
 }
 
+/// Encodes 32 activations as `quantize_act` does in Q8_0.
+///
+/// # Safety
+/// Needs AVX2 and F16C. `x` holds 32 floats and `out` has room for a Q8_0 block of 34 bytes.
+#[target_feature(enable = "avx2,f16c")]
+pub unsafe fn quantize_q8_0(x: *const f32, out: *mut u8) {
+    let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+    let v = [0, 8, 16, 24].map(|i| _mm256_loadu_ps(x.add(i)));
+    let mut top = _mm256_setzero_ps();
+    for v in v {
+        // With NaN in the first operand the second is the result, so the largest value so far stays.
+        top = _mm256_max_ps(_mm256_and_ps(abs, v), top);
+    }
+    let mut lanes = [0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), top);
+    let amax = lanes.iter().fold(0f32, |a, b| a.max(*b));
+    let d = _mm_cvtsi128_si32(_mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_set_ss(amax / 127.0)));
+    (out as *mut u16).write_unaligned(d as u16);
+    let id = _mm256_set1_ps(if amax != 0.0 { 127.0 / amax } else { 0.0 });
+    // As in a cast: NaN becomes 0 and values out of range stop at the ends.
+    let q = v.map(|v| {
+        let v = _mm256_mul_ps(v, id);
+        let v = _mm256_and_ps(v, _mm256_cmp_ps::<_CMP_ORD_Q>(v, v));
+        let v = _mm256_max_ps(_mm256_min_ps(v, _mm256_set1_ps(127.0)), _mm256_set1_ps(-128.0));
+        _mm256_cvtps_epi32(v)
+    });
+    let bytes = _mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3]));
+    let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    _mm256_storeu_si256(out.add(2) as *mut __m256i, _mm256_permutevar8x32_epi32(bytes, order));
+}
+
 /// Encodes 256 activations as `quantize_act` does. False when the block is all zeros.
 ///
 /// # Safety
