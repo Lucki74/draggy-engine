@@ -79,5 +79,5 @@ fn reasoning_stays_out_of_the_answer() {
 #[test]
 fn a_tag_in_an_answer_stays() {
     let run = &chat_with("<|{{ messages[-1].content }}|>", "about", &["about\n"])[0];
-    assert_eq!(text(&run.stdout).trim(), "Type <|end|> now", "{}", text(&run.stderr));
+    assert_eq!(text(&run.stdout).trim(), "Type <|message|> now", "{}", text(&run.stderr));
 }

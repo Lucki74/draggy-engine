@@ -25,7 +25,7 @@ pub const SCRIPTS: &[(&str, &[&str])] = &[
     // Written without the token for the tag, so this shares none with the script above.
     ("wrong", &["<tool", "_call>", "{\"name\": \"rocket\", \"arguments\": ", "{}}</tool", "_call> "]),
     ("almost", &["See <tool", "_ca"]),
-    ("about", &["Type ", "<|end|>", " now"]),
+    ("about", &["Type ", "<|message|>", " now"]),
     // A call in the format of Qwen 3.5 that begins while the model still reasons.
     (
         "tagged",
