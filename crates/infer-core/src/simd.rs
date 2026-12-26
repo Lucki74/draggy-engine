@@ -23,6 +23,13 @@ pub fn dot_f16_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
             return unsafe { x86::dot_f16_f32(w.as_ptr(), act.as_ptr(), n) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if is_aarch64_feature_detected!("neon") {
+            // SAFETY: feature checked above; bounds asserted above.
+            return unsafe { neon::dot_f16_f32(w.as_ptr(), act.as_ptr(), n) };
+        }
+    }
     let mut s = 0f32;
     for i in 0..n {
         s += f16_at(w, i * 2) * f32::from_le_bytes([act[i * 4], act[i * 4 + 1], act[i * 4 + 2], act[i * 4 + 3]]);
