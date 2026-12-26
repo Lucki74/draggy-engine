@@ -357,6 +357,22 @@ fn keeps_what_two_turns_share() {
 }
 
 #[test]
+fn a_request_in_between_leaves_a_chat_in_the_cache() {
+    let s = Server::start(2048);
+    let cached = |role: &str, text: &str| {
+        let body = json!({ "messages": [{ "role": role, "content": text }], "temperature": 0, "max_tokens": 1 });
+        let (_, v) = s.post("/v1/chat/completions", body);
+        let n = |v: &Value| v.as_u64().unwrap();
+        (n(&v["usage"]["prompt_tokens"]), n(&v["usage"]["prompt_tokens_details"]["cached_tokens"]))
+    };
+    let chat = "say hello ".repeat(20);
+    let (total, first) = cached("user", &chat);
+    assert_eq!(first, 0);
+    cached("system", &"coin ".repeat(20));
+    assert_eq!(cached("user", &chat), (total, total - 1));
+}
+
+#[test]
 fn samples_as_asked() {
     let s = Server::start(2048);
     let toss = |more: Value| content(&s.chat("coin", more).1).to_string();
