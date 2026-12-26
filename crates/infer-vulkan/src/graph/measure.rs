@@ -68,6 +68,12 @@ pub fn copies(gpu: &Arc<Gpu>) -> Result<Vec<StepTime>, String> {
     let host = gpu.buffer(ALL as u64, Place::Host)?;
     let card = gpu.buffer(ALL as u64, Place::Device)?.all();
     let mapped = if gpu.traits.mapped { Some(gpu.buffer(ALL as u64, Place::Upload)?) } else { None };
+    // The system hands out memory when it is first used, which must not count.
+    host.write(0, &data);
+    gpu.fetch(&host, &card, 0, ALL as u64)?;
+    if let Some(mapped) = &mapped {
+        mapped.write(0, &data);
+    }
     let mut out = Vec::new();
     for size in [2 << 20, 8 << 20, ALL] {
         let mut time = |what: &str, step: &dyn Fn(usize) -> Result<(), String>| {
