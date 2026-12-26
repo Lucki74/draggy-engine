@@ -68,9 +68,12 @@ fn worker(mut chat: Chat, mut path: PathBuf, rx: Receiver<Cmd>, tx: Sender<Ev>) 
                 Ok((back, switched)) => {
                     chat = back;
                     match switched {
-                        Ok(()) => {
+                        Ok(new_chat) => {
                             path = next;
                             loaded(&chat, &tx);
+                            if let Err(e) = new_chat {
+                                let _ = tx.send(Ev::Error(e.to_string()));
+                            }
                         }
                         Err(e) => {
                             let _ = tx.send(Ev::Error(e.to_string()));

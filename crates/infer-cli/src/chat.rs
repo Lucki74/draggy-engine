@@ -113,7 +113,9 @@ impl Chat {
     /// Goes on with another model in an empty conversation. It lets go of the old one before `load` reads the new one, so
     /// that the two are never in memory together. When the new one can't be loaded, the old one is loaded again from `from` and the conversation
     /// stays as it was. The result inside says which of the two happened. Without either model there is no chat left.
-    pub fn switch_model(self, from: &Path, to: &Path, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<(Chat, Result<()>)> {
+    ///
+    /// After a switch, the `Ok` holds whether the empty conversation could be started. If not, the new model goes on in the old one.
+    pub fn switch_model(self, from: &Path, to: &Path, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<(Chat, Result<Result<()>>)> {
         // A wrong path is the usual mistake, and it is not worth loading the old model twice.
         if let Err(e) = std::fs::metadata(to) {
             return Ok((self, Err(e.into())));
@@ -133,9 +135,8 @@ impl Chat {
         let renderer = model.template.clone().map(Renderer::new);
         let model_name = model.name.clone();
         let mut chat = Chat { model, sess, renderer, store, conv, leaf, cfg, system, model_name, oldest };
-        if switched.is_ok() {
-            chat.new_chat()?;
-        }
+        // The new model is loaded even if the database can't write, so that failure must not end the chat.
+        let switched = switched.map(|()| chat.new_chat());
         Ok((chat, switched))
     }
 
@@ -317,7 +318,7 @@ pub mod tests {
         // Any file that exists will do, because `load` is what reads it.
         let file = std::env::current_exe().unwrap();
         let (mut chat, switched) = chat.switch_model(&file, &file, |_| Ok(second.clone())).unwrap();
-        switched.unwrap();
+        switched.unwrap().unwrap();
         let template = chat.renderer.as_ref().unwrap().template();
         assert_eq!(template.source(), "{{ bos_token }}another");
         let of_model = second.template.as_ref().unwrap();
@@ -325,6 +326,18 @@ pub mod tests {
         assert!(chat.sess.forward(&[5], false).is_ok());
         stop.store(true, Ordering::Relaxed);
         assert_eq!(chat.sess.forward(&[5], false).unwrap_err().code, Code::Cancelled);
+    }
+
+    #[test]
+    fn a_switch_stands_when_no_new_conversation_can_be_saved() {
+        let chat = Chat::new(model("unsaved-first", TEMPLATE), Store::memory().unwrap(), Config::default()).unwrap();
+        let conv = chat.conv;
+        chat.store.refuse_writes();
+        let file = std::env::current_exe().unwrap();
+        let (chat, switched) = chat.switch_model(&file, &file, |_| Ok(model("unsaved-second", TEMPLATE))).unwrap();
+        assert_eq!(switched.unwrap().unwrap_err().code, Code::Storage);
+        assert!(chat.model_name.contains("second"));
+        assert_eq!(chat.conv, conv);
     }
 
     #[test]
