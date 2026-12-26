@@ -44,6 +44,8 @@ const MAX_SERVED: usize = 64;
 /// Connections there can be in all. Those that are served and those in the lobby are half of them, and the others are
 /// about to leave.
 const MAX_CONNECTIONS: usize = 4 * MAX_SERVED;
+/// How long a request waits for its turn before the client hears how many are ahead, if it asked for the progress.
+const FIRST_WAIT: Duration = Duration::from_secs(1);
 /// How long a request waits for room to read its body into.
 const ROOM_TIME: Duration = Duration::from_secs(30);
 /// Another name for `--api-key`, the same as in llama-server.
@@ -595,6 +597,7 @@ impl Server {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let (tx, events) = channel();
+        let turn = Turn { total: g.task.prompt.len(), ahead: &|| self.queue.ahead(cancel) };
         let job = Job { task: g.task, events: tx, cancel: cancel.clone() };
         if let Err(e) = self.queue.push(job) {
             return Ok(Err(e.into()));
@@ -602,7 +605,7 @@ impl Server {
         let labels = Labels { id: new_id("chatcmpl-"), created: now(), model: self.path.clone() };
         let next = Incoming { events, client };
         match g.form.stream {
-            true => stream(sock, &labels, &g.form, &next, r.http11),
+            true => stream(sock, &labels, &g.form, &next, &turn, r.http11),
             false => whole(sock, &labels, &g.form, &next, g.begun),
         }
     }
@@ -669,6 +672,14 @@ fn listen(mut sock: TcpStream, http11: bool, gone: &AtomicBool, talk: &Talk) {
     }
 }
 
+/// Where a request is in the queue.
+struct Turn<'a> {
+    /// The tokens of its prompt.
+    total: usize,
+    /// The requests before it, counting the running one. None when it doesn't wait.
+    ahead: &'a dyn Fn() -> Option<usize>,
+}
+
 /// The events of one reply, for as long as the client is there.
 struct Incoming<'a, E = Event> {
     events: Receiver<E>,
@@ -684,11 +695,28 @@ impl<E> Incoming<'_, E> {
     fn next_while(&self, mut check: impl FnMut() -> io::Result<()>) -> io::Result<E> {
         loop {
             check()?;
-            match self.events.recv_timeout(Duration::from_millis(100)) {
-                Ok(event) => return Ok(event),
-                Err(RecvTimeoutError::Timeout) if !self.client.cancel.load(Ordering::Relaxed) => {}
-                Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            if let Some(event) = self.short_wait()? {
+                return Ok(event);
             }
+        }
+    }
+
+    /// None when `most` is over.
+    fn next_within(&self, most: Duration) -> io::Result<Option<E>> {
+        let end = Instant::now() + most;
+        while Instant::now() < end {
+            if let Some(event) = self.short_wait()? {
+                return Ok(Some(event));
+            }
+        }
+        Ok(None)
+    }
+
+    fn short_wait(&self) -> io::Result<Option<E>> {
+        match self.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => Ok(Some(event)),
+            Err(RecvTimeoutError::Timeout) if !self.client.cancel.load(Ordering::Relaxed) => Ok(None),
+            Err(_) => Err(io::ErrorKind::ConnectionAborted.into()),
         }
     }
 }
@@ -744,16 +772,43 @@ fn stream(
     labels: &Labels,
     form: &Form,
     events: &Incoming,
+    turn: &Turn,
     chunked: bool,
 ) -> io::Result<std::result::Result<(), Refusal>> {
-    // The status is sent with the first event, so that a reply that fails before it gets a proper one.
-    let mut event = events.next()?;
-    if let Event::Failed(e) = event {
+    let progress = form.progress && !form.legacy;
+    // The status is sent with the first event, so that a reply that fails before it gets a proper one. Only a client that
+    // asked for the progress and has to wait gets the status earlier.
+    let mut first = if progress { events.next_within(FIRST_WAIT)? } else { None };
+    if first.is_none() && !(progress && (turn.ahead)().is_some()) {
+        first = Some(events.next()?);
+    }
+    if let Some(Event::Failed(e)) = first {
         return Ok(Err(e.into()));
     }
     events.client.talk.begin();
     let mut out = http::Events::start(sock, chunked)?;
     let mut signs = None;
+    let mut sign = |out: &mut http::Events| match events.client.talk.ended.load(Ordering::Relaxed) {
+        true => out.sign(signs.get_or_insert_with(http::Signs::new)),
+        false => Ok(()),
+    };
+    let mut event = match first {
+        Some(event) => event,
+        None => {
+            let mut told = None;
+            events.next_while(|| {
+                sign(&mut out)?;
+                let ahead = (turn.ahead)();
+                if ahead.is_none() || ahead == told {
+                    return Ok(());
+                }
+                told = ahead;
+                let mut v = labels.role_event();
+                v["prompt_progress"] = json!({ "total": turn.total, "cache": 0, "processed": 0, "time_ms": 0, "waiting": ahead });
+                out.send(&v.to_string())
+            })?
+        }
+    };
     let mut begun = form.legacy;
     let mut calls = 0;
     loop {
@@ -763,7 +818,7 @@ fn stream(
             begun = true;
         }
         match event {
-            Event::Prompt { cached, processed, ms, total } if form.progress && !form.legacy => {
+            Event::Prompt { cached, processed, ms, total } if progress => {
                 let mut v = labels.role_event();
                 v["prompt_progress"] = json!({ "total": total, "cache": cached, "processed": processed, "time_ms": ms });
                 send(&v)?;
@@ -803,10 +858,7 @@ fn stream(
             }
         }
         // Many events write nothing, such as those of the prompt.
-        event = events.next_while(|| match events.client.talk.ended.load(Ordering::Relaxed) {
-            true => out.sign(signs.get_or_insert_with(http::Signs::new)),
-            false => Ok(()),
-        })?;
+        event = events.next_while(|| sign(&mut out))?;
     }
     out.finish().map(Ok)
 }
@@ -1124,6 +1176,73 @@ mod tests {
         }
     }
 
+    /// The turn of a request that doesn't wait.
+    const RUNS: Turn = Turn { total: 9, ahead: &|| None };
+
+    #[test]
+    fn a_client_that_asked_for_the_progress_hears_how_many_are_ahead() {
+        let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
+        let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let labels = Labels { id: String::new(), created: 0, model: String::new() };
+        let failed = || Event::Failed(Error::new(Code::Busy, "made up"));
+        // Asked for the progress, and fails before a client is told anything.
+        for (progress, early) in [(true, false), (true, true), (false, false)] {
+            let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let mut sock = door.accept().unwrap().0;
+            let form = Form { legacy: false, stream: true, usage: false, progress };
+            let ahead = Mutex::new(Some(2));
+            let (tx, events) = channel();
+            if early {
+                tx.send(failed()).unwrap();
+            }
+            let mut got = String::new();
+            let refused = std::thread::scope(|s| {
+                // If this fails, it goes, and the reply ends.
+                let tx = tx;
+                let reply = s.spawn(|| {
+                    let turn = Turn { total: 9, ahead: &|| *ahead.lock().unwrap() };
+                    server.while_there(&mut sock, true, |sock, client| {
+                        stream(sock, &labels, &form, &Incoming { events, client }, &turn, true)
+                    })
+                });
+                if progress && !early {
+                    let mut hear = |waiting: &str| {
+                        while !got.ends_with(waiting) {
+                            let mut byte = [0];
+                            client.read_exact(&mut byte).unwrap();
+                            got.push(byte[0] as char);
+                        }
+                    };
+                    hear("\"waiting\":2");
+                    *ahead.lock().unwrap() = Some(1);
+                    hear("\"waiting\":1");
+                } else if !early {
+                    std::thread::sleep(FIRST_WAIT * 3 / 2);
+                }
+                if !early {
+                    // Time to say the same again, which it must not.
+                    std::thread::sleep(Duration::from_millis(300));
+                    tx.send(failed()).unwrap();
+                }
+                reply.join().unwrap().unwrap().is_err()
+            });
+            drop(sock);
+            client.read_to_string(&mut got).unwrap();
+            assert_eq!(refused, early || !progress, "a refusal has a status of its own");
+            if refused {
+                assert_eq!(got, "", "progress: {progress}");
+                continue;
+            }
+            let events: Vec<Value> =
+                got.lines().filter_map(|l| l.strip_prefix("data: ")).map(|e| serde_json::from_str(e).unwrap()).collect();
+            let told: Vec<_> = events.iter().map(|e| e["prompt_progress"].clone()).collect();
+            let wait = |n| json!({ "total": 9, "cache": 0, "processed": 0, "time_ms": 0, "waiting": n });
+            assert_eq!(told, [wait(2), wait(1), Value::Null], "{got}");
+            assert_eq!(events[2]["error"]["code"], 503, "{got}");
+        }
+    }
+
     /// The model reads a long prompt, or it writes something that is held back.
     #[test]
     fn a_silent_stream_finds_out_whether_its_client_is_there() {
@@ -1139,7 +1258,9 @@ mod tests {
             tx.send(prompt()).unwrap();
             std::thread::scope(|s| {
                 let reply = s.spawn(|| {
-                    server.while_there(&mut sock, true, |sock, client| stream(sock, &labels, &form, &Incoming { events, client }, true))
+                    server.while_there(&mut sock, true, |sock, client| {
+                        stream(sock, &labels, &form, &Incoming { events, client }, &RUNS, true)
+                    })
                 });
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
