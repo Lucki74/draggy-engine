@@ -1778,6 +1778,13 @@ fn finite(logits: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// The file in `DRAGGY_EXPERT_LOG`, which gets the experts that every session uses, or `None` when it isn't set.
+pub fn expert_log() -> Result<Option<File>> {
+    let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") else { return Ok(None) };
+    let file = File::options().create(true).append(true).open(&path);
+    file.map(Some).map_err(|e| Error::new(Code::Io, format!("cannot write to the file in DRAGGY_EXPERT_LOG: {e}")))
+}
+
 /// Tokens at the end of a prompt that the next prompt of the same chat may have in another form. A template opens the
 /// answer there, for example with an empty block of reasoning, and leaves that out once the answer is known.
 pub(crate) const OPENING: usize = 16;
@@ -1809,14 +1816,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(model: Arc<Model>, n_ctx: usize) -> Session {
-        let mut session = Session::with_kv(model, n_ctx, KvType::from_env());
-        if let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") {
-            match File::options().create(true).append(true).open(&path) {
-                Ok(f) => session.log_experts(f),
-                Err(e) => log::warn!("cannot write to DRAGGY_EXPERT_LOG: {e}"),
-            }
-        }
-        session
+        Session::with_kv(model, n_ctx, KvType::from_env())
     }
 
     /// Writes the experts that every token uses to `to` from now on.
@@ -1863,7 +1863,10 @@ impl Session {
             memory: if on_card { None } else { Memory::new(&model.keeps()) },
             windows,
             times: Times::default(),
-            expert_log: None,
+            expert_log: expert_log().unwrap_or_else(|e| {
+                e.logged();
+                None
+            }),
             tokens: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             model,

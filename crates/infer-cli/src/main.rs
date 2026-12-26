@@ -250,7 +250,11 @@ pub fn no_gpu() -> bool {
 pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     let start = Instant::now();
     infer_core::loading::reset();
+    let logs_experts = infer_core::model::expert_log()?.is_some();
     let m = load_on_backend(p)?;
+    if logs_experts && m.hp.n_expert == 0 {
+        eprintln!("DRAGGY_EXPERT_LOG gets no lines from {}, which has no experts", m.name);
+    }
     log::debug!("load: {} ms for the whole model", start.elapsed().as_millis());
     mark("the model is loaded");
     Ok(m)
