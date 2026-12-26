@@ -11,28 +11,37 @@ const MAX_HEAD: usize = 16 << 10;
 const MAX_HEADERS: usize = 64;
 /// Far more text than any context window holds.
 pub const MAX_BODY: usize = 16 << 20;
-/// A request has to arrive whole within this time.
-const READ_TIME: Duration = Duration::from_secs(30);
+/// How long a client that has ended its side is left alone, until it gets a sign that shows whether it is still there.
+pub const FIRST_SIGN: Duration = Duration::from_secs(1);
+/// Programs on the same computer send a head at once, so a silent connection is not kept for long.
+const HEAD_TIME: Duration = Duration::from_secs(5);
+/// A body has to arrive whole within this time, because others may wait for the room it takes.
+const BODY_TIME: Duration = Duration::from_secs(10);
+/// How often a connection that waits for data looks whether it has to leave.
+const STEP: Duration = Duration::from_millis(100);
 /// How long a client may take no data before its connection closes.
 const WRITE_TIME: Duration = Duration::from_secs(300);
 
-pub struct Request {
+/// All of a request but its body.
+pub struct Head {
     pub method: String,
     pub path: String,
-    pub body: Vec<u8>,
-    /// The client reads chunked replies, which HTTP/1.0 does not have.
-    pub chunked: bool,
-}
-
-struct Head {
-    method: String,
-    path: String,
-    http11: bool,
+    /// The client reads chunked and interim replies, which HTTP/1.0 does not have.
+    pub http11: bool,
+    /// Bytes of the body.
+    pub length: usize,
     host: Option<String>,
     from_page: bool,
-    length: usize,
     keys: Vec<Vec<u8>>,
     expects_continue: bool,
+    /// The part of the body that came with the head.
+    begun: Vec<u8>,
+}
+
+impl Head {
+    pub fn is(&self, method: &str, path: &str) -> bool {
+        self.method == method && self.path == path
+    }
 }
 
 fn bad(message: &str) -> Refusal {
@@ -63,6 +72,7 @@ fn parse_head(bytes: &[u8]) -> Result<Option<(Head, usize)>, Refusal> {
         length: 0,
         keys: Vec::new(),
         expects_continue: false,
+        begun: Vec::new(),
     };
     let mut length = None;
     for h in req.headers.iter() {
@@ -127,23 +137,38 @@ fn check_key(head: &Head, keys: &[String]) -> Result<(), Refusal> {
     Err(Refusal::new(401, Error::new(Code::Refused, "Invalid API Key")))
 }
 
-/// Reads a request. An I/O error means there is nobody to answer.
-pub fn read(sock: &mut TcpStream, address: SocketAddr, keys: &[String]) -> io::Result<Result<Request, Refusal>> {
-    let start = Instant::now();
-    let mut part = vec![0; 64 << 10];
-    let mut more = |sock: &mut TcpStream, into: &mut Vec<u8>| -> io::Result<()> {
-        let left = READ_TIME.checked_sub(start.elapsed()).filter(|d| !d.is_zero()).ok_or(io::ErrorKind::TimedOut)?;
-        sock.set_read_timeout(Some(left))?;
-        let n = sock.read(&mut part)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+/// Adds what the client sends next to `into`. It waits until `end` at most, and no longer than the connection may `stay`.
+fn more(sock: &mut TcpStream, into: &mut Vec<u8>, part: &mut [u8], end: Instant, stay: &dyn Fn() -> bool) -> io::Result<()> {
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || !stay() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        into.extend_from_slice(&part[..n]);
-        Ok(())
-    };
+        sock.set_read_timeout(Some(left.min(STEP)))?;
+        match sock.read(part) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                into.extend_from_slice(&part[..n]);
+                return Ok(());
+            }
+            Err(e) if is_wait(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether a read only ended because nothing came for a while.
+pub fn is_wait(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
+/// Reads the head of a request and checks who sent it. An I/O error means there is nobody to answer.
+pub fn read_head(sock: &mut TcpStream, address: SocketAddr, keys: &[String], stay: &dyn Fn() -> bool) -> io::Result<Result<Head, Refusal>> {
+    let end = Instant::now() + HEAD_TIME;
+    let mut part = [0; 4096];
     let mut bytes = Vec::new();
-    let (head, size) = loop {
-        more(sock, &mut bytes)?;
+    let (mut head, size) = loop {
+        more(sock, &mut bytes, &mut part, end, stay)?;
         match parse_head(&bytes[..bytes.len().min(MAX_HEAD)]) {
             Err(e) => return Ok(Err(e)),
             Ok(Some(found)) => break found,
@@ -162,15 +187,72 @@ pub fn read(sock: &mut TcpStream, address: SocketAddr, keys: &[String]) -> io::R
     if head.length > most {
         return Ok(Err(too_large(format!("the request is larger than {} KiB", most >> 10))));
     }
+    head.begun = bytes.split_off(size);
+    Ok(Ok(head))
+}
+
+/// Reads the body, once there is room for it.
+pub fn read_body(sock: &mut TcpStream, head: &mut Head) -> io::Result<Vec<u8>> {
     if head.expects_continue {
-        sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        sock.write_all(GO_ON)?;
     }
-    let mut body = bytes.split_off(size);
+    let end = Instant::now() + BODY_TIME;
+    let mut part = vec![0; 64 << 10];
+    // All of it at once, so that it never takes more than the room it was given.
+    let mut body = Vec::with_capacity(head.length.max(head.begun.len()));
+    body.append(&mut head.begun);
     while body.len() < head.length {
-        more(sock, &mut body)?;
+        more(sock, &mut body, &mut part, end, &|| true)?;
     }
     body.truncate(head.length);
-    Ok(Ok(Request { method: head.method, path: head.path, body, chunked: head.http11 }))
+    Ok(body)
+}
+
+/// An interim reply, which says that the request is all right so far.
+///
+/// It may only go to a client that asked for it with `Expect`, or that has ended its side. Others can take it for a broken
+/// reply and drop the request, as `fetch` of Node.js does. Those never end their side while they wait.
+const GO_ON: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// A line that clients of a stream skip.
+const COMMENT: &str = ":\n\n";
+
+/// Finds out whether a client that has ended its side is still there. One that waits and one that is gone look the same
+/// until something is written, so it gets signs, more and more rarely.
+pub struct Signs {
+    next: Instant,
+    pause: Duration,
+}
+
+impl Signs {
+    pub fn new() -> Signs {
+        Signs { next: Instant::now() + FIRST_SIGN, pause: FIRST_SIGN }
+    }
+
+    /// Before a reply has begun. An error means that the client left.
+    pub fn before_reply(&mut self, sock: &mut TcpStream) -> io::Result<()> {
+        self.send(sock, GO_ON)
+    }
+
+    /// Sends a sign when it is time for one. The answer of a client that is gone to an earlier one shows as an error of the
+    /// socket on Linux, but on Windows only when something is read. The client has ended its side, so a read never waits
+    /// and there is nothing left that it could take away.
+    fn send(&mut self, sock: &mut TcpStream, sign: &[u8]) -> io::Result<()> {
+        if let Some(e) = sock.take_error()? {
+            return Err(e);
+        }
+        if let Err(e) = sock.read(&mut [0]) {
+            if !is_wait(&e) {
+                return Err(e);
+            }
+        }
+        if Instant::now() < self.next {
+            return Ok(());
+        }
+        self.pause = (self.pause * 2).min(30 * FIRST_SIGN);
+        self.next = Instant::now() + self.pause;
+        sock.write_all(sign)
+    }
 }
 
 pub fn prepare(sock: &TcpStream) -> io::Result<()> {
@@ -212,11 +294,13 @@ pub fn reply(sock: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
 
 /// Ends the connection so that a client still sending its request gets the reply first: a socket closed with unread
 /// data in it throws away what was written.
-pub fn close_after_refusal(sock: &mut TcpStream) {
+pub fn close_after_refusal(sock: &mut TcpStream, stay: &dyn Fn() -> bool) {
     let _ = sock.shutdown(Shutdown::Write);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
-    let (mut part, start) = ([0; 4096], Instant::now());
-    while start.elapsed() < Duration::from_secs(2) && matches!(sock.read(&mut part), Ok(n) if n > 0) {}
+    let end = Instant::now() + Duration::from_secs(2);
+    let (mut part, mut rest) = ([0; 4096], Vec::new());
+    while more(sock, &mut rest, &mut part, end, stay).is_ok() {
+        rest.clear();
+    }
 }
 
 /// A reply of server-sent events.
@@ -237,9 +321,20 @@ impl<'a> Events<'a> {
     }
 
     pub fn send(&mut self, data: &str) -> io::Result<()> {
-        let event = format!("data: {data}\n\n");
-        let framed = if self.chunked { format!("{:x}\r\n{event}\r\n", event.len()) } else { event };
-        self.sock.write_all(framed.as_bytes())
+        self.sock.write_all(self.framed(format!("data: {data}\n\n")).as_bytes())
+    }
+
+    /// Sends a comment when it is time for a sign. An error means that the client left.
+    pub fn sign(&mut self, signs: &mut Signs) -> io::Result<()> {
+        signs.send(self.sock, self.framed(COMMENT.into()).as_bytes())
+    }
+
+    fn framed(&self, event: String) -> String {
+        if self.chunked {
+            format!("{:x}\r\n{event}\r\n", event.len())
+        } else {
+            event
+        }
     }
 
     pub fn finish(self) -> io::Result<()> {
@@ -298,12 +393,13 @@ mod tests {
             let mut client = TcpStream::connect(address).unwrap();
             write!(client, "{method} /health HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\n\r\n", MAX_HEAD + 1).unwrap();
             client.shutdown(Shutdown::Write).unwrap();
-            read(&mut listener.accept().unwrap().0, address, keys)
+            let mut sock = listener.accept().unwrap().0;
+            let head = read_head(&mut sock, address, keys, &|| true).unwrap();
+            head.map(|mut h| read_body(&mut sock, &mut h)).map_err(|refusal| refusal.status)
         };
-        let refused = ask("GET", &["secret".into()]).unwrap().err();
-        assert_eq!(refused.map(|r| r.status), Some(413));
+        assert_eq!(ask("GET", &["secret".into()]).err(), Some(413));
         // The server waits for the body of a POST, which never comes.
-        assert!(ask("POST", &[]).is_err());
+        assert!(ask("POST", &[]).unwrap().is_err());
     }
 
     #[test]
@@ -343,6 +439,32 @@ mod tests {
             assert!(check_key(&of("GET", "/health"), &keys).is_ok());
             assert_eq!(check_key(&of("POST", "/health"), &keys).is_ok(), ok, "{lines}");
         }
+    }
+
+    /// Each system shows it in another way, so what this finds on one says nothing about the others.
+    #[test]
+    fn the_first_sign_is_enough_to_see_that_a_client_left() {
+        let door = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        let mut sock = door.accept().unwrap().0;
+        drop(client);
+        assert_eq!(sock.read(&mut [0]).unwrap(), 0);
+        let mut signs = Signs::new();
+        while signs.before_reply(&mut sock).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Each sign doubles the pause.
+        assert_eq!(signs.pause, FIRST_SIGN * 2, "only a later sign showed it");
+    }
+
+    #[test]
+    fn a_connection_that_has_to_leave_does_not_wait() {
+        let door = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = door.local_addr().unwrap();
+        let _silent = TcpStream::connect(address).unwrap();
+        let (mut sock, asked) = (door.accept().unwrap().0, Instant::now());
+        assert!(read_head(&mut sock, address, &[], &|| false).is_err());
+        assert!(asked.elapsed() < HEAD_TIME);
     }
 
     #[test]

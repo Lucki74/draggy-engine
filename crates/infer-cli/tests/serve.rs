@@ -4,6 +4,7 @@ mod embeddings;
 mod tiny;
 
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -149,10 +150,16 @@ fn chat_body(word: &str, more: Value) -> Value {
     body
 }
 
+/// An interim reply.
+const GO_ON: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
 /// Status, head and body of a reply whose connection the server closes.
 fn read_all(mut s: TcpStream) -> (u16, String, Vec<u8>) {
     let mut all = Vec::new();
     let _ = s.read_to_end(&mut all);
+    while let Some(rest) = all.strip_prefix(GO_ON) {
+        all = rest.to_vec();
+    }
     let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("no reply: {:?}", String::from_utf8_lossy(&all)));
     let head = String::from_utf8(all[..at].to_vec()).unwrap();
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
@@ -814,16 +821,6 @@ fn a_grammar_that_fails_leaves_the_cache_alone() {
 }
 
 #[test]
-fn work_ends_for_a_client_that_left_before_its_reply() {
-    let s = Server::start(4096);
-    let arguments: serde_json::Map<_, _> = (0..1000).map(|i| (format!("a{i}"), json!({ "type": "integer" }))).collect();
-    let tool = |i| json!({ "type": "function", "function": { "name": format!("t{i}"), "parameters": { "type": "object", "properties": arguments } } });
-    let tools: Vec<Value> = (0..40).map(tool).collect();
-    drop(s.open_chat("hello", json!({ "tools": tools })));
-    s.until("given up", || s.log().contains("a client left before its request was ready"));
-}
-
-#[test]
 fn a_reply_ends_with_a_turn_that_waits_for_a_tool() {
     let s = Server::start(2048);
     let (_, v) = s.chat("turn", json!({}));
@@ -1048,12 +1045,6 @@ fn only_local_programs_may_ask_and_only_so_much() {
     refused(ask(&(host.clone() + &many)), 431, "E7002");
     refused(ask(&format!("{host}\r\nContent-Length: 99999999")), 413, "E7002");
     refused(reply(s.send(b"hello there\r\n\r\n")), 400, "E7002");
-    // Clients that say nothing take up connections, but not all of them.
-    let idle: Vec<_> = (0..64).map(|_| s.send(b"")).collect();
-    s.until("full", || s.get("/health").0 == 503);
-    refused(s.get("/health"), 503, "E7004");
-    drop(idle);
-    s.until("free again", || s.get("/health").0 == 200);
 }
 
 /// macOS has no other loopback address than 127.0.0.1.
@@ -1097,6 +1088,137 @@ fn a_large_tool_call_is_not_kept_twice() {
     let (code, _) = s.post("/apply-template", body);
     let took = (status(&s, "VmHWM") - before) >> 10;
     assert!(code == 200 && took < 1000, "{code} {took} MB");
+}
+
+/// A request of which only the head arrives.
+fn head_only(s: &Server, length: usize) -> TcpStream {
+    let host = format!("{}:{}", s.host, s.port);
+    s.send(format!("POST /tokenize HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n\r\n").as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_body_is_read_when_there_is_room_for_it() {
+    let s = Server::start(256);
+    let before = status(&s, "VmRSS");
+    let part = "a".repeat(8 << 20);
+    std::thread::scope(|scope| {
+        for _ in 0..24 {
+            scope.spawn(|| {
+                // The last byte is missing, so all of them would be in memory together.
+                let mut c = head_only(&s, part.len() + 1);
+                c.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+                let _ = c.write_all(part.as_bytes());
+                std::thread::sleep(Duration::from_secs(1));
+            });
+        }
+    });
+    let took = (status(&s, "VmHWM") - before) >> 10;
+    // Together they are 192 MB. The memory of a body that is gone can stay with the program for a while.
+    assert!(took < 100, "{took} MB");
+}
+
+#[test]
+fn a_body_that_never_comes_gives_its_room_back() {
+    let s = Server::start(256);
+    let asked = Instant::now();
+    let host = format!("{}:{}", s.host, s.port);
+    let head = format!("POST /tokenize HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n", 16 << 20);
+    let mut never = s.send(head.as_bytes());
+    // Once this arrives, all the room belongs to that request.
+    never.read_exact(&mut [0; GO_ON.len()]).unwrap();
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    assert!(asked.elapsed() < Duration::from_secs(25), "{:?}", asked.elapsed());
+    drop(never);
+}
+
+#[test]
+fn silent_connections_keep_nobody_out() {
+    let s = Server::start(256);
+    let asked = Instant::now();
+    let silent: Vec<_> = (0..300).map(|i| s.send(if i % 2 == 0 { b"" } else { b"GET /health HT" })).collect();
+    assert_eq!(s.get("/health").0, 200);
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    // One that waits alone is not kept for long either.
+    assert_eq!(silent.last().unwrap().read(&mut [0]).unwrap_or(0), 0);
+    assert!(asked.elapsed() < Duration::from_secs(25), "{:?}", asked.elapsed());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_so_many_connections_are_open_at_once() {
+    let s = Server::start(256);
+    let open = || std::fs::read_dir(format!("/proc/{}/fd", s.child.id())).unwrap().count();
+    let (own, done, most) = (open(), AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while done.load(Ordering::Relaxed) < 4 {
+                most.fetch_max(open(), Ordering::Relaxed);
+            }
+        });
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let _silent: Vec<_> = (0..200).map(|_| s.send(b"")).collect();
+                most.fetch_max(open(), Ordering::Relaxed);
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+    });
+    let most = most.into_inner();
+    assert!(most < own + 300, "{most}");
+    assert_eq!(s.get("/health").0, 200);
+}
+
+#[test]
+fn health_is_answered_when_every_place_is_taken() {
+    let s = Server::start(256);
+    let (taken, answer) = (RefCell::new(Vec::new()), RefCell::new((0, Value::Null)));
+    s.until("full", || {
+        // Asking takes a place for a moment, so that one of these can be refused. The next round makes up for it.
+        taken.borrow_mut().extend((0..64).map(|_| head_only(&s, 1)));
+        *answer.borrow_mut() = s.get("/props");
+        answer.borrow().0 == 503
+    });
+    for path in ["/health", "/v1/health"] {
+        assert_eq!(s.get(path).0, 200, "{path}");
+    }
+    refused(answer.take(), 503, "E7004");
+    drop(taken);
+    s.until("free", || s.get("/props").0 == 200);
+}
+
+#[test]
+fn a_client_that_is_done_sending_still_gets_its_reply() {
+    let s = Server::start(LONG);
+    let done = |word: &str, more: Value| {
+        let c = s.open_chat(word, more);
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        c
+    };
+    let mut first = done("loop", json!({ "stream": true }));
+    wait_for_text(&mut first);
+    // These wait behind the first one. One of the two that are done sending leaves.
+    let mut usual = s.open_chat("hello", json!({}));
+    let (mut stays, leaves) = (done("hello", json!({})), done("hello", json!({})));
+    let mut sign = [0; GO_ON.len()];
+    stays.read_exact(&mut sign).unwrap();
+    assert_eq!(sign, GO_ON);
+    drop(leaves);
+    // No sign goes into a reply that has begun.
+    let mut part = vec![0; 1 << 20];
+    let n = first.read(&mut part).unwrap();
+    assert!(n > 0 && !String::from_utf8_lossy(&part[..n]).contains("Continue"));
+    std::thread::sleep(Duration::from_secs(5));
+    drop(first);
+    assert_eq!(content(&reply(stays).1), "Hello world");
+    // Some clients take an interim reply that they didn't ask for as an error.
+    let mut whole = Vec::new();
+    usual.read_to_end(&mut whole).unwrap();
+    assert!(whole.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&whole));
+    // This one comes after the client that left, which got none.
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    s.until("logged", || s.log().matches("generated 5 tokens").count() == 3);
+    assert_eq!(s.log().matches("prompt ").count(), 4, "{}", s.log());
 }
 
 #[test]
@@ -1155,6 +1277,29 @@ fn a_client_that_reads_nothing_holds_nobody_up() {
     drop(slow);
 }
 
+/// Nothing is written while the prompt is read, so only the closed connection shows that nobody waits any more.
+#[test]
+fn a_client_that_leaves_during_the_prompt_of_a_stream_stops_it() {
+    let s = Server::start(LONG);
+    let body = chat_body(&format!("{} loop", "x".repeat(LONG - 1000)), json!({ "stream": true })).to_string();
+    for (i, version) in ["1.1", "1.0"].into_iter().enumerate() {
+        let host = format!("{}:{}", s.host, s.port);
+        let head = format!("POST /v1/chat/completions HTTP/{version}\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n", body.len());
+        let mut leaves = s.send((head + &body).as_bytes());
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            leaves.read_exact(&mut byte).unwrap();
+            seen.extend(byte);
+        }
+        drop(leaves);
+        assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+        // It never came to the first token.
+        s.until("logged", || s.log().matches("generated 5 tokens").count() == i + 1);
+        assert_eq!(s.log().matches("cancelled after 0 tokens").count(), i + 1, "HTTP/{version}: {}", s.log());
+    }
+}
+
 /// A reply that nobody can cancel must not start, so everything that can fail comes before it is in the queue.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1180,11 +1325,9 @@ fn a_connection_without_a_second_handle_starts_no_reply() {
     let sockets = || handles().filter_map(|e| is_socket(e).then_some(())).count();
     // The connections before this one have ended, and only the listener is left.
     s.until("alone", || sockets() == 1);
-    let mut idle = Vec::new();
-    while open() < HANDLES - 1 {
-        idle.push(s.send(b""));
-        s.until("connected", || sockets() == 1 + idle.len());
-    }
+    // All at once, because the server doesn't keep a silent connection for long.
+    let idle: Vec<_> = (open()..HANDLES - 1).map(|_| s.send(b"")).collect();
+    s.until("connected", || sockets() == 1 + idle.len() && open() == HANDLES - 1);
     let mut lost = s.open_chat("loop", json!({}));
     let end = lost.read(&mut [0; 16]).or_else(|e| if e.kind() == std::io::ErrorKind::ConnectionReset { Ok(0) } else { Err(e) });
     assert_eq!(end.expect("the server closes the connection"), 0, "there was a second handle");
