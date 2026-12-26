@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Shared memory and invocations of a workgroup that every card needs to have.
 const LEAST_SHARED: u32 = 32 << 10;
 const LEAST_INVOCATIONS: u32 = 256;
+/// Distinct storage buffer bindings the attention kernels need in one compute stage.
+const LEAST_STORAGE_BUFFERS: u32 = 10;
 /// Shared memory of the kernels for `Traits::nv_matrix`: 8 scales and offsets for each of 128 rows and 2 spare ones.
 const SCALES: u32 = 8 * 130 * 8;
 
@@ -249,6 +251,9 @@ impl Card {
         let limits = &self.p.limits;
         if limits.max_compute_shared_memory_size < LEAST_SHARED || limits.max_compute_work_group_invocations < LEAST_INVOCATIONS {
             return self.lacks("workgroups large enough for the kernels");
+        }
+        if !has_enough_storage_buffers(limits) {
+            return self.lacks(&format!("{LEAST_STORAGE_BUFFERS} storage buffers per stage"));
         }
         Ok(())
     }
@@ -565,9 +570,27 @@ impl Gpu {
     }
 }
 
+fn has_enough_storage_buffers(limits: &vk::PhysicalDeviceLimits) -> bool {
+    limits.max_per_stage_descriptor_storage_buffers >= LEAST_STORAGE_BUFFERS
+        && limits.max_descriptor_set_storage_buffers >= LEAST_STORAGE_BUFFERS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_devices_with_fewer_than_ten_storage_buffers() {
+        let with = |per_stage, per_set| {
+            vk::PhysicalDeviceLimits::default()
+                .max_per_stage_descriptor_storage_buffers(per_stage)
+                .max_descriptor_set_storage_buffers(per_set)
+        };
+        assert!(!has_enough_storage_buffers(&with(9, 16)));
+        assert!(!has_enough_storage_buffers(&with(16, 9)));
+        assert!(has_enough_storage_buffers(&with(10, 10)));
+        assert!(has_enough_storage_buffers(&with(16, 16)));
+    }
 
     #[test]
     fn a_card_is_chosen_by_number_or_name() {
