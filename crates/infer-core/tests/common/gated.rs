@@ -39,15 +39,20 @@ pub fn minicpm5_plain() -> Gguf {
     mini(&Mini { dense_first: 0, shared: 0, scores: Some(1), share_out: false, scale: 5.0, joined: true })
 }
 
-fn mini(m: &Mini) -> Gguf {
-    const LAYERS: usize = 4;
-    // The words are those of the other small models.
+/// A model without weights and the size of its vocabulary, whose words are those of the other small models.
+fn words(arch: &str, pre: &str) -> (Gguf, usize) {
     let mut g = Gguf { meta: model(&split()).meta, ..Gguf::default() };
     g.meta.retain(|(k, _)| k.starts_with("tokenizer."));
-    g.set("tokenizer.ggml.pre", Meta::Str("minicpm5".into()));
+    g.set("tokenizer.ggml.pre", Meta::Str(pre.into()));
     let vocab = g.meta.iter().find_map(|(_, v)| if let Meta::Strs(t) = v { Some(t.len()) } else { None }).unwrap();
-    g.set("general.architecture", Meta::Str("minicpm5_moe".into()));
+    g.set("general.architecture", Meta::Str(arch.into()));
     g.set("general.name", Meta::Str("tiny".into()));
+    (g, vocab)
+}
+
+fn mini(m: &Mini) -> Gguf {
+    const LAYERS: usize = 4;
+    let (mut g, vocab) = words("minicpm5_moe", "minicpm5");
     let mut set = |key: &str, v: Meta| g.set(&format!("minicpm5_moe.{key}"), v);
     for (key, v) in [
         ("embedding_length", EMBD),
@@ -119,6 +124,123 @@ fn mini(m: &Mini) -> Gguf {
     }
     for t in g.tensors.iter_mut().filter(|t| t.name.ends_with("exp_probs_b.weight")) {
         t.name = t.name.replace(".weight", ".bias");
+    }
+    g
+}
+
+/// What a layer of LFM3 passes information from one token to the next with.
+#[derive(Clone, Copy, PartialEq)]
+enum Mix {
+    Convolution,
+    /// Attention to the whole text.
+    Full,
+    /// Attention within the sliding window.
+    Window,
+}
+
+/// What differs between the LFM3 models.
+struct Lfm {
+    layers: &'static [Mix],
+    /// Tokens that the convolution looks at.
+    reach: usize,
+    /// Norms on the outputs of the blocks.
+    output_norms: bool,
+    /// Pairs that the position doesn't turn in the layers that see the whole text. The real model has them at the end of a
+    /// head, but there they would hardly turn within the few tokens of a test.
+    still: usize,
+    /// Writes `attn_qkv` instead of three matrices, and an output matrix instead of using the embeddings.
+    joined: bool,
+}
+
+/// Built like LFM3 1.7B.
+pub fn lfm3() -> Gguf {
+    use Mix::*;
+    lfm(&Lfm { layers: &[Convolution, Convolution, Full, Convolution, Window], reach: 7, output_norms: true, still: 6, joined: false })
+}
+
+/// The same with matrices in Q8_0.
+pub fn lfm3_q8() -> Gguf {
+    Gguf { q8: true, ..lfm3() }
+}
+
+/// The settings that the real model doesn't use.
+pub fn lfm3_plain() -> Gguf {
+    use Mix::*;
+    lfm(&Lfm { layers: &[Window, Convolution, Full], reach: 3, output_norms: false, still: 0, joined: true })
+}
+
+fn lfm(m: &Lfm) -> Gguf {
+    let (mut g, vocab) = words("lfm3", "lfm2");
+    let mut set = |key: &str, v: Meta| g.set(&format!("lfm3.{key}"), v);
+    for (key, v) in [
+        ("embedding_length", EMBD),
+        ("feed_forward_length", FF),
+        ("block_count", m.layers.len()),
+        ("context_length", 4096),
+        ("attention.head_count", HEADS),
+        ("attention.key_length", HEAD_DIM),
+        ("attention.value_length", HEAD_DIM),
+        ("attention.sliding_window", 12),
+        ("rope.dimension_count", HEAD_DIM),
+        ("shortconv.l_cache", m.reach),
+    ] {
+        set(key, Meta::U32(v as u32));
+    }
+    let heads = m.layers.iter().map(|l| if *l == Mix::Convolution { 0 } else { KV_HEADS as i32 });
+    set("attention.head_count_kv", Meta::I32s(heads.collect()));
+    set("attention.sliding_window_pattern", Meta::Bools(m.layers.iter().map(|l| *l == Mix::Window).collect()));
+    set("rope.freq_base", Meta::F32(1e6));
+    set("rope.freq_base_swa", Meta::F32(10000.0));
+    set("attention.layer_norm_rms_epsilon", Meta::F32(1e-5));
+
+    let mut rng = Rng(0x1f03_2b5d_77c1_e6a9);
+    let mut add = |name: &str, dims: &[usize], value: &mut dyn FnMut(&mut Rng) -> f32| {
+        let data = (0..dims.iter().product()).map(|_| value(&mut rng)).collect();
+        g.tensors.push(Tensor { name: format!("{name}.weight"), dims: dims.to_vec(), data });
+    };
+    let (q, kv) = (HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM);
+    add("token_embd", &[EMBD, vocab], &mut mat(4.0, EMBD));
+    add("output_norm", &[EMBD], &mut norm);
+    if m.joined {
+        add("output", &[EMBD, vocab], &mut mat(4.0, EMBD));
+    }
+    let mut pair = 0;
+    add("rope_freqs", &[HEAD_DIM / 2], &mut |_| {
+        pair += 1;
+        if pair <= m.still {
+            1e30
+        } else {
+            1.0
+        }
+    });
+    for (i, mix) in m.layers.iter().enumerate() {
+        let mut add = |name: &str, dims: &[usize], value: &mut dyn FnMut(&mut Rng) -> f32| add(&format!("blk.{i}.{name}"), dims, value);
+        add("attn_norm", &[EMBD], &mut norm);
+        add("ffn_norm", &[EMBD], &mut norm);
+        if m.output_norms {
+            add("post_attention_norm", &[EMBD], &mut norm);
+            add("post_ffw_norm", &[EMBD], &mut norm);
+        }
+        add("ffn_gate", &[EMBD, FF], &mut mat(1.0, EMBD));
+        add("ffn_up", &[EMBD, FF], &mut mat(1.0, EMBD));
+        add("ffn_down", &[FF, EMBD], &mut mat(2.0, FF));
+        if *mix == Mix::Convolution {
+            add("shortconv.conv", &[m.reach, EMBD], &mut |r| 0.7 * r.bell());
+            add("shortconv.in_proj", &[EMBD, 3 * EMBD], &mut mat(1.0, EMBD));
+            add("shortconv.out_proj", &[EMBD, EMBD], &mut mat(2.0, EMBD));
+            continue;
+        }
+        if m.joined {
+            add("attn_qkv", &[EMBD, q + 2 * kv], &mut mat(1.5, EMBD));
+        } else {
+            add("attn_q", &[EMBD, q], &mut mat(1.5, EMBD));
+            add("attn_k", &[EMBD, kv], &mut mat(1.5, EMBD));
+            add("attn_v", &[EMBD, kv], &mut mat(1.0, EMBD));
+        }
+        add("attn_q_norm", &[HEAD_DIM], &mut norm);
+        add("attn_k_norm", &[HEAD_DIM], &mut norm);
+        add("attn_gate", &[EMBD, HEADS], &mut mat(2.0, EMBD));
+        add("attn_output", &[q, EMBD], &mut mat(5.0, q));
     }
     g
 }

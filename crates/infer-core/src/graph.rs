@@ -2,7 +2,8 @@
 //! time (`accel`). The device holds the weights and the key/value cache, and one call runs every
 //! layer for a batch of tokens.
 
-pub use crate::delta_net::{Checkpoints, Shape as LinearShape};
+pub use crate::delta_net::Shape as LinearShape;
+pub use crate::memory::Checkpoints;
 use crate::mmap::Bytes;
 use crate::quant::GgmlType;
 use std::collections::HashMap;

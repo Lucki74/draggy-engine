@@ -4,17 +4,29 @@
 mod common;
 
 use common::compare::WholeTokens;
-use common::gated::{minicpm5, minicpm5_plain, minicpm5_q8, EMBD, EXPERTS};
+use common::gated::*;
 use common::{Gguf, Meta, Tensor};
+use infer_core::accel::Accel;
 use infer_core::error::{Code, Error};
+use infer_core::generate::generate_with;
 use infer_core::graph::LoadError;
 use infer_core::model::{Model, Session};
+use infer_core::quant::GgmlType;
+use infer_core::sampler::{Sampler, SamplerParams};
+use infer_core::template::Message;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 type Named = (&'static str, fn() -> Gguf);
-const ALL: [Named; 3] = [("minicpm5", minicpm5), ("minicpm5_q8", minicpm5_q8), ("minicpm5_plain", minicpm5_plain)];
+const ALL: [Named; 6] = [
+    ("minicpm5", minicpm5),
+    ("minicpm5_q8", minicpm5_q8),
+    ("minicpm5_plain", minicpm5_plain),
+    ("lfm3", lfm3),
+    ("lfm3_q8", lfm3_q8),
+    ("lfm3_plain", lfm3_plain),
+];
 
 /// Writes the models for `scripts/record-llama.py`.
 #[test]
@@ -26,22 +38,27 @@ fn write_models() {
     }
 }
 
-/// The graph has gates that come with the queries, but not those of a matrix of their own.
+/// The graph has gates that come with the queries, but not those of a matrix of their own, and no sliding window.
 #[test]
 fn whole_token_backends_never_get_the_model() {
-    for (_, g) in ALL {
+    for (name, g) in ALL {
         let Err(LoadError::Unsupported(why)) = open(&g()).unwrap().use_graph(&WholeTokens) else { panic!("no refusal") };
-        assert!(why.contains("a matrix for the gate"), "{why}");
+        let lacks = if name.starts_with("lfm3") { "a sliding attention window" } else { "a matrix for the gate" };
+        assert!(why.contains(lacks), "{name}: {why}");
     }
 }
 
 /// Opens a model through a file, as `Model` takes nothing else.
 fn open(g: &Gguf) -> Result<Model, Error> {
+    open_with(g, None)
+}
+
+fn open_with(g: &Gguf, acc: Option<Arc<dyn Accel>>) -> Result<Model, Error> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let name = format!("draggy-gated-{}-{}.gguf", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
     let path = std::env::temp_dir().join(name);
     std::fs::write(&path, g.bytes()).unwrap();
-    let m = Model::load(&path);
+    let m = Model::load_with(&path, acc);
     // Windows can't remove a file that is mapped, so there it stays until the system cleans up.
     let _ = std::fs::remove_file(&path);
     m
@@ -126,6 +143,38 @@ fn every_part_counts() {
     ] {
         far(name, key, &|g| g.set(&format!("minicpm5_moe.{key}"), v.clone()));
     }
+    let pattern = |of: [bool; 5]| Meta::Bools(of.to_vec());
+    for (key, v) in [
+        ("rope.freq_base", Meta::F32(10000.0)),
+        ("rope.freq_base_swa", Meta::F32(1e6)),
+        ("rope.dimension_count", Meta::U32(16)),
+        ("attention.sliding_window", Meta::U32(11)),
+        ("attention.sliding_window", Meta::U32(13)),
+        ("attention.sliding_window_pattern", pattern([false; 5])),
+        ("attention.sliding_window_pattern", pattern([false, false, true, false, false])),
+        ("attention.layer_norm_rms_epsilon", Meta::F32(1e-2)),
+    ] {
+        far("lfm3", key, &|g| {
+            g.set(&format!("lfm3.{key}"), v.clone());
+            if key == "rope.dimension_count" {
+                let turns = g.tensor("rope_freqs.weight");
+                (turns.dims[0], _) = (8, turns.data.truncate(8));
+            }
+        });
+    }
+    far("lfm3", "rope_freqs", &|g| g.tensor("rope_freqs.weight").data.fill(1.0));
+    // The weights of the oldest and of the current token, and each third of the matrix before the convolution.
+    for (name, at, every) in [("conv", 0, 7), ("conv", 6, 7), ("in_proj", 0, 3), ("in_proj", 1, 3), ("in_proj", 2, 3)] {
+        far("lfm3", &format!("{name} {at}"), &|g| {
+            let data = &mut g.tensor(&format!("blk.1.shortconv.{name}.weight")).data;
+            let part = if name == "conv" { 1 } else { data.len() / every };
+            data.chunks_exact_mut(part).skip(at).step_by(every).for_each(|c| c.iter_mut().for_each(|v| *v = -*v));
+        });
+    }
+    for end in ["post_attention_norm.weight", "post_ffw_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight"] {
+        far("lfm3", end, &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).for_each(|t| t.data.fill(2.0)));
+    }
+    far("lfm3", "attn_gate", &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with("attn_gate.weight")).for_each(|t| t.data.fill(0.0)));
     // With zeros, a gate is half open everywhere.
     for end in ["attn_gate.weight", "exp_probs_b.bias", "ffn_down_shexp.weight", "blk.0.ffn_down.weight"] {
         far("minicpm5", end, &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).for_each(|t| t.data.fill(0.0)));
@@ -157,6 +206,9 @@ fn pieces_and_cuts_give_the_same_answers() {
         }
         let vocab = want.len() / toks.len();
         let mut s = Session::new(m, 128);
+        if !s.cuts_ends() {
+            continue;
+        }
         for cut in [70, 30] {
             // Other tokens first, which the cut has to make room for.
             let _ = s.truncate(0);
@@ -169,6 +221,123 @@ fn pieces_and_cuts_give_the_same_answers() {
     }
 }
 
+/// The models with layers that remember something besides a key/value cache.
+const MEMORIES: [Named; 2] = [("lfm3", lfm3), ("lfm3_plain", lfm3_plain)];
+
+#[test]
+fn a_cut_never_leaves_the_memory_of_dropped_tokens() {
+    for (name, g) in MEMORIES {
+        let m = load(&g());
+        let toks = ids(&recorded(name)["prompt"]);
+        let mut s = Session::new(m.clone(), 128);
+        assert!(!s.cuts_ends());
+        for upto in [10, 20, 30] {
+            s.forward(&toks[s.len()..upto], false).unwrap();
+            s.checkpoint();
+        }
+        s.forward(&toks[30..50], false).unwrap();
+        // Only the latest two positions are kept, 20 and 30.
+        for (cut, left) in [(45, 30), (29, 20), (19, 0)] {
+            assert_eq!(s.truncate(cut), left);
+            assert_eq!(s.tokens, toks[..left]);
+            // Other tokens than before, so that a memory of the old ones would show.
+            let other = &toks[50..60];
+            let want = Session::new(m.clone(), 128).forward(&[&toks[..left], other].concat(), false).unwrap();
+            let gap = largest_gap(&want, &s.forward(other, false).unwrap());
+            assert!(gap < SAME, "{name} after a cut to {cut}: {gap}");
+        }
+    }
+}
+
+/// Counts the products it is asked for and leaves them all to the CPU. After some of them it cancels the run.
+#[derive(Default)]
+struct Interrupter {
+    asked: AtomicUsize,
+    cancel: Mutex<Option<(usize, Arc<AtomicBool>)>>,
+}
+
+impl Accel for Interrupter {
+    fn name(&self) -> String {
+        "interrupter".into()
+    }
+
+    fn upload(&self, _: GgmlType, _: usize, _: usize, _: &[u8]) -> Option<u64> {
+        Some(0)
+    }
+
+    fn matmul(&self, _: u64, _: usize, _: usize, _: &[f32], _: usize, _: &mut [f32]) -> bool {
+        let n = self.asked.fetch_add(1, Ordering::Relaxed);
+        if let Some((_, flag)) = self.cancel.lock().unwrap().as_ref().filter(|(at, _)| n >= *at) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        false
+    }
+}
+
+#[test]
+fn a_cancelled_run_leaves_the_memory_alone() {
+    for (name, g) in MEMORIES {
+        let acc = Arc::new(Interrupter::default());
+        let m = Arc::new(open_with(&g(), Some(acc.clone())).unwrap());
+        let toks = ids(&recorded(name)["prompt"]);
+        let want = Session::new(m.clone(), 128).forward(&toks[..40], false).unwrap();
+        let mut s = Session::new(m, 128);
+        s.forward(&toks[..20], false).unwrap();
+        // During the first layer and during the next one, which in both models follow or are a convolution.
+        for after in [0, 6] {
+            *acc.cancel.lock().unwrap() = Some((acc.asked.load(Ordering::Relaxed) + after, s.cancel.clone()));
+            // Other tokens than those that follow.
+            let e = s.forward(&toks[45..60], false).expect_err("the run is cancelled");
+            assert_eq!(e.code, Code::Cancelled);
+            s.cancel.store(false, Ordering::Relaxed);
+            assert_eq!(s.len(), 20);
+        }
+        *acc.cancel.lock().unwrap() = None;
+        let gap = largest_gap(&want, &s.forward(&toks[20..40], false).unwrap());
+        assert!(gap < SAME, "{name}: {gap}");
+    }
+}
+
+fn answer(s: &mut Session, prompt: &[u32], draft: usize) -> (Vec<u32>, usize) {
+    let mut out = Vec::new();
+    let stats = generate_with(s, prompt, &mut Sampler::new(SamplerParams::greedy()), 24, draft, |id| {
+        out.push(id);
+        true
+    });
+    (out, stats.unwrap().reused_tokens)
+}
+
+#[test]
+fn chats_and_drafts_change_no_answer() {
+    for (name, g) in MEMORIES {
+        let m = load(&g());
+        let mut chat = vec![Message::new("user", "Why does the cat sit on the mat in the rain?")];
+        let mut s = Session::new(m.clone(), 512);
+        for turn in 0..3 {
+            let text = m.template.as_ref().unwrap().render(&chat, true, None).unwrap();
+            let prompt = m.tok.encode(&text, true, true);
+            let (got, reused) = answer(&mut s, &prompt, 0);
+            assert_eq!(got, answer(&mut Session::new(m.clone(), 512), &prompt, 0).0, "{name}, turn {turn}");
+            assert_eq!(reused > 0, turn > 0, "{name}, turn {turn}");
+            chat.push(Message::new("assistant", "It is the hen that sat there."));
+            chat.push(Message::new("user", "And then?"));
+        }
+        // The same words again and again invite guesses.
+        let prompt = m.tok.encode(&"the hen in the tin ".repeat(8), true, true);
+        let plain = answer(&mut Session::new(m.clone(), 512), &prompt, 0);
+        assert_eq!(plain, answer(&mut Session::new(m, 512), &prompt, 8), "{name}");
+    }
+}
+
+#[test]
+fn only_what_is_needed_takes_memory() {
+    let m = load(&lfm3());
+    // Two of five layers have a cache, with 2 heads of 32 keys and 32 values in 16 bits.
+    assert_eq!(m.kv_bytes_per_token(), 2 * 2 * 2 * 32 * 2);
+    // Three layers remember 6 tokens of 64 values, in four copies of 32 bits.
+    assert_eq!(m.memory_bytes(), 3 * 6 * 64 * 4 * 4);
+}
+
 fn refusal(g: &Gguf, what: &str) -> Error {
     match open(g) {
         Ok(_) => panic!("{what}: the model loads"),
@@ -176,73 +345,115 @@ fn refusal(g: &Gguf, what: &str) -> Error {
     }
 }
 
+/// A model of each type, and the start of the names of its settings.
+const TYPES: [Named; 2] = [("minicpm5_moe.", minicpm5), ("lfm3.", lfm3)];
+
 #[test]
 fn unknown_settings_and_weights_are_refused() {
-    for (key, v) in [
-        ("minicpm5_moe.rope.scaling.factor", Meta::F32(4.0)),
-        ("minicpm5_moe.attention.causal", Meta::Bool(false)),
-        ("minicpm5_moe.nextn_predict_layers", Meta::U32(1)),
-        ("minicpm5_moe.attention.sliding_window", Meta::U32(16)),
-        ("minicpm5_moe.expert_group_count", Meta::U32(4)),
-        ("prism.hadamard.block_size", Meta::U32(16)),
-    ] {
-        let mut g = minicpm5();
-        g.set(key, v);
-        let e = refusal(&g, key);
-        assert!(e.code == Code::UnsupportedArch && e.message.contains(key), "{key}: {e}");
+    for (arch, whole) in TYPES {
+        for (key, v) in [
+            ("rope.scaling.factor", Meta::F32(4.0)),
+            ("attention.causal", Meta::Bool(false)),
+            ("nextn_predict_layers", Meta::U32(1)),
+            ("expert_group_count", Meta::U32(4)),
+        ] {
+            let (mut g, key) = (whole(), format!("{arch}{key}"));
+            g.set(&key, v);
+            let e = refusal(&g, &key);
+            assert!(e.code == Code::UnsupportedArch && e.message.contains(&key), "{key}: {e}");
+        }
+        let mut g = whole();
+        g.set("prism.hadamard.block_size", Meta::U32(16));
+        assert_eq!(refusal(&g, arch).code, Code::UnsupportedArch, "{arch}");
+        // Notes that other programs leave in a file don't matter.
+        let mut g = whole();
+        g.set("quantize.imatrix.file", Meta::Str("x".into()));
+        load(&g);
     }
-    for (key, v) in [("expert_gating_func", 3), ("attention.value_length", 16)] {
-        let mut g = minicpm5();
-        g.set(&format!("minicpm5_moe.{key}"), Meta::U32(v));
+    for (whole, key, v) in [
+        (minicpm5 as fn() -> Gguf, "minicpm5_moe.attention.sliding_window", Meta::U32(16)),
+        (minicpm5, "minicpm5_moe.expert_gating_func", Meta::U32(3)),
+        (minicpm5, "minicpm5_moe.attention.value_length", Meta::U32(16)),
+        (lfm3, "lfm3.attention.value_length", Meta::U32(16)),
+        (lfm3, "lfm3.attention.head_count_kv", Meta::I32s(vec![0, 0, 2, 0, 4])),
+        (lfm3, "lfm3.attention.head_count_kv", Meta::I32s(vec![0; 5])),
+    ] {
+        let mut g = whole();
+        g.set(key, v);
         assert_eq!(refusal(&g, key).code, Code::UnsupportedArch, "{key}");
     }
-    for name in
-        ["rope_freqs.weight", "blk.1.attn_q_norm.weight", "blk.1.ffn_gate.weight", "blk.0.exp_probs_b.bias", "blk.4.attn_norm.weight"]
-    {
-        let mut g = minicpm5();
+    for (whole, name) in [
+        (minicpm5 as fn() -> Gguf, "rope_freqs.weight"),
+        (minicpm5, "blk.1.attn_q_norm.weight"),
+        (minicpm5, "blk.1.ffn_gate.weight"),
+        (minicpm5, "blk.0.exp_probs_b.bias"),
+        (minicpm5, "blk.4.attn_norm.weight"),
+        (lfm3, "rope_factors_long.weight"),
+        (lfm3, "blk.2.attn_sinks.weight"),
+        (lfm3, "blk.0.attn_gate.weight"),
+        (lfm3, "blk.2.shortconv.conv.weight"),
+        (lfm3, "blk.2.attn_output.bias"),
+        (lfm3, "blk.5.attn_norm.weight"),
+    ] {
+        let mut g = whole();
         g.tensors.push(Tensor { name: name.into(), dims: vec![EMBD], data: vec![1.0; EMBD] });
         let e = refusal(&g, name);
         assert!(e.code == Code::UnsupportedArch && e.message.contains(name), "{name}: {e}");
     }
-    // Notes that other programs leave in a file don't matter.
-    let mut g = minicpm5();
-    g.set("quantize.imatrix.file", Meta::Str("x".into()));
+    // Nothing would use the frequencies when every layer with attention has a window. llama.cpp refuses such a file too.
+    let mut g = lfm3();
+    g.set("lfm3.attention.sliding_window_pattern", Meta::Bools(vec![true; 5]));
+    let e = refusal(&g, "rope_freqs");
+    assert!(e.code == Code::UnsupportedArch && e.message.contains("rope_freqs.weight"), "{e}");
+    g.remove("rope_freqs.weight");
     load(&g);
 }
 
 #[test]
 fn each_missing_weight_or_setting_is_refused() {
-    let whole = minicpm5();
-    for t in &whole.tensors {
-        // Without a matrix for the output, the embeddings take its place.
-        if t.name == "output.weight" {
-            continue;
+    for (arch, whole) in TYPES {
+        let whole = whole();
+        for t in &whole.tensors {
+            // Without a matrix for the output, the embeddings take its place.
+            if t.name == "output.weight" {
+                continue;
+            }
+            let mut g = whole.clone();
+            g.remove(&t.name);
+            assert_eq!(refusal(&g, &t.name).code, Code::MissingTensor, "{arch}: {}", t.name);
         }
-        let mut g = whole.clone();
-        g.remove(&t.name);
-        assert_eq!(refusal(&g, &t.name).code, Code::MissingTensor, "{}", t.name);
-    }
-    for (key, _) in whole.meta.iter().filter(|(k, _)| k.starts_with("minicpm5_moe.")) {
-        if ["rope.freq_base", "rope.dimension_count", "context_length"].iter().any(|s| key.ends_with(s)) {
-            continue;
+        let own = ["rope.dimension_count", "context_length"].map(|s| format!("{arch}{s}"));
+        for (key, _) in whole.meta.iter().filter(|(k, _)| k.starts_with(arch) && !own.contains(k)) {
+            if key == "minicpm5_moe.rope.freq_base" {
+                continue;
+            }
+            let mut g = whole.clone();
+            g.remove(key);
+            assert_eq!(refusal(&g, key).code, Code::GgufCorrupt, "{key}");
         }
-        let mut g = whole.clone();
-        g.remove(key);
-        assert_eq!(refusal(&g, key).code, Code::GgufCorrupt, "{key}");
     }
 }
 
 #[test]
 fn wrong_metadata_never_panics() {
-    let whole = minicpm5();
-    for (key, _) in whole.meta.iter().filter(|(k, _)| k.starts_with("minicpm5_moe.")) {
-        let odd = [0, 1, 3, 5, u32::MAX].map(Meta::U32).into_iter();
-        for v in odd.chain([Meta::F32(f32::NAN), Meta::F32(-1.0), Meta::Str("x".into()), Meta::I32s(vec![-1, 2, 3, 4]), Meta::U64s(vec![])])
-        {
-            let mut g = whole.clone();
-            g.set(key, v);
-            if let Ok(m) = open(&g) {
-                let _ = Session::new(Arc::new(m), 16).forward(&[1, 2, 3], false);
+    for (arch, whole) in TYPES {
+        let whole = whole();
+        for (key, _) in whole.meta.iter().filter(|(k, _)| k.starts_with(arch)) {
+            let odd = [0, 1, 3, 5, u32::MAX].map(Meta::U32).into_iter();
+            for v in odd.chain([
+                Meta::F32(f32::NAN),
+                Meta::F32(-1.0),
+                Meta::Str("x".into()),
+                Meta::I32s(vec![-1, 2, 3, 4, 5]),
+                Meta::I32s(vec![3; 5]),
+                Meta::Bools(vec![true; 5]),
+                Meta::U64s(vec![]),
+            ]) {
+                let mut g = whole.clone();
+                g.set(key, v);
+                if let Ok(m) = open(&g) {
+                    let _ = Session::new(Arc::new(m), 16).forward(&[1, 2, 3], false);
+                }
             }
         }
     }
@@ -250,17 +461,34 @@ fn wrong_metadata_never_panics() {
 
 #[test]
 fn wrong_shapes_and_values_are_refused() {
-    for name in ["blk.1.attn_gate.weight", "blk.1.ffn_gate_shexp.weight", "blk.1.exp_probs_b.bias", "blk.0.ffn_gate.weight"] {
-        let mut g = minicpm5();
+    for (whole, name) in [
+        (minicpm5 as fn() -> Gguf, "blk.1.attn_gate.weight"),
+        (minicpm5, "blk.1.ffn_gate_shexp.weight"),
+        (minicpm5, "blk.1.exp_probs_b.bias"),
+        (minicpm5, "blk.0.ffn_gate.weight"),
+        (lfm3, "rope_freqs.weight"),
+        (lfm3, "blk.2.attn_gate.weight"),
+        (lfm3, "blk.0.shortconv.conv.weight"),
+        (lfm3, "blk.0.shortconv.in_proj.weight"),
+        (lfm3, "blk.0.shortconv.out_proj.weight"),
+    ] {
+        let mut g = whole();
         let t = g.tensor(name);
         let last = t.dims.len() - 1;
         t.dims[last] /= 2;
         t.data.truncate(t.dims.iter().product());
         assert_eq!(refusal(&g, name).code, Code::GgufCorrupt, "{name}");
     }
-    for (key, v) in [("expert_used_count", Meta::U32(EXPERTS as u32 + 1)), ("rope.freq_base", Meta::Str("50000".into()))] {
-        let mut g = minicpm5();
-        g.set(&format!("minicpm5_moe.{key}"), v);
+    for (whole, key, v) in [
+        (minicpm5 as fn() -> Gguf, "minicpm5_moe.expert_used_count", Meta::U32(EXPERTS as u32 + 1)),
+        (minicpm5, "minicpm5_moe.rope.freq_base", Meta::Str("50000".into())),
+        (lfm3, "lfm3.shortconv.l_cache", Meta::U32(1)),
+        (lfm3, "lfm3.attention.sliding_window", Meta::U32(0)),
+        (lfm3, "lfm3.attention.sliding_window_pattern", Meta::Bools(vec![true; 4])),
+        (lfm3, "lfm3.attention.head_count_kv", Meta::U32(2)),
+    ] {
+        let mut g = whole();
+        g.set(key, v);
         assert_eq!(refusal(&g, key).code, Code::GgufCorrupt, "{key}");
     }
 }
