@@ -3,9 +3,11 @@
 
 mod common;
 
+use common::compare::WholeTokens;
 use common::gated::{minicpm5, minicpm5_plain, minicpm5_q8, EMBD, EXPERTS};
 use common::{Gguf, Meta, Tensor};
 use infer_core::error::{Code, Error};
+use infer_core::graph::LoadError;
 use infer_core::model::{Model, Session};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +23,15 @@ fn write_models() {
     let dir = PathBuf::from(std::env::var("DRAGGY_WRITE_MODELS").expect("DRAGGY_WRITE_MODELS names a folder"));
     for (name, g) in ALL {
         std::fs::write(dir.join(format!("{name}.gguf")), g().bytes()).unwrap();
+    }
+}
+
+/// The graph has gates that come with the queries, but not those of a matrix of their own.
+#[test]
+fn whole_token_backends_never_get_the_model() {
+    for (_, g) in ALL {
+        let Err(LoadError::Unsupported(why)) = open(&g()).unwrap().use_graph(&WholeTokens) else { panic!("no refusal") };
+        assert!(why.contains("a matrix for the gate"), "{why}");
     }
 }
 

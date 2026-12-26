@@ -152,7 +152,7 @@ pub fn usual(net: &Net, batches: bool) -> Result<Option<Wrong>, String> {
     let kinds = kinds(net);
     let mut parts: Vec<Part> = vec![Box::new(|c| kinds.into_iter().try_for_each(|(kind, cols)| c.vector(kind, cols)))];
     parts.extend([1, 70].map(|n| Box::new(move |c: &mut Check| c.attention(n)) as Part));
-    if let Some(s) = net.linear {
+    if let Some(s) = net.extras.linear {
         parts.extend(
             [(1, 1, false), (5, 5, true), (9, 1, false)]
                 .map(|(n, m, sigmoid)| Box::new(move |c: &mut Check| c.linear(s, n, m, sigmoid)) as Part),
