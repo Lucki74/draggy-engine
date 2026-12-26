@@ -1160,6 +1160,47 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_leaves_before_its_request_is_ready_costs_no_reply() {
+        let path = std::env::temp_dir().join(format!("draggy-engine-early-{}.gguf", std::process::id()));
+        std::fs::write(&path, tiny::model_file()).unwrap();
+        let model = Model::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let served =
+            Loaded { model: Arc::new(model.unwrap()), n_ctx: 256, defaults: SamplerParams::greedy(), renderer: None, format: None };
+        let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
+        // A request that gets as far as the queue is refused there.
+        server.queue.stop();
+        let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let text = r#"{"prompt": "hello", "max_tokens": 1}"#;
+        for (version, leaves) in [("1.1", true), ("1.0", true), ("1.1", false), ("1.0", false)] {
+            let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            let head = format!("POST /v1/completions HTTP/{version}\r\nHost: 127.0.0.1:1\r\nContent-Length: {}\r\n\r\n", text.len());
+            client.write_all((head + text).as_bytes()).unwrap();
+            let client = (!leaves).then_some(client);
+            let mut sock = door.accept().unwrap().0;
+            let read = http::read_head(&mut sock, server.address, &server.keys, &|| true).unwrap();
+            let mut head = read.unwrap_or_else(|refusal| panic!("{}", refusal.body()));
+            let body = server.body(&mut sock, &mut head).unwrap().unwrap_or_else(|refusal| panic!("{}", refusal.body()));
+            let outcome = server.while_there(&mut sock, head.http11, |sock, client| {
+                // This stands for work that takes as long as it takes to notice, on any machine.
+                let start = Instant::now();
+                while leaves && !client.cancel.load(Ordering::Relaxed) {
+                    assert!(start.elapsed() < Duration::from_secs(30), "HTTP/{version}: nobody noticed in 30 s that the client left");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                server.write(sock, &served, &head, body, client)
+            });
+            match outcome {
+                Err(e) => assert!(leaves && e.kind() == io::ErrorKind::ConnectionAborted, "HTTP/{version}: {e}"),
+                Ok(outcome) => {
+                    assert!(!leaves && outcome.is_err_and(|refusal| refusal.status == 503), "HTTP/{version}: it got to the queue")
+                }
+            }
+            drop(client);
+        }
+    }
+
+    #[test]
     fn a_reply_that_panics_closes_its_connection() {
         let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
