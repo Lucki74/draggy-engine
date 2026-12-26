@@ -23,10 +23,14 @@ impl Drop for Dir {
 
 /// Chats in a folder of its own, with room for 256 tokens. Each string is what goes to the input in one run.
 fn chat(name: &str, runs: &[&str]) -> Vec<Output> {
+    chat_with(STRICT, name, runs)
+}
+
+fn chat_with(template: &str, name: &str, runs: &[&str]) -> Vec<Output> {
     let dir = Dir(std::env::temp_dir().join(format!("draggy-engine-chat-{name}-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let model = dir.0.join("tiny.gguf");
-    std::fs::write(&model, tiny::model_with(STRICT)).unwrap();
+    std::fs::write(&model, tiny::model_with(template)).unwrap();
     std::fs::write(dir.0.join("config.json"), r#"{"context": 256, "temperature": 0.0}"#).unwrap();
     let run = |input: &&str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
@@ -59,4 +63,14 @@ fn a_chat_that_gets_too_long_keeps_whole_turns() {
     let long = format!("{} hello\n", "x".repeat(30)).repeat(12);
     let runs = chat("long", &[&format!("/system be kind\n{long}")]);
     assert_eq!(text(&runs[0].stdout), "Hello world\n".repeat(12), "{}", text(&runs[0].stderr));
+}
+
+/// The tags are control tokens in these replies, as in some files.
+#[test]
+fn reasoning_stays_out_of_the_answer() {
+    for (end, word, answer) in [("</think>", "think", "Yes sir"), ("[/THINK]", "mistral", "Done!!"), ("<channel|>", "channel", "")] {
+        let template = format!("{{# {end} #}}<|{{{{ messages[-1].content }}}}|>");
+        let run = &chat_with(&template, word, &[&format!("{word}\n")])[0];
+        assert_eq!(text(&run.stdout).trim(), answer, "{}", text(&run.stderr));
+    }
 }
