@@ -156,8 +156,10 @@ pub fn init_logging() {
 
 /// Copies the data directory (without model files) into `dest`.
 pub fn export_data(dest: &Path) -> Result<u64> {
-    let src = data_dir();
-    let models = Config::load().unwrap_or_default().models_dir();
+    export(&data_dir(), &Config::load().unwrap_or_default().models_dir(), dest)
+}
+
+fn export(src: &Path, models: &Path, dest: &Path) -> Result<u64> {
     ensure_dir(dest)?;
     let mut n = 0;
     fn walk(src: &Path, dst: &Path, skip: &Path, n: &mut u64) -> Result<()> {
@@ -179,7 +181,12 @@ pub fn export_data(dest: &Path) -> Result<u64> {
         Ok(())
     }
     if src.exists() {
-        walk(&src, dest, &models, &mut n)?;
+        // A folder in there would be copied into itself without end, and copying a file onto itself can empty it.
+        if std::fs::canonicalize(dest)?.starts_with(std::fs::canonicalize(src)?) {
+            let what = format!("export to a folder outside {}", src.display());
+            return Err(Error::new(Code::Invalid, what));
+        }
+        walk(src, dest, models, &mut n)?;
     }
     Ok(n)
 }
@@ -191,4 +198,23 @@ pub fn wipe_data() -> Result<()> {
         std::fs::remove_dir_all(&d)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn export_stays_out_of_the_folder_it_copies() {
+        let root = std::env::temp_dir().join(format!("draggy-export-{}", std::process::id()));
+        let (data, out) = (root.join("data"), root.join("out"));
+        std::fs::create_dir_all(data.join("models")).unwrap();
+        std::fs::write(data.join("config.json"), "{}").unwrap();
+        for inside in [data.clone(), data.join("backup")] {
+            assert_eq!(export(&data, &data.join("models"), &inside).unwrap_err().code, Code::Invalid);
+        }
+        assert_eq!(std::fs::read_to_string(data.join("config.json")).unwrap(), "{}");
+        assert_eq!(export(&data, &data.join("models"), &out).unwrap(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
