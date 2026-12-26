@@ -382,7 +382,7 @@ fn choose(slots: &mut Vec<Slot>, model: &Arc<Model>, kv: KvType, prompt: &[u32])
 }
 
 /// Answers jobs until a session fails and no other can be made.
-pub fn run(model: Arc<Model>, sess: Session, kv: KvType, format: Option<&Format>, marks: &'static Marks, queue: &Queue) -> Result<()> {
+pub fn run(model: Arc<Model>, sess: Session, kv: KvType, format: Option<&Format>, marks: &'static Marks, draft: usize, queue: &Queue) -> Result<()> {
     let n_ctx = sess.n_ctx;
     let vocab = OnceCell::new();
     let mut slots = vec![Slot { sess, asked: 0 }];
@@ -397,7 +397,7 @@ pub fn run(model: Arc<Model>, sess: Session, kv: KvType, format: Option<&Format>
         let Some(slot) = slots.last_mut() else { continue };
         slot.asked = job.task.prompt.len();
         let sess = &mut slot.sess;
-        let (error, broken) = match catch_unwind(AssertUnwindSafe(|| answer(sess, &model, &vocab, format, marks, job))) {
+        let (error, broken) = match catch_unwind(AssertUnwindSafe(|| answer(sess, &model, &vocab, format, marks, draft, job))) {
             Ok(Ok(Ok(stats))) => {
                 let what = if stats.stop == Stop::Cancelled { "cancelled after" } else { "generated" };
                 super::say(format_args!(
@@ -437,6 +437,7 @@ fn answer(
     vocab: &OnceCell<Vocab>,
     format: Option<&Format>,
     marks: &'static Marks,
+    draft: usize,
     job: Job,
 ) -> Result<Result<GenStats>> {
     sess.cancel = job.cancel.clone();
@@ -472,7 +473,7 @@ fn answer(
     };
     reply.check_budget();
     let mut sampler = Sampler::new(job.task.sampling);
-    let stats = generate_steered(sess, &job.task.prompt, &mut sampler, job.task.max_new, 0, &mut reply)?;
+    let stats = generate_steered(sess, &job.task.prompt, &mut sampler, job.task.max_new, draft, &mut reply)?;
     Ok(finish(reply, stats))
 }
 

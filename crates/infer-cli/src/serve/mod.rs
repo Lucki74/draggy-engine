@@ -101,6 +101,10 @@ pub struct ServeArgs {
     /// Without effect. The start that two prompts share is always reused
     #[arg(long)]
     cache_reuse: Option<usize>,
+    /// Guesses up to this many tokens ahead from the text so far, which speeds up replies that repeat it. 0 turns it off.
+    /// Has no effect on models that can't take back a wrong guess
+    #[arg(long, env = "DRAGGY_DRAFT", default_value_t = 0)]
+    draft: usize,
 }
 
 /// Spells out llama-server's short options of several letters, which clap cannot name.
@@ -322,7 +326,7 @@ impl Server {
         let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, format: format.clone() };
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
-        worker::run(model, sess, kv, format.as_deref(), marks, &self.queue)
+        worker::run(model, sess, kv, format.as_deref(), marks, args.draft, &self.queue)
     }
 
     /// Ends the replies and gives them a moment to say so.

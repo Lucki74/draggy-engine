@@ -282,6 +282,23 @@ fn streams_a_reply() {
 }
 
 #[test]
+fn guessing_ahead_changes_no_reply() {
+    let replies = |draft: &str| {
+        let s = Server::start_with(256, "127.0.0.1", |mut c| {
+            c.args(["--draft", draft]);
+            c
+        });
+        // The second request reads what the first one left in the cache.
+        ["the hen in the tin the hen in the tin", "the hen in the tin"].map(|word| {
+            let (status, v) = s.chat(word, json!({"temperature": 0, "max_tokens": 40}));
+            assert_eq!(status, 200, "{v}");
+            (v["choices"][0].clone(), v["usage"]["completion_tokens"].clone())
+        })
+    };
+    assert_eq!(replies("0"), replies("8"));
+}
+
+#[test]
 fn limits_and_stop_strings_end_a_reply() {
     let s = Server::start(256);
     let end = |more| {
