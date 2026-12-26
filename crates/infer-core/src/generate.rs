@@ -156,6 +156,10 @@ pub fn generate_steered(
         if sess.cancel.load(Ordering::Relaxed) {
             break Stop::Cancelled;
         }
+        // No tokens wanted: the prompt is in the cache and that is all.
+        if max_new == 0 {
+            break Stop::MaxTokens;
+        }
         let id = steer.pick(sampler, &mut logits);
         sampler.accept(id);
         n += 1;
@@ -169,7 +173,9 @@ pub fn generate_steered(
         if n >= max_new {
             break Stop::MaxTokens;
         }
-        if sess.len() + 1 > sess.n_ctx {
+        // The cache may also hold guesses that no token has confirmed, and those leave room for others.
+        let used = if acc < draft.len() { base + 1 + acc } else { sess.len() };
+        if used + 1 > sess.n_ctx {
             break Stop::ContextFull;
         }
         if sess.cancel.load(Ordering::Relaxed) {

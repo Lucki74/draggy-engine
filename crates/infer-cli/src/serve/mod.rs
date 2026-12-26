@@ -241,10 +241,7 @@ fn defaults(args: &ServeArgs) -> Result<SamplerParams> {
 
 /// The context window to run with, or why there is no memory for it.
 fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available: u64) -> Result<usize> {
-    let per_token = match model.kv_type(kv) {
-        KvType::F16 => model.kv_bytes_per_token(),
-        KvType::Q8_0 => model.kv_bytes_per_token() * 34 / 64,
-    };
+    let per_token = model.cache_bytes_per_token(kv);
     let free = available.saturating_sub(model.memory_bytes());
     let trained = model.hp.n_ctx_train;
     if args.ctx_size == 0 {
@@ -389,9 +386,19 @@ impl Server {
     }
 
     /// Answers a request, or says why it is refused. An I/O error means that the client left.
-    fn route(&self, sock: &mut TcpStream, r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
+    fn route(&self, sock: &mut TcpStream, mut r: http::Request) -> io::Result<std::result::Result<(), Refusal>> {
         const POSTS: [&str; 2] = ["/tokenize", "/apply-template"];
         const REPLIES: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
+        // Other names that llama-server has for these, which its clients may use.
+        let other = match r.path.as_str() {
+            "/v1/health" => Some("/health"),
+            "/models" => Some("/v1/models"),
+            "/chat/completions" => Some("/v1/chat/completions"),
+            _ => None,
+        };
+        if let Some(other) = other {
+            r.path = other.into();
+        }
         if let Some(embeddings) = &self.embeddings {
             return embeddings.route(self, sock, r);
         }
@@ -400,7 +407,7 @@ impl Server {
             return Ok(Err(embeddings::not_here("this server has a model that writes text. Start one with --embedding for vectors")));
         }
         if is("GET", "/models/sse") {
-            return self.follow_load(sock, r.chunked).map(Ok);
+            return self.while_there(sock, |sock, gone| self.follow_load(sock, r.chunked, gone).map(Ok));
         }
         let known = r.method == "GET" && ["/health", "/props", "/v1/models"].contains(&r.path.as_str())
             || r.method == "POST" && POSTS.iter().chain(&REPLIES).any(|p| *p == r.path);
@@ -431,13 +438,13 @@ impl Server {
 
     /// Reports the load as it happens, in steps of at least a hundredth while weights are copied to a device, and ends
     /// with it.
-    fn follow_load(&self, sock: &mut TcpStream, chunked: bool) -> io::Result<()> {
+    fn follow_load(&self, sock: &mut TcpStream, chunked: bool, gone: &AtomicBool) -> io::Result<()> {
         let mut events = http::Events::start(sock, chunked)?;
         if self.loaded.get().is_none() {
             let mut told = loading::share();
             events.send(&api::load_event(&self.path, Some(told)).to_string())?;
             while self.loaded.get().is_none() {
-                if self.stopping.load(Ordering::SeqCst) {
+                if self.stopping.load(Ordering::SeqCst) || gone.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 let share = loading::share();
@@ -710,6 +717,21 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_of_an_index_do_not_shrink_with_the_cache() {
+        let path = std::env::temp_dir().join(format!("draggy-serve-index-{}.gguf", std::process::id()));
+        let sizes = made_up::Sizes { head_dim: 32, ..made_up::sparse() };
+        std::fs::write(&path, made_up::model(&sizes).bytes()).unwrap();
+        let model = Model::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (all, small) = (model.kv_bytes_per_token(), model.cache_bytes_per_token(KvType::Q8_0));
+        assert!(small > all * 34 / 64 && small < all, "{small} of {all}");
+        let args = Line::parse_from(["serve", "-m", "x", "-c", "64"]).args;
+        let room = model.memory_bytes() + small * 64;
+        assert!(context(&args, &model, KvType::Q8_0, true, room).is_ok());
+        assert!(context(&args, &model, KvType::Q8_0, true, room - 1).is_err());
+    }
+
+    #[test]
     fn a_cache_that_the_model_can_not_have_is_not_counted() {
         for (sizes, smaller) in [(made_up::split(), true), (made_up::Sizes { head_dim: 48, ..made_up::split() }, false)] {
             let path = std::env::temp_dir().join(format!("draggy-serve-cache-{}-{}.gguf", std::process::id(), sizes.head_dim));
@@ -830,7 +852,7 @@ mod tests {
         client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let (mut sock, _) = listener.accept().unwrap();
         let following = server.clone();
-        let feed = std::thread::spawn(move || following.follow_load(&mut sock, false));
+        let feed = std::thread::spawn(move || following.follow_load(&mut sock, false, &AtomicBool::new(false)));
         let mut lines = io::BufReader::new(client).lines().map(|l| l.unwrap());
         let mut next = || lines.find(|l| l.starts_with("data: ")).unwrap();
         assert!(next().contains(r#""value":0.0"#));
@@ -841,6 +863,28 @@ mod tests {
         assert!(next().contains(r#""value":0.75"#));
         server.stopping.store(true, Ordering::SeqCst);
         feed.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_follower_that_leaves_gives_up_its_place_before_the_model_is_loaded() {
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let (following, (done, ended)) = (server.clone(), channel());
+        std::thread::spawn(move || {
+            let request = http::Request { method: "GET".into(), path: "/models/sse".into(), body: Vec::new(), chunked: false };
+            let _ = following.route(&mut sock, request);
+            let _ = done.send(());
+        });
+        // The client leaves after the only line that a load without progress sends.
+        let mut lines = io::BufRead::lines(io::BufReader::new(client));
+        assert!(lines.any(|l| l.unwrap().starts_with("data: ")));
+        drop(lines);
+        let left = ended.recv_timeout(Duration::from_secs(20));
+        server.stopping.store(true, Ordering::SeqCst);
+        left.expect("the feed ends with its client");
     }
 
     #[test]

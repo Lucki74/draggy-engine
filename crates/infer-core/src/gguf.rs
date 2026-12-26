@@ -3,6 +3,7 @@
 //! memory for a model stays in proportion to its file.
 
 use crate::error::{gguf_err, Code, Error, Result};
+use crate::loading;
 use crate::mmap::Bytes;
 use crate::quant::GgmlType;
 use std::collections::HashMap;
@@ -199,6 +200,30 @@ struct Part {
     data_start: usize,
 }
 
+/// Weights on their way from the disk. Dropping it ends the read, so that a load that failed leaves nothing behind.
+pub struct ReadAhead {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ReadAhead {
+    /// Returns once all of them are in memory.
+    pub fn finish(mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 pub struct Gguf {
     parts: Vec<Part>,
     pub version: u32,
@@ -382,19 +407,30 @@ impl Gguf {
     }
 
     /// Reads the weights of all files into memory on a thread of its own, in the order they are stored.
-    pub fn read_ahead(&self) {
+    pub fn read_ahead(&self) -> ReadAhead {
         let parts: Vec<_> = self.parts.iter().map(|p| (p.bytes.clone(), p.data_start)).collect();
+        loading::expect(parts.iter().map(|(bytes, from)| bytes.as_slice().len().saturating_sub(*from) as u64).sum());
         // In pieces, because the OS can make the rest of the load wait for as long as one request takes.
         const PIECE: usize = 64 << 20;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let read = move || {
             let start = std::time::Instant::now();
             for (bytes, from) in &parts {
-                (*from..bytes.as_slice().len()).step_by(PIECE).for_each(|at| bytes.read_ahead(at, PIECE));
+                let len = bytes.as_slice().len();
+                for at in (*from..len).step_by(PIECE) {
+                    if stopped.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    bytes.read_ahead(at, PIECE);
+                    bytes.wait_for(at, PIECE);
+                    loading::add(PIECE.min(len - at) as u64);
+                }
             }
             log::debug!("load: {} ms to read the weights ahead", start.elapsed().as_millis());
         };
         // Without the thread the weights are read when they are first used.
-        let _ = std::thread::Builder::new().name("read-ahead".into()).spawn(read);
+        ReadAhead { stop, thread: std::thread::Builder::new().name("read-ahead".into()).spawn(read).ok() }
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {

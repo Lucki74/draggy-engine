@@ -97,6 +97,15 @@ impl Bytes {
         }
     }
 
+    /// Returns once `start..start + len` is in memory. `read_ahead` alone can return while the disk is still reading.
+    pub fn wait_for(&self, start: usize, len: usize) {
+        let bytes = self.as_slice();
+        let end = start.saturating_add(len).min(bytes.len());
+        for page in bytes[start.min(end)..end].chunks(4096) {
+            std::hint::black_box(page[0]);
+        }
+    }
+
     /// Fills `out` with the bytes from `start` on. It reads the file and leaves the mapping alone, whose pages come in
     /// one fault at a time and then count as memory of this process.
     pub fn read(&self, start: usize, out: &mut [u8]) -> io::Result<()> {
@@ -194,6 +203,8 @@ mod tests {
         b.prefetch(1 << 40, 5);
         b.prefetch(0, 0);
         b.read_ahead(0, usize::MAX);
+        b.wait_for(0, usize::MAX);
+        b.wait_for(1 << 40, 5);
         b.read_ahead(9_999, 1 << 40);
         b.read_ahead(1 << 40, 5);
         b.read_ahead(0, 0);
