@@ -575,7 +575,7 @@ fn run() -> Result<()> {
                 let terminals = [std::io::stdout().is_terminal(), std::io::stderr().is_terminal()];
                 plain::run(&mut chat, std::io::stdin().lock(), std::io::stdout(), std::io::stderr(), terminals)?;
             } else {
-                tui::run(chat)?;
+                tui::run(chat, path)?;
             }
         }
         Cmd::Models { action } => {
