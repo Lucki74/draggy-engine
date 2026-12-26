@@ -382,7 +382,15 @@ fn choose(slots: &mut Vec<Slot>, model: &Arc<Model>, kv: KvType, prompt: &[u32])
 }
 
 /// Answers jobs until a session fails and no other can be made.
-pub fn run(model: Arc<Model>, sess: Session, kv: KvType, format: Option<&Format>, marks: &'static Marks, draft: usize, queue: &Queue) -> Result<()> {
+pub fn run(
+    model: Arc<Model>,
+    sess: Session,
+    kv: KvType,
+    format: Option<&Format>,
+    marks: &'static Marks,
+    draft: usize,
+    queue: &Queue,
+) -> Result<()> {
     let n_ctx = sess.n_ctx;
     let vocab = OnceCell::new();
     let mut slots = vec![Slot { sess, asked: 0 }];
