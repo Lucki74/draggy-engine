@@ -1176,3 +1176,17 @@ fn a_stop_signal_ends_replies_and_the_program() {
     assert!(rest.contains("the server is stopping") && !rest.contains("[DONE]"), "{}", &rest[rest.len().saturating_sub(300)..]);
     assert_eq!(s.child.wait().unwrap().code(), Some(0));
 }
+
+#[test]
+fn answers_at_the_other_names_of_llama_server() {
+    let s = Server::start_with(256, "127.0.0.1", |mut c| {
+        c.env("LLAMA_API_KEY", "k");
+        c
+    });
+    assert_eq!(s.get("/v1/health"), (200, json!({ "status": "ok" })));
+    // The others still need the key.
+    assert_eq!(s.get("/models").0, 401);
+    let s = Server::start(256);
+    assert_eq!(s.get("/models").0, 200);
+    assert_eq!(s.post("/chat/completions", chat_body("hello", json!({}))).0, 200);
+}
