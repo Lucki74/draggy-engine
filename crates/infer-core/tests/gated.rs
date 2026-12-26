@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::compare::WholeTokens;
+use common::compare::{largest_gap, WholeTokens};
 use common::gated::*;
 use common::{Gguf, Meta, Tensor};
 use infer_core::accel::Accel;
@@ -208,11 +208,6 @@ fn every_part_counts() {
     for end in ["attn_gate.weight", "exp_probs_b.bias", "ffn_down_shexp.weight", "blk.0.ffn_down.weight"] {
         far("minicpm5", end, &|g| g.tensors.iter_mut().filter(|t| t.name.ends_with(end)).for_each(|t| t.data.fill(0.0)));
     }
-}
-
-fn largest_gap(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
 }
 
 /// The kernels may add in another order for one token than for many.
