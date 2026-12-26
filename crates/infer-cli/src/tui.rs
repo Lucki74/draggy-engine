@@ -310,8 +310,12 @@ impl App {
             "thinking" => self.run_action(Action::Thinking),
             "help" => self.run_action(Action::Help),
             "quit" | "exit" => self.run_action(Action::Quit),
-            "delete" if !self.busy => {
-                let _ = self.tx.send(Cmd::Delete);
+            "delete" => {
+                if self.busy {
+                    self.status = STILL_ANSWERING.into();
+                } else {
+                    let _ = self.tx.send(Cmd::Delete);
+                }
             }
             "search" if !arg.is_empty() => {
                 self.filter.clear();
@@ -521,7 +525,13 @@ impl App {
             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => self.insert('\n'),
             KeyCode::Char('j') if ctrl => self.insert('\n'),
             KeyCode::Enter => {
-                let text: String = self.input.drain(..).collect();
+                let text: String = self.input.iter().collect();
+                // A message has to wait for the reply, so it stays in the input line. Commands don't.
+                if self.busy && !text.trim().is_empty() && !text.trim_start().starts_with('/') {
+                    self.status = STILL_ANSWERING.into();
+                    return;
+                }
+                self.input.clear();
                 self.cursor = 0;
                 self.send_text(text);
             }
@@ -939,6 +949,18 @@ mod tests {
         seen.iter().for_each(|ev| app.on_event(ev));
         assert_eq!((app.input.iter().collect::<String>(), app.cursor), ("hello\nmore".to_string(), 8));
         assert!(!app.busy && app.history.is_empty() && app.status.contains("no chat template"), "{}", app.status);
+    }
+
+    #[test]
+    fn enter_during_a_reply_keeps_the_message() {
+        let (tx, commands) = channel();
+        let mut app = app(tx);
+        app.busy = true;
+        app.input = "next".chars().collect();
+        app.cursor = 2;
+        app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!((app.input.iter().collect::<String>(), app.cursor, app.status.as_str()), ("next".into(), 2, STILL_ANSWERING));
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
