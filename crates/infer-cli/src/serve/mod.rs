@@ -143,6 +143,8 @@ struct Server {
     /// What a client has to know. If there are none, everybody on this computer may ask.
     keys: Vec<String>,
     loaded: OnceLock<Loaded>,
+    /// Why the load failed, for those who follow it.
+    failed: OnceLock<Error>,
     queue: Queue,
     /// In place of `loaded` and `queue` when the server has an embedding model.
     embeddings: Option<Embeddings>,
@@ -191,8 +193,7 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
         Some(embeddings) => embeddings.work(&args),
         None => server.work(&args, kv, on_cpu, load),
     };
-    server.close();
-    end
+    server.finish(end)
 }
 
 /// The keys from the command line, or else those from the variable. A mistake in them must not open the server to all.
@@ -295,6 +296,7 @@ impl Server {
             path: model.to_string_lossy().into_owned(),
             keys,
             loaded: OnceLock::new(),
+            failed: OnceLock::new(),
             queue: Queue::default(),
             embeddings: None,
             connections: AtomicUsize::new(0),
@@ -323,6 +325,15 @@ impl Server {
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
         worker::run(model, sess, kv, format.as_deref(), marks, &self.queue)
+    }
+
+    /// Ends the server with what became of the model.
+    fn finish(&self, end: Result<()>) -> Result<()> {
+        if let Err(e) = &end {
+            let _ = self.failed.set(e.clone());
+        }
+        self.close();
+        end
     }
 
     /// Ends the replies and gives them a moment to say so.
@@ -445,6 +456,11 @@ impl Server {
             events.send(&api::load_event(&self.path, Some(told)).to_string())?;
             while !self.ready() {
                 if self.stopping.load(Ordering::SeqCst) || gone.load(Ordering::Relaxed) {
+                    // The reason is set before the server stops.
+                    if let Some(e) = self.failed.get() {
+                        events.send(&api::load_failed(&self.path, e).to_string())?;
+                        return events.finish();
+                    }
                     return Ok(());
                 }
                 let share = loading::share();
@@ -890,6 +906,32 @@ mod tests {
         let left = ended.recv_timeout(Duration::from_secs(20));
         server.stopping.store(true, Ordering::SeqCst);
         left.expect("the feed ends with its client");
+    }
+
+    #[test]
+    fn the_load_feed_says_why_the_model_could_not_be_loaded() {
+        use std::io::BufRead;
+        let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let (mut sock, _) = listener.accept().unwrap();
+        let following = server.clone();
+        let feed = std::thread::spawn(move || following.follow_load(&mut sock, false, &AtomicBool::new(false)));
+        let mut lines = io::BufReader::new(client).lines().map(|l| l.unwrap()).filter(|l| l.starts_with("data: "));
+        assert!(lines.next().unwrap().contains(r#""status":"loading""#));
+        let args = Line::parse_from(["serve", "-m", "no-such-model.gguf"]).args;
+        let load = |path: &Path| Model::load(path).map(Arc::new);
+        let end = server.work(&args, KvType::F16, false, load);
+        assert_eq!(server.finish(end).unwrap_err().code, Code::NotFound);
+        let last = lines.find(|l| !l.contains(r#""status":"loading""#)).expect("the feed says that the load failed");
+        let event: Value = serde_json::from_str(&last["data: ".len()..]).unwrap();
+        assert_eq!(event["event"], "status_change");
+        assert_eq!(event["data"]["status"], "unloaded");
+        assert_eq!(event["data"]["exit_code"], 1);
+        assert_eq!(event["data"]["error"]["engine_code"], Code::NotFound.as_str());
+        assert!(event["data"]["error"]["message"].is_string());
+        feed.join().unwrap().unwrap();
     }
 
     #[test]
