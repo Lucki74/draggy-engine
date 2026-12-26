@@ -820,12 +820,21 @@ fn a_grammar_that_fails_leaves_the_cache_alone() {
 
 #[test]
 fn work_ends_for_a_client_that_left_before_its_reply() {
-    let s = Server::start(4096);
-    let arguments: serde_json::Map<_, _> = (0..1000).map(|i| (format!("a{i}"), json!({ "type": "integer" }))).collect();
-    let tool = |i| json!({ "type": "function", "function": { "name": format!("t{i}"), "parameters": { "type": "object", "properties": arguments } } });
-    let tools: Vec<Value> = (0..40).map(tool).collect();
-    drop(s.open_chat("hello", json!({ "tools": tools })));
-    s.until("given up", || s.log().contains("a client left before its request was ready"));
+    let search =
+        "{% for i in range(rounds | default(0)) %}{% for j in range(10) %}{% if 'y' in long %}{% endif %}{% endfor %}{% endfor %}y";
+    let s = Server::start_model(256, &model_with(search), "127.0.0.1", |c| c);
+    let long = "x".repeat(1 << 20);
+    let left = || s.log().contains("a client left before its request was ready");
+    let answered = || s.log().matches("prompt ").count();
+    // The server finds out after a moment. How much work takes longer than that depends on the machine.
+    let mut rounds = 100;
+    while !left() {
+        assert!(rounds < 100_000, "nobody noticed: {}", s.log());
+        let before = answered();
+        drop(s.open_chat("hello", json!({ "chat_template_kwargs": { "rounds": rounds, "long": long } })));
+        s.until("done", || left() || answered() > before);
+        rounds *= 4;
+    }
 }
 
 #[test]

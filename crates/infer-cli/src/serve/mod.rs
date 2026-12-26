@@ -1039,6 +1039,7 @@ mod tests {
         // A usual client, which keeps its side open, gets none either.
         for (answered, ends, sent) in [(false, true, "HTTP/1.1 100 Continue\r\n\r\n"), (true, true, ""), (false, false, "")] {
             let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let sock = door.accept().unwrap().0;
             sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
             if ends {
@@ -1047,12 +1048,18 @@ mod tests {
             let (gone, talk) = (AtomicBool::new(false), Talk { begun: Mutex::new(answered), ended: AtomicBool::new(false) });
             std::thread::scope(|s| {
                 s.spawn(|| listen(sock, true, &gone, &talk));
-                std::thread::sleep(http::FIRST_SIGN + http::FIRST_SIGN / 2);
+                let mut got = vec![0; sent.len()];
+                let read = client.read_exact(&mut got);
+                if sent.is_empty() {
+                    std::thread::sleep(http::FIRST_SIGN + http::FIRST_SIGN / 2);
+                }
                 assert!(!gone.swap(true, Ordering::Relaxed), "the client is still there");
+                read.unwrap();
+                assert_eq!(String::from_utf8(got).unwrap(), sent);
             });
-            let mut got = String::new();
-            client.read_to_string(&mut got).unwrap();
-            assert_eq!(got, sent);
+            let mut rest = String::new();
+            client.read_to_string(&mut rest).unwrap();
+            assert_eq!(rest, "");
         }
     }
 
