@@ -467,8 +467,16 @@ impl NemoChonk {
 
     /// Cache bytes for each token (f16).
     pub fn kv_bytes_per_token(&self) -> u64 {
-        let cached = self.layers.iter().filter(|l| !matches!(l.mixer, Mixer::Linear(_))).count();
-        (cached * (2 * self.head_dim + self.index_dim) * 2) as u64
+        (self.cached_layers() * 2 * self.head_dim * 2) as u64 + self.index_bytes_per_token()
+    }
+
+    /// The part of them that the keys of the index take, whatever the type of the cache.
+    pub fn index_bytes_per_token(&self) -> u64 {
+        (self.cached_layers() * self.index_dim * 2) as u64
+    }
+
+    fn cached_layers(&self) -> usize {
+        self.layers.iter().filter(|l| !matches!(l.mixer, Mixer::Linear(_))).count()
     }
 
     /// What each layer remembers besides a key/value cache.

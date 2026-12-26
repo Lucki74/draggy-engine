@@ -4,11 +4,11 @@
 //! Scores and sums both come from one loop that adds 64 values times a number. For the scores the
 //! keys lie with 64 rows side by side, one group for each dimension.
 
-use super::math::{exp, fma, from_f16, per_level, to_f16};
+use super::math::{exp, fma, from_f16, per_level, quantize, to_f16};
 #[cfg(target_arch = "x86_64")]
 use super::{x86, Level};
 use super::{Cpu, Parts, Pool};
-use crate::quant::{dequantize_row, quantize_act, ActFmt, GgmlType};
+use crate::quant::{dequantize_row, ActFmt, GgmlType};
 use std::ops::Range;
 
 /// Storage type of the key/value cache.
@@ -193,7 +193,7 @@ impl Cache {
                     }
                 }
                 // SAFETY: as above.
-                let write = |to: &Parts<u8>, x| quantize_act(ActFmt::Q8_0, x, unsafe { to.slice(q8_bytes(at), q8_bytes(dim)) });
+                let write = |to: &Parts<u8>, x| quantize(cpu, ActFmt::Q8_0, x, unsafe { to.slice(q8_bytes(at), q8_bytes(dim)) });
                 if let DataParts::Q8_0(k) = &to_keys {
                     write(k, key);
                 }

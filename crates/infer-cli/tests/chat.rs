@@ -82,3 +82,22 @@ fn a_system_line_with_nothing_after_it_is_no_message() {
     assert_eq!(out, "", "{err}");
     assert!(err.contains("system prompt cleared"), "{err}");
 }
+
+#[test]
+fn takes_the_backend_of_the_settings() {
+    let dir = Dir(std::env::temp_dir().join(format!("draggy-engine-chat-backend-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, tiny::model_with(STRICT)).unwrap();
+    std::fs::write(dir.0.join("config.json"), r#"{"default_backend": "no-such"}"#).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+        command.args(["chat", "--plain"]).args(args).arg(&model).env("DRAGGY_ENGINE_HOME", &dir.0).env_remove("DRAGGY_BACKEND");
+        command.stdin(Stdio::null()).output().unwrap()
+    };
+    let out = run(&[]);
+    assert!(!out.status.success() && text(&out.stderr).contains("no-such"), "{}", text(&out.stderr));
+    // The option wins.
+    let out = run(&["--backend", "cpu"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}

@@ -1,6 +1,6 @@
 //! Q4_K, Q5_K, Q6_K and IQ4_XS weights times Q8_K activations. All four are blocks of 256 weights with a
-//! scale and an offset per 16 or 32 of them, so one unpacked form serves them all on x86-64. 64-bit ARM has a kernel for
-//! Q4_K alone, which reads the blocks as they are.
+//! scale and an offset per 16 or 32 of them, so one unpacked form serves them all on x86-64. The kernels for 64-bit ARM
+//! read the blocks as they are.
 
 use super::{Cpu, Level};
 use crate::quant::GgmlType;
@@ -66,8 +66,8 @@ pub struct Kernel {
 impl Kernel {
     /// None when there is no kernel for the type at this level.
     pub fn new(cpu: Cpu, ty: GgmlType) -> Option<Kernel> {
-        let x86_only = matches!(ty, GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs);
-        let known = ty == GgmlType::Q4K || (cfg!(target_arch = "x86_64") && x86_only);
+        let known = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            && matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs);
         (known && cpu.level() != Level::Plain).then_some(Kernel {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             cpu,
@@ -196,13 +196,19 @@ impl Kernel {
     pub fn dot(self, w: &[u8], act: &[u8]) -> f32 {
         use super::neon::{base, dotprod};
         let blocks = act.len() / 292;
-        assert!(self.ty == GgmlType::Q4K && w.len() >= blocks * self.ty.type_size());
+        assert!(w.len() >= blocks * self.ty.type_size());
         let (w, a) = (w.as_ptr(), act.as_ptr());
         // SAFETY: `cpu` proves the instructions, and both slices hold `blocks` blocks.
         unsafe {
-            match self.cpu.level() {
-                Level::Dotprod => dotprod::dot_q4k(w, a, blocks),
-                _ => base::dot_q4k(w, a, blocks),
+            match (self.cpu.level(), self.ty) {
+                (Level::Dotprod, GgmlType::Q4K) => dotprod::dot_q4k(w, a, blocks),
+                (Level::Dotprod, GgmlType::Q5K) => dotprod::dot_q5k(w, a, blocks),
+                (Level::Dotprod, GgmlType::Q6K) => dotprod::dot_q6k(w, a, blocks),
+                (Level::Dotprod, _) => dotprod::dot_iq4xs(w, a, blocks),
+                (_, GgmlType::Q4K) => base::dot_q4k(w, a, blocks),
+                (_, GgmlType::Q5K) => base::dot_q5k(w, a, blocks),
+                (_, GgmlType::Q6K) => base::dot_q6k(w, a, blocks),
+                (_, _) => base::dot_iq4xs(w, a, blocks),
             }
         }
     }

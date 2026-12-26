@@ -121,7 +121,7 @@ fn same_key(a: &[u8], b: &[u8]) -> bool {
 /// Without `keys` everybody may ask. As in llama-server nobody needs one to see whether the server is ready.
 fn check_key(head: &Head, keys: &[String]) -> Result<(), Refusal> {
     let known = |given: &Vec<u8>| keys.iter().fold(false, |found, key| found | same_key(given, key.as_bytes()));
-    if keys.is_empty() || head.method == "GET" && head.path == "/health" || head.keys.iter().any(known) {
+    if keys.is_empty() || head.method == "GET" && ["/health", "/v1/health"].contains(&head.path.as_str()) || head.keys.iter().any(known) {
         return Ok(());
     }
     Err(Refusal::new(401, Error::new(Code::Refused, "Invalid API Key")))

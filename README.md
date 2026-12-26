@@ -30,7 +30,7 @@ A local LLM engine written in Rust from scratch. It loads GGUF and safetensors m
 | **CPU** | Works, and is the default |
 | **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama, Qwen 3 and Qwen 3.5 models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
 | **Windows and Linux on x86-64** | Built and tested in CI |
-| **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q8_0, Q4_0 and F32 and runs plain code for the rest |
+| **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
 
 The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server). [PLAN.md](PLAN.md) has the full scope.
@@ -54,6 +54,8 @@ If you have no model yet, download one from Hugging Face. This one is about 0.8 
 ./target/release/draggy-engine models pull bartowski/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf
 ./target/release/draggy-engine chat
 ```
+
+For a model that is split into several files, name the first (`…-00001-of-00003.gguf`), and `pull` fetches them all.
 
 Without a path, `chat` opens the first chat model in your library. The commands work the same in PowerShell, where the file is `draggy-engine.exe`. With `target/release` on your `PATH`, `draggy-engine` is enough, and the rest of this page writes it that way.
 
@@ -114,7 +116,7 @@ These are the tensor types inside a file. Mixes such as Q4_K_M are made of them.
 
 ### Backends
 
-Choose one with `--backend`, or set `DRAGGY_BACKEND`.
+Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backend` in `config.json` sets it too, and the other two win over it.
 
 | Backend | Weights it takes | Notes |
 | --- | --- | --- |
@@ -181,9 +183,9 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_BACKEND` | Same as `--backend` |
 | `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain`. Without it the engine uses the fastest the processor has |
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
-| `DRAGGY_VRAM_MB` | Most GPU memory to use for weights, in MiB |
-| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16 |
-| `DRAGGY_DRAFT=4` | Guesses up to 4 tokens ahead from the text so far, which can help with repetitive text. Has no effect on Qwen 3.5 and Qwen4, which can't take back a wrong guess |
+| `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
+| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead, and `vulkan-graph` ignores it |
+| `DRAGGY_DRAFT=4` | Makes `chat` and `run` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` doesn't use it. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
 </details>
@@ -206,6 +208,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 | `POST /v1/completions` | The continuation of a text |
 | `POST /tokenize`, `POST /apply-template` | The tokens of a text, and the prompt made from a list of messages |
 
+As in llama-server, `/v1/health`, `/models` and `/chat/completions` work too.
+
 It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
 
 For search by meaning, start a server of its own with an embedding model:
@@ -221,7 +225,7 @@ A request can limit what the model writes with a GBNF `grammar`, a JSON schema o
 
 A schema is followed as far as `llama-server` follows it: types, properties, `required`, `enum`, `const`, `anyOf`, `allOf`, `$ref`, lengths, the limits of whole numbers, and the formats `date`, `time`, `date-time` and `uuid`. Other keywords, such as `multipleOf` and `pattern`, are left out, and the log names them. If the schemas of many tools are too large together, the largest ones aren't checked, and the log says how many.
 
-The server only listens on this computer. It refuses requests from web pages and never writes the text of a request to the log. Any program on this computer can use it, unless you set a key with `--api-key` or, better, in the variable `LLAMA_API_KEY`, which other users can't read. Clients then send it as `Authorization: Bearer KEY`. Only `/health` answers without it. Images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
+The server only listens on this computer. It refuses requests from web pages and never writes the text of a request to the log. Any program on this computer can use it, unless you set a key with `--api-key` or, better, in the variable `LLAMA_API_KEY`, which other users can't read. Clients then send it as `Authorization: Bearer KEY`. Only `/health` and `/v1/health` answer without it. Images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
 
 ## How correctness is checked
 
