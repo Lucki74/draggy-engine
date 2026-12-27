@@ -202,9 +202,9 @@ impl Cut<'_> {
         match self.kernel {
             Some(k) if self.panels => PANELS.with_borrow_mut(|p| self.run_panels(k, p, from, to)),
             _ => {
+                let done = self.run_four_rows(from, to);
                 for r in from..to {
-                    let w = &self.weights[r * self.row_bytes..(r + 1) * self.row_bytes];
-                    let done = self.run_four_rows(r, w);
+                    let w = self.row(r);
                     for (t, a) in self.act.chunks_exact(self.act_bytes).enumerate().skip(done) {
                         let v = match self.kernel {
                             Some(k) => k.dot(w, a),
@@ -221,14 +221,22 @@ impl Cut<'_> {
         }
     }
 
-    /// Computes row `r` for the activation rows that fill groups of `FourRows::N`, and says how many those were.
-    fn run_four_rows(&self, r: usize, w: &[u8]) -> usize {
+    fn row(&self, r: usize) -> &[u8] {
+        &self.weights[r * self.row_bytes..(r + 1) * self.row_bytes]
+    }
+
+    /// Computes rows `from..to` for the activation rows that fill groups of `FourRows::N`, and says how many those were.
+    /// All weight rows take one group before the next one, so they stay in the cache of the core and only the
+    /// activations change. The other way round, every weight row would read all the activations again.
+    fn run_four_rows(&self, from: usize, to: usize) -> usize {
         let Some(k) = self.four_rows else { return 0 };
         let mut done = 0;
         for acts in self.act.chunks_exact(self.act_bytes * FourRows::N) {
-            for (i, v) in k.dot(w, acts).into_iter().enumerate() {
-                // SAFETY: only the task that has row `r` writes to it.
-                unsafe { self.out.slice((done + i) * self.rows + r, 1)[0] = v };
+            for r in from..to {
+                for (i, v) in k.dot(self.row(r), acts).into_iter().enumerate() {
+                    // SAFETY: only the task that has row `r` writes to it.
+                    unsafe { self.out.slice((done + i) * self.rows + r, 1)[0] = v };
+                }
             }
             done += FourRows::N;
         }
