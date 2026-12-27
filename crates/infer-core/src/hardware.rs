@@ -40,20 +40,21 @@ pub fn cpu_features() -> Vec<&'static str> {
 /// Everything about this computer. This takes about 240 ms on a Windows machine with few cores, because sysinfo starts the
 /// counters for the load of the processor to learn its name. `physical_cores` and `ram_available` take 0.1 ms.
 pub fn probe() -> HardwareInfo {
-    let mut sys = System::new();
-    sys.refresh_memory();
-    sys.refresh_cpu_all();
+    let mut sys = memory();
+    if let Some(sys) = &mut sys {
+        sys.refresh_cpu_all();
+    }
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     HardwareInfo {
-        os: System::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_string()),
+        os: System::long_os_version().unwrap_or_else(|_| std::env::consts::OS.to_string()),
         arch: std::env::consts::ARCH.to_string(),
-        cpu_name: sys.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
+        cpu_name: sys.as_ref().and_then(|s| s.cpus().first()).map(|c| c.brand().trim().to_string()).unwrap_or_default(),
         physical_cores: physical_cores(),
         logical_cores: logical,
         cpu_features: cpu_features(),
         cpu_kernels: crate::cpu::Cpu::get().name(),
-        ram_total: sys.total_memory(),
-        ram_available: available(&sys),
+        ram_total: sys.as_ref().map_or(0, System::total_memory),
+        ram_available: sys.as_ref().map_or(0, available),
     }
 }
 
@@ -61,14 +62,19 @@ pub fn probe() -> HardwareInfo {
 pub fn physical_cores() -> usize {
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     // A container or an affinity mask can leave fewer than the computer has.
-    System::new().physical_core_count().unwrap_or(logical).min(logical).max(1)
+    System::physical_core_count().unwrap_or(logical).min(logical).max(1)
 }
 
 /// Bytes of memory that programs can still get.
 pub fn ram_available() -> u64 {
-    let mut sys = System::new();
+    memory().map_or(0, |sys| available(&sys))
+}
+
+/// What the system says about memory, or `None` on a system that sysinfo cannot read.
+fn memory() -> Option<System> {
+    let mut sys = System::new().ok()?;
     sys.refresh_memory();
-    available(&sys)
+    Some(sys)
 }
 
 /// What the computer has free, or what is left under the memory limit of a Linux container if that is less.
@@ -100,7 +106,7 @@ pub fn own_memory() -> u64 {
 pub fn own_memory() -> u64 {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
     let Ok(me) = sysinfo::get_current_pid() else { return 0 };
-    let mut sys = System::new();
+    let Ok(mut sys) = System::new() else { return 0 };
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[me]), true, ProcessRefreshKind::nothing().with_memory());
     sys.process(me).map_or(0, |p| p.memory())
 }
