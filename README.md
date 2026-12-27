@@ -39,7 +39,7 @@ The goal is to run text models inside the [Draggy](https://github.com/Lucki74/dr
 
 ## Quick start
 
-You need a stable [Rust](https://rustup.rs) toolchain, 1.90 or newer, and a C compiler, which builds the bundled SQLite. On Windows that is the C++ workload of Visual Studio or its Build Tools, and rustup [offers to install it](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
+You need a stable [Rust](https://rustup.rs) toolchain, 1.95 or newer, and a C compiler, which builds the bundled SQLite. On Windows that is the C++ workload of Visual Studio or its Build Tools, and rustup [offers to install it](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
 
 ```bash
 cargo build --release -j 4

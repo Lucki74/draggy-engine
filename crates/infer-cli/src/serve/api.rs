@@ -369,10 +369,7 @@ impl Loaded {
         if flag(body, "with_pieces")? == Some(true) {
             return Err(unsupported("field 'with_pieces' is not supported"));
         }
-        let tokens = match text(body, "content")?.unwrap_or_default() {
-            "" => Vec::new(),
-            text => self.model.tok.encode(text, add, special),
-        };
+        let tokens = text(body, "content")?.map(|text| self.model.tok.encode(text, add, special)).unwrap_or_default();
         Ok(json!({ "tokens": tokens }))
     }
 

@@ -7,7 +7,7 @@
 use crate::error::{Code, Error, Result};
 use crate::tokenizer::{TokKind, Tokenizer};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Parts a compiled grammar may have. A short text can ask for a huge one through nested repetitions.
@@ -27,6 +27,8 @@ const PLACE: usize = 5;
 /// Places that one request may look at, and parts its grammars may be made of. This is a few seconds, and an ordinary schema
 /// needs less than a hundredth of it.
 const MAX_WORK: usize = 50_000_000;
+/// Masks a matcher keeps. One takes a bit for every token.
+const MAX_MASKS: usize = 64;
 
 fn bad(message: impl Into<String>) -> Error {
     Error::new(Code::Invalid, format!("failed to parse grammar: {}", message.into()))
@@ -482,6 +484,8 @@ fn spell(first: u32, last: u32, out: &mut Vec<Vec<(u8, u8)>>) {
 
 /// The text of every token a model may write under a grammar, sorted.
 pub struct Vocab {
+    /// Tells the masks of one vocabulary from those of another.
+    number: u64,
     tokens: Vec<(Vec<u8>, u32)>,
     /// How many bytes a token shares with the one before it.
     shared: Vec<usize>,
@@ -507,7 +511,12 @@ impl Vocab {
             _ => tokens[i - 1].0.iter().zip(&tokens[i].0).take_while(|(a, b)| a == b).count(),
         };
         let shared = (0..tokens.len()).map(shared).collect();
-        Vocab { tokens, shared, ends }
+        Vocab { number: Vocab::number(), tokens, shared, ends }
+    }
+
+    fn number() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -533,6 +542,8 @@ pub struct Matcher {
     states: Vec<State>,
     state_ids: HashMap<(Box<[u32]>, bool), u32>,
     at: u32,
+    /// The tokens allowed in a state, one bit each, by vocabulary and state. A state always allows the same ones.
+    masks: HashMap<(u64, u32), Arc<[u64]>>,
     /// What places and states take, see [`MAX_STORED`].
     stored: usize,
     meter: Meter,
@@ -559,6 +570,7 @@ impl Matcher {
             states: Vec::new(),
             state_ids: HashMap::new(),
             at: DEAD,
+            masks: HashMap::new(),
             stored: 0,
             meter,
         };
@@ -663,8 +675,14 @@ impl Matcher {
         self.states[self.at as usize].ends
     }
 
-    /// Rules out every token that cannot come next. Returns false if none can.
-    pub fn mask(&mut self, vocab: &Vocab, logits: &mut [f32]) -> Result<bool> {
+    /// The tokens that can come next, one bit each.
+    fn allowed(&mut self, vocab: &Vocab) -> Result<Arc<[u64]>> {
+        let key = (vocab.number, self.at);
+        if let Some(bits) = self.masks.get(&key) {
+            // A request that nobody waits for ends here too.
+            self.meter.spend(0)?;
+            return Ok(bits.clone());
+        }
         let mut allowed = Vec::new();
         // The state after each byte of the token before, as far as it lived.
         let mut path = vec![self.at];
@@ -688,10 +706,33 @@ impl Matcher {
         if self.may_end() {
             allowed.extend(&vocab.ends);
         }
-        let kept: Vec<_> = allowed.iter().filter_map(|id| logits.get(*id as usize).map(|l| (*id, *l))).collect();
-        logits.fill(f32::NEG_INFINITY);
-        kept.iter().for_each(|(id, l)| logits[*id as usize] = *l);
-        Ok(!kept.is_empty())
+        let mut bits = vec![0; allowed.iter().max().map_or(0, |id| *id as usize / 64 + 1)];
+        allowed.iter().for_each(|id| bits[*id as usize / 64] |= 1 << (id % 64));
+        let bits: Arc<[u64]> = bits.into();
+        if self.masks.len() < MAX_MASKS {
+            self.masks.insert(key, bits.clone());
+        }
+        Ok(bits)
+    }
+
+    /// Rules out every token that cannot come next. Returns false if none can.
+    pub fn mask(&mut self, vocab: &Vocab, logits: &mut [f32]) -> Result<bool> {
+        let bits = self.allowed(vocab)?;
+        let mut any = false;
+        for (at, block) in logits.chunks_mut(64).enumerate() {
+            let word = bits.get(at).copied().unwrap_or(0);
+            any |= word << (64 - block.len()) != 0;
+            // Most tokens are allowed inside a string, and then there is nothing to do.
+            if word == u64::MAX {
+                continue;
+            }
+            for (i, l) in block.iter_mut().enumerate() {
+                if word >> i & 1 == 0 {
+                    *l = f32::NEG_INFINITY;
+                }
+            }
+        }
+        Ok(any)
     }
 }
 
@@ -736,7 +777,7 @@ mod tests {
         let letters = || b'a'..=b'z';
         let tokens: Vec<_> = letters().flat_map(|a| letters().map(move |b| vec![a, b])).zip(0..).collect();
         let shared = (0..tokens.len()).map(|i| usize::from(i % 26 > 0)).collect();
-        Vocab { tokens, shared, ends: vec![] }
+        Vocab { number: Vocab::number(), tokens, shared, ends: vec![] }
     }
 
     fn random(seed: &mut u64) -> usize {
@@ -789,6 +830,28 @@ mod tests {
         meter.spend(meter.left()).unwrap();
         assert_eq!(other.advance(b"a").unwrap_err().code, Code::Invalid);
         assert_eq!(Grammar::parse_within("root ::= \"a\"", &meter).err().map(|e| e.code), Some(Code::Invalid));
+    }
+
+    #[test]
+    fn a_mask_is_right_for_any_number_of_scores() {
+        let vocab = pairs();
+        let mut m = Matcher::new(Grammar::parse("root ::= [b-y] [a-z]").unwrap()).unwrap();
+        let allowed: Vec<bool> = vocab.tokens.iter().map(|(bytes, _)| m.allows(bytes).unwrap()).collect();
+        // Twice, so that the kept mask is applied too, to fewer and more scores than there are tokens.
+        for scores in [0, 1, 26, 27, 64, 100, 676, 700, 100] {
+            let mut logits = vec![1.0; scores];
+            let any = m.mask(&vocab, &mut logits).unwrap();
+            for (id, l) in logits.iter().enumerate() {
+                assert_eq!(l.is_finite(), allowed.get(id) == Some(&true), "{id} of {scores}");
+            }
+            assert_eq!(any, logits.iter().any(|l| l.is_finite()), "{scores}");
+        }
+        assert_eq!(m.masks.len(), 1);
+        // Another vocabulary in the same state has a mask of its own.
+        let other = Vocab { number: Vocab::number(), tokens: vec![(b"cc".to_vec(), 3)], shared: vec![0], ends: vec![] };
+        let mut logits = vec![1.0; 64];
+        assert!(m.mask(&other, &mut logits).unwrap());
+        assert_eq!(logits.iter().filter(|l| l.is_finite()).count(), 1);
     }
 
     #[test]
@@ -884,7 +947,8 @@ mod tests {
         tokens.push((vec![0xc3], 10));
         tokens.sort();
         let shared = |i: usize| if i == 0 { 0 } else { tokens[i - 1].0.iter().zip(&tokens[i].0).take_while(|(a, b)| a == b).count() };
-        let vocab = Vocab { shared: (0..tokens.len()).map(shared).collect(), tokens: tokens.clone(), ends: vec![11] };
+        let vocab =
+            Vocab { number: Vocab::number(), shared: (0..tokens.len()).map(shared).collect(), tokens: tokens.clone(), ends: vec![11] };
         for grammar in ["root ::= \"ab\" [cé]*", "root ::= [ab]+", "root ::= \"c\"?", "root ::= \"é\"", "root ::= \"x\""] {
             let mut m = Matcher::new(Grammar::parse(grammar).unwrap()).unwrap();
             for text in ["", "ab", "abc"] {
@@ -901,6 +965,9 @@ mod tests {
                 }
                 assert_eq!(logits[11].is_finite(), m.may_end());
                 assert_eq!(any, logits.iter().any(|l| l.is_finite()));
+                // A second look comes from the mask that was kept.
+                let mut again: Vec<f32> = (0..12).map(|i| i as f32).collect();
+                assert_eq!((m.mask(&vocab, &mut again).unwrap(), again), (any, logits));
                 m.at = before;
             }
         }

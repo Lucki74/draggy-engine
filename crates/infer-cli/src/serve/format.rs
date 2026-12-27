@@ -533,7 +533,7 @@ pub mod tests {
     use crate::serve::tools::{Choice, Out, Reader, Tool};
     use infer_core::grammar::{Matcher, Meter};
     use infer_core::template::ChatTemplate;
-    use minijinja::value::Value as Var;
+    use minijinja::value::{Serde, Value as Var};
     use std::sync::Arc;
 
     /// A template that writes a call with these pieces of Jinja around the name and the arguments.
@@ -627,7 +627,7 @@ pub mod tests {
     }
 
     fn render(template: &ChatTemplate, vars: Value) -> Option<String> {
-        template.render_with(Var::from_serialize(&vars)).ok()
+        template.render_with(Var::from(Serde(&vars))).ok()
     }
 
     /// The format of a template, after which every call that the template writes is one that the grammar allows and is

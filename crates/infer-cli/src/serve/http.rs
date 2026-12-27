@@ -201,7 +201,13 @@ pub fn reply(sock: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
         reason(status),
         body.len()
     );
-    sock.write_all(&[head.as_bytes(), body.as_bytes()].concat())
+    // Write the head and 64 KiB slices: a single multi-megabyte HTTP send loses its trailing segment
+    // after ~19 s with WSAECONNRESET (10054) under some Windows loopback filter drivers.
+    sock.write_all(head.as_bytes())?;
+    for part in body.as_bytes().chunks(64 << 10) {
+        sock.write_all(part)?;
+    }
+    Ok(())
 }
 
 /// Ends the connection so that a client still sending its request gets the reply first: a socket closed with unread
