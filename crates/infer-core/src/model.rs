@@ -1,4 +1,4 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, lfm3,
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm, minicpm5_moe, lfm3,
 //! muse-glimmer, nemochonk, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
@@ -23,6 +23,7 @@ use crate::known::{self, all_but_each};
 use crate::lfm3;
 use crate::loading;
 use crate::memory::{Memory, Sizes};
+use crate::minicpm;
 use crate::minicpm5;
 use crate::mmap::Bytes;
 use crate::muse_glimmer;
@@ -733,7 +734,7 @@ fn still_pairs(g: &Gguf, key: &str, n_rot: usize, head_dim: usize) -> Result<Opt
 impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
-            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "muse-glimmer" => RopeStyle::Norm,
+            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "minicpm" | "muse-glimmer" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
             | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
@@ -873,6 +874,10 @@ impl Meta {
                     }
                     x.query_growth = Some(QueryGrowth { length, by });
                 }
+            }
+            "minicpm" => {
+                let plan = minicpm::Plan::from_gguf(g, arch, n_layer)?;
+                (x.embd_scale, x.residual_scale, x.logit_scale) = (plan.embd_scale, plan.residual_scale, plan.logit_scale);
             }
             "minicpm5_moe" => {
                 let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
