@@ -89,6 +89,11 @@ pub fn model_and_numbers(template: &str, numbers: &[(&str, f32)]) -> Vec<u8> {
 
 /// A model whose attention head has this width, which sets how much the cache takes for each token.
 pub fn model_of_width(template: &str, numbers: &[(&str, f32)], head: usize) -> Vec<u8> {
+    model_with_all(&[("tokenizer.chat_template", template)], numbers, head)
+}
+
+/// A model with these chat templates, each under its own key.
+pub fn model_with_all(templates: &[(&str, &str)], numbers: &[(&str, f32)], head: usize) -> Vec<u8> {
     const NORMAL: i32 = 1;
     const CONTROL: i32 = 3;
     let mut tokens: Vec<(String, i32)> = vec![("<unk>".into(), 2), ("<s>".into(), CONTROL), ("</s>".into(), CONTROL)];
@@ -169,7 +174,9 @@ pub fn model_of_width(template: &str, numbers: &[(&str, f32)], head: usize) -> V
     };
     key("general.architecture", 8, &word("llama"));
     key("tokenizer.ggml.model", 8, &word("llama"));
-    key("tokenizer.chat_template", 8, &word(template));
+    for (name, template) in templates {
+        key(name, 8, &word(template));
+    }
     key("tokenizer.ggml.add_space_prefix", 7, &[0]);
     for (name, value) in numbers {
         key(name, 6, &value.to_le_bytes());
