@@ -72,7 +72,12 @@ pub fn lookup_draft(ctx: &[u32], k: usize) -> Vec<u32> {
     Vec::new()
 }
 
-/// Like [`generate_with`] with the draft length taken from `DRAGGY_DRAFT` (0 when unset).
+/// The draft length that `DRAGGY_DRAFT` asks for, or 0 without a number in it.
+pub fn draft_setting() -> usize {
+    std::env::var("DRAGGY_DRAFT").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// Like [`generate_with`] with the draft length taken from [`draft_setting`].
 pub fn generate(
     sess: &mut Session,
     prompt: &[u32],
@@ -80,8 +85,7 @@ pub fn generate(
     max_new: usize,
     on_token: impl FnMut(u32) -> bool,
 ) -> Result<GenStats> {
-    let draft = std::env::var("DRAGGY_DRAFT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    generate_with(sess, prompt, sampler, max_new, draft, on_token)
+    generate_with(sess, prompt, sampler, max_new, draft_setting(), on_token)
 }
 
 /// Prefills `prompt` (reusing any cached prefix) and samples until an end token,
