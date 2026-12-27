@@ -217,6 +217,37 @@ pub unsafe fn unpack_q5k(w: *const u8, b: &mut Block) {
 }
 
 /// # Safety
+/// Needs AVX2 and F16C. `w` holds a Q3_K block of 110 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_q3k(w: *const u8, b: &mut Block) {
+    // A weight is its two bits, plus 4 where its bit in the first 32 bytes is set, less 4.
+    let low = _mm256_set1_epi8(3);
+    let four = _mm256_set1_epi8(4);
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let mut high = _mm256_loadu_si256(w as *const __m256i);
+    for half in 0..2 {
+        let mut v = _mm256_loadu_si256(w.add(32 + half * 32) as *const __m256i);
+        for i in 0..4 {
+            let h = _mm256_and_si256(_mm256_slli_epi16::<2>(high), four);
+            _mm256_store_si256(q.add(half * 4 + i), _mm256_or_si256(_mm256_and_si256(v, low), h));
+            v = _mm256_srli_epi16::<2>(v);
+            high = _mm256_srli_epi16::<1>(high);
+        }
+    }
+    // 16 scales of 6 bits: four low bits in the first 8 bytes and the two others in the last 4.
+    let at = |i: usize| (w.add(96 + i * 4) as *const u32).read_unaligned();
+    let (a, c, top) = (at(0), at(1), at(2));
+    let part = |v: u32, shift: u32| (v & 0x0f0f_0f0f) | ((top >> shift & 0x0303_0303) << 4);
+    let s = _mm_set_epi32(part(c >> 4, 6) as i32, part(a >> 4, 4) as i32, part(c, 2) as i32, part(a, 0) as i32);
+    let s = _mm256_sub_epi16(_mm256_cvtepu8_epi16(s), _mm256_set1_epi16(32));
+    _mm256_store_si256(b.scales.0.as_mut_ptr() as *mut __m256i, s);
+    _mm256_store_si256(b.offsets.0.as_mut_ptr() as *mut __m256i, _mm256_slli_epi16::<2>(s));
+    b.d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((w.add(108) as *const u16).read_unaligned() as i32)));
+    b.d_offset = b.d;
+}
+
+/// # Safety
 /// Needs AVX2 and F16C. `w` holds a Q6_K block of 210 bytes.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -367,6 +398,7 @@ macro_rules! dot {
 }
 dot!(dot_q4k, unpack_q4k, 144);
 dot!(dot_q5k, unpack_q5k, 176);
+dot!(dot_q3k, unpack_q3k, 110);
 dot!(dot_q6k, unpack_q6k, 210);
 
 /// The same with 512-bit registers.
@@ -409,6 +441,7 @@ macro_rules! dot_512 {
 const PICK: i64 = 0x0001_0001_0001_0001;
 dot_512!(dot_q4k_512, unpack_q4k, 144);
 dot_512!(dot_q5k_512, unpack_q5k, 176);
+dot_512!(dot_q3k_512, unpack_q3k, 110);
 dot_512!(dot_q6k_512, unpack_q6k, 210);
 
 /// Moves 16 unpacked rows into a panel, four neighbouring weights of a row at a time.
