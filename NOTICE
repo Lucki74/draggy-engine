@@ -57,9 +57,10 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   The Vulkan shaders in crates/infer-vulkan/shaders/ggml, and the compiled
   copies in shaders/spv, come from ggml/src/ggml-vulkan/vulkan-shaders at
   commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f. Changes are marked
-  "draggy-engine". How crates/infer-vulkan/src/graph sizes its tiles and
-  splits attention follows ggml-vulkan.cpp from the same commit. The license
-  is in crates/infer-vulkan/shaders/ggml/LICENSE.
+  "draggy-engine". How crates/infer-vulkan/src/graph sizes its tiles,
+  splits attention and sets the modes of 16-bit floats in a kernel follows
+  ggml-vulkan.cpp from the same commit. The license is in
+  crates/infer-vulkan/shaders/ggml/LICENSE.
 
 Rust crates (see Cargo.lock for exact versions), each under its own license,
 mostly MIT or Apache 2.0: ash, wgpu, memmap2, serde, serde_json, half,
