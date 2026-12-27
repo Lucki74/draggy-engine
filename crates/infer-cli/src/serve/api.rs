@@ -634,8 +634,8 @@ fn message(m: &Value, between: &str) -> Answer<Map<String, Value>> {
     let mut out = Map::new();
     out.insert("role".into(), json!(role));
     out.insert("content".into(), json!(content));
-    // Templates know the reasoning by one of these names.
-    for name in ["reasoning_content", "thinking"] {
+    // Templates know the reasoning by one of these names, the last one if it comes before a call.
+    for name in ["reasoning_content", "thinking", "tool_plan"] {
         if let Some(reasoning) = reasoning {
             out.insert(name.into(), json!(reasoning));
         }
