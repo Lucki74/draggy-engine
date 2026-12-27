@@ -14,8 +14,8 @@ use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
 use crate::gguf::{Gguf, ReadAhead};
 use crate::graph::{
-    part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
-    QueryGrowth, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderAttention, DecoderEntry, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession,
+    GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known::{self, all_but_each};
@@ -297,11 +297,10 @@ impl Entry {
         }
     }
 
-    /// The scales of a plain norm.
-    fn scales(&self) -> Option<&[f32]> {
+    fn weights(&self) -> DecoderEntry<'_> {
         match self {
-            Entry::Norm(w) => Some(w),
-            Entry::Hyper(_) => None,
+            Entry::Norm(w) => DecoderEntry::Norm(w),
+            Entry::Hyper(h) => DecoderEntry::Hyper(h.weights()),
         }
     }
 
@@ -1452,12 +1451,14 @@ impl Model {
             ];
             extras.iter().find(|(has, _)| *has).map_or(Ok(()), |(_, what)| Err(unsupported(what)))
         };
-        let hyper = || unsupported("hyper-connections");
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     attention(a)?;
+                    if l.attn_norm.streams() > 1 {
+                        return Err(unsupported("full attention with hyper-connections"));
+                    }
                     DecoderMixer::Attention(DecoderAttention {
                         wq: a.wq.weight(),
                         wk: a.wk.weight(),
@@ -1477,11 +1478,14 @@ impl Model {
                 Ffn::Moe(moe) if moe.shared.is_some() => return Err(unsupported("shared experts")),
                 Ffn::Moe(_) => DecoderFfn::Experts,
             };
+            if l.attn_norm.streams() > 1 && (l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()) {
+                return Err(unsupported("output norms with hyper-connections"));
+            }
             layers.push(DecoderLayer {
-                attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
+                mixer_entry: l.attn_norm.weights(),
                 mixer,
                 attn_post_norm: l.attn_post_norm.as_deref(),
-                ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
+                ffn_entry: l.ffn_norm.weights(),
                 ffn,
                 ffn_post_norm: l.ffn_post_norm.as_deref(),
             });
@@ -1499,9 +1503,10 @@ impl Model {
             halves: hp.rope_style == RopeStyle::Neox,
             rope_mscale: self.rope_mscale,
             query_growth: self.query_growth,
+            streams: self.out_norm.streams(),
             gelu: hp.gelu,
             layers,
-            out_norm: self.out_norm.scales().ok_or_else(hyper)?,
+            out_entry: self.out_norm.weights(),
             out: self.out.weight(),
         })
     }

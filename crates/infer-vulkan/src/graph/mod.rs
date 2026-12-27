@@ -11,6 +11,7 @@ macro_rules! spv {
 mod check;
 mod emulate;
 mod few;
+mod hyper;
 mod late;
 mod linear;
 mod measure;
@@ -303,6 +304,8 @@ struct Extras {
     gated: bool,
     /// Sizes of linear attention, when a layer has it.
     linear: Option<LinearShape>,
+    /// Vectors that a token has between the layers.
+    streams: usize,
     /// Some layers norm what they add to the text.
     post_norms: bool,
     gelu: bool,
@@ -326,6 +329,7 @@ struct Kernels {
     head_norm: Option<Arc<Pipeline>>,
     attention_gate: Option<Arc<Pipeline>>,
     linear: Option<linear::Kernels>,
+    hyper: Option<hyper::Kernels>,
     /// Multiplies by the SiLU or the GELU of the gate.
     glu: Arc<Pipeline>,
     add: Arc<Pipeline>,
@@ -393,6 +397,7 @@ impl Kernels {
             },
             attention_gate: if extras.gated { Some(make(spv!("attention_gate"), 2, 1, 0, &[head_dim])?) } else { None },
             linear: extras.linear.map(|s| linear::Kernels::new(s, sub, make)).transpose()?,
+            hyper: if extras.streams > 1 { Some(hyper::Kernels::new(extras.streams, make)?) } else { None },
             glu: make(if extras.gelu { spv!("geglu") } else { spv!("swiglu") }, 3, 27, 0, &[])?,
             add: make(spv!("add"), 3, 29, 0, &[1])?,
             tiles: Tiles::listed(&list, &types(mats))?,
@@ -514,10 +519,10 @@ struct Mat {
 }
 
 struct Layer {
-    attn_norm: Slice,
+    mixer_entry: hyper::Entry,
     mixer: Mixer,
     attn_post_norm: Option<Slice>,
-    ffn_norm: Slice,
+    ffn_entry: hyper::Entry,
     ffn: Ffn,
     ffn_post_norm: Option<Slice>,
 }
@@ -558,7 +563,7 @@ impl Layer {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
             Ffn::Experts => vec![],
         };
-        mixer.into_iter().chain(ffn)
+        self.mixer_entry.mats().chain(self.ffn_entry.mats()).chain(mixer).chain(ffn)
     }
 
     fn mats_mut(&mut self) -> impl Iterator<Item = &mut Mat> {
@@ -570,7 +575,7 @@ impl Layer {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
             Ffn::Experts => vec![],
         };
-        mixer.into_iter().chain(ffn)
+        self.mixer_entry.mats_mut().chain(self.ffn_entry.mats_mut()).chain(mixer).chain(ffn)
     }
 }
 
@@ -597,6 +602,7 @@ fn weights<'a>(l: &DecoderLayer<'a>) -> Vec<Weight<'a>> {
     if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
         all.extend([*gate, *up, *down]);
     }
+    all.extend([&l.mixer_entry, &l.ffn_entry].into_iter().flat_map(hyper::weights));
     all
 }
 
@@ -610,7 +616,7 @@ struct Net {
     late: Option<late::Slot>,
     extras: Extras,
     layers: Vec<Layer>,
-    out_norm: Slice,
+    out_entry: hyper::Entry,
     out: Mat,
     /// Inverse of the rotary frequencies, the form the rope kernel divides by. A pair that stays as it is has the largest
     /// number, as kernels need not know infinity.
@@ -775,7 +781,8 @@ impl Net {
                 s.value_heads, s.head_dim, s.kernel
             ));
         }
-        let mut mats: Vec<_> = d.layers.iter().flat_map(weights).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
+        let mut mats: Vec<_> =
+            d.layers.iter().flat_map(weights).chain(hyper::weights(&d.out_entry)).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
         mats.sort_by_key(|(ty, rows, cols)| (ty.name(), *rows, *cols));
         mats.dedup();
         // The smallest kernels compute 16 rows per workgroup, and Vulkan promises 65535 workgroups.
@@ -789,6 +796,7 @@ impl Net {
             head_norms: full().any(|a| a.q_norm.is_some() || a.k_norm.is_some()),
             gated: full().any(|a| a.gated),
             linear,
+            streams: d.streams,
             post_norms: d.layers.iter().any(|l| l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()),
             gelu: d.gelu,
         };
@@ -806,20 +814,21 @@ impl Net {
                 DecoderMixer::Attention(a) => [a.q_norm, a.k_norm].into_iter().flatten().map(|v| v.len()).collect(),
             };
             let post = [l.attn_post_norm, l.ffn_post_norm].into_iter().flatten().map(|v| v.len());
-            let floats = more.into_iter().chain([d.n_embd; 2]).chain(post).map(|n| n * 4);
+            let floats = more.into_iter().chain([d.streams * d.n_embd; 2]).chain(post).map(|n| n * 4);
             weights(l).into_iter().map(|w| w.data.len()).chain(floats)
         });
-        p.left = sizes.chain([d.out.data.len(), d.n_embd * 4, d.inv_freq.len() * 4]).map(|n| p.padded(n)).sum();
+        let at_the_end = hyper::weights(&d.out_entry).into_iter().chain([d.out]).map(|w| w.data.len());
+        p.left = sizes.chain(at_the_end).chain([d.streams * d.n_embd * 4, d.inv_freq.len() * 4]).map(|n| p.padded(n)).sum();
         let mut layers = Vec::with_capacity(d.layers.len());
         for l in &d.layers {
             layers.push(Layer {
-                attn_norm: p.floats(l.attn_norm)?,
+                mixer_entry: hyper::Entry::load(&mut p, &l.mixer_entry)?,
                 mixer: match &l.mixer {
                     DecoderMixer::Attention(a) => Mixer::Attention(Attention::load(&mut p, a)?),
                     DecoderMixer::Linear(l) => Mixer::Linear(Linear::load(&mut p, l)?),
                 },
                 attn_post_norm: l.attn_post_norm.map(|v| p.floats(v)).transpose()?,
-                ffn_norm: p.floats(l.ffn_norm)?,
+                ffn_entry: hyper::Entry::load(&mut p, &l.ffn_entry)?,
                 ffn_post_norm: l.ffn_post_norm.map(|v| p.floats(v)).transpose()?,
                 ffn: match &l.ffn {
                     DecoderFfn::Dense { gate, up, down } => Ffn::Dense { gate: p.mat(gate)?, up: p.mat(up)?, down: p.mat(down)? },
@@ -829,7 +838,7 @@ impl Net {
         }
         let mut net = Arc::new(Net {
             traits: t,
-            out_norm: p.floats(d.out_norm)?,
+            out_entry: hyper::Entry::load(&mut p, &d.out_entry)?,
             out: p.mat(&d.out)?,
             rope_factors: p.floats(&d.inv_freq.iter().map(|f| (1.0 / f).min(f32::MAX)).collect::<Vec<_>>())?,
             n_rot: 2 * d.inv_freq.len(),
@@ -895,7 +904,9 @@ impl Net {
                 m.kind = vector_kind(t, m.ty, m.rows, m.cols);
             }
         }
-        n.out.kind = vector_kind(t, n.out.ty, n.out.rows, n.out.cols);
+        for m in n.out_entry.mats_mut().chain([&mut n.out]) {
+            m.kind = vector_kind(t, m.ty, m.rows, m.cols);
+        }
         Ok(())
     }
 
@@ -918,7 +929,7 @@ impl Net {
     }
 
     fn mats(&self) -> impl Iterator<Item = &Mat> {
-        self.layers.iter().flat_map(Layer::mats).chain([&self.out])
+        self.layers.iter().flat_map(Layer::mats).chain(self.out_entry.mats()).chain([&self.out])
     }
 
     /// How many of `n` tokens leave a layer. With `all` every token gets logits, otherwise the last layer drops the
@@ -1034,6 +1045,8 @@ struct State {
     cache: Vec<(Arc<Buffer>, Arc<Buffer>)>,
     /// Room for linear attention, and what it remembers.
     linear: Option<(linear::Rooms, linear::Memory)>,
+    /// Room for hyper-connections.
+    hyper: Option<hyper::Rooms>,
     experts: Option<Exchange>,
     /// Of single tokens. There is one recording for each leg.
     recordings: HashMap<Reach, Vec<Recording>>,
@@ -1061,7 +1074,8 @@ impl State {
         let n_kv = n_ctx.next_multiple_of(KV_STEP);
         let rows = |n: usize| g.buffer((BATCH * n * 4) as u64, Place::Device);
         let (qd, kvd) = (net.n_head * net.head_dim, net.n_head_kv * net.head_dim);
-        let widest = net.n_embd.max(qd).max(net.n_ff).max(net.extras.linear.map_or(0, |s| s.value_dim()));
+        let wide = net.extras.streams * net.n_embd;
+        let widest = wide.max(qd).max(net.n_ff).max(net.extras.linear.map_or(0, |s| s.value_dim()));
         let kv_bytes = (n_kv * kvd * 2) as u64;
         if kv_bytes > g.max_range() {
             return Err(format!("a context of {n_ctx} tokens is more than {} can bind", g.name()));
@@ -1081,7 +1095,7 @@ impl State {
             n_kv,
             pos: g.buffer(POSITIONS + BATCH as u64 * 4, Place::Input)?,
             input: Input::new(g, BATCH * net.n_embd)?,
-            x: rows(net.n_embd)?,
+            x: rows(wide)?,
             xn: rows(net.n_embd)?,
             // 144 bytes for every 128 values.
             xq: g.buffer(((BATCH * widest).div_ceil(128) * 144) as u64, Place::Device)?,
@@ -1100,6 +1114,13 @@ impl State {
             },
             cache,
             linear: net.extras.linear.map(|s| Ok::<_, String>((linear::Rooms::new(s, rows)?, linear::Memory::new(net, s)?))).transpose()?,
+            hyper: match net.extras.streams {
+                1 => None,
+                streams => {
+                    let entries = net.layers.iter().flat_map(|l| [&l.mixer_entry, &l.ffn_entry]).chain([&net.out_entry]);
+                    Some(hyper::Rooms::new(net.n_embd, streams, hyper::rank(entries), rows)?)
+                }
+            },
             recordings: HashMap::new(),
             batch: (None, (0..=layers.len()).map(|_| Recording::new(g)).collect::<Result<_, _>>()?),
             experts: match layers.is_empty() {
@@ -1126,7 +1147,15 @@ impl State {
         let mut b = Builder { net, tiles, few, steps: Vec::new(), tile: None };
         let acts = |f: Slice, n: usize| Acts { f, q: self.xq.all(), h: self.xh.all(), n };
         let row = (net.n_embd * 4) as u64;
+        // Of the text between the layers.
+        let wide = net.extras.streams as u64 * row;
+        let rooms = self.hyper.as_ref();
         let mut x = self.input.all().part(0, n as u64 * row);
+        if rooms.is_some() {
+            let to = self.x.at(0, n as u64 * wide);
+            b.repeat(&x, &to, n);
+            x = to;
+        }
         let last_pos = self.pos.at(0, 4);
         let every_pos = self.pos.at(POSITIONS, n as u64 * 4);
         let heads = Heads { q: self.q.all(), out: self.attn.all(), splits: self.splits.all() };
@@ -1138,13 +1167,15 @@ impl State {
             let pos = if m == 1 { &last_pos } else { &every_pos };
 
             let xn = self.xn.at(0, n as u64 * row);
-            b.norm(&x, &l.attn_norm, &xn, n);
+            b.enter(&l.mixer_entry, &x, &xn, (n, m), rooms, acts);
             let xq = acts(xn, n);
             let left = self.row_of(&x, n - m, m);
-            let to = self.x.at(0, m as u64 * row);
-            // A norm on what a layer adds needs room first. Nothing reads the normalized inputs of the layer any more by then.
-            let branch = self.xn.at(0, m as u64 * row);
-            let out = if l.attn_post_norm.is_some() { Out::Plain(&branch) } else { Out::Add(&to, &left) };
+            let to = self.x.at(0, m as u64 * wide);
+            // A norm on what a layer adds needs room first, and so do the weights of hyper-connections. Nothing reads the
+            // normalized inputs of the layer any more by then.
+            let branch = rooms.map_or(&self.xn, |r| &r.block).at(0, m as u64 * row);
+            let waits = |norm: &Option<Slice>| norm.is_some() || rooms.is_some();
+            let out = if waits(&l.attn_post_norm) { Out::Plain(&branch) } else { Out::Add(&to, &left) };
             match &l.mixer {
                 Mixer::Attention(a) => {
                     let (kc, vc) = cache.next().expect("one for each layer with full attention");
@@ -1172,12 +1203,14 @@ impl State {
                     b.linear(l, &xq, rooms, &past, m, acts, out);
                 }
             }
-            if let Some(w) = &l.attn_post_norm {
-                b.norm_add(&branch, w, &left, &to, m);
+            match &l.attn_post_norm {
+                Some(w) => b.norm_add(&branch, w, &left, &to, m),
+                None if rooms.is_some() => b.share(&left, &branch, rooms, &to, m),
+                None => {}
             }
 
             let xn = self.xn.at(0, m as u64 * row);
-            b.norm(&to, &l.ffn_norm, &xn, m);
+            b.enter(&l.ffn_entry, &to, &xn, (m, m), rooms, acts);
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
                     let xq = acts(xn, m);
@@ -1187,9 +1220,11 @@ impl State {
                     b.glu(&self.gate.all(), &self.up.all(), m * net.n_ff);
                     let g = acts(self.gate.all(), m);
                     b.convert(&g, &[(down, m)]);
-                    b.mat(down, &g, m, if l.ffn_post_norm.is_some() { Out::Plain(&branch) } else { Out::Add(&to, &to) });
-                    if let Some(w) = &l.ffn_post_norm {
-                        b.norm_add(&branch, w, &to, &to, m);
+                    b.mat(down, &g, m, if waits(&l.ffn_post_norm) { Out::Plain(&branch) } else { Out::Add(&to, &to) });
+                    match &l.ffn_post_norm {
+                        Some(w) => b.norm_add(&branch, w, &to, &to, m),
+                        None if rooms.is_some() => b.share(&to, &branch, rooms, &to, m),
+                        None => {}
                     }
                 }
                 Ffn::Experts => {
@@ -1199,6 +1234,7 @@ impl State {
                     let sums = e.up.all().part(0, m as u64 * row);
                     match &l.ffn_post_norm {
                         Some(w) => b.norm_add(&sums, w, &to, &to, m),
+                        None if rooms.is_some() => b.share(&to, &sums, rooms, &to, m),
                         None => b.add(&to, &sums, m * net.n_embd),
                     }
                 }
@@ -1206,7 +1242,7 @@ impl State {
             x = to;
         }
         let xn = self.xn.at(0, m as u64 * row);
-        b.norm(&x, &net.out_norm, &xn, m);
+        b.enter(&net.out_entry, &x, &xn, (m, m), rooms, acts);
         let xq = acts(xn, m);
         b.convert(&xq, &[(&net.out, m)]);
         b.mat(&net.out, &xq, m, Out::Plain(&self.card_logits.as_ref().unwrap_or(&self.logits).all()));
@@ -1218,7 +1254,7 @@ impl State {
 
     /// Rows `first` to `first + m` of the residual stream `x`.
     fn row_of(&self, x: &Slice, first: usize, m: usize) -> Slice {
-        let row = (self.net.n_embd * 4) as u64;
+        let row = (self.net.extras.streams * self.net.n_embd * 4) as u64;
         x.part(first as u64 * row, m as u64 * row)
     }
 }
@@ -1399,8 +1435,13 @@ impl Builder<'_> {
     }
 
     fn norm(&mut self, x: &Slice, w: &Slice, out: &Slice, n: usize) {
+        self.norm_rows((x, 1), w, out, n);
+    }
+
+    /// Norms the `parts` vectors that each of `n` tokens has in `x`. `w` holds scales for each of the parts.
+    fn norm_rows(&mut self, (x, parts): (&Slice, usize), w: &Slice, out: &Slice, n: usize) {
         let bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write)];
-        self.push("norm", &self.net.kernels.norm, bind, self.norm_push(n), [n as u32, 1, 1]);
+        self.push("norm", &self.net.kernels.norm, bind, self.norm_push(parts, n), [parts as u32, n as u32, 1]);
     }
 
     /// Norms `n` rows of `x` and adds `residual`.
@@ -1409,15 +1450,15 @@ impl Builder<'_> {
         // The kernel can also scale the sum, which nothing here asks for.
         bind.push((w.clone(), Use::Read));
         let pipe = self.net.kernels.norm_add.as_ref().expect("made for models that norm what they add");
-        self.push("norm plus residual", pipe, bind, self.norm_push(n), [n as u32, 1, 1]);
+        self.push("norm plus residual", pipe, bind, self.norm_push(1, n), [1, n as u32, 1]);
     }
 
-    fn norm_push(&self, n: usize) -> Vec<u32> {
-        let (d, t) = (self.net.n_embd as u32, n as u32);
-        let full = [d, t, 1, 1, 1, d, d * t, d * t];
-        let mut p = vec![d * t];
+    fn norm_push(&self, parts: usize, n: usize) -> Vec<u32> {
+        let (d, s, t) = (self.net.n_embd as u32, parts as u32, n as u32);
+        let full = [d, s, t, 1, 1, d, d * s, d * s * t];
+        let mut p = vec![d * s * t];
         p.extend(full); // src0: ne00 to ne03, nb00 to nb03
-        p.extend([d, 1, 1, 1, 1, d, d, d]); // src1, one row for all tokens
+        p.extend([d, s, 1, 1, 1, d, d * s, d * s]); // src1, the same for all tokens
         p.extend(full); // dst
         p.extend([0, self.net.eps.to_bits(), 0, 0]); // misalign_offsets, param1 to param3
         p

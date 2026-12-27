@@ -19,6 +19,8 @@ mod gated;
 mod gemma;
 #[path = "graph/growth.rs"]
 mod growth;
+#[path = "graph/hyper.rs"]
+mod hyper;
 #[path = "graph/linear.rs"]
 mod linear;
 #[path = "graph/random.rs"]
