@@ -369,10 +369,7 @@ impl Loaded {
         if flag(body, "with_pieces")? == Some(true) {
             return Err(unsupported("field 'with_pieces' is not supported"));
         }
-        let tokens = match text(body, "content")?.unwrap_or_default() {
-            "" => Vec::new(),
-            text => self.model.tok.encode(text, add, special),
-        };
+        let tokens = text(body, "content")?.map(|text| self.model.tok.encode(text, add, special)).unwrap_or_default();
         Ok(json!({ "tokens": tokens }))
     }
 
@@ -819,5 +816,12 @@ pub fn load_event(path: &str, loaded: Option<f64>) -> Value {
         }),
         None => json!({ "status": "loaded" }),
     };
+    json!({ "model": path, "event": "status_change", "data": data })
+}
+
+/// The last line of the feed when the model could not be loaded. llama-server sends `unloaded` before it exits.
+pub fn load_failed(path: &str, e: &Error) -> Value {
+    let error = json!({ "engine_code": e.code.as_str(), "message": e.message });
+    let data = json!({ "status": "unloaded", "exit_code": 1, "error": error });
     json!({ "model": path, "event": "status_change", "data": data })
 }

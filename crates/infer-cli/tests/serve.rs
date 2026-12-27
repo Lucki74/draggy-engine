@@ -232,6 +232,8 @@ fn describes_the_model_and_counts_tokens() {
     assert_eq!(count(json!({ "model": "x", "content": "abc" })), 3);
     assert_eq!(count(json!({ "content": "" })), 0);
     assert_eq!(count(json!({ "content": "abc", "add_special": true })), 4);
+    assert_eq!(count(json!({ "content": "", "add_special": true })), 1, "the start token");
+    assert_eq!(count(json!({ "add_special": true })), 0);
     let (_, prompt) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "say hello" }] }));
     assert_eq!(prompt, json!({ "prompt": "user: say hello\n<|hello|>" }));
     // Draggy follows the load over HTTP/1.0, where the end of the connection ends the feed.
@@ -279,6 +281,23 @@ fn streams_a_reply() {
     assert_eq!(whole["usage"]["completion_tokens"], 5);
     let (_, raw) = s.post("/v1/completions", json!({ "prompt": "<|hello|>", "temperature": 0 }));
     assert_eq!((raw["object"].as_str(), raw["choices"][0]["text"].as_str()), (Some("text_completion"), Some("Hello world")));
+}
+
+#[test]
+fn guessing_ahead_changes_no_reply() {
+    let replies = |draft: &str| {
+        let s = Server::start_with(256, "127.0.0.1", |mut c| {
+            c.args(["--draft", draft]);
+            c
+        });
+        // The second request reads what the first one left in the cache.
+        ["the hen in the tin the hen in the tin", "the hen in the tin"].map(|word| {
+            let (status, v) = s.chat(word, json!({"temperature": 0, "max_tokens": 40}));
+            assert_eq!(status, 200, "{v}");
+            (v["choices"][0].clone(), v["usage"]["completion_tokens"].clone())
+        })
+    };
+    assert_eq!(replies("0"), replies("8"));
 }
 
 #[test]

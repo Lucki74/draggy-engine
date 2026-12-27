@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "graph/gated.rs"]
 mod gated;
+#[path = "graph/gemma.rs"]
+mod gemma;
 #[path = "graph/growth.rs"]
 mod growth;
 #[path = "graph/linear.rs"]
@@ -50,6 +52,8 @@ struct Shape {
     used: usize,
     /// How much the queries grow every 50 tokens, which makes it a Mistral 3.
     growth: Option<f32>,
+    /// Norms on what the attention and the feed-forward network add.
+    post_norms: bool,
 }
 
 const SHAPE: Shape = Shape {
@@ -62,6 +66,7 @@ const SHAPE: Shape = Shape {
     experts: 0,
     used: 0,
     growth: None,
+    post_norms: false,
 };
 /// A token uses all experts, as rounding could turn the choice between two that are almost equal.
 const EXPERTS: Shape = Shape { experts: 4, used: 4, ..SHAPE };
@@ -164,7 +169,8 @@ fn model_file(shape: Shape) -> Vec<u8> {
     }
     tensors.push(("output_norm.weight".into(), vec![N_EMBD], 0, ones(&mut rng)));
     for (i, types) in shape.types.into_iter().enumerate() {
-        for norm in ["attn_norm", "ffn_norm"] {
+        let post = if shape.post_norms { vec!["post_attention_norm", "post_ffw_norm"] } else { vec![] };
+        for norm in ["attn_norm", "ffn_norm"].into_iter().chain(post) {
             tensors.push((format!("blk.{i}.{norm}.weight"), vec![N_EMBD], 0, ones(&mut rng)));
         }
         let (q, kv) = (shape.heads * shape.head_dim, shape.heads_kv * shape.head_dim);
@@ -482,7 +488,8 @@ fn few_as_vectors(s: &mut Session, n: usize) -> bool {
 }
 
 /// Compares every token of passes of these sizes with the CPU: across a step in the cache length, then with each pass
-/// ending at the last row of the context. `few` are the sizes that use the kernels for one token.
+/// ending at the last row of the context. `few` are the sizes that use the kernels for one token on cards without the
+/// kernels for NVIDIA cards, beside which those end at four in models as narrow as these.
 fn small_passes_match_the_cpu(what: &str, shape: Shape, without: Without, sizes: &[usize], few: &[usize]) {
     if no_gpu() {
         return;
@@ -507,6 +514,8 @@ fn small_passes_match_the_cpu(what: &str, shape: Shape, without: Without, sizes:
     let (m, name) = file.gpu(Without { background: true, ..without }).unwrap();
     let mut s = Session::new(m.clone(), 256);
     let used: Vec<_> = sizes.iter().copied().filter(|n| few_as_vectors(&mut s, *n)).collect();
+    let most = if name.contains("workgroup matrices") { 4 } else { 8 };
+    let few: Vec<_> = few.iter().copied().filter(|n| *n <= most).collect();
     assert_eq!(used, few, "{name}");
     assert_close(&format!("{name}, small passes"), &run(m), &run(file.cpu()));
 }
@@ -580,11 +589,11 @@ fn kernels_for_few_tokens_take_over_later() {
     }
     let file = TestModel::new("few-late", SHAPE);
     let without = Without::default();
-    let (prompt, start) = (tokens(4, 5, SHAPE.vocab), Instant::now());
+    let (prompt, start) = (tokens(4, 4, SHAPE.vocab), Instant::now());
     let cpu = [Session::new(file.cpu(), 64).forward(&prompt, false).unwrap()];
     let mut s = Session::new(file.gpu(without).unwrap().0, 64);
     let mut rounds = 0;
-    while !few_as_vectors(&mut s, 5) {
+    while !few_as_vectors(&mut s, 4) {
         let _ = s.truncate(0);
         assert_close("before the kernels take over", &[s.forward(&prompt, false).unwrap()], &cpu);
         let _ = s.truncate(0);

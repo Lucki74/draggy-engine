@@ -39,7 +39,7 @@ The goal is to run text models inside the [Draggy](https://github.com/Lucki74/dr
 
 ## Quick start
 
-You need a stable [Rust](https://rustup.rs) toolchain, 1.90 or newer, and a C compiler, which builds the bundled SQLite. On Windows that is the C++ workload of Visual Studio or its Build Tools, and rustup [offers to install it](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
+You need a stable [Rust](https://rustup.rs) toolchain, 1.95 or newer, and a C compiler, which builds the bundled SQLite. On Windows that is the C++ workload of Visual Studio or its Build Tools, and rustup [offers to install it](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
 
 ```bash
 cargo build --release -j 4
@@ -185,7 +185,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
 | `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
 | `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead, and `vulkan-graph` ignores it |
-| `DRAGGY_DRAFT=4` | Makes `chat` and `run` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` doesn't use it. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
+| `DRAGGY_DRAFT=4` | Makes `chat`, `run` and `serve` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` also takes `--draft 4`. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
 </details>
@@ -203,7 +203,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 | --- | --- |
 | `GET /health` | 200 when the model is loaded, 503 before that |
 | `GET /props`, `GET /v1/models` | The model, its context length and the default settings |
-| `GET /models/sse` | An event when the model has loaded |
+| `GET /models/sse` | How far the model has loaded, then `loaded`, or `unloaded` with the error if it could not be loaded |
 | `POST /v1/chat/completions` | A chat reply, whole or as a stream |
 | `POST /v1/completions` | The continuation of a text |
 | `POST /tokenize`, `POST /apply-template` | The tokens of a text, and the prompt made from a list of messages |

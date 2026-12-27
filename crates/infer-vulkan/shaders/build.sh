@@ -32,6 +32,7 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
 # shellcheck disable=SC2086
 {
     c rms_norm rms_norm.comp $f32 -DUSE_SUBGROUP_ADD=1
+    c rms_norm_add rms_norm.comp $f32 -DUSE_SUBGROUP_ADD=1 -DRMS_NORM_ADD_FUSION=1 -DC_TYPE=float
     c quantize quantize_q8_1.comp -DQBLOCK_X4=1 -DUSE_SUBGROUPS=1
     # One subgroup per workgroup, or several that add up through shared memory.
     for w in "" _wide; do
@@ -86,6 +87,7 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
     c attention_plain flash_attn.comp $fa -DDATA_A_IQ4_NL=1
     c attention_reduce flash_attn_split_k_reduce.comp
     c swiglu swiglu.comp -DA_TYPE=float -DD_TYPE=float
+    c geglu geglu.comp -DA_TYPE=float -DD_TYPE=float
     c add add.comp $f32
     c delta_conv delta_conv.comp
     c delta_keep delta_keep.comp
