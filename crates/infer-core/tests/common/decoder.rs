@@ -15,6 +15,8 @@ struct Parts {
     tied: bool,
     /// Splits text like NemoChonk, with tokens for groups of digits.
     numbers: bool,
+    /// Has a SentencePiece vocabulary.
+    pieces: bool,
 }
 
 const EMBD: usize = 64;
@@ -87,6 +89,34 @@ pub fn numbers() -> Gguf {
     decoder("llama", &[], &Parts { layers: 2, numbers: true, ..Parts::default() })
 }
 
+/// A plain Llama with a SentencePiece vocabulary.
+pub fn pieces() -> Gguf {
+    decoder("llama", &[], &Parts { layers: 2, pieces: true, ..Parts::default() })
+}
+
+/// Special tokens of three kinds, among them runs of spaces and a line end, then bytes, characters and parts of words.
+fn pieces_vocabulary() -> Vec<(String, Meta)> {
+    let mut tokens: Vec<(String, i32)> =
+        [("<unk>", 2), ("<s>", 3), ("</s>", 3), ("  ", 4), ("   ", 4), ("\n", 4)].map(|(t, kind)| (t.into(), kind)).into();
+    tokens.extend((0..256).map(|b| (format!("<0x{b:02X}>"), 6)));
+    tokens.extend(("\u{2581}.,;:!?()<>|_".chars()).chain('a'..='z').chain('A'..='Z').chain('0'..='9').map(|c| (c.into(), 1)));
+    let words = ["th", "he", "at", "the", "\u{2581}t", "\u{2581}a", "\u{2581}the", "\u{2581}\u{2581}", "hen", "\u{2581}hen", "12"];
+    tokens.extend(words.map(|t| (t.into(), 1)));
+    let scores = (0..tokens.len()).map(|i| -(i as f32 * 7.0 % 31.0)).collect();
+    let (tokens, kinds) = tokens.into_iter().unzip();
+    [
+        ("model", Meta::Str("llama".into())),
+        ("tokens", Meta::Strs(tokens)),
+        ("token_type", Meta::I32s(kinds)),
+        ("scores", Meta::F32s(scores)),
+        ("unknown_token_id", Meta::U32(0)),
+        ("bos_token_id", Meta::U32(1)),
+        ("eos_token_id", Meta::U32(2)),
+    ]
+    .map(|(k, v)| (format!("tokenizer.ggml.{k}"), v))
+    .into()
+}
+
 /// Turns 12345678 into other tokens when it is cut from its start, or not at all, than when it is cut from its end.
 const DIGITS: [&str; 9] = ["1 2", "12 3", "3 4", "34 5", "6 7", "67 8", "4 5", "45 6", "7 8"];
 
@@ -118,6 +148,9 @@ fn decoder(arch: &str, options: &[(&str, Meta)], parts: &Parts) -> Gguf {
     g.meta.retain(|(k, _)| k.starts_with("tokenizer."));
     if parts.numbers {
         cut_numbers(&mut g);
+    }
+    if parts.pieces {
+        g.meta = pieces_vocabulary();
     }
     let vocab = g.meta.iter().find_map(|(_, v)| if let Meta::Strs(t) = v { Some(t.len()) } else { None }).unwrap();
     g.set("general.architecture", Meta::Str(arch.into()));
