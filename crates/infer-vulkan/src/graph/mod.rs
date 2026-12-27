@@ -72,6 +72,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "nv-matrix" => without.nv_matrix = true,
             "decode-vector" => without.decode_vector = true,
             "half-sums" => without.half_sums = true,
+            "half-modes" => without.half_modes = true,
             "nv-hardware" => without.nv_hardware = true,
             "background" => without.background = true,
             "driver-cache" => without.driver_cache = true,
@@ -212,6 +213,7 @@ impl<'a> List<'a> {
                 bindings += 1;
             }
         }
+        code = spirv::with_half_modes(&code, t.half_modes);
         if let Some(mark) = t.mark {
             code = spirv::marked(&code, mark);
         }
@@ -1575,6 +1577,7 @@ impl Builder<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::spirv::HalfModes;
     use super::*;
     use std::sync::Barrier;
     use std::time::Duration;
@@ -1583,6 +1586,61 @@ mod tests {
     fn rows_must_start_where_the_card_can_bind() {
         assert!(rows_bind(576, 256) && rows_bind(100, 16));
         assert!(!rows_bind(100, 64) && !rows_bind(258, 16));
+    }
+
+    /// `values` as the kernel `halve` turns them into 16-bit floats, and the modes it was loaded with.
+    fn halved(without: Without, values: &[f32]) -> Result<(HalfModes, Vec<half::f16>), String> {
+        let gpu = Gpu::open(&std::env::var("DRAGGY_TEST_GPU").unwrap_or_default(), without)?;
+        let list = List::new(&gpu, &gpu.traits);
+        let pipe = list.add(spv!("halve"), 2, 30, 0, &[])?;
+        // Where a driver rounds to even anyway, only the code shows that the kernel asks for it.
+        let asks = |c| spirv::capabilities(&list.kernels.borrow()[0].0.code).any(|have| have == c);
+        let modes = gpu.traits.half_modes;
+        assert_eq!((asks(spirv::ROUND_EVEN), asks(spirv::KEEP_SMALL)), (modes.round_even, modes.keep_small));
+        list.compile(1, &AtomicBool::new(false))?;
+        let n = values.len().next_multiple_of(2);
+        let (from, to) = (gpu.buffer(n as u64 * 4, Place::Host)?, gpu.buffer(n as u64 * 2, Place::Host)?);
+        from.write_f32(0, values);
+        let mut push = vec![0; 30];
+        push[0] = values.len() as u32;
+        let bind = vec![(from.all(), Use::Read), (to.all(), Use::Write)];
+        let step = Step { pipe, bind, push, groups: by_512(n), work: 0, label: "halve".into() };
+        gpu.record(vec![step], None, Timing::Off)?.run()?;
+        let mut pairs = Vec::new();
+        to.read_f32(n / 2, &mut pairs);
+        let bits = pairs.iter().flat_map(|p| [p.to_bits() as u16, (p.to_bits() >> 16) as u16]);
+        Ok((modes, bits.take(values.len()).map(half::f16::from_bits).collect()))
+    }
+
+    /// `half` rounds to the nearest value, and to the even one of two that are equally near.
+    #[test]
+    fn halves_round_to_even_where_the_driver_can() {
+        let mut values = Vec::new();
+        // From the smallest value above 0 to one below the largest: exactly between two neighbours, and a little beside.
+        for bits in [1u16, 2, 3, 511, 512, 1022, 1023, 1024, 1025, 5000, 5001, 0x3bff, 0x3c00, 0x3c01, 0x3c02, 0x7bfd, 0x7bfe] {
+            let [low, high] = [bits, bits + 1].map(|b| half::f16::from_bits(b).to_f32());
+            let middle = (low + high) / 2.0;
+            for v in [low, middle.next_down(), middle, middle.next_up()] {
+                values.extend([v, -v]);
+            }
+        }
+        for without in [Without::default(), Without { half_modes: true, ..Without::default() }] {
+            let (modes, got) = match halved(without, &values) {
+                Err(e) if std::env::var("DRAGGY_TEST_GPU").is_err() => return eprintln!("skipped: {e}"),
+                done => done.unwrap(),
+            };
+            assert!(!without.half_modes || modes == HalfModes::default());
+            let small = |v: f32| v.abs() < half::f16::MIN_POSITIVE.to_f32();
+            let other: Vec<_> = values.iter().zip(&got).filter(|(v, g)| half::f16::from_f32(**v).to_bits() != g.to_bits()).collect();
+            println!(
+                "{modes:?}: {} of {} values differ from round to even, {} of them small",
+                other.len(),
+                got.len(),
+                other.iter().filter(|(v, _)| small(**v)).count()
+            );
+            let bad: Vec<_> = other.iter().filter(|(v, _)| modes.round_even && (modes.keep_small || !small(**v))).collect();
+            assert!(bad.is_empty(), "{modes:?}: {bad:?}");
+        }
     }
 
     #[test]
