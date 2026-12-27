@@ -1,6 +1,6 @@
-//! Q3_K, Q4_K, Q5_K, Q6_K and IQ4_XS weights times Q8_K activations. All five are blocks of 256 weights with a
-//! scale and an offset per 16 or 32 of them, so one unpacked form serves them all on x86-64. The kernels for 64-bit ARM
-//! read the blocks as they are, and have none for Q3_K.
+//! K-quant and IQ weights times Q8_K activations. All of them are blocks of 256 weights with scales for 16 or 32 of
+//! them, so one unpacked form serves them all on x86-64. The kernels for 64-bit ARM read the blocks as they are, and
+//! have them only for Q4_K, Q5_K, Q6_K and IQ4_XS.
 
 use super::{Cpu, Level};
 use crate::quant::GgmlType;
@@ -66,10 +66,10 @@ pub struct Kernel {
 impl Kernel {
     /// None when there is no kernel for the type at this level.
     pub fn new(cpu: Cpu, ty: GgmlType) -> Option<Kernel> {
-        let known = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
-            && matches!(ty, GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs)
-            // The kernels for 64-bit ARM have none for Q3_K.
-            && (ty != GgmlType::Q3K || cfg!(target_arch = "x86_64"));
+        use GgmlType::*;
+        // The kernels for 64-bit ARM have only the first four.
+        let known = matches!(ty, Q4K | Q5K | Q6K | Iq4Xs) && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            || matches!(ty, Q2K | Q3K | Iq3Xxs | Iq3S | Iq2Xxs | Iq2Xs | Iq2S) && cfg!(target_arch = "x86_64");
         (known && cpu.level() != Level::Plain).then_some(Kernel {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             cpu,
@@ -96,11 +96,23 @@ impl Kernel {
         unsafe {
             match (self.cpu.level(), self.ty) {
                 (_, GgmlType::Iq4Xs) => dot_iq4xs(w, a, blocks),
+                (Level::Avx512, GgmlType::Q2K) => dot_q2k_512(w, a, blocks),
+                (Level::Avx512, GgmlType::Iq3Xxs) => dot_iq3xxs_512(w, a, blocks),
+                (Level::Avx512, GgmlType::Iq3S) => dot_iq3s_512(w, a, blocks),
+                (Level::Avx512, GgmlType::Iq2Xxs) => dot_iq2xxs_512(w, a, blocks),
+                (Level::Avx512, GgmlType::Iq2Xs) => dot_iq2xs_512(w, a, blocks),
+                (Level::Avx512, GgmlType::Iq2S) => dot_iq2s_512(w, a, blocks),
                 (Level::Avx512, GgmlType::Q4K) => dot_q4k_512(w, a, blocks),
                 (Level::Avx512, GgmlType::Q5K) => dot_q5k_512(w, a, blocks),
                 (Level::Avx512, GgmlType::Q3K) => dot_q3k_512(w, a, blocks),
                 (Level::Avx512, _) => dot_q6k_512(w, a, blocks),
+                (_, GgmlType::Q2K) => dot_q2k(w, a, blocks),
                 (_, GgmlType::Q3K) => dot_q3k(w, a, blocks),
+                (_, GgmlType::Iq3Xxs) => dot_iq3xxs(w, a, blocks),
+                (_, GgmlType::Iq3S) => dot_iq3s(w, a, blocks),
+                (_, GgmlType::Iq2Xxs) => dot_iq2xxs(w, a, blocks),
+                (_, GgmlType::Iq2Xs) => dot_iq2xs(w, a, blocks),
+                (_, GgmlType::Iq2S) => dot_iq2s(w, a, blocks),
                 (_, GgmlType::Q4K) => dot_q4k(w, a, blocks),
                 (_, GgmlType::Q5K) => dot_q5k(w, a, blocks),
                 (_, _) => dot_q6k(w, a, blocks),
@@ -122,7 +134,13 @@ impl Kernel {
                 // SAFETY: every level that has a kernel has AVX2 and F16C, and `w` points to one block.
                 unsafe {
                     match self.ty {
+                        GgmlType::Q2K => unpack_q2k(w, b),
                         GgmlType::Q3K => unpack_q3k(w, b),
+                        GgmlType::Iq3Xxs => unpack_iq3xxs(w, b),
+                        GgmlType::Iq3S => unpack_iq3s(w, b),
+                        GgmlType::Iq2Xxs => unpack_iq2xxs(w, b),
+                        GgmlType::Iq2Xs => unpack_iq2xs(w, b),
+                        GgmlType::Iq2S => unpack_iq2s(w, b),
                         GgmlType::Q4K => unpack_q4k(w, b),
                         GgmlType::Q5K => unpack_q5k(w, b),
                         GgmlType::Iq4Xs => unpack_iq4xs(w, b),
@@ -132,8 +150,8 @@ impl Kernel {
             }
             // SAFETY: as above.
             unsafe { interleave(&blocks, p) };
-            // All but Q3_K and Q6_K have a scale per 32 weights, which `Block` holds twice.
-            let step = if matches!(self.ty, GgmlType::Q3K | GgmlType::Q6K) { 1 } else { 2 };
+            // A scale per 32 weights is in `Block` twice.
+            let step = if self.scales_16() { 1 } else { 2 };
             for (r, b) in blocks.iter().enumerate() {
                 for j in 0..16 / step {
                     p.scales.0[j][r] = b.scales.0[j * step] as i32;
@@ -182,15 +200,30 @@ impl Kernel {
                 }
             };
         }
-        match (self.cpu.level(), self.ty) {
-            (Level::Avx512, GgmlType::Q3K | GgmlType::Q6K) => per_count!(panel_512, 16),
-            (Level::Avx512, _) => per_count!(panel_512, 32),
-            (Level::AvxVnni, GgmlType::Q3K | GgmlType::Q6K) => per_count!(panel_vnni, 16),
-            (Level::AvxVnni, _) => per_count!(panel_vnni, 32),
-            (_, GgmlType::Q3K | GgmlType::Q6K) => per_count!(panel_256, 16, 2),
-            (_, GgmlType::Q5K) => per_count!(panel_256, 32, 4),
-            (_, _) => per_count!(panel_256, 32, 8),
+        use GgmlType::*;
+        match (self.cpu.level(), self.scales_16()) {
+            (Level::Avx512, true) => per_count!(panel_512, 16),
+            (Level::Avx512, false) => per_count!(panel_512, 32),
+            (Level::AvxVnni, true) => per_count!(panel_vnni, 16),
+            (Level::AvxVnni, false) => per_count!(panel_vnni, 32),
+            // The last number is how many products of the largest weight a 16-bit sum holds.
+            (_, true) => match self.ty {
+                Q2K => per_count!(panel_256, 16, 4),
+                Q3K | Q6K => per_count!(panel_256, 16, 2),
+                _ => per_count!(panel_256, 16, 1),
+            },
+            (_, false) => match self.ty {
+                Q4K => per_count!(panel_256, 32, 8),
+                Q5K => per_count!(panel_256, 32, 4),
+                _ => per_count!(panel_256, 32, 1),
+            },
         }
+    }
+
+    /// Whether a scale covers 16 weights and not 32.
+    #[cfg(target_arch = "x86_64")]
+    fn scales_16(self) -> bool {
+        matches!(self.ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q6K | GgmlType::Iq2Xs | GgmlType::Iq2S)
     }
 }
 
