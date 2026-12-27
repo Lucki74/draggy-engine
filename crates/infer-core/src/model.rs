@@ -1,9 +1,10 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, lfm3,
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, cohere2, minicpm, minicpm5_moe, lfm3,
 //! muse-glimmer, nemochonk, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
 use crate::block_index::{self, Index, Keys};
+use crate::cohere2;
 pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache, BLOCK};
 use crate::cpu::math::{self, Act};
@@ -23,6 +24,7 @@ use crate::known::{self, all_but_each};
 use crate::lfm3;
 use crate::loading;
 use crate::memory::{Memory, Sizes};
+use crate::minicpm;
 use crate::minicpm5;
 use crate::mmap::Bytes;
 use crate::muse_glimmer;
@@ -279,7 +281,16 @@ struct FullAttention {
 enum Entry {
     /// Scales of a norm.
     Norm(Vec<f32>),
+    /// The norm also takes the mean away.
+    Centred(Centred),
     Hyper(HyperConnection),
+}
+
+struct Centred {
+    scales: Vec<f32>,
+    /// All 0.
+    offsets: Vec<f32>,
+    eps: f32,
 }
 
 impl Entry {
@@ -294,6 +305,13 @@ impl Entry {
                 });
                 Vec::new()
             }
+            Entry::Centred(norm) => {
+                w.tokens(out, d, |cpu, t, o| {
+                    o.copy_from_slice(&x[t * d..(t + 1) * d]);
+                    math::layernorm(cpu, o, &norm.scales, &norm.offsets, norm.eps);
+                });
+                Vec::new()
+            }
             Entry::Hyper(h) => h.read(w, x, hp.eps, out),
         }
     }
@@ -301,22 +319,24 @@ impl Entry {
     /// Adds the output of the block to `x`. `norm` belongs to that output.
     fn add(&self, w: &mut Worker, x: &mut [f32], block: &mut [f32], norm: Option<&[f32]>, weights: &[f32], hp: &Hparams) {
         match self {
-            Entry::Norm(_) => w.add_branch(x, block, norm, hp),
+            Entry::Norm(_) | Entry::Centred(_) => w.add_branch(x, block, norm, hp),
             Entry::Hyper(h) => h.add(w, x, block, weights),
         }
     }
 
-    fn weights(&self) -> DecoderEntry<'_> {
+    /// What the graph needs of it. None for a norm that the graph can't compute.
+    fn weights(&self) -> Option<DecoderEntry<'_>> {
         match self {
-            Entry::Norm(w) => DecoderEntry::Norm(w),
-            Entry::Hyper(h) => DecoderEntry::Hyper(h.weights()),
+            Entry::Norm(w) => Some(DecoderEntry::Norm(w)),
+            Entry::Centred(_) => None,
+            Entry::Hyper(h) => Some(DecoderEntry::Hyper(h.weights())),
         }
     }
 
     /// Vectors that the text has per token.
     fn streams(&self) -> usize {
         match self {
-            Entry::Norm(_) => 1,
+            Entry::Norm(_) | Entry::Centred(_) => 1,
             Entry::Hyper(h) => h.streams(),
         }
     }
@@ -325,7 +345,8 @@ impl Entry {
 struct Layer {
     attn_norm: Entry,
     mixer: Mixer,
-    ffn_norm: Entry,
+    /// Without it the feed-forward block works on the same input as the attention.
+    ffn_norm: Option<Entry>,
     attn_post_norm: Option<Vec<f32>>,
     ffn_post_norm: Option<Vec<f32>>,
     ffn: Ffn,
@@ -623,6 +644,10 @@ struct Extra {
     embd_norm: bool,
     /// Epsilon of the norms on the outputs of the blocks, if it isn't that of the other norms.
     output_eps: Option<f32>,
+    /// Epsilon of the norms if they also take the mean away.
+    centred: Option<f32>,
+    /// The feed-forward block works on the same input as the attention.
+    beside: bool,
     gelu: bool,
     sliding_window: usize,
     windowed: Vec<bool>,
@@ -665,6 +690,8 @@ impl Default for Extra {
             embd_scale: 1.0,
             embd_norm: false,
             output_eps: None,
+            centred: None,
+            beside: false,
             gelu: false,
             sliding_window: 0,
             windowed: Vec::new(),
@@ -733,7 +760,7 @@ fn still_pairs(g: &Gguf, key: &str, n_rot: usize, head_dim: usize) -> Result<Opt
 impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
-            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "muse-glimmer" => RopeStyle::Norm,
+            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "cohere2" | "minicpm" | "muse-glimmer" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
             | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
@@ -874,11 +901,23 @@ impl Meta {
                     x.query_growth = Some(QueryGrowth { length, by });
                 }
             }
+            "minicpm" => {
+                let plan = minicpm::Plan::from_gguf(g, arch, n_layer)?;
+                (x.embd_scale, x.residual_scale, x.logit_scale) = (plan.embd_scale, plan.residual_scale, plan.logit_scale);
+            }
             "minicpm5_moe" => {
                 let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
                 x.own_gate = Some(n_head * head_dim);
                 x.moe_sigmoid = plan.sigmoid;
                 (x.dense_first, x.dense_ff) = (plan.dense_first, plan.dense_ff);
+            }
+            "cohere2" => {
+                let plan = cohere2::Plan::from_gguf(g, arch, n_layer)?;
+                (x.centred, x.beside) = (Some(plan.eps), true);
+                (x.windowed, x.sliding_window) = (plan.windowed, plan.window);
+                // The position turns nothing in the layers that see the whole text.
+                freq_factors = Some(vec![f32::INFINITY; n_rot / 2]);
+                x.logit_scale = plan.logit_scale;
             }
             "lfm3" => {
                 let plan = lfm3::Plan::from_gguf(g, arch, n_layer)?;
@@ -1217,7 +1256,13 @@ impl Model {
         };
         let entry = |norm: &str, hyper: &str, returns: bool| match x.hyper {
             Some(shape) => HyperConnection::load(&src, hyper, shape, n_embd, returns, off).map(Entry::Hyper),
-            None => src.f32_tensor(norm, n_embd).map(Entry::Norm),
+            None => {
+                let scales = src.f32_tensor(norm, n_embd)?;
+                Ok(match x.centred {
+                    Some(eps) => Entry::Centred(Centred { offsets: vec![0.0; scales.len()], scales, eps }),
+                    None => Entry::Norm(scales),
+                })
+            }
         };
         let out_norm = entry("output_norm.weight", "output_hc", false)?;
         let (qd, kvd) = (n_head * head_dim, n_head_kv * head_dim);
@@ -1348,7 +1393,7 @@ impl Model {
             layers.push(Layer {
                 attn_norm: entry(&b("attn_norm.weight"), &b("hc_attn"), true)?,
                 mixer,
-                ffn_norm: entry(&b(ffn_norm), &b("hc_ffn"), true)?,
+                ffn_norm: if x.beside { None } else { Some(entry(&b(ffn_norm), &b("hc_ffn"), true)?) },
                 attn_post_norm,
                 ffn_post_norm: src.opt_f32(&b("post_ffw_norm.weight"), n_embd)?,
                 ffn,
@@ -1436,6 +1481,8 @@ impl Model {
 
     /// The model as a plain Llama decoder, or what it has that such a decoder lacks.
     fn decoder(&self) -> std::result::Result<Decoder<'_>, String> {
+        const CENTRED: &str = "norms that take the mean away";
+        const SHARED: &str = "one norm for both blocks of a layer";
         let hp = &self.hp;
         let extras = [
             (self.gemma4.is_some(), "layers that share keys and values"),
@@ -1444,10 +1491,14 @@ impl Model {
             (hp.embd_norm, "a norm after the embeddings"),
             (hp.output_eps != hp.eps, "output norms with an epsilon of their own"),
             (hp.residual_scale != 1.0 || hp.logit_scale != 1.0, "residual or logit scales"),
+            (matches!(self.out_norm, Entry::Centred(_)), CENTRED),
+            (self.layers.iter().any(|l| l.ffn_norm.is_none()), SHARED),
         ];
         let unsupported = |what: &str| format!("the model uses {what}, which the whole-token graph does not support");
-        if let Some((_, what)) = extras.iter().find(|(has, _)| *has) {
-            return Err(unsupported(what));
+        // All of them, so that one never hides another.
+        let lacks: Vec<&str> = extras.iter().filter(|(has, _)| *has).map(|(_, what)| *what).collect();
+        if !lacks.is_empty() {
+            return Err(unsupported(&lacks.join(" and ")));
         }
         let attention = |a: &'_ FullAttention| -> std::result::Result<(), String> {
             let extras = [
@@ -1458,6 +1509,7 @@ impl Model {
             ];
             extras.iter().find(|(has, _)| *has).map_or(Ok(()), |(_, what)| Err(unsupported(what)))
         };
+        let centred = || unsupported(CENTRED);
         let mut layers = Vec::with_capacity(self.layers.len());
         for (i, l) in self.layers.iter().enumerate() {
             let mixer = match &l.mixer {
@@ -1490,10 +1542,10 @@ impl Model {
                 return Err(unsupported("output norms with hyper-connections"));
             }
             layers.push(DecoderLayer {
-                mixer_entry: l.attn_norm.weights(),
+                mixer_entry: l.attn_norm.weights().ok_or_else(centred)?,
                 mixer,
                 attn_post_norm: l.attn_post_norm.as_deref(),
-                ffn_entry: l.ffn_norm.weights(),
+                ffn_entry: l.ffn_norm.as_ref().ok_or_else(|| unsupported(SHARED))?.weights().ok_or_else(centred)?,
                 ffn,
                 ffn_post_norm: l.ffn_post_norm.as_deref(),
             });
@@ -1518,7 +1570,7 @@ impl Model {
             streams: self.out_norm.streams(),
             gelu: hp.gelu,
             layers,
-            out_entry: self.out_norm.weights(),
+            out_entry: self.out_norm.weights().ok_or_else(centred)?,
             out: self.out.weight(),
         })
     }
@@ -2158,16 +2210,17 @@ impl Session {
     }
 }
 
-/// Adds the output of the attention in `proj` to `x`, then that of the feed-forward network. `xn` and `proj` end
+/// Adds the output of the attention in `proj` to `x`, then that of the feed-forward network. `xn` still holds what the
+/// attention read, which some models use for both. `xn` and `proj` end
 /// up with values of no use. `weights` came with what the attention read.
 fn finish_layer(w: &mut Worker, l: &Layer, hp: &Hparams, x: &mut [f32], xn: &mut [f32], proj: &mut [f32], weights: &[f32]) {
     l.attn_norm.add(w, x, proj, l.attn_post_norm.as_deref(), weights, hp);
-    let weights = l.ffn_norm.read(w, x, hp, xn);
+    let weights = l.ffn_norm.as_ref().map(|norm| norm.read(w, x, hp, xn)).unwrap_or_default();
     match &l.ffn {
         Ffn::Dense { gate, up, down } => w.feed_forward(hp.act(), vec![([gate, up, down], &*xn, &mut *proj)]),
         Ffn::Moe(moe) => moe_ffn(w, moe, hp, xn, proj),
     }
-    l.ffn_norm.add(w, x, proj, l.ffn_post_norm.as_deref(), &weights, hp);
+    l.ffn_norm.as_ref().unwrap_or(&l.attn_norm).add(w, x, proj, l.ffn_post_norm.as_deref(), &weights, hp);
 }
 
 /// Picks the `k` experts for one token and their weights from the router logits.

@@ -3,6 +3,7 @@
 
 pub mod accel;
 mod block_index;
+mod cohere2;
 pub mod config;
 pub mod cpu;
 mod delta_net;
@@ -23,6 +24,7 @@ mod known;
 mod lfm3;
 pub mod loading;
 mod memory;
+mod minicpm;
 mod minicpm5;
 pub mod mmap;
 pub mod model;

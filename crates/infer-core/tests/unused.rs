@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::decoder::{gemma2, gemma3, granite};
+use common::decoder::{cohere2, cohere2_list, gemma2, gemma3, granite, minicpm, minicpm_long};
 use common::encoder::{modern, modern_first, nomic, nomic_first};
 use common::gemma4::{gemma4, gemma4_plain};
 use common::nemochonk::{nemochonk, nemochonk_plain};
@@ -50,6 +50,10 @@ fn all() -> Vec<Gguf> {
         gemma3(),
         gemma2(),
         granite(),
+        minicpm(),
+        minicpm_long(),
+        cohere2(),
+        cohere2_list(),
         model(&split()),
         model(&joined()),
         model(&experts()),
@@ -72,6 +76,10 @@ fn every_weight_is_used_or_refused() {
             "new.weight",
             &behind,
         ] {
+            // MiniCPM reads this one.
+            if g.tensors.iter().any(|t| t.name == name) {
+                continue;
+            }
             let e = load(&with(g.clone(), name)).err().unwrap();
             assert!(e.code == Code::UnsupportedArch && e.message.ends_with(&format!(": {name}")), "{e}");
         }
