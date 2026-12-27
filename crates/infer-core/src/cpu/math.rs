@@ -124,24 +124,56 @@ fn layernorm_body<const F: bool>(x: &mut [f32], w: &[f32], b: &[f32], eps: f32) 
     }
 }
 
+/// What bends the numbers of a gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Silu,
+    /// GELU in its tanh form, which is close to the exact one.
+    Gelu,
+    /// GELU as it is defined, with the error function.
+    GeluErf,
+}
+
 per_level! {
-    /// `g = silu(g) * u`, or with the tanh form of GELU.
-    pub fn gated_act = gated_act_body(g: &mut [f32], u: &[f32], gelu: bool)
+    /// `g = act(g) * u`.
+    pub fn gated_act = gated_act_body(g: &mut [f32], u: &[f32], act: Act)
 }
 
 #[inline(always)]
-fn gated_act_body<const F: bool>(g: &mut [f32], u: &[f32], gelu: bool) {
-    if gelu {
-        // (1 + tanh(t)) / 2 is 1 / (1 + exp(-2t)), and 2t is sqrt(8 / pi) * (x + 0.044715 x^3).
-        for (a, b) in g.iter_mut().zip(u) {
-            let t = 1.595_769 * (*a + 0.044715 * *a * *a * *a);
-            *a = *a / (1.0 + exp::<F>(-t)) * b;
+fn gated_act_body<const F: bool>(g: &mut [f32], u: &[f32], act: Act) {
+    match act {
+        Act::Silu => {
+            for (a, b) in g.iter_mut().zip(u) {
+                *a = *a / (1.0 + exp::<F>(-*a)) * b;
+            }
         }
-    } else {
-        for (a, b) in g.iter_mut().zip(u) {
-            *a = *a / (1.0 + exp::<F>(-*a)) * b;
+        // (1 + tanh(t)) / 2 is 1 / (1 + exp(-2t)), and 2t is sqrt(8 / pi) * (x + 0.044715 x^3).
+        Act::Gelu => {
+            for (a, b) in g.iter_mut().zip(u) {
+                let t = 1.595_769 * (*a + 0.044715 * *a * *a * *a);
+                *a = *a / (1.0 + exp::<F>(-t)) * b;
+            }
+        }
+        // The share of `x` that stays is (1 + erf(x / sqrt(2))) / 2.
+        Act::GeluErf => {
+            for (a, b) in g.iter_mut().zip(u) {
+                let lost = 0.5 * erfc::<F>(a.abs() * std::f32::consts::FRAC_1_SQRT_2);
+                *a *= if *a < 0.0 { lost } else { 1.0 - lost } * b;
+            }
         }
     }
+}
+
+/// 1 minus the error function, for `x` from 0 on. Off by at most 1.5e-7, not counting how `f32` rounds: formula 7.1.26 of
+/// Abramowitz and Stegun, Handbook of Mathematical Functions.
+#[inline(always)]
+fn erfc<const F: bool>(x: f32) -> f32 {
+    let t = 1.0 / fma::<F>(0.327_591_1, x, 1.0);
+    let mut p = 1.061_405_4;
+    for c in [-1.453_152_1, 1.421_413_8, -0.284_496_72, 0.254_829_6, 0.0] {
+        p = fma::<F>(p, t, c);
+    }
+    p * exp::<F>(-x * x)
 }
 
 per_level! {
@@ -272,6 +304,26 @@ mod tests {
     }
 
     #[test]
+    fn erfc_is_close() {
+        // From Python's math.erfc.
+        let known = [
+            (0.0, 1.0),
+            (0.1, 0.8875371),
+            (0.5, 0.4795001),
+            (1.0, 0.1572992),
+            (1.5, 0.0338949),
+            (2.0, 0.0046777),
+            (3.0, 2.20905e-5),
+            (4.0, 1.54173e-8),
+        ];
+        for (x, want) in known {
+            for got in [erfc::<true>(x), erfc::<false>(x)] {
+                assert!((got - want).abs() < 3e-7, "{x}: {got} {want}");
+            }
+        }
+    }
+
+    #[test]
     fn every_level_agrees_with_plain() {
         let near = |a: &[f32], b: &[f32], what: &str| {
             for (i, (x, y)) in a.iter().zip(b).enumerate() {
@@ -287,18 +339,19 @@ mod tests {
                     rmsnorm(cpu, &mut norm, &w, 1e-5);
                     rotate(cpu, &mut near, &w[..n / 2], &x[..n / 2], false);
                     rotate(cpu, &mut far, &w[..n / 2], &x[..n / 2], true);
-                    let (mut silu, mut gelu, mut sum) = (x.clone(), x.clone(), x.clone());
-                    gated_act(cpu, &mut silu, &w, false);
-                    gated_act(cpu, &mut gelu, &w, true);
+                    let [mut silu, mut gelu, mut erf, mut sum] = [(); 4].map(|_| x.clone());
+                    gated_act(cpu, &mut silu, &w, Act::Silu);
+                    gated_act(cpu, &mut gelu, &w, Act::Gelu);
+                    gated_act(cpu, &mut erf, &w, Act::GeluErf);
                     add_scaled(cpu, &mut sum, &w, 0.3);
                     let mut half = vec![0u16; n];
                     to_f16(cpu, &x, &mut half);
                     let mut back = vec![0f32; n];
                     from_f16(cpu, &half, &mut back);
-                    ([norm, near, far, silu, gelu, sum], half, back)
+                    ([norm, near, far, silu, gelu, erf, sum], half, back)
                 };
                 let (a, b) = (run(cpu), run(plain));
-                for (name, (a, b)) in ["norm", "near pairs", "far pairs", "silu", "gelu", "sum"].iter().zip(a.0.iter().zip(&b.0)) {
+                for (name, (a, b)) in ["norm", "near pairs", "far pairs", "silu", "gelu", "erf", "sum"].iter().zip(a.0.iter().zip(&b.0)) {
                     near(a, b, name);
                 }
                 assert_eq!(a.1, b.1);

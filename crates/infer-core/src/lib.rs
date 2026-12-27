@@ -26,6 +26,7 @@ mod memory;
 mod minicpm5;
 pub mod mmap;
 pub mod model;
+mod modern_bert;
 mod muse_glimmer;
 mod nemochonk;
 mod ngram;

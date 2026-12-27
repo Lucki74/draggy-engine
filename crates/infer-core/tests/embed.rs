@@ -3,7 +3,7 @@
 mod common;
 
 use common::compare::{largest_gap, through_file};
-use common::encoder::{nomic, nomic_first};
+use common::encoder::{modern, modern_first, nomic, nomic_first};
 use common::{Gguf, Meta, Tensor};
 use infer_core::embed::Embedder;
 use infer_core::{Code, Result};
@@ -13,7 +13,8 @@ type Named = (&'static str, fn() -> Gguf, f32);
 /// Each with the most that a value may differ from llama.cpp. The values are about 0.06 in the first and 0.12 in the second.
 /// Q4_K matrices round their inputs, where the last bit of a number can decide between two steps. llama.cpp's own answers
 /// for the first model differ by 0.0047 with `--no-repack` and by 0.0062 with `-fa off`.
-const ALL: [Named; 2] = [("nomic", nomic, 5e-3), ("nomic_first", nomic_first, 1e-3)];
+const ALL: [Named; 4] =
+    [("nomic", nomic, 5e-3), ("nomic_first", nomic_first, 1e-3), ("modern", modern, 5e-3), ("modern_first", modern_first, 1e-3)];
 
 /// Writes the models for `scripts/record-llama.py`.
 #[test]
@@ -82,11 +83,24 @@ fn every_part_counts() {
         assert!(gap > 2.0 * limit, "{name}, {what}: {gap}");
     };
     for (name, g, _) in ALL {
-        far(name, "rope.freq_base", &|g| g.set("nomic-bert.rope.freq_base", Meta::F32(10000.0)));
-        far(name, "layer_norm_epsilon", &|g| g.set("nomic-bert.attention.layer_norm_epsilon", Meta::F32(0.1)));
-        far(name, "pooling_type", &|g| g.set("nomic-bert.pooling_type", Meta::U32(if name == "nomic" { 2 } else { 1 })));
+        let arch = if name.starts_with("nomic") { "nomic-bert" } else { "modern-bert" };
+        let set = |key: &str, v: Meta| far(name, key, &|g| g.set(&format!("{arch}.{key}"), v.clone()));
+        set("rope.freq_base", Meta::F32(10000.0));
+        set("attention.layer_norm_epsilon", Meta::F32(0.1));
+        set("pooling_type", Meta::U32(if name.ends_with("first") { 1 } else { 2 }));
+        if arch == "modern-bert" {
+            set("rope.freq_base_swa", Meta::F32(1000.0));
+            set("hidden_activation", Meta::Str(if name == "modern" { "silu" } else { "gelu" }.into()));
+            for window in [0, 4, 12] {
+                set("attention.sliding_window", Meta::U32(window));
+            }
+            for period in [0, 2] {
+                set("attention.sliding_window_pattern", Meta::U32(period));
+            }
+        }
         for t in g().tensors {
-            far(name, &t.name, &|g| g.tensor(&t.name).data.iter_mut().for_each(|v| *v *= 0.5));
+            // Not all of them, as the last norm times one number gives the same vector.
+            far(name, &t.name, &|g| g.tensor(&t.name).data.iter_mut().step_by(2).for_each(|v| *v *= 0.5));
         }
     }
 }
@@ -124,6 +138,39 @@ fn texts_that_do_not_fit_are_an_error() {
     assert_eq!(code(vec![]), Code::Invalid);
     assert_eq!(code(vec![5, 100_000]), Code::Invalid);
     assert_eq!(code(vec![5; m.max_tokens() + 1]), Code::ContextOverflow);
+}
+
+#[test]
+fn modern_models_it_would_get_wrong_are_an_error() {
+    let refused = |what: &str, code: Code, change: &dyn Fn(&mut Gguf)| {
+        let mut g = modern();
+        change(&mut g);
+        let got = load(&g).err().unwrap_or_else(|| panic!("{what} loads"));
+        assert_eq!(got.code, code, "{what}: {got}");
+    };
+    for (key, v) in [
+        ("decision_block_count", Meta::U32(1)),
+        ("hidden_activation", Meta::Str("relu".into())),
+        ("pooling_type", Meta::U32(4)),
+        ("rope.scaling.type", Meta::Str("yarn".into())),
+    ] {
+        refused(key, Code::UnsupportedArch, &|g| g.set(&format!("modern-bert.{key}"), v.clone()));
+    }
+    for (key, v) in [
+        ("attention.sliding_window_pattern", Meta::Bools(vec![true; 3])),
+        ("attention.sliding_window", Meta::Str("9".into())),
+        ("rope.freq_base_swa", Meta::F32(0.0)),
+        ("feed_forward_length", Meta::U64(1 << 63)),
+        ("block_count", Meta::U64(1 << 62)),
+    ] {
+        refused(key, Code::GgufCorrupt, &|g| g.set(&format!("modern-bert.{key}"), v.clone()));
+    }
+    for name in ["output_norm.weight", "blk.1.attn_norm.weight", "blk.0.ffn_up.weight"] {
+        refused(name, Code::MissingTensor, &|g| g.remove(name));
+    }
+    for name in ["token_types.weight", "blk.1.attn_norm.bias", "blk.1.attn_output_norm.weight"] {
+        refused(name, Code::UnsupportedArch, &|g| g.tensors.push(Tensor { name: name.into(), dims: vec![64], data: vec![1.0; 64] }));
+    }
 }
 
 #[test]

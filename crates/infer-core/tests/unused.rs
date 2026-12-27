@@ -3,7 +3,7 @@
 mod common;
 
 use common::decoder::{gemma2, gemma3, granite};
-use common::encoder::{nomic, nomic_first};
+use common::encoder::{modern, modern_first, nomic, nomic_first};
 use common::gemma4::{gemma4, gemma4_plain};
 use common::nemochonk::{nemochonk, nemochonk_plain};
 use common::*;
@@ -118,7 +118,7 @@ fn weights_for_other_tasks_are_left_out() {
 /// An embedding needs the weights that a chat model leaves out.
 #[test]
 fn every_weight_of_an_embedding_model_is_used_or_refused() {
-    for g in [nomic(), nomic_first()] {
+    for g in [nomic(), nomic_first(), modern(), modern_first()] {
         let load = |g: &Gguf| on_disk(g, Embedder::load);
         load(&g).unwrap();
         for name in ["dense_2.weight", "blk.0.ffn_down.bias", "blk.9.attn_output.weight", "new.weight"] {
