@@ -209,6 +209,10 @@ pub fn generate_steered(
             other => other?,
         }
     };
+    // Guesses that were not taken leave the cache, which then holds what plain decoding leaves.
+    if acc < draft.len() {
+        let _ = sess.truncate(base + 1 + acc);
+    }
     Ok(GenStats { prompt_tokens: prompt.len(), reused_tokens: reused, new_tokens: n, prefill, decode: t1.elapsed(), stop })
 }
 

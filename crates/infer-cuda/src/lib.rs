@@ -45,7 +45,6 @@ struct Api {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> Res,
-    sync: unsafe extern "C" fn() -> Res,
 }
 
 macro_rules! sym {
@@ -79,7 +78,6 @@ impl Api {
                 module_load: sym!(lib, b"cuModuleLoadData\0"),
                 module_get_function: sym!(lib, b"cuModuleGetFunction\0"),
                 launch: sym!(lib, b"cuLaunchKernel\0"),
-                sync: sym!(lib, b"cuCtxSynchronize\0"),
                 _lib: lib,
             })
         }
@@ -97,7 +95,8 @@ struct Tensor {
 #[derive(Default)]
 struct State {
     tensors: Vec<Tensor>,
-    funcs: HashMap<GgmlType, *mut c_void>,
+    /// Compiled kernels by type and tokens per warp.
+    funcs: HashMap<(GgmlType, usize), *mut c_void>,
     x: Option<(DevPtr, usize)>,
     y: Option<(DevPtr, usize)>,
     used: usize,
@@ -200,12 +199,12 @@ impl Cuda {
         Some(p)
     }
 
-    unsafe fn func(&self, st: &mut State, ty: GgmlType) -> Option<*mut c_void> {
-        if let Some(f) = st.funcs.get(&ty) {
+    unsafe fn func(&self, st: &mut State, ty: GgmlType, tile: usize) -> Option<*mut c_void> {
+        if let Some(f) = st.funcs.get(&(ty, tile)) {
             return Some(*f);
         }
         let k = ptx::kernel(ty)?;
-        let src = CString::new(ptx::module(&k)).ok()?;
+        let src = CString::new(ptx::module(&k, tile)).ok()?;
         let mut module = std::ptr::null_mut();
         if (self.api.module_load)(&mut module, src.as_ptr().cast()) != 0 {
             log::error!("cuda: PTX for {ty:?} was rejected by the driver");
@@ -213,7 +212,7 @@ impl Cuda {
         }
         let mut f = std::ptr::null_mut();
         check((self.api.module_get_function)(&mut f, module, c"mm".as_ptr()))?;
-        st.funcs.insert(ty, f);
+        st.funcs.insert((ty, tile), f);
         Some(f)
     }
 
@@ -250,7 +249,8 @@ impl Accel for Cuda {
         // allocation is at least `data.len()` bytes.
         unsafe {
             check((self.api.ctx_set_current)(self.ctx))?;
-            self.func(&mut st, ty)?;
+            self.func(&mut st, ty, 1)?;
+            self.func(&mut st, ty, ptx::TILE)?;
             let ptr = self.alloc(data.len())?;
             if (self.api.htod)(ptr, data.as_ptr().cast(), data.len()) != 0 {
                 (self.api.mem_free)(ptr);
@@ -283,7 +283,8 @@ impl Accel for Cuda {
             if check((self.api.ctx_set_current)(self.ctx)).is_none() {
                 return false;
             }
-            let Some(f) = self.func(&mut st, ty) else { return false };
+            let tile = if n == 1 { 1 } else { ptx::TILE };
+            let Some(f) = self.func(&mut st, ty, tile) else { return false };
             let mut xs = st.x.take();
             let xp = self.grow(&mut xs, n * cols * 4);
             st.x = xs;
@@ -314,14 +315,14 @@ impl Accel for Cuda {
                 (&mut a_nblk as *mut u32).cast(),
                 (&mut a_rb as *mut u32).cast(),
             ];
-            let grid = (rows * n) as c_uint;
+            let grid = (rows * n.div_ceil(tile)) as c_uint;
             let r = (self.api.launch)(f, grid, 1, 1, 32, 1, 1, 0, std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut());
-            if r != 0 || (self.api.sync)() != 0 {
+            // The copy back waits for the kernel and reports its errors, so there is no
+            // separate synchronize, which would be one more round trip to the driver.
+            let r = if r != 0 { r } else { (self.api.dtoh)(out.as_mut_ptr().cast(), yp, n * rows * 4) };
+            if r != 0 {
                 st.failed = true;
-                log::error!("cuda: kernel launch failed ({r})");
-                return false;
-            }
-            if (self.api.dtoh)(out.as_mut_ptr().cast(), yp, n * rows * 4) != 0 {
+                log::error!("cuda: a matrix product failed ({r})");
                 return false;
             }
         }
@@ -337,6 +338,24 @@ mod tests {
     fn lcg(s: &mut u64) -> u32 {
         *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*s >> 33) as u32
+    }
+
+    fn check_product(acc: &dyn Accel, id: u64, ty: GgmlType, data: &[u8], cols: usize, n: usize, seed: &mut u64) {
+        let k = ptx::kernel(ty).unwrap();
+        let rb = cols / k.be * k.bs;
+        let x: Vec<f32> = (0..n * cols).map(|_| (lcg(seed) % 2000) as f32 / 1000.0 - 1.0).collect();
+        let (row0, take) = (5usize, 30usize);
+        let mut got = vec![0f32; n * take];
+        assert!(acc.matmul(id, row0, take, &x, n, &mut got), "matmul {ty:?}");
+        let mut w = vec![0f32; cols];
+        for t in 0..n {
+            for r in 0..take {
+                dequantize_row(ty, &data[(row0 + r) * rb..(row0 + r + 1) * rb], &mut w);
+                let want: f64 = w.iter().zip(&x[t * cols..]).map(|(a, b)| *a as f64 * *b as f64).sum();
+                let g = got[t * take + r] as f64;
+                assert!((g - want).abs() < 1e-3 * (1.0 + want.abs()), "{ty:?} n{n} t{t} r{r}: gpu {g} cpu {want}");
+            }
+        }
     }
 
     /// Every supported type must match the CPU dequantizer on random blocks.
@@ -355,7 +374,7 @@ mod tests {
             (GgmlType::Q5K, &[0, 2]),
             (GgmlType::Q6K, &[208]),
         ];
-        let (rows, cols, n) = (37usize, 512usize, 3usize);
+        let (rows, cols) = (37usize, 512usize);
         let mut seed = 11u64;
         for (ty, scales) in cases {
             let k = ptx::kernel(ty).unwrap();
@@ -375,19 +394,10 @@ mod tests {
                     }
                 }
             }
-            let x: Vec<f32> = (0..n * cols).map(|_| (lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).collect();
             let id = acc.upload(ty, rows, cols, &data).unwrap_or_else(|| panic!("upload {ty:?}"));
-            let (row0, take) = (5usize, 30usize);
-            let mut got = vec![0f32; n * take];
-            assert!(acc.matmul(id, row0, take, &x, n, &mut got), "matmul {ty:?}");
-            let mut w = vec![0f32; cols];
-            for t in 0..n {
-                for r in 0..take {
-                    dequantize_row(ty, &data[(row0 + r) * rb..(row0 + r + 1) * rb], &mut w);
-                    let want: f64 = w.iter().zip(&x[t * cols..]).map(|(a, b)| *a as f64 * *b as f64).sum();
-                    let g = got[t * take + r] as f64;
-                    assert!((g - want).abs() < 1e-3 * (1.0 + want.abs()), "{ty:?} t{t} r{r}: gpu {g} cpu {want}");
-                }
+            // One token, a part of a tile, a full one and several with a rest.
+            for n in [1, 3, 8, 19] {
+                check_product(&*acc, id, ty, &data, cols, n, &mut seed);
             }
         }
     }

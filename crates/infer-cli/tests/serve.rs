@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tiny::{model_and_numbers, model_file, model_with, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
+use tiny::{model_and_numbers, model_file, model_with, model_with_all, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
 
 /// A folder of its own for the model and the program's data, removed at the end.
 struct Dir(PathBuf);
@@ -232,6 +232,8 @@ fn describes_the_model_and_counts_tokens() {
     assert_eq!(count(json!({ "model": "x", "content": "abc" })), 3);
     assert_eq!(count(json!({ "content": "" })), 0);
     assert_eq!(count(json!({ "content": "abc", "add_special": true })), 4);
+    assert_eq!(count(json!({ "content": "", "add_special": true })), 1, "the start token");
+    assert_eq!(count(json!({ "add_special": true })), 0);
     let (_, prompt) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "say hello" }] }));
     assert_eq!(prompt, json!({ "prompt": "user: say hello\n<|hello|>" }));
     // Draggy follows the load over HTTP/1.0, where the end of the connection ends the feed.
@@ -279,6 +281,23 @@ fn streams_a_reply() {
     assert_eq!(whole["usage"]["completion_tokens"], 5);
     let (_, raw) = s.post("/v1/completions", json!({ "prompt": "<|hello|>", "temperature": 0 }));
     assert_eq!((raw["object"].as_str(), raw["choices"][0]["text"].as_str()), (Some("text_completion"), Some("Hello world")));
+}
+
+#[test]
+fn guessing_ahead_changes_no_reply() {
+    let replies = |draft: &str| {
+        let s = Server::start_with(256, "127.0.0.1", |mut c| {
+            c.args(["--draft", draft]);
+            c
+        });
+        // The second request reads what the first one left in the cache.
+        ["the hen in the tin the hen in the tin", "the hen in the tin"].map(|word| {
+            let (status, v) = s.chat(word, json!({"temperature": 0, "max_tokens": 40}));
+            assert_eq!(status, 200, "{v}");
+            (v["choices"][0].clone(), v["usage"]["completion_tokens"].clone())
+        })
+    };
+    assert_eq!(replies("0"), replies("8"));
 }
 
 #[test]
@@ -891,11 +910,95 @@ fn a_tool_call_in_the_format_of_the_template_is_read_and_limited() {
     assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "light", "{v}");
 }
 
+#[test]
+fn requests_with_tools_use_the_template_for_them() {
+    const TOOLS: &str = "tokenizer.chat_template.tool_use";
+    // Like the usual template of Command R7B, this one knows no tools and refuses their results.
+    let usual = "{% for m in messages %}{% if m.role == 'tool' %}{{ raise_exception('no such role') }}{% endif %}usual {{ m.content }} {% endfor %}";
+    let start = |templates: &[(&str, &str)]| Server::start_model(4096, &model_with_all(templates, &[], 32), "127.0.0.1", |c| c);
+    let ask = |s: &Server, messages: &Value, more: Value| {
+        let mut body = json!({ "messages": messages });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", body)
+    };
+    let prompt = |s: &Server, messages: &Value, more: Value| {
+        let (status, v) = ask(s, messages, more);
+        assert_eq!(status, 200, "{v}");
+        v["prompt"].as_str().unwrap().to_string()
+    };
+    let hi = json!([{ "role": "user", "content": "call" }]);
+    let called = json!([
+        { "role": "user", "content": "call" },
+        { "role": "assistant", "content": "", "tool_calls": [{ "type": "function", "id": "1", "function": { "name": "light", "arguments": "{}" } }] },
+        { "role": "tool", "tool_call_id": "1", "content": "on" },
+    ]);
+
+    let s = start(&[("tokenizer.chat_template", usual), (TOOLS, TEMPLATE)]);
+    for none in [json!({}), json!({ "tools": [] }), json!({ "tools": null })] {
+        assert_eq!(prompt(&s, &hi, none), "usual call ");
+    }
+    assert!(prompt(&s, &hi, json!({ "tools": light() })).starts_with("light {\"name\""));
+    refused(ask(&s, &called, json!({})), 400, "E2401");
+    for choice in ["auto", "none"] {
+        let text = prompt(&s, &called, json!({ "tools": light(), "tool_choice": choice }));
+        assert!(text.contains("tool: on\n"), "{text}");
+    }
+    // How this model writes its calls stands only in the template for tools.
+    let (_, v) = s.chat("call", json!({ "tools": light() }));
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": true}" }), "{v}");
+    let (_, props) = s.get("/props");
+    assert_eq!((&props["chat_template"], &props["chat_template_tool_use"]), (&json!(usual), &json!(TEMPLATE)));
+
+    // The same goes for the marks of its reasoning.
+    let marked = format!("{}{{# [SYSTEM_PROMPT] [/THINK] #}}", TEMPLATE.replace("<think></think>", ""));
+    let s = start(&[("tokenizer.chat_template", &format!("{usual}<|mistral|>")), (TOOLS, &marked)]);
+    let (_, v) = s.chat("mistral", json!({ "tools": light() }));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Done!!", "reasoning_content": "Well." }));
+
+    // A model with only that one uses it for every chat.
+    let s = start(&[(TOOLS, TEMPLATE)]);
+    assert!(prompt(&s, &hi, json!({})).starts_with("user: call\n"));
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+
+    // One that can't be read is left out.
+    for bad in ["{% if %}", ""] {
+        let s = start(&[("tokenizer.chat_template", usual), (TOOLS, bad)]);
+        assert_eq!(prompt(&s, &hi, json!({ "tools": light() })), "usual call ");
+        assert!(s.get("/props").1.get("chat_template_tool_use").is_none());
+    }
+}
+
 /// A server with the usual template, but with these texts for earlier calls and for the marks of its reasoning.
 fn with_own_marks(calls: &str, marks: &str) -> Server {
     let calls = format!("{{% for c in m.tool_calls %}}{calls}{{% endfor %}}{{# {marks} #}}");
     let template = TEMPLATE.replace(ASKS[0], "").replace(CALLS, &calls).replace("<think></think>", "");
     Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c)
+}
+
+#[test]
+fn reads_the_messages_and_the_calls_of_muse_glimmer() {
+    let template = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{% if m.role != 'assistant' %}<|start|>{{ m.role }}<|message|>{{ m.content }}\
+        {% else %}{% if m.reasoning_content %}<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>{% endif %}\
+        {% for c in m.tool_calls %}<|start|>assistant to={{ c.function.name }}<|message|><atem:function_calls>\n<atem:invoke name=\"{{ c.function.name }}\">\n\
+        {% for k, v in c.function.arguments | items %}<atem:parameter name=\"{{ k }}\">{% if v is string %}{{ v }}{% else %}{{ v | tojson }}{% endif %}</atem:parameter>\n{% endfor %}\
+        </atem:invoke>\n</atem:function_calls>{% else %}<|start|>assistant to=user<|message|>{{ m.content }}{% endfor %}{% endif %}<|eot|>{% endfor %}\
+        {% if add_generation_prompt %}<|start|>assistant<|{{ messages[-1].content.split(' ')[-1] }}|>{% endif %}";
+    let s = Server::start_model(4096, &model_with(template), "127.0.0.1", |c| c);
+    let (_, v) = s.chat("muse", json!({ "tools": light() }));
+    let message = &v["choices"][0]["message"];
+    assert_eq!((&message["reasoning_content"], &message["content"]), (&json!("Hm."), &json!("")), "{v}");
+    assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": true}" }), "{v}");
+    let (_, v) = s.chat("hello", json!({ "tools": light(), "tool_choice": "required" }));
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "light", "{v}");
+    // A reply that the client began is for the user.
+    let begun = |more: Value| {
+        let mut begun = json!({ "role": "assistant", "content": "So" });
+        begun.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] })).1["prompt"].clone()
+    };
+    assert_eq!(begun(json!({})), "<|start|>user<|message|>x<|eot|><|start|>assistant<|x|> to=user<|message|>So");
+    let thought = " to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>So";
+    assert_eq!(begun(json!({ "reasoning_content": "hm" })), format!("<|start|>user<|message|>x<|eot|><|start|>assistant<|x|>{thought}"));
 }
 
 /// `none` asks for no reasoning, also where a template only knows other words.

@@ -338,8 +338,10 @@ impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer> {
         let missing = |what: &str| Error::new(Code::MissingTokenizer, "model has no embedded tokenizer").with_detail(what.to_string());
         let model_name = g.get_str("tokenizer.ggml.model").ok_or_else(|| missing("tokenizer.ggml.model"))?;
-        let tokens = g.get("tokenizer.ggml.tokens").and_then(str_arr).ok_or_else(|| missing("tokenizer.ggml.tokens"))?;
-        let n = tokens.len();
+        let no_tokens = || missing("tokenizer.ggml.tokens");
+        let entry = g.get("tokenizer.ggml.tokens").ok_or_else(no_tokens)?;
+        let raw = entry.as_arr().ok_or_else(no_tokens)?;
+        let n = raw.len();
         let mut kinds: Vec<TokKind> = match g.get("tokenizer.ggml.token_type").and_then(Value::as_arr) {
             Some(a) if a.len() == n => a
                 .iter()
@@ -361,15 +363,16 @@ impl Tokenizer {
         let gemma4 = model_name == "gemma4";
         let bpe = gemma4 || model_name == "gpt2";
         let merges = g.get("tokenizer.ggml.merges").and_then(Value::as_arr);
-        // The two tables take most of the time that a tokenizer needs.
+        // The tables take most of the time that a tokenizer needs, so the map of ids is built beside the others.
         let ids = || {
             let mut ids = HashMap::with_capacity(n);
-            for (i, t) in tokens.iter().enumerate() {
-                ids.entry(t.clone()).or_insert(i as u32);
+            for (i, t) in raw.iter().filter_map(Value::as_str).enumerate() {
+                ids.entry(t.to_string()).or_insert(i as u32);
             }
             ids
         };
-        let (ids, ranks) = both("vocabulary", ids, || merges.filter(|_| bpe).and_then(ranks));
+        let (ids, (tokens, ranks)) = both("vocabulary", ids, || (str_arr(entry), merges.filter(|_| bpe).and_then(ranks)));
+        let tokens = tokens.ok_or_else(no_tokens)?;
         let id_of = |k: &str| g.get_u64(k).filter(|v| (*v as usize) < n).map(|v| v as u32);
         let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("default");
         let (eos, eot) = (id_of("tokenizer.ggml.eos_token_id"), id_of("tokenizer.ggml.eot_token_id"));
@@ -380,8 +383,7 @@ impl Tokenizer {
             let mut s: Vec<(String, u32)> = tokens
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| !t.is_empty())
-                .filter(|(i, _)| matches!(kinds[*i], TokKind::Control | TokKind::UserDefined) || gemma4 && kinds[*i] == TokKind::Unknown)
+                .filter(|(i, t)| !t.is_empty() && matches!(kinds[*i], TokKind::Control | TokKind::UserDefined | TokKind::Unknown))
                 .map(|(i, t)| (t.clone(), i as u32))
                 .collect();
             s.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
@@ -683,20 +685,20 @@ impl Tokenizer {
         }
         // Added tokens that aren't control tokens are found in any text, as in llama.cpp.
         let specials = find_specials(&self.specials, text, |id| parse_special || self.kinds[id as usize] == TokKind::UserDefined);
-        let (mut first_text, mut at) = (true, 0);
+        let mut at = 0;
         for (start, end, special) in specials.into_iter().map(|(start, end, id)| (start, end, Some(id))).chain([(text.len(), 0, None)]) {
             let part = &text[at..start];
             if !part.is_empty() {
                 match self.model {
                     Model::Bpe => self.encode_bpe(part, &mut out),
-                    Model::Spm if first_text && self.add_space_prefix => self.encode_spm(&format!(" {part}"), &mut out),
+                    // Each part gets the space, not only the first one.
+                    Model::Spm if self.add_space_prefix => self.encode_spm(&format!(" {part}"), &mut out),
                     Model::Spm => self.encode_spm(part, &mut out),
                     Model::Gemma4 => self.encode_gemma4(part, &mut out),
                     Model::WordPiece(longest) => {
                         wordpiece::encode(part, &self.ids, longest, self.unknown.expect("set with the model"), &mut out)
                     }
                 }
-                first_text = false;
             }
             out.extend(special);
             at = end;
@@ -1182,6 +1184,22 @@ mod tests {
         assert_eq!(tk.encode("a<think>a", false, false), [0, 1, 0]);
         assert_eq!(tk.encode("a<|end|>", false, true), [0, 2]);
         assert!(!tk.encode("a<|end|>", false, false).contains(&2));
+    }
+
+    /// As in llama.cpp, where a text after a special token gets its space like the first one.
+    #[test]
+    fn a_space_goes_in_front_of_every_text() {
+        let mut tk = tokenizer(["\u{2581}", "a", "\u{2581}a", "<s>", "  "].map(String::from).to_vec());
+        tk.model = Model::Spm;
+        (tk.kinds[3], tk.kinds[4]) = (TokKind::Control, TokKind::UserDefined);
+        tk.specials = vec![("<s>".into(), 3), ("  ".into(), 4)];
+        for (space, with_specials, plain) in
+            [(true, vec![2, 3, 2, 4, 2, 3, 3], vec![2, 4, 2]), (false, vec![1, 3, 1, 4, 1, 3, 3], vec![1, 4, 1])]
+        {
+            tk.add_space_prefix = space;
+            assert_eq!(tk.encode("a<s>a  a<s><s>", false, true), with_specials);
+            assert_eq!(tk.encode("a  a", false, false), plain);
+        }
     }
 
     #[test]
