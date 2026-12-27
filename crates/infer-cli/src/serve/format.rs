@@ -781,6 +781,29 @@ pub mod tests {
         assert!(!fits(Choice::Must, false, &one("rm")) && !fits(Choice::Must, false, " to=user<|message|>hi"));
     }
 
+    /// Command R7B writes a plan before its calls, and its template always leaves room for one.
+    #[test]
+    fn a_plan_is_no_part_of_a_call() {
+        let call =
+            "{{ '\\n' }}    {\"tool_call_id\": \"{{ loop.index0 }}\", \"tool_name\": \"{{ f.name }}\", \"parameters\": {{ f.arguments | tojson }}}";
+        let template =
+            template("<|START_THINKING|>{{ m.tool_plan }}<|END_THINKING|><|START_ACTION|>[", call, ",", "{{ '\n' }}]<|END_ACTION|>");
+        let format = round_trip(&template, "<s>", &["<|end|>"]).unwrap();
+        assert!(format.open == "<|START_ACTION|>" && format.several && !format.alone, "{format:?}");
+        let tools = [Tool { name: "edit", parameters: None }];
+        let fits = |split: &Split, text: &str| {
+            let mut m = Matcher::new(format.grammar(&tools, Choice::Must, false, split, &Meter::default()).unwrap()).unwrap();
+            m.advance(text.as_bytes()).unwrap() && m.may_end()
+        };
+        let call = "<|START_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool_name\": \"edit\", \"parameters\": {}}\n]<|END_ACTION|>";
+        let marks = Marks::of(&template).unwrap();
+        for plan in ["", "<|START_THINKING|><|END_THINKING|>", "<|START_THINKING|>I look at <|START_ACTION|>.<|END_THINKING|>"] {
+            assert!(fits(&Split::maybe(marks), &format!("{plan}{call}")), "{plan}");
+        }
+        assert!(fits(&Split::inside(marks), &format!("I look.<|END_THINKING|>{call}")));
+        assert!(!fits(&Split::maybe(marks), &format!("I look.{call}")));
+    }
+
     #[test]
     fn a_template_without_a_format_has_none() {
         let of = |template: &str| {

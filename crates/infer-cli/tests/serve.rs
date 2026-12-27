@@ -1009,6 +1009,36 @@ fn with_own_marks(calls: &str, marks: &str) -> Server {
 }
 
 #[test]
+fn a_plan_before_a_call_is_reasoning() {
+    let template = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}<|{{ m.role }}|>\
+        {% if m.tool_calls %}<|START_THINKING|>{{ m.tool_plan }}<|END_THINKING|><|START_ACTION|>[\n\
+        {% for c in m.tool_calls %}    {\"tool_call_id\": \"{{ loop.index0 }}\", \"tool_name\": \"{{ c.function.name }}\", \"parameters\": {{ c.function.arguments | tojson }}}{% if not loop.last %},{% endif %}{{ '\\n' }}{% endfor %}\
+        ]<|END_ACTION|>{% else %}{{ m.content }}{% endif %}<|end|>{% endfor %}{% if add_generation_prompt %}<|{{ messages[-1].content.split(' ')[-1] }}|>{% endif %}";
+    let s = Server::start_model(4096, &model_with(template), "127.0.0.1", |c| c);
+    let light_on = json!({ "name": "light", "arguments": "{\"on\": true}" });
+    for (ask, plan) in [("command", "I look it up."), ("planned", "First <|END_of it.")] {
+        for choice in ["auto", "required"] {
+            let more = json!({ "tools": light(), "tool_choice": choice });
+            let (_, v) = s.chat(ask, more.clone());
+            let message = &v["choices"][0]["message"];
+            assert_eq!((&message["reasoning_content"], &message["content"]), (&json!(plan), &json!("")), "{v}");
+            assert_eq!(message["tool_calls"][0]["function"], light_on, "{v}");
+            let ev = s.stream(ask, more);
+            assert_eq!((pieces(&ev, "reasoning_content").concat(), pieces(&ev, "content").concat()), (plan.into(), String::new()));
+            let calls: Vec<_> = ev.iter().filter_map(|e| e["choices"][0]["delta"].get("tool_calls")).map(|c| &c[0]["function"]).collect();
+            let arguments: String = calls.iter().filter_map(|c| c["arguments"].as_str()).collect();
+            assert_eq!(json!({ "name": calls[0]["name"], "arguments": arguments }), light_on, "{ev:?}");
+        }
+    }
+    // The plan stands before the call in the next prompt too.
+    let call = json!({ "type": "function", "id": "x", "function": light_on });
+    let old = json!([{ "role": "user", "content": "a" }, { "role": "assistant", "reasoning_content": "Hm.", "tool_calls": [call] },
+        { "role": "tool", "tool_call_id": "x", "content": "on" }]);
+    let prompt = s.post("/apply-template", json!({ "messages": old, "add_generation_prompt": false })).1["prompt"].to_string();
+    assert!(prompt.contains("<|START_THINKING|>Hm.<|END_THINKING|><|START_ACTION|>["), "{prompt}");
+}
+
+#[test]
 fn reads_the_messages_and_the_calls_of_muse_glimmer() {
     let template = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{% if m.role != 'assistant' %}<|start|>{{ m.role }}<|message|>{{ m.content }}\
         {% else %}{% if m.reasoning_content %}<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>{% endif %}\
