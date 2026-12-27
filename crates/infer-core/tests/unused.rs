@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::decoder::{gemma2, gemma3, granite, minicpm, minicpm_long};
+use common::decoder::{cohere2, cohere2_list, gemma2, gemma3, granite, minicpm, minicpm_long};
 use common::encoder::{modern, modern_first, nomic, nomic_first};
 use common::gemma4::{gemma4, gemma4_plain};
 use common::nemochonk::{nemochonk, nemochonk_plain};
@@ -52,6 +52,8 @@ fn all() -> Vec<Gguf> {
         granite(),
         minicpm(),
         minicpm_long(),
+        cohere2(),
+        cohere2_list(),
         model(&split()),
         model(&joined()),
         model(&experts()),

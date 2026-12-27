@@ -28,7 +28,8 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   src/models/minicpm5-moe.cpp at the same commit, LFM3 (lfm3.rs and
   short_conv.rs) follows src/models/lfm3.cpp and src/models/lfm-base.cpp
   there, Muse Glimmer (muse_glimmer.rs) follows src/models/muse-glimmer.cpp,
-  MiniCPM (minicpm.rs) follows src/models/minicpm.cpp and granite.cpp, and the
+  MiniCPM (minicpm.rs) follows src/models/minicpm.cpp and granite.cpp, Command
+  R7B and Command A (cohere2.rs) follow src/models/cohere2.cpp, and the
   scores in gated.json and options.json in crates/infer-core/tests/data were
   computed with llama.cpp.
   How the server finds out the format of tool calls from a chat template

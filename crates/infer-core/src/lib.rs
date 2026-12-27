@@ -3,6 +3,7 @@
 
 pub mod accel;
 mod block_index;
+mod cohere2;
 pub mod config;
 pub mod cpu;
 mod delta_net;

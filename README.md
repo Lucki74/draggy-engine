@@ -77,6 +77,7 @@ Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux
 | Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
 | Gemma 4 without experts, text only | `gemma4` | GGUF |
 | MiniCPM 1, 2 and 4 without experts | `minicpm` | GGUF |
+| Command R7B and Command A | `cohere2` | GGUF |
 | MiniCPM5 with experts | `minicpm5_moe` | GGUF |
 | LFM3 | `lfm3` | GGUF |
 | Muse Glimmer, text only | `muse-glimmer` | GGUF |
@@ -101,6 +102,8 @@ MiniCPM (`minicpm`) runs on the CPU, and MiniCPM4 0.5B matches llama.cpp there. 
 LFM3 (`lfm3`) runs on the CPU, and LFM3 1.7B matches llama.cpp there. Most of its layers remember only the last few tokens in place of a cache, so cutting a chat back can mean that some of it is read again. The engine reads its tool calls. `vulkan-graph` doesn't support it, and no other backend has been tried.
 
 Muse Glimmer (`muse-glimmer`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of Muse Glimmer 1.5 30B match too. Nobody has run the real model, whose smallest file is over 10 GB. The engine reads its reasoning and its tool calls, which are tested with made-up replies. It can't look at pictures.
+
+Command R7B and Command A (`cohere2`) have only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat templates of Command R7B match too. The engine reads its tool calls, but it doesn't let the model write the short plan that usually comes before one. Nobody has run a real one, whose smallest file is 3.1 GB.
 
 ModernBERT (`modern-bert`) runs on the CPU, and two files of Bekko Embedding match llama.cpp there. The tokens are the same, and the vectors are as close as two ways of running llama.cpp are to each other.
 
@@ -280,7 +283,7 @@ Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS,
 
 A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
 
-CI compares twenty-nine small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type, three the LFM3 type, three the Muse Glimmer type, and two are Gemma 4 models. Three are NemoChonk models, one of which has a text long enough for its index. The other nine are two Gemma 2 models, a Gemma 3, a Granite, a Mistral 3, two MiniCPM models and two plain Llama models, one that splits numbers like NemoChonk and one with a SentencePiece vocabulary. The weights are made up, so they show that the math matches and not that the text is good.
+CI compares thirty-one small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type, three the LFM3 type, three the Muse Glimmer type, and two are Gemma 4 models. Three are NemoChonk models, one of which has a text long enough for its index. The other eleven are two Gemma 2 models, a Gemma 3, a Granite, a Mistral 3, two MiniCPM models, two Command models and two plain Llama models, one that splits numbers like NemoChonk and one with a SentencePiece vocabulary. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
 
