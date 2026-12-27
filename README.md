@@ -203,7 +203,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 | --- | --- |
 | `GET /health` | 200 when the model is loaded, 503 before that |
 | `GET /props`, `GET /v1/models` | The model, its context length and the default settings |
-| `GET /models/sse` | An event when the model has loaded |
+| `GET /models/sse` | How far the model has loaded, then `loaded`, or `unloaded` with the error if it could not be loaded |
 | `POST /v1/chat/completions` | A chat reply, whole or as a stream |
 | `POST /v1/completions` | The continuation of a text |
 | `POST /tokenize`, `POST /apply-template` | The tokens of a text, and the prompt made from a list of messages |
