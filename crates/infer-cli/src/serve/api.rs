@@ -595,7 +595,9 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     if continues {
         let marks = marks.unwrap_or(&MARKS[0]);
         split = Split::answer(marks);
-        if !begun.0.is_empty() {
+        if begun.0.is_empty() {
+            text.push_str(&marks.header.map_or(String::new(), |h| h.user()));
+        } else {
             let [opened, ending, closed] = marks.space;
             if !end.ends_with(marks.open) {
                 text.push_str(&[marks.open, opened].concat());
