@@ -1,6 +1,9 @@
 //! The key and value cache of a layer, and attention over it. Queries that read the same cached head
 //! are answered together, a block of cached rows at a time, so a block is read and converted once.
 //!
+//! A query with many rows sums them a chunk at a time and puts the chunks together in order. So one
+//! token with a long text can give each chunk to a thread, and gets the same bits as in a batch.
+//!
 //! Scores and sums both come from one loop that adds 64 values times a number. For the scores the
 //! keys lie with 64 rows side by side, one group for each dimension.
 
@@ -258,6 +261,14 @@ type Sees<'a> = &'a (dyn Fn(usize, usize) -> bool + Sync);
 pub const BLOCK: usize = 64;
 /// Queries answered together at most.
 const QUERIES: usize = 32;
+/// Rows that are summed on their own before they join the sums of the rows ahead of them.
+const CHUNK: usize = 8 * BLOCK;
+/// Rows in this many chunks are summed by chunk. Fewer would give too few and uneven tasks.
+const SPLIT: usize = 4;
+
+fn by_chunk(rows: &Range<usize>) -> bool {
+    !rows.is_empty() && rows.end.div_ceil(CHUNK) - rows.start / CHUNK >= SPLIT
+}
 
 /// One head of one token: its query, the cached rows it sees, and its sums so far.
 struct Query<'a> {
@@ -291,45 +302,133 @@ impl Attention<'_> {
         // Queries `head * per_head ..` read cached head `head`.
         let group = heads / cached;
         let per_head = n * group;
+        let out = Parts::new(out);
+        // Query `h` of token `token`, adding into `out`. Its sink takes part from the start.
+        let query = |token: usize, h: usize, out| {
+            let Range { start: from, end: to } = rows(token);
+            let sink = self.sinks.map(|s| s[h]);
+            let at = (token * heads + h) * dim;
+            let top = sink.unwrap_or(f32::NEG_INFINITY);
+            let sum = if sink.is_some() { 1.0 } else { 0.0 };
+            Query { q: &q[at..at + dim], token, from, to, top, sum, out }
+        };
+        // One token has only a few queries for each cached head, which leaves threads idle and has
+        // each of them read the same rows. With many rows, a thread takes a chunk of them instead.
+        let seen = rows(0);
+        if n == 1 && by_chunk(&seen) && pool.threads() > 1 {
+            let chunks = seen.start / CHUNK..seen.end.div_ceil(CHUNK);
+            let count = chunks.len();
+            let mut sums = vec![0f32; cached * count * group * dim];
+            let mut tops = vec![(0f32, 0f32); cached * count * group];
+            let (to_sums, to_tops) = (Parts::new(&mut sums), Parts::new(&mut tops));
+            pool.run(cached * count, |i| {
+                let (head, part) = (i / count, i % count);
+                // SAFETY: the sums and tops of a chunk of a head are in one task only.
+                let (sums, tops) = unsafe { (to_sums.slice(i * group * dim, group * dim), to_tops.slice(i * group, group)) };
+                let mut queries: Vec<Query> = sums
+                    .chunks_exact_mut(dim)
+                    .enumerate()
+                    .map(|(j, sums)| {
+                        let mut q = query(0, head * group + j, sums);
+                        if part > 0 {
+                            (q.top, q.sum) = (f32::NEG_INFINITY, 0.0);
+                        }
+                        q
+                    })
+                    .collect();
+                let start = (chunks.start + part) * CHUNK;
+                answer(cpu, cpu, self, head, start..start + CHUNK, &mut queries);
+                tops.iter_mut().zip(&queries).for_each(|(to, q)| *to = (q.top, q.sum));
+            });
+            for h in 0..heads {
+                // SAFETY: the tasks are done, and each head is taken once.
+                let out = unsafe { out.slice(h * dim, dim) };
+                let at = |part: usize| h / group * count * group + part * group + h % group;
+                let (mut top, mut sum) = tops[at(0)];
+                out.copy_from_slice(&sums[at(0) * dim..][..dim]);
+                for part in 1..count {
+                    let i = at(part);
+                    let (next_top, next_sum) = tops[i];
+                    let mut q = Query { q: &[], token: 0, from: 0, to: 0, top: next_top, sum: next_sum, out: &mut sums[i * dim..][..dim] };
+                    join(cpu, top, sum, out, &mut q);
+                    (top, sum) = (q.top, q.sum);
+                    out.copy_from_slice(q.out);
+                }
+                out.iter_mut().for_each(|o| *o *= 1.0 / sum);
+            }
+            return;
+        }
         let tile = (per_head * cached / pool.threads()).clamp(1, QUERIES.min(per_head.max(1)));
         let tiles = per_head.div_ceil(tile);
-        let out = Parts::new(out);
         pool.run(cached * tiles, |i| {
             let (head, first) = (i / tiles, i % tiles * tile);
             let mut queries: Vec<Query> = (first..(first + tile).min(per_head))
                 .map(|j| {
                     let (token, h) = (j / group, head * group + j % group);
-                    let at = (token * heads + h) * dim;
-                    let Range { start: from, end: to } = rows(token);
-                    let sink = self.sinks.map(|s| s[h]);
                     // SAFETY: each head of each token is in one task only.
-                    let out = unsafe { out.slice(at, dim) };
+                    let out = unsafe { out.slice((token * heads + h) * dim, dim) };
                     out.fill(0.0);
-                    Query {
-                        q: &q[at..at + dim],
-                        token,
-                        from,
-                        to,
-                        top: sink.unwrap_or(f32::NEG_INFINITY),
-                        sum: if sink.is_some() { 1.0 } else { 0.0 },
-                        out,
-                    }
+                    query(token, h, out)
                 })
                 .collect();
-            answer(cpu, cpu, self, head, &mut queries);
+            let from = queries.iter().map(|q| q.from).min().unwrap_or(0);
+            let to = queries.iter().map(|q| q.to).max().unwrap_or(0);
+            if !queries.iter().any(|q| by_chunk(&(q.from..q.to))) {
+                answer(cpu, cpu, self, head, from..to, &mut queries);
+            } else {
+                // The sums of the chunks before this one, for the queries that began in one of them.
+                let mut before = vec![0f32; queries.len() * dim];
+                let mut tops = vec![None; queries.len()];
+                for chunk in from / CHUNK..to.div_ceil(CHUNK) {
+                    let start = chunk * CHUNK;
+                    for ((q, before), top) in queries.iter_mut().zip(before.chunks_exact_mut(dim)).zip(&mut tops) {
+                        *top = (by_chunk(&(q.from..q.to)) && q.from < start && start < q.to).then_some((q.top, q.sum));
+                        if top.is_some() {
+                            before.copy_from_slice(q.out);
+                            q.out.fill(0.0);
+                            (q.top, q.sum) = (f32::NEG_INFINITY, 0.0);
+                        }
+                    }
+                    answer(cpu, cpu, self, head, start..start + CHUNK, &mut queries);
+                    for ((q, before), top) in queries.iter_mut().zip(before.chunks_exact(dim)).zip(&tops) {
+                        if let Some((top, sum)) = *top {
+                            join(cpu, top, sum, before, q);
+                        }
+                    }
+                }
+            }
+            for q in queries {
+                let s = 1.0 / q.sum;
+                q.out.iter_mut().for_each(|o| *o *= s);
+            }
         });
     }
 }
 
 per_level! {
-    fn answer = answer_body(cpu: Cpu, a: &Attention, head: usize, queries: &mut [Query])
+    fn answer = answer_body(cpu: Cpu, a: &Attention, head: usize, rows: Range<usize>, queries: &mut [Query])
+}
+
+per_level! {
+    fn join = join_body(top: f32, sum: f32, out: &[f32], q: &mut Query)
+}
+
+/// Puts the sums `top`, `sum` and `out` of earlier rows in front of those of `q`.
+#[inline(always)]
+fn join_body<const F: bool>(top: f32, sum: f32, out: &[f32], q: &mut Query) {
+    let most = if top > q.top { top } else { q.top };
+    // Both sums are relative to the exponential of their own largest score.
+    let [a, b] = [top, q.top].map(|t| if t == most { 1.0 } else { exp::<F>(t - most) });
+    q.top = most;
+    q.sum = sum * a + q.sum * b;
+    q.out.iter_mut().zip(out).for_each(|(to, o)| *to = *o * a + *to * b);
 }
 
 #[inline(always)]
-fn answer_body<const F: bool>(cpu: Cpu, a: &Attention, head: usize, queries: &mut [Query]) {
+fn answer_body<const F: bool>(cpu: Cpu, a: &Attention, head: usize, rows: Range<usize>, queries: &mut [Query]) {
     let dim = a.cache.dim;
-    let from = queries.iter().map(|q| q.from).min().unwrap_or(0);
-    let to = queries.iter().map(|q| q.to).max().unwrap_or(0);
+    let from = queries.iter().map(|q| q.from).min().unwrap_or(0).max(rows.start);
+    let to = queries.iter().map(|q| q.to).max().unwrap_or(0).min(rows.end);
     let mut both = vec![0f32; 2 * BLOCK * dim];
     let (keys, values) = both.split_at_mut(BLOCK * dim);
     for block in from / BLOCK..to.div_ceil(BLOCK) {
@@ -376,10 +475,6 @@ fn answer_body<const F: bool>(cpu: Cpu, a: &Attention, head: usize, queries: &mu
             q.sum += total(&scores);
             add_rows(cpu, q.out, &values[seen.start * dim..seen.end * dim], &scores[seen]);
         }
-    }
-    for q in queries {
-        let s = 1.0 / q.sum;
-        q.out.iter_mut().for_each(|o| *o *= s);
     }
 }
 
@@ -616,6 +711,43 @@ mod tests {
                 ring.put_back(&rows);
                 step(&mut whole, &mut ring, row, 5);
                 step(&mut whole, &mut ring, row + 5, longest);
+            }
+        }
+    }
+
+    /// One token over many chunks, which the threads share, gives the bits of a batch, and both follow the formula.
+    #[test]
+    fn a_split_token_gets_the_bits_of_a_batch() {
+        const N: usize = 3;
+        let rows = SPLIT * CHUNK + 100;
+        assert!(by_chunk(&(70..rows)) && !by_chunk(&(0..CHUNK)));
+        let pool = Pool::new(3);
+        for (softcap, sinks, hides) in [(0.0, false, false), (5.0, true, false), (0.0, true, true)] {
+            let c = Case { kind: KvType::F16, heads: 4, cached: 2, dim: 16, window: rows - 70, softcap, sinks, hides };
+            let size = rows * c.cached * c.dim;
+            let sink = noise(c.heads, 5, 6.0);
+            // Hides whole chunks too.
+            let sees = |t: usize, r: usize| (r / CHUNK) % 3 != 1 && (t + r) % 5 != 0;
+            for cpu in Cpu::all() {
+                let mut cache = Cache::new(c.kind, rows, c.cached, c.dim);
+                cache.store(cpu, &pool, 0, &noise(size, 1, 4.0), &noise(size, 2, 2.0));
+                let sinks = c.sinks.then_some(&sink[..]);
+                let sees = c.hides.then_some(&sees as Sees);
+                let a = Attention { cache: &cache, heads: c.heads, scale: 0.7, softcap, window: c.window, sinks, sees };
+                let q = noise(N * c.heads * c.dim, 3, 4.0);
+                let mut out = vec![f32::NAN; q.len()];
+                a.run(cpu, &pool, &q, rows - N, &mut out);
+                for (got, want) in out.iter().zip(plain(&c, &a, &q, rows - N)) {
+                    assert!((got - want).abs() < 2e-5, "{} softcap {softcap}: {got} {want}", cpu.name());
+                }
+                // The batch counts its tokens from the first query, and so must a token alone.
+                for (t, (q, batch)) in q.chunks(c.heads * c.dim).zip(out.chunks(c.heads * c.dim)).enumerate() {
+                    let alone = |_: usize, r: usize| sees.is_none_or(|sees| sees(t, r));
+                    let a = Attention { sees: c.hides.then_some(&alone as Sees), ..a };
+                    let mut one = vec![f32::NAN; q.len()];
+                    a.run(cpu, &pool, q, rows - N + t, &mut one);
+                    assert!(one.iter().zip(batch).all(|(a, b)| a.to_bits() == b.to_bits()), "{} softcap {softcap} token {t}", cpu.name());
+                }
             }
         }
     }
