@@ -39,7 +39,7 @@ The goal is to run text models inside the [Draggy](https://github.com/Lucki74/dr
 
 ## Quick start
 
-You need a stable [Rust](https://rustup.rs) toolchain, 1.90 or newer, and a C compiler, which builds the bundled SQLite. On Windows that is the C++ workload of Visual Studio or its Build Tools, and rustup [offers to install it](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
+You need a stable [Rust](https://rustup.rs) toolchain, 1.95 or newer, and a C compiler, which builds the bundled SQLite. On Windows that is the C++ workload of Visual Studio or its Build Tools, and rustup [offers to install it](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
 
 ```bash
 cargo build --release -j 4
@@ -96,7 +96,7 @@ MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the 
 
 LFM3 (`lfm3`) runs on the CPU, and LFM3 1.7B matches llama.cpp there. Most of its layers remember only the last few tokens in place of a cache, so cutting a chat back can mean that some of it is read again. The engine reads its tool calls. `vulkan-graph` doesn't support it, and no other backend has been tried.
 
-Muse Glimmer (`muse-glimmer`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of Muse Glimmer 1.5 30B match too. Nobody has run the real model, whose smallest file is over 10 GB. The engine doesn't read its tool calls, so they stay in the text, and it can't look at pictures.
+Muse Glimmer (`muse-glimmer`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of Muse Glimmer 1.5 30B match too. Nobody has run the real model, whose smallest file is over 10 GB. The engine reads its reasoning and its tool calls, which are tested with made-up replies. It can't look at pictures.
 
 NemoChonk (`nemochonk`) has only run small made-up models on the CPU, which match llama.cpp, and its tokenizer matches with the real vocabulary. Nobody has run the real model, whose smallest file is 21.5 GB. In texts of more than 2,048 tokens, an index picks the tokens that some of its layers look at. When several tokens fit equally well, the engine picks the same ones as llama.cpp built with GCC. Another build of llama.cpp may pick others. The prompts from its chat template match llama.cpp, and its tool calls are tested with made-up replies.
 
@@ -185,7 +185,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
 | `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
 | `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead, and `vulkan-graph` ignores it |
-| `DRAGGY_DRAFT=4` | Makes `chat` and `run` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` doesn't use it. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
+| `DRAGGY_DRAFT=4` | Makes `chat`, `run` and `serve` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` also takes `--draft 4`. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
 </details>
@@ -203,7 +203,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 | --- | --- |
 | `GET /health` | 200 when the model is loaded, 503 before that |
 | `GET /props`, `GET /v1/models` | The model, its context length and the default settings |
-| `GET /models/sse` | An event when the model has loaded |
+| `GET /models/sse` | How far the model has loaded, then `loaded`, or `unloaded` with the error if it could not be loaded |
 | `POST /v1/chat/completions` | A chat reply, whole or as a stream |
 | `POST /v1/completions` | The continuation of a text |
 | `POST /tokenize`, `POST /apply-template` | The tokens of a text, and the prompt made from a list of messages |
@@ -221,7 +221,7 @@ curl http://127.0.0.1:8081/v1/embeddings -d '{"input": ["a cat", "a dog"]}'
 
 It answers only `GET /health` and `POST /v1/embeddings`, and runs on the CPU. `input` is a text, a list of token ids, or a list of up to 2,048 of these. `encoding_format` can be `float` or `base64`. Vectors from the engine and from llama.cpp differ slightly, so don't mix them in one index.
 
-A request can limit what the model writes with a GBNF `grammar`, a JSON schema or `tools`. The engine then only picks tokens that fit, so a tool call always names a tool you sent and its arguments are valid JSON. As in `llama-server`, a model whose template can write several calls may make several, unless `parallel_tool_calls` is `false`. The formats of Qwen 2.5 to Qwen 4, LFM2 and LFM2.5, Llama 3.1 and later, Gemma 4, and NemoChonk are built in. For other models the server reads the format from the chat template, by letting it write a call. If that shows none, the model still sees the tools, but its calls stay in the text, and a request that demands a call gets `E7003`.
+A request can limit what the model writes with a GBNF `grammar`, a JSON schema or `tools`. The engine then only picks tokens that fit, so a tool call always names a tool you sent and its arguments are valid JSON. As in `llama-server`, a model whose template can write several calls may make several, unless `parallel_tool_calls` is `false`. The formats of Qwen 2.5 to Qwen 4, LFM2 and LFM2.5, Llama 3.1 and later, Gemma 4, and NemoChonk are built in. For other models the server reads the format from the chat template, by letting it write a call. If that shows none, the model still sees the tools, but its calls stay in the text, and a request that demands a call gets `E7003`. If a model has a second chat template named `tool_use`, requests with tools use that one.
 
 A schema is followed as far as `llama-server` follows it: types, properties, `required`, `enum`, `const`, `anyOf`, `allOf`, `$ref`, lengths, the limits of whole numbers, and the formats `date`, `time`, `date-time` and `uuid`. Other keywords, such as `multipleOf` and `pattern`, are left out, and the log names them. If the schemas of many tools are too large together, the largest ones aren't checked, and the log says how many.
 
@@ -271,7 +271,7 @@ Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS,
 
 A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
 
-CI compares twenty-five small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type, three the LFM3 type, three the Muse Glimmer type, and two are Gemma 4 models. Three are NemoChonk models, one of which has a text long enough for its index. The other five are two Gemma 2 models, a Gemma 3, a Granite and a plain Llama model, of which the last splits numbers like NemoChonk. The weights are made up, so they show that the math matches and not that the text is good.
+CI compares twenty-seven small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type, three the LFM3 type, three the Muse Glimmer type, and two are Gemma 4 models. Three are NemoChonk models, one of which has a text long enough for its index. The other seven are two Gemma 2 models, a Gemma 3, a Granite, a Mistral 3 and two plain Llama models, one that splits numbers like NemoChonk and one with a SentencePiece vocabulary. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
 

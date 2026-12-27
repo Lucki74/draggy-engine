@@ -24,6 +24,7 @@ pub enum Meta {
     Bool(bool),
     I32s(Vec<i32>),
     U64s(Vec<u64>),
+    F32s(Vec<f32>),
     Bools(Vec<bool>),
     Strs(Vec<String>),
 }
@@ -112,6 +113,10 @@ impl Gguf {
                 }
                 Meta::U64s(v) => {
                     array(&mut out, 10, v.len());
+                    v.iter().for_each(|v| out.extend(v.to_le_bytes()));
+                }
+                Meta::F32s(v) => {
+                    array(&mut out, 6, v.len());
                     v.iter().for_each(|v| out.extend(v.to_le_bytes()));
                 }
                 Meta::Bools(v) => {
