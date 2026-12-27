@@ -201,6 +201,38 @@ struct Part {
     data_start: usize,
 }
 
+/// Waits for the ranges a piece at a time and tells `waited` the length of each, until `stopped` is set.
+fn read_pieces(ranges: &[(Arc<Bytes>, Range<usize>)], size: usize, stopped: &AtomicBool, mut waited: impl FnMut(usize)) {
+    let pieces = ranges.iter().flat_map(|(bytes, range)| range.clone().step_by(size).map(move |at| (bytes, at, size.min(range.end - at))));
+    // The next piece is asked for while this one is waited for.
+    std::thread::scope(|s| {
+        let (asked, coming) = std::sync::mpsc::sync_channel(1);
+        let ask = move || {
+            for (bytes, at, len) in pieces {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                bytes.read_ahead(at, len);
+                if asked.send((bytes, at, len)).is_err() {
+                    return;
+                }
+            }
+        };
+        // Without this thread too, the weights are read when they are first used.
+        if std::thread::Builder::new().name("read-ahead-ask".into()).spawn_scoped(s, ask).is_err() {
+            return;
+        }
+        for (bytes, at, len) in coming {
+            // Pieces already asked for are left to the OS, so that a drop waits for one at most.
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            bytes.wait_for(at, len);
+            waited(len);
+        }
+    });
+}
+
 /// Weights on their way from the disk. Dropping it ends the read, so that a load that failed leaves nothing behind.
 pub struct ReadAhead {
     stop: Arc<AtomicBool>,
@@ -217,17 +249,7 @@ impl ReadAhead {
         let stopped = stop.clone();
         let read = move || {
             let start = std::time::Instant::now();
-            for (bytes, range) in &ranges {
-                for at in range.clone().step_by(PIECE) {
-                    if stopped.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let len = PIECE.min(range.end - at);
-                    bytes.read_ahead(at, len);
-                    bytes.wait_for(at, len);
-                    loading::add(len as u64);
-                }
-            }
+            read_pieces(&ranges, PIECE, &stopped, |len| loading::add(len as u64));
             log::debug!("load: {} ms to read the weights ahead", start.elapsed().as_millis());
         };
         // Without the thread the weights are read when they are first used.
@@ -487,5 +509,24 @@ impl Gguf {
     }
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.get(key).and_then(Value::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_read_leaves_the_pieces_asked_for() {
+        let ranges = [(Bytes::from_vec(vec![0; 8]), 0..8)];
+        let stopped = AtomicBool::new(false);
+        let mut waited = 0;
+        read_pieces(&ranges, 1, &stopped, |_| {
+            waited += 1;
+            // Long enough for the next piece to be asked for.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            stopped.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(waited, 1);
     }
 }
