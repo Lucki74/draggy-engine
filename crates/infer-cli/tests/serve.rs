@@ -308,6 +308,17 @@ fn guessing_ahead_changes_no_reply() {
 }
 
 #[test]
+fn a_draft_setting_that_is_no_number_is_ignored() {
+    for setting in ["", "many", "-1", "8"] {
+        let s = Server::start_with(256, "127.0.0.1", |mut c| {
+            c.env("DRAGGY_DRAFT", setting);
+            c
+        });
+        assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world", "{setting}");
+    }
+}
+
+#[test]
 fn limits_and_stop_strings_end_a_reply() {
     let s = Server::start(256);
     let end = |more| {

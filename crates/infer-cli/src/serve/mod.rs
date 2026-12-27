@@ -17,6 +17,7 @@ use api::{Form, Labels, Refusal};
 use clap::Args;
 use embeddings::Embeddings;
 use format::Format;
+use infer_core::generate::draft_setting;
 use infer_core::gguf::Gguf;
 use infer_core::hardware;
 use infer_core::loading;
@@ -109,9 +110,9 @@ pub struct ServeArgs {
     #[arg(long)]
     cache_reuse: Option<usize>,
     /// Guesses up to this many tokens ahead from the text so far, which speeds up replies that repeat it. 0 turns it off.
-    /// Has no effect on models that can't take back a wrong guess
-    #[arg(long, env = "DRAGGY_DRAFT", default_value_t = 0)]
-    draft: usize,
+    /// Has no effect on models that can't take back a wrong guess. Without this, the number in DRAGGY_DRAFT counts
+    #[arg(long)]
+    draft: Option<usize>,
 }
 
 /// Spells out llama-server's short options of several letters, which clap cannot name.
@@ -342,7 +343,7 @@ impl Server {
         let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, tool_renderer, format: format.clone() };
         say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
-        worker::run(model, sess, kv, format.as_deref(), marks, args.draft, &self.queue)
+        worker::run(model, sess, kv, format.as_deref(), marks, args.draft.unwrap_or_else(draft_setting), &self.queue)
     }
 
     /// Ends the server with what became of the model.
