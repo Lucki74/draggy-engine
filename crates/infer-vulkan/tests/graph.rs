@@ -23,6 +23,8 @@ mod growth;
 mod hyper;
 #[path = "graph/linear.rs"]
 mod linear;
+#[path = "graph/measure.rs"]
+mod measure;
 #[path = "graph/random.rs"]
 mod random;
 

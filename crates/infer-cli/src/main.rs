@@ -122,7 +122,8 @@ enum Cmd {
         /// Then measure how long the GPU works, as a whole and per kernel (whole-token graph only)
         #[arg(long)]
         times: bool,
-        /// Then measure every matrix kernel the card could use for 512 tokens (whole-token graph only)
+        /// Then measure every matrix kernel the card could use for 512 tokens, and copies to the card (whole-token graph
+        /// only)
         #[arg(long)]
         kernels: bool,
     },
@@ -569,7 +570,7 @@ fn run() -> Result<()> {
                 gpu_times(&mut s, &ids, gen.max(1))?;
             }
             if kernels {
-                println!("each matrix kernel, median:");
+                println!("each matrix kernel and copy to the card, median:");
                 for t in m.measure_kernels()?.ok_or_else(no_graph)? {
                     println!("  {:>9.3} ms {}", t.ms, t.name);
                 }
