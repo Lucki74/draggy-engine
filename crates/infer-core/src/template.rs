@@ -3,6 +3,7 @@
 
 use crate::error::{Code, Error, Result};
 use fancy_regex::{Captures, Regex};
+use minijinja::machinery::{tokenize, Token};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Rest, Serde, Value as JVal, ValueOrKwargs};
 use minijinja::{context, filters, Environment, ErrorKind, State};
@@ -32,6 +33,9 @@ const MAX_TIME: Duration = Duration::from_secs(20);
 const MAX_TEXT: usize = 64 << 20;
 /// Bytes of a template. The longest of 19 model files has 18,569.
 const MAX_SOURCE: usize = 128 << 10;
+/// Names, values and signs in one tag. minijinja looks at everything before an operator again for each operator, so
+/// the time to read a tag grows with the square of its parts. The longest tag of 108 templates has 57 parts.
+const MAX_PARTS: usize = 500;
 /// Stack for each byte of a template while it is parsed. The parser goes one step deeper with each part of a long
 /// expression, and the most that a byte was seen to take is 411 bytes.
 const STACK_PER_BYTE: usize = 2 << 10;
@@ -137,6 +141,31 @@ fn without_generation_blocks(src: &str) -> String {
     replaced.into_owned()
 }
 
+/// The template as minijinja gets it, or nothing if a tag has too many parts. minijinja already works out constants while it
+/// reads, and a list times a number has no useful limit there. A filter is no constant, so `* 1 | int *` puts the product off
+/// until the template runs, where time and memory are limited.
+fn prepared(src: &str, syntax: SyntaxConfig) -> Option<String> {
+    let (mut out, mut copied, mut parts) = (String::new(), 0, 0);
+    let mut before = Token::Comma;
+    // The parser refuses a template at the first text that is not a token.
+    for (token, span) in tokenize(src, false, syntax).map_while(std::result::Result::ok) {
+        parts = if matches!(token, Token::VariableStart | Token::BlockStart | Token::TemplateData(_)) { 0 } else { parts + 1 };
+        if parts > MAX_PARTS {
+            return None;
+        }
+        // In `f(*list)` the star is no product.
+        if matches!(token, Token::Mul) && !matches!(before, Token::ParenOpen | Token::Comma) {
+            let end = span.end_offset as usize;
+            out.push_str(&src[copied..end]);
+            out.push_str("1|int*");
+            copied = end;
+        }
+        before = token;
+    }
+    out.push_str(&src[copied..]);
+    Some(out)
+}
+
 impl ChatTemplate {
     pub fn new(src: &str, bos_token: &str, eos_token: &str) -> Result<ChatTemplate> {
         let t = ChatTemplate {
@@ -158,7 +187,8 @@ impl ChatTemplate {
     fn env(&self, end: Instant) -> Result<Environment<'static>> {
         let mut env = Environment::new();
         let syntax = SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build();
-        env.set_syntax(syntax.expect("the delimiters are those of Jinja"));
+        let syntax = syntax.expect("the delimiters are those of Jinja");
+        env.set_syntax(syntax.clone());
         env.set_fuel(Some(self.max_steps));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function("raise_exception", |msg: String| -> std::result::Result<JVal, minijinja::Error> {
@@ -203,9 +233,10 @@ impl ChatTemplate {
         if self.src.len() > MAX_SOURCE {
             return Err(fail(format!("it has {} bytes", self.src.len())));
         }
+        let src = prepared(&self.src, syntax).ok_or_else(|| fail(format!("one of its tags has more than {MAX_PARTS} parts")))?;
         let parsed = std::thread::scope(|s| {
-            let thread = std::thread::Builder::new().stack_size((1 << 20) + self.src.len() * STACK_PER_BYTE);
-            let parser = thread.spawn_scoped(s, || env.add_template_owned("chat".to_string(), self.src.clone()))?;
+            let thread = std::thread::Builder::new().stack_size((1 << 20) + src.len() * STACK_PER_BYTE);
+            let parser = thread.spawn_scoped(s, || env.add_template_owned("chat".to_string(), src))?;
             parser.join().map_err(|_| std::io::Error::other("the parser failed"))
         });
         parsed.map_err(|e| fail(e.to_string()))?.map_err(|e| fail(e.to_string()))?;
@@ -359,6 +390,31 @@ mod tests {
             let _ = ChatTemplate::new(&long(MAX_SOURCE), "", "");
             assert!(ChatTemplate::new(&long(MAX_SOURCE + 100), "", "").is_err(), "{part}");
         }
+    }
+
+    #[test]
+    fn a_tag_has_only_so_many_parts() {
+        let detail = |src: &str| ChatTemplate::new(src, "", "").map(drop).unwrap_err().detail;
+        // The text in a tag, a comment or a raw block is no tag, whatever it looks like.
+        for part in ["~1", " or a", "|e", ".a", "~'}}'", "~\"{% if a %}\"", "~'\\'{{'"] {
+            let tag = |parts: usize| format!("{{# {{{{ ' #}}{{% raw %}}{{{{ \" {{% endraw %}}{{{{ a{} }}}}", part.repeat(parts));
+            assert!(detail(&tag(MAX_PARTS)).contains("more than 500 parts"), "{part}");
+            let fits = tag(MAX_PARTS / 2 - 1);
+            assert!(ChatTemplate::new(&fits.repeat(20), "", "").is_ok(), "{part}");
+        }
+        assert!(ChatTemplate::new(&"{% raw %}{{ a }}{% endraw %}".repeat(MAX_PARTS), "", "").is_ok());
+        assert!(detail(&format!("{{% if a{} %}}{{% endif %}}", "+1".repeat(MAX_PARTS))).contains("more than 500 parts"));
+    }
+
+    #[test]
+    fn products_wait_until_the_template_runs() {
+        let syntax = || SyntaxConfig::builder().build().unwrap();
+        assert_eq!(prepared("* {{ [1] * 9 }}", syntax()).unwrap(), "* {{ [1] *1|int* 9 }}");
+        let same = "{{ 2 ** 3 }}{{ f(*a, *b, **c) }}{{ ' * ' }}{# a * b #}{% raw %}{{ a * b }}{% endraw %}";
+        assert_eq!(prepared(same, syntax()).unwrap(), same);
+        let src = "{{ 7 * 3 / 2*4 ** 2 }} {{ 'ab'*2 }} {{ '-' * -1 }}{{ 2 * [1, 'é'] }} {{ 1.5*3 * -2 }} {{ dict(a=2)['a'] * 2 }}";
+        let text = ChatTemplate::new(src, "", "").unwrap().render(&[], false, None).unwrap();
+        assert_eq!(text, "168.0 abab [1, 'é', 1, 'é'] -9.0 4");
     }
 
     #[test]
