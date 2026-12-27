@@ -92,6 +92,15 @@ impl Hparams {
     pub fn layer_is_local(&self, i: usize) -> bool {
         self.sliding_window > 0 && self.windowed.get(i) == Some(&true)
     }
+
+    /// Bends the scores of the tokens towards plus and minus the soft cap, if the model has one.
+    fn cap(&self, logits: &mut [f32]) {
+        let cap = self.final_softcap;
+        if cap > 0.0 {
+            // A vocabulary of 262,144 tokens takes milliseconds on one thread.
+            crate::cpu::pool().chunks(logits, 8192, |_, part| part.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh()));
+        }
+    }
 }
 
 /// A weight matrix that stays in the mapped file.
@@ -318,6 +327,8 @@ pub struct Model {
     pub hp: Hparams,
     pub tok: Tokenizer,
     pub template: Option<ChatTemplate>,
+    /// Some models have a second one, which is only for requests with tools.
+    pub tool_template: Option<ChatTemplate>,
     pub name: String,
     pub file_bytes: u64,
     embd: Mat,
@@ -425,6 +436,16 @@ fn hf_name(name: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("model.layers.{i}.{t}"))
+}
+
+/// The usual chat template and the one for requests with tools, from the `chat_template` of a `tokenizer_config.json`.
+fn templates(v: &serde_json::Value) -> [Option<String>; 2] {
+    let Some(list) = v.as_array() else { return [v.as_str().map(String::from), None] };
+    let source = |e: &serde_json::Value| Some(e["template"].as_str()?.to_string());
+    let named = |name: &str| list.iter().find(|e| e["name"] == name).and_then(source);
+    let tools = named("tool_use");
+    let usual = named("default").or_else(|| if tools.is_some() { None } else { list.first().and_then(source) });
+    [usual, tools]
 }
 
 fn missing(name: &str) -> Error {
@@ -1036,7 +1057,7 @@ impl Model {
         let start = Instant::now();
         let tok = Tokenizer::from_gguf(&g)?;
         log::debug!("load: {} ms for the tokenizer", start.elapsed().as_millis());
-        let tmpl = g.get_str("tokenizer.chat_template").map(String::from);
+        let tmpl = ["tokenizer.chat_template", "tokenizer.chat_template.tool_use"].map(|key| g.get_str(key).map(String::from));
         let name = g
             .get_str("general.name")
             .map(String::from)
@@ -1074,6 +1095,9 @@ impl Model {
         // A file that does not fit would push itself out.
         let reading = (read_ahead && file_bytes < crate::hardware::ram_available())
             .then(|| ReadAhead::start(ck.shards.iter().map(|s| (s.bytes().clone(), 0..s.bytes().len())).collect()));
+        if read_ahead && reading.is_none() {
+            loading::skip();
+        }
         let emb_rows = {
             let (_, t) = ck.tensor("model.embed_tokens.weight").ok_or_else(|| missing("token_embd.weight"))?;
             match t.shape[..] {
@@ -1085,15 +1109,7 @@ impl Model {
         let tmpl = std::fs::read(dir.join("tokenizer_config.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|c| match c.get("chat_template")? {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Array(a) => a
-                    .iter()
-                    .find(|e| e.get("name").and_then(|n| n.as_str()) == Some("default"))
-                    .or_else(|| a.first())
-                    .and_then(|e| e.get("template")?.as_str().map(String::from)),
-                _ => None,
-            });
+            .map_or([None, None], |c| templates(&c["chat_template"]));
         let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let model = Self::build(Src::St(ck), meta, tok, tmpl, name, file_bytes, acc)?;
         if let Some(reading) = reading {
@@ -1106,7 +1122,7 @@ impl Model {
         src: Src,
         m: Meta,
         tok: Tokenizer,
-        template: Option<String>,
+        templates: [Option<String>; 2],
         name: String,
         file_bytes: u64,
         acc: Option<Arc<dyn Accel>>,
@@ -1350,17 +1366,19 @@ impl Model {
         known::weights(&src, n_layer)?;
         let local_base = x.local_base.unwrap_or(rope_base);
         let inv_freq_local = rope_frequencies(local_base, n_rot, None, RopeScaling::None).0;
-        let template = match template {
-            Some(t) => {
-                let tk = |id: Option<u32>| id.map(|i| tok.tokens[i as usize].clone()).unwrap_or_default();
-                Some(ChatTemplate::new(&t, &tk(tok.bos), &tk(tok.eos))?)
-            }
-            None => None,
-        };
+        let tk = |id: Option<u32>| id.map(|i| tok.tokens[i as usize].clone()).unwrap_or_default();
+        let compile = |t: &String| ChatTemplate::new(t, &tk(tok.bos), &tk(tok.eos));
+        let [template, tool_template] = templates.map(|t| t.filter(|t| !t.is_empty()));
+        let template = template.or_else(|| tool_template.clone()).as_ref().map(compile).transpose()?;
+        // Without it the model can still chat, as in llama.cpp.
+        let tool_template = tool_template.as_ref().and_then(|t| {
+            compile(t).inspect_err(|e| log::warn!("the chat template for tools is left out: {}: {}", e.message, e.detail)).ok()
+        });
         Ok(Model {
             hp,
             tok,
             template,
+            tool_template,
             name,
             file_bytes,
             embd,
@@ -1416,9 +1434,9 @@ impl Model {
             (self.nemochonk.is_some(), "the layers of NemoChonk"),
             (self.long_rope.is_some(), "LongRoPE"),
             (hp.embd_norm, "a norm after the embeddings"),
-            (hp.gelu, "a GELU gate"),
+            (hp.output_eps != hp.eps, "output norms with an epsilon of their own"),
             (hp.sliding_window > 0, "a sliding attention window"),
-            (hp.attn_softcap > 0.0 || hp.final_softcap > 0.0, "soft caps"),
+            (hp.attn_softcap > 0.0, "a soft cap on the scores of the attention"),
             (hp.residual_scale != 1.0 || hp.logit_scale != 1.0, "residual or logit scales"),
         ];
         let unsupported = |what: &str| format!("the model uses {what}, which the whole-token graph does not support");
@@ -1437,9 +1455,6 @@ impl Model {
         let hyper = || unsupported("hyper-connections");
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
-            if l.attn_post_norm.is_some() || l.ffn_post_norm.is_some() {
-                return Err(unsupported("extra norms"));
-            }
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     attention(a)?;
@@ -1465,8 +1480,10 @@ impl Model {
             layers.push(DecoderLayer {
                 attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
                 mixer,
+                attn_post_norm: l.attn_post_norm.as_deref(),
                 ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
                 ffn,
+                ffn_post_norm: l.ffn_post_norm.as_deref(),
             });
         }
         Ok(Decoder {
@@ -1482,6 +1499,7 @@ impl Model {
             halves: hp.rope_style == RopeStyle::Neox,
             rope_mscale: self.rope_mscale,
             query_growth: self.query_growth,
+            gelu: hp.gelu,
             layers,
             out_norm: self.out_norm.scales().ok_or_else(hyper)?,
             out: self.out.weight(),
@@ -1979,6 +1997,9 @@ impl Session {
                 done.map_err(|e| failed(&e))?;
             }
             self.write_experts(&lines);
+            self.times.lap(None);
+            hp.cap(logits);
+            self.times.lap(Some(part::LOGITS));
             return Ok(());
         }
         let mut w = Worker::new();
@@ -2115,9 +2136,7 @@ impl Session {
         if hp.logit_scale != 1.0 {
             logits.iter_mut().for_each(|v| *v *= hp.logit_scale);
         }
-        if hp.final_softcap > 0.0 {
-            logits.iter_mut().for_each(|v| *v = hp.final_softcap * (*v / hp.final_softcap).tanh());
-        }
+        hp.cap(logits);
         Ok(())
     }
 }
@@ -2271,6 +2290,20 @@ impl Turns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checkpoint_can_have_a_template_for_tools() {
+        let list = |names: &[&str]| -> serde_json::Value {
+            names.iter().map(|n| serde_json::json!({ "name": n, "template": format!("the {n} one") })).collect()
+        };
+        let read = |v: serde_json::Value| templates(&v).map(|t| t.unwrap_or_default());
+        assert_eq!(read("one".into()), ["one", ""]);
+        assert_eq!(read(list(&["rag", "tool_use", "default"])), ["the default one", "the tool_use one"]);
+        assert_eq!(read(list(&["rag", "tool_use"])), ["", "the tool_use one"]);
+        assert_eq!(read(list(&["rag", "other"])), ["the rag one", ""]);
+        assert_eq!(read(list(&[])), ["", ""]);
+        assert_eq!(read(serde_json::Value::Null), ["", ""]);
+    }
 
     #[test]
     fn logits_that_are_not_numbers_are_an_error() {
