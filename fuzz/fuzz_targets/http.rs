@@ -27,8 +27,10 @@ fuzz_target!(|data: &[u8]| {
                 }
                 "content-length" => {
                     let n = value.bytes().all(|b| b.is_ascii_digit()).then(|| value.parse().ok()).flatten();
-                    if n.is_some() && length.replace(n).is_some() {
-                        return;
+                    if let Some(n) = n {
+                        if length.replace(n).is_some() {
+                            return;
+                        }
                     }
                 }
                 "transfer-encoding" => return,
