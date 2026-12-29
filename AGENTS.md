@@ -8,7 +8,7 @@ Rust inference engine for local LLMs. Own Cargo workspace and git repo, independ
 - `crates/infer-cli`: the `draggy-engine` binary (probe, info, tokenize, run, logits, embed, bench, parity, serve, data). `src/serve` is the HTTP server. It answers like the llama-server build Draggy ships, so compare with that program before changing a reply.
 - `crates/infer-vulkan`: wgpu matmul backend with WGSL kernels (Vulkan, and Metal on macOS), and `src/graph`, which runs whole tokens through `ash` with GLSL kernels ported from llama.cpp.
 - `crates/infer-cuda`: CUDA driver backend. Loads `nvcuda` at run time and JIT-compiles generated PTX.
-- `fuzz/`: cargo-fuzz targets for GGUF, safetensors and templates. Separate workspace.
+- `fuzz/`: cargo-fuzz targets for GGUF, safetensors, templates, grammars, tokenizers and HTTP request heads. Separate workspace.
 - `.local/` (git-ignored): llama.cpp binaries in `.local/llama`, test models in `.local/models`, reference headers in `.local/ref`.
 
 ## Build and test
