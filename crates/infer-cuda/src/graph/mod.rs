@@ -1,5 +1,6 @@
 //! CUDA whole-token `GraphDevice` MVP (PR-1: allocator, stream, elementwise ops, validator).
 
+pub mod attention;
 pub mod buf;
 pub mod ops;
 
