@@ -115,7 +115,7 @@ impl FourRows {
     fn dot(self, w: &[u8], acts: &[u8]) -> [f32; FourRows::N] {
         let size = match self {
             FourRows::Q8_0 => 34,
-            FourRows::Table(_) => 18,
+            FourRows::Table(table) => 2 + table.len(),
             FourRows::Mxfp4 => 17,
         };
         let blocks = w.len() / size;
