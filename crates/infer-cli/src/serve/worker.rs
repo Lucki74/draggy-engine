@@ -87,7 +87,8 @@ impl Waits for Job {
 struct Waiting<J> {
     jobs: VecDeque<J>,
     running: Option<Arc<AtomicBool>>,
-    stopping: bool,
+    /// Why there are no more replies.
+    stopping: Option<Error>,
 }
 
 /// The jobs waiting for the model.
@@ -98,7 +99,7 @@ pub struct Queue<J = Job> {
 
 impl<J> Default for Queue<J> {
     fn default() -> Self {
-        Queue { state: Mutex::new(Waiting { jobs: VecDeque::new(), running: None, stopping: false }), filled: Condvar::new() }
+        Queue { state: Mutex::new(Waiting { jobs: VecDeque::new(), running: None, stopping: None }), filled: Condvar::new() }
     }
 }
 
@@ -113,8 +114,8 @@ impl<J: Waits> Queue<J> {
 
     pub fn push(&self, job: J) -> Result<()> {
         let mut s = self.state();
-        if s.stopping {
-            return Err(stopping());
+        if let Some(why) = &s.stopping {
+            return Err(why.clone());
         }
         s.jobs.retain(|j| !j.cancel().load(Ordering::Relaxed));
         if s.jobs.len() >= MAX_WAITING {
@@ -128,6 +129,8 @@ impl<J: Waits> Queue<J> {
     pub fn pop(&self) -> J {
         let mut s = self.state();
         s.running = None;
+        // The model gets no job that nobody waits for any more.
+        s.jobs.retain(|j| !j.cancel().load(Ordering::Relaxed));
         loop {
             if let Some(job) = s.jobs.pop_front() {
                 s.running = Some(job.cancel().clone());
@@ -137,20 +140,29 @@ impl<J: Waits> Queue<J> {
         }
     }
 
-    /// Ends the running reply and every waiting one, and takes no more.
-    pub fn stop(&self) {
+    /// How many jobs come before the one with this flag, counting the running one. None when it doesn't wait. New jobs go
+    /// to the end, so the number of a job never goes up.
+    pub fn ahead(&self, cancel: &Arc<AtomicBool>) -> Option<usize> {
+        let s = self.state();
+        let at = s.jobs.iter().position(|j| Arc::ptr_eq(j.cancel(), cancel))?;
+        let waiting = s.jobs.iter().take(at).filter(|j| !j.cancel().load(Ordering::Relaxed)).count();
+        Some(waiting + usize::from(s.running.is_some()))
+    }
+
+    /// Ends the running reply and every waiting one, and takes no more. The first reason counts.
+    pub fn stop(&self, why: &Error) {
         let mut s = self.state();
-        s.stopping = true;
+        let why = s.stopping.get_or_insert_with(|| why.clone()).clone();
         if let Some(cancel) = &s.running {
             cancel.store(true, Ordering::Relaxed);
         }
         for job in s.jobs.drain(..) {
-            job.fail(stopping());
+            job.fail(why.clone());
         }
     }
 
     fn is_stopping(&self) -> bool {
-        self.state().stopping
+        self.state().stopping.is_some()
     }
 }
 
@@ -517,6 +529,33 @@ fn finish(mut reply: Reply, mut stats: GenStats) -> Result<GenStats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Waits for Arc<AtomicBool> {
+        fn cancel(&self) -> &Arc<AtomicBool> {
+            self
+        }
+
+        fn fail(&self, _: Error) {}
+    }
+
+    #[test]
+    fn the_number_of_jobs_ahead_only_goes_down() {
+        let queue = Queue::default();
+        let jobs: [Arc<AtomicBool>; 4] = Default::default();
+        let ahead = || jobs.each_ref().map(|j| queue.ahead(j));
+        jobs[..3].iter().for_each(|j| queue.push(j.clone()).unwrap());
+        assert_eq!(ahead(), [Some(0), Some(1), Some(2), None]);
+        assert!(Arc::ptr_eq(&queue.pop(), &jobs[0]));
+        assert_eq!(ahead(), [None, Some(1), Some(2), None]);
+        // Its client leaves. The model must not get it, or it would count as the running one.
+        jobs[1].store(true, Ordering::Relaxed);
+        assert_eq!(ahead()[2], Some(1));
+        queue.push(jobs[3].clone()).unwrap();
+        assert_eq!(ahead(), [None, None, Some(1), Some(2)]);
+        jobs[2].store(true, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&queue.pop(), &jobs[3]));
+        assert_eq!(ahead(), [None; 4]);
+    }
 
     #[test]
     fn a_session_is_kept_for_the_next_turn_of_its_chat() {

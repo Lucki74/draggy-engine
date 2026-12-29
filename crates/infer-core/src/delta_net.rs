@@ -159,7 +159,7 @@ impl DeltaNet {
         })
     }
 
-    /// The weights for a device. It has no n-gram table.
+    /// The weights for a device.
     pub fn weights(&self) -> DecoderLinear<'_> {
         DecoderLinear {
             shape: self.shape,
@@ -173,6 +173,7 @@ impl DeltaNet {
             norm: &self.norm,
             out: self.out.weight(),
             sigmoid_gate: self.sigmoid_gate,
+            ngrams: self.ngrams.as_ref().map(|n| Box::new(n.weights())),
         }
     }
 

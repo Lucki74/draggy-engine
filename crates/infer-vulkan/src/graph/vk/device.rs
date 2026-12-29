@@ -2,6 +2,7 @@
 
 use super::nv::{nv_shapes, nv_shapes_fit, NvFeatures, NvLimits, NV_DECODE_VECTOR, NV_MATRIX};
 use super::{capability, err, Clock, Gpu};
+use crate::graph::spirv::HalfModes;
 use ash::vk;
 use std::ffi::CStr;
 use std::sync::atomic::AtomicBool;
@@ -38,6 +39,8 @@ pub struct Traits {
     pub decode_vector: bool,
     /// Those kernels add up in 16 bits instead of 32, as llama.cpp does.
     pub half_sums: bool,
+    /// What every kernel asks of its 16-bit floats, as far as the driver can do it.
+    pub half_modes: HalfModes,
     /// Those kernels and the ones for few tokens may take over while the model already runs. See `late.rs` and `few.rs`.
     pub background: bool,
     /// Every thread that copies weights reads the file through its own handle.
@@ -101,6 +104,7 @@ pub struct Without {
     pub nv_matrix: bool,
     pub decode_vector: bool,
     pub half_sums: bool,
+    pub half_modes: bool,
     pub direct_reads: bool,
     pub mapping: bool,
     pub wide_vectors: bool,
@@ -187,6 +191,7 @@ struct Card {
     amd_wavefronts: u32,
     nv_warps: u32,
     nv_limits: NvLimits,
+    half_modes: HalfModes,
 }
 
 impl Card {
@@ -200,11 +205,13 @@ impl Card {
         let mut nv = vk::PhysicalDeviceShaderSMBuiltinsPropertiesNV::default();
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut dots = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
+        let mut floats = vk::PhysicalDeviceFloatControlsProperties::default();
         let mut props = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut sizes)
             .push_next(&mut subgroups)
             .push_next(&mut driver)
-            .push_next(&mut dots);
+            .push_next(&mut dots)
+            .push_next(&mut floats);
         if ext.has(ash::amd::shader_core_properties::NAME) {
             props = props.push_next(&mut amd);
         }
@@ -234,6 +241,7 @@ impl Card {
             amd_wavefronts: amd.wavefronts_per_simd,
             nv_warps: nv.shader_warps_per_sm,
             nv_limits,
+            half_modes: half_modes(&floats),
         })
     }
 
@@ -442,6 +450,12 @@ fn create(
     if card.subgroup_stages.contains(vk::ShaderStageFlags::COMPUTE) {
         capabilities.extend(capability::SUBGROUPS.iter().filter(offered).map(|op| op.0));
     }
+    if card.half_modes.round_even {
+        capabilities.push(capability::ROUND_EVEN);
+    }
+    if card.half_modes.keep_small {
+        capabilities.push(capability::KEEP_SMALL);
+    }
     if have.cooperative_matrix {
         want = want.push_next(&mut fcm);
         capabilities.push(capability::MATRICES);
@@ -468,6 +482,16 @@ fn create(
     Ok((dev, capabilities))
 }
 
+/// The modes for 16-bit floats that a kernel may ask for on this driver.
+fn half_modes(p: &vk::PhysicalDeviceFloatControlsProperties) -> HalfModes {
+    // With `NONE`, 32-bit floats would need the same mode. With `_32_BIT_ONLY`, 64-bit ones would, and no kernel has any.
+    let apart = |i: vk::ShaderFloatControlsIndependence| i != vk::ShaderFloatControlsIndependence::NONE;
+    HalfModes {
+        round_even: p.shader_rounding_mode_rte_float16 == vk::TRUE && apart(p.rounding_mode_independence),
+        keep_small: p.shader_denorm_preserve_float16 == vk::TRUE && apart(p.denorm_behavior_independence),
+    }
+}
+
 /// How the kernels run on this card.
 fn traits(card: Card, matrices: &Matrices, mapped: bool, without: Without) -> Traits {
     let p = card.p;
@@ -483,6 +507,7 @@ fn traits(card: Card, matrices: &Matrices, mapped: bool, without: Without) -> Tr
         nv_matrix: (matrices.nv || without.nv_hardware) && !without.nv_matrix,
         decode_vector: (matrices.decode_vector || without.nv_hardware) && !without.decode_vector,
         half_sums: !without.half_sums,
+        half_modes: if without.half_modes { HalfModes::default() } else { card.half_modes },
         background: !without.background,
         own_handles: !without.own_handles,
         mark: without.driver_cache.then(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_micros() as u32)),
@@ -595,6 +620,27 @@ mod tests {
         assert!(!has_enough_storage_buffers(&with(16, 9)));
         assert!(has_enough_storage_buffers(&with(10, 10)));
         assert!(has_enough_storage_buffers(&with(16, 16)));
+    }
+
+    #[test]
+    fn modes_for_halves_need_a_driver_that_sets_them_apart() {
+        use vk::ShaderFloatControlsIndependence as Apart;
+        let modes = |round, keep, rounding, small| {
+            let p = vk::PhysicalDeviceFloatControlsProperties::default()
+                .shader_rounding_mode_rte_float16(round)
+                .shader_denorm_preserve_float16(keep)
+                .rounding_mode_independence(rounding)
+                .denorm_behavior_independence(small);
+            let m = half_modes(&p);
+            (m.round_even, m.keep_small)
+        };
+        for apart in [Apart::ALL, Apart::TYPE_32_ONLY] {
+            for (round, keep) in [(true, true), (true, false), (false, true), (false, false)] {
+                assert_eq!(modes(round, keep, apart, apart), (round, keep));
+            }
+        }
+        assert_eq!(modes(true, true, Apart::NONE, Apart::ALL), (false, true));
+        assert_eq!(modes(true, true, Apart::ALL, Apart::NONE), (true, false));
     }
 
     #[test]

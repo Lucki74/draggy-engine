@@ -308,6 +308,17 @@ fn guessing_ahead_changes_no_reply() {
 }
 
 #[test]
+fn a_draft_setting_that_is_no_number_is_ignored() {
+    for setting in ["", "many", "-1", "8"] {
+        let s = Server::start_with(256, "127.0.0.1", |mut c| {
+            c.env("DRAGGY_DRAFT", setting);
+            c
+        });
+        assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world", "{setting}");
+    }
+}
+
+#[test]
 fn limits_and_stop_strings_end_a_reply() {
     let s = Server::start(256);
     let end = |more| {
@@ -458,6 +469,42 @@ fn requests_wait_their_turn_and_too_many_are_refused() {
     for a in waiting {
         assert_eq!(pieces(&events(blocking(a)), "content").concat(), "Hello world");
     }
+}
+
+#[test]
+fn a_waiting_client_hears_how_many_are_ahead() {
+    let s = Server::start(LONG);
+    let mut first = s.open_chat("loop", json!({ "stream": true }));
+    wait_for_text(&mut first);
+    let ask = json!({ "stream": true, "return_progress": true, "stream_options": { "include_usage": true } });
+    let hear = |client: &mut TcpStream, got: &mut Vec<u8>, waiting: &str| {
+        while !got.ends_with(waiting.as_bytes()) {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            got.push(byte[0]);
+        }
+    };
+    let mut second = s.open_chat("hello", ask.clone());
+    hear(&mut second, &mut Vec::new(), "\"waiting\":1");
+    let (mut third, mut got) = (s.open_chat("hello", ask), Vec::new());
+    hear(&mut third, &mut got, "\"waiting\":2");
+    let silent = s.open_chat("hello", json!({ "stream": true }));
+    // One that leaves makes room.
+    drop(second);
+    hear(&mut third, &mut got, "\"waiting\":1");
+    silent.set_nonblocking(true).unwrap();
+    assert!(silent.peek(&mut [0]).is_err(), "a client that did not ask hears nothing");
+    drop((silent, first));
+    third.read_to_end(&mut got).unwrap();
+    let got = String::from_utf8(got).unwrap();
+    let events: Vec<Value> = got.lines().filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok()).collect();
+    assert_eq!(pieces(&events, "content").concat(), "Hello world");
+    let total = events.last().unwrap()["usage"]["prompt_tokens"].as_u64().unwrap();
+    let told: Vec<_> = events.iter().filter_map(|e| e.get("prompt_progress")).collect();
+    assert!(told.iter().all(|p| p["total"] == total), "{got}");
+    let waits: Vec<_> = told.iter().filter_map(|p| p["waiting"].as_u64()).collect();
+    assert!(waits.starts_with(&[2, 1]) && waits.is_sorted_by(|a, b| a > b), "{got}");
+    assert!(told.last().unwrap().get("waiting").is_none(), "{got}");
 }
 
 #[test]
@@ -973,6 +1020,36 @@ fn with_own_marks(calls: &str, marks: &str) -> Server {
 }
 
 #[test]
+fn a_plan_before_a_call_is_reasoning() {
+    let template = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}<|{{ m.role }}|>\
+        {% if m.tool_calls %}<|START_THINKING|>{{ m.tool_plan }}<|END_THINKING|><|START_ACTION|>[\n\
+        {% for c in m.tool_calls %}    {\"tool_call_id\": \"{{ loop.index0 }}\", \"tool_name\": \"{{ c.function.name }}\", \"parameters\": {{ c.function.arguments | tojson }}}{% if not loop.last %},{% endif %}{{ '\\n' }}{% endfor %}\
+        ]<|END_ACTION|>{% else %}{{ m.content }}{% endif %}<|end|>{% endfor %}{% if add_generation_prompt %}<|{{ messages[-1].content.split(' ')[-1] }}|>{% endif %}";
+    let s = Server::start_model(4096, &model_with(template), "127.0.0.1", |c| c);
+    let light_on = json!({ "name": "light", "arguments": "{\"on\": true}" });
+    for (ask, plan) in [("command", "I look it up."), ("planned", "First <|END_of it.")] {
+        for choice in ["auto", "required"] {
+            let more = json!({ "tools": light(), "tool_choice": choice });
+            let (_, v) = s.chat(ask, more.clone());
+            let message = &v["choices"][0]["message"];
+            assert_eq!((&message["reasoning_content"], &message["content"]), (&json!(plan), &json!("")), "{v}");
+            assert_eq!(message["tool_calls"][0]["function"], light_on, "{v}");
+            let ev = s.stream(ask, more);
+            assert_eq!((pieces(&ev, "reasoning_content").concat(), pieces(&ev, "content").concat()), (plan.into(), String::new()));
+            let calls: Vec<_> = ev.iter().filter_map(|e| e["choices"][0]["delta"].get("tool_calls")).map(|c| &c[0]["function"]).collect();
+            let arguments: String = calls.iter().filter_map(|c| c["arguments"].as_str()).collect();
+            assert_eq!(json!({ "name": calls[0]["name"], "arguments": arguments }), light_on, "{ev:?}");
+        }
+    }
+    // The plan stands before the call in the next prompt too.
+    let call = json!({ "type": "function", "id": "x", "function": light_on });
+    let old = json!([{ "role": "user", "content": "a" }, { "role": "assistant", "reasoning_content": "Hm.", "tool_calls": [call] },
+        { "role": "tool", "tool_call_id": "x", "content": "on" }]);
+    let prompt = s.post("/apply-template", json!({ "messages": old, "add_generation_prompt": false })).1["prompt"].to_string();
+    assert!(prompt.contains("<|START_THINKING|>Hm.<|END_THINKING|><|START_ACTION|>["), "{prompt}");
+}
+
+#[test]
 fn reads_the_messages_and_the_calls_of_muse_glimmer() {
     let template = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{% if m.role != 'assistant' %}<|start|>{{ m.role }}<|message|>{{ m.content }}\
         {% else %}{% if m.reasoning_content %}<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>{% endif %}\
@@ -1350,7 +1427,7 @@ fn a_key_keeps_others_out() {
 
 #[test]
 fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
-    let file = |penalty| model_and_numbers(TEMPLATE, &[("general.sampling.penalty_repeat", penalty)]);
+    let file = |penalty| model_and_numbers(TEMPLATE, &[("general.sampling.penalty_repeat", penalty), ("general.sampling.temp", 0.5)]);
     for (penalty, used) in [(1000.0, false), (0.0, false), (f32::NAN, false), (1.5, true)] {
         let s = Server::start_model(256, &file(penalty), "127.0.0.1", |c| c);
         let (status, v) = s.chat("hello", json!({}));
@@ -1360,6 +1437,8 @@ fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
             s.until("warned", warned);
         }
         assert_eq!(warned(), !used, "{}", s.log());
+        let params = &s.get("/props").1["default_generation_settings"]["params"];
+        assert_eq!((&params["repeat_penalty"], &params["temperature"]), (&json!(if used { 1.5 } else { 1.0 }), &json!(0.5)));
     }
 }
 

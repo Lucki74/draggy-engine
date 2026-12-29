@@ -8,7 +8,7 @@ driver=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -n 1)
 [ -n "$driver" ] || { echo "lavapipe is not installed (package mesa-vulkan-drivers)" >&2; exit 1; }
 # The loader sees no other driver, and the tests fail when the card has another name.
 export VK_DRIVER_FILES="$driver" VK_ICD_FILENAMES="$driver" DRAGGY_TEST_GPU=llvmpipe
-run=(cargo test --release -p infer-vulkan --test graph --)
+run=(cargo test --release -p infer-vulkan --lib --test graph --)
 if [ -n "${PART:-}" ]; then
   part=${PART%/*} parts=${PART#*/}
   # Every test is in exactly one part, because the parts are dealt out from the list the test program prints itself.

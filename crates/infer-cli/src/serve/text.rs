@@ -77,6 +77,8 @@ pub const MARKS: &[Marks] = &[
         again: true,
         header: Some(Header { start: "<|start|>assistant", to: " to=", end: "<|message|>" }),
     },
+    // Command R7B and later models of Cohere, which plan their calls there
+    Marks { open: "<|START_THINKING|>", end: "<|END_THINKING|>", space: ["", "", ""], again: false, header: None },
 ];
 
 impl Marks {
@@ -398,6 +400,16 @@ mod tests {
         assert_eq!(split(gemma, "<|channel>thought\n<channel|>hi<|channel>thought\n<channel|>"), pair("", "hi"));
         assert_eq!(split(gemma, "hi<channel|> you <|chan"), pair("", "hi you <|chan"));
         assert_eq!(split(|| Split::inside(&MARKS[2]), "a<channel|>b"), pair("a", "b"));
+    }
+
+    #[test]
+    fn a_plan_before_a_call_is_reasoning() {
+        let marks = Marks::of("<|START_THINKING|>{{ message.tool_plan }}<|END_THINKING|>").unwrap();
+        let call = "<|START_ACTION|>[]<|END_ACTION|>";
+        let reply = format!("<|START_THINKING|>I look <|here|>.<|END_THINKING|>{call}");
+        assert_eq!(split(|| Split::maybe(marks), &reply), pair("I look <|here|>.", call));
+        assert_eq!(split(|| Split::maybe(marks), call), pair("", call));
+        assert_eq!(split(|| Split::inside(marks), &format!("I look.<|END_THINKING|>{call}")), pair("I look.", call));
     }
 
     #[test]

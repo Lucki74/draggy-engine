@@ -14,7 +14,7 @@ use crate::delta_net::{self, DeltaNet};
 use crate::error::{Code, Error, Result};
 use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
-use crate::gguf::{Gguf, ReadAhead};
+use crate::gguf::{Gguf, ReadAhead, Value};
 use crate::graph::{
     part, Decoder, DecoderAttention, DecoderEntry, DecoderFfn, DecoderLayer, DecoderMixer, DecoderView, GraphDevice, GraphModel,
     GraphSession, GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
@@ -36,6 +36,7 @@ use crate::short_conv::ShortConv;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
 use crate::windows::Windows;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -360,6 +361,8 @@ pub struct Model {
     pub tool_template: Option<ChatTemplate>,
     pub name: String,
     pub file_bytes: u64,
+    /// What a GGUF file recommends for sampling, by its keys without `general.sampling.`.
+    pub recommended: HashMap<String, Value>,
     embd: Mat,
     out_norm: Entry,
     out: Mat,
@@ -1109,7 +1112,9 @@ impl Model {
             .get_str("general.name")
             .map(String::from)
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        let model = Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)?;
+        let sampling = |(k, v): (&String, &Value)| Some((k.strip_prefix("general.sampling.")?.to_string(), v.clone()));
+        let recommended = g.meta.iter().filter_map(sampling).collect();
+        let model = Model { recommended, ..Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)? };
         if let Some(reading) = reading {
             reading.finish();
         }
@@ -1433,6 +1438,7 @@ impl Model {
             template,
             tool_template,
             name,
+            recommended: HashMap::new(),
             file_bytes,
             embd,
             out_norm,
@@ -1529,7 +1535,6 @@ impl Model {
                         k_norm: a.k_norm.as_deref(),
                     })
                 }
-                Mixer::Linear(net) if net.ngrams.is_some() => return Err(unsupported("an n-gram table")),
                 Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
                 Mixer::Convolution(_) => return Err(unsupported("short convolutions")),
             };
@@ -1636,14 +1641,18 @@ impl Model {
         self.file_bytes - self.bytes_read_as_needed()
     }
 
+    /// The n-gram inputs of the layers that have one.
+    fn ngrams(&self) -> impl Iterator<Item = &Ngrams> {
+        self.layers.iter().filter_map(|l| match &l.mixer {
+            Mixer::Linear(net) => net.ngrams.as_ref(),
+            _ => None,
+        })
+    }
+
     /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the
     /// n-gram table and the per-layer embeddings.
     pub fn bytes_read_as_needed(&self) -> u64 {
-        let ngrams = self.layers.iter().filter_map(|l| match &l.mixer {
-            Mixer::Linear(net) => net.ngrams.as_ref(),
-            _ => None,
-        });
-        ngrams.map(|n| n.table_bytes()).sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
+        self.ngrams().map(|n| n.table_bytes()).sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
     /// Bytes that a session needs whatever the length of its text: what linear attention remembers, and the caches of
@@ -1778,6 +1787,13 @@ fn finite(logits: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// The file in `DRAGGY_EXPERT_LOG`, which gets the experts that every session uses, or `None` when it isn't set.
+pub fn expert_log() -> Result<Option<File>> {
+    let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") else { return Ok(None) };
+    let file = File::options().create(true).append(true).open(&path);
+    file.map(Some).map_err(|e| Error::new(Code::Io, format!("cannot write to the file in DRAGGY_EXPERT_LOG: {e}")))
+}
+
 /// Tokens at the end of a prompt that the next prompt of the same chat may have in another form. A template opens the
 /// answer there, for example with an empty block of reasoning, and leaves that out once the answer is known.
 pub(crate) const OPENING: usize = 16;
@@ -1809,14 +1825,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(model: Arc<Model>, n_ctx: usize) -> Session {
-        let mut session = Session::with_kv(model, n_ctx, KvType::from_env());
-        if let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") {
-            match File::options().create(true).append(true).open(&path) {
-                Ok(f) => session.log_experts(f),
-                Err(e) => log::warn!("cannot write to DRAGGY_EXPERT_LOG: {e}"),
-            }
-        }
-        session
+        Session::with_kv(model, n_ctx, KvType::from_env())
     }
 
     /// Writes the experts that every token uses to `to` from now on.
@@ -1863,7 +1872,10 @@ impl Session {
             memory: if on_card { None } else { Memory::new(&model.keeps()) },
             windows,
             times: Times::default(),
-            expert_log: None,
+            expert_log: expert_log().unwrap_or_else(|e| {
+                e.logged();
+                None
+            }),
             tokens: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             model,
@@ -2049,6 +2061,12 @@ impl Session {
                 self.times.lap(None);
                 m.embed(some, g.input(some.len()));
                 self.times.lap(Some(part::EMBED));
+                if let Some(table) = m.ngrams().next() {
+                    let before = pos0.saturating_sub(ngram::MAX_SIZE);
+                    let read = [&self.tokens[before..], &toks[..pos - pos0]].concat();
+                    table.look_up(&w, &read, some, g.rows(some.len()));
+                    self.times.lap(Some(part::ROWS));
+                }
                 let mut experts = |layer: usize, xn: &[f32], out: &mut [f32]| {
                     let Ffn::Moe(moe) = &m.layers[layer].ffn else { unreachable!("the device was told which layers have experts") };
                     if self.cancel.load(Ordering::Relaxed) {

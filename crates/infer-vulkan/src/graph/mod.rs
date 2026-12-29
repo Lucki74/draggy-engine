@@ -16,6 +16,7 @@ mod hyper;
 mod late;
 mod linear;
 mod measure;
+mod ngrams;
 mod spirv;
 mod vk;
 
@@ -71,6 +72,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "nv-matrix" => without.nv_matrix = true,
             "decode-vector" => without.decode_vector = true,
             "half-sums" => without.half_sums = true,
+            "half-modes" => without.half_modes = true,
             "nv-hardware" => without.nv_hardware = true,
             "background" => without.background = true,
             "driver-cache" => without.driver_cache = true,
@@ -211,6 +213,7 @@ impl<'a> List<'a> {
                 bindings += 1;
             }
         }
+        code = spirv::with_half_modes(&code, t.half_modes);
         if let Some(mark) = t.mark {
             code = spirv::marked(&code, mark);
         }
@@ -309,6 +312,8 @@ struct Extras {
     gelu: bool,
     /// There is a soft cap on the scores inside the attention.
     capped: bool,
+    /// A layer reads rows of an n-gram table.
+    ngrams: bool,
 }
 
 struct Kernels {
@@ -330,6 +335,7 @@ struct Kernels {
     hyper: Option<hyper::Kernels>,
     /// Multiplies by the SiLU or the GELU of the gate.
     glu: Arc<Pipeline>,
+    ngrams: Option<ngrams::Kernels>,
     add: Arc<Pipeline>,
     tiles: Tiles,
     vectors: HashMap<VectorKind, Vector>,
@@ -382,6 +388,7 @@ impl Kernels {
             linear: extras.linear.map(|s| linear::Kernels::new(s, sub, make)).transpose()?,
             hyper: if extras.streams > 1 { Some(hyper::Kernels::new(extras.streams, make)?) } else { None },
             glu: make(if extras.gelu { spv!("geglu") } else { spv!("swiglu") }, 3, 27, 0, &[])?,
+            ngrams: if extras.ngrams { Some(ngrams::Kernels::new(make)?) } else { None },
             add: make(spv!("add"), 3, 29, 0, &[1])?,
             tiles: Tiles::listed(&list, &types(mats))?,
             vectors,
@@ -529,7 +536,7 @@ impl Layer {
     fn mats(&self) -> impl Iterator<Item = &Mat> {
         let mixer = match &self.mixer {
             Mixer::Attention(a) => vec![&a.wq, &a.wk, &a.wv, &a.wo],
-            Mixer::Linear(l) => l.mats().into(),
+            Mixer::Linear(l) => l.mats(),
         };
         let ffn = match &self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
@@ -541,7 +548,7 @@ impl Layer {
     fn mats_mut(&mut self) -> impl Iterator<Item = &mut Mat> {
         let mixer = match &mut self.mixer {
             Mixer::Attention(a) => vec![&mut a.wq, &mut a.wk, &mut a.wv, &mut a.wo],
-            Mixer::Linear(l) => l.mats_mut().into(),
+            Mixer::Linear(l) => l.mats_mut(),
         };
         let ffn = match &mut self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
@@ -555,7 +562,7 @@ impl Layer {
 fn weights<'a>(l: &DecoderLayer<'a>) -> Vec<Weight<'a>> {
     let mut all = match &l.mixer {
         DecoderMixer::Attention(a) => vec![a.wq, a.wk, a.wv, a.wo],
-        DecoderMixer::Linear(l) => vec![l.qkv, l.gate, l.beta, l.alpha, l.out],
+        DecoderMixer::Linear(l) => linear::weights(l),
     };
     if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
         all.extend([*gate, *up, *down]);
@@ -735,6 +742,11 @@ impl Net {
                 s.value_heads, s.head_dim, s.kernel
             ));
         }
+        // It keeps nothing for the next batch, and Vulkan has no empty buffers.
+        let one = |l: &DecoderLayer| matches!(&l.mixer, DecoderMixer::Linear(l) if l.ngrams.as_ref().is_some_and(|n| n.kernel < 2));
+        if d.layers.iter().any(one) {
+            return Err("the whole-token graph does not support an n-gram convolution over one token".into());
+        }
         let mut mats: Vec<_> =
             d.layers.iter().flat_map(weights).chain(hyper::weights(&d.out_entry)).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
         mats.sort_by_key(|(ty, rows, cols)| (ty.name(), *rows, *cols));
@@ -754,6 +766,7 @@ impl Net {
             post_norms: d.layers.iter().any(|l| l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()),
             gelu: d.gelu,
             capped: d.attn_softcap != 0.0,
+            ngrams: d.layers.iter().any(|l| matches!(&l.mixer, DecoderMixer::Linear(l) if l.ngrams.is_some())),
         };
         let start = Instant::now();
         let special =
@@ -765,7 +778,7 @@ impl Net {
         let mut p = Packer { gpu, left: 0, buf: None, weights: Vec::new() };
         let sizes = d.layers.iter().flat_map(|l| {
             let more = match &l.mixer {
-                DecoderMixer::Linear(l) => linear::vectors(l).to_vec(),
+                DecoderMixer::Linear(l) => linear::vectors(l),
                 DecoderMixer::Attention(a) => [a.q_norm, a.k_norm].into_iter().flatten().map(|v| v.len()).collect(),
             };
             let post = [l.attn_post_norm, l.ffn_post_norm].into_iter().flatten().map(|v| v.len());
@@ -1008,6 +1021,8 @@ struct State {
     linear: Option<(linear::Rooms, linear::Memory)>,
     /// Room for hyper-connections.
     hyper: Option<hyper::Rooms>,
+    /// Room for the n-gram input.
+    ngrams: Option<ngrams::Rooms>,
     experts: Option<Exchange>,
     /// Of single tokens. There is one recording for each leg.
     recordings: HashMap<Reach, Vec<Recording>>,
@@ -1082,6 +1097,10 @@ impl State {
                     Some(hyper::Rooms::new(net.n_embd, streams, hyper::rank(entries), rows)?)
                 }
             },
+            ngrams: match net.extras.ngrams {
+                true => Some(ngrams::Rooms::new(Input::new(g, BATCH * net.n_embd)?, net.n_embd, net.extras.streams, rows)?),
+                false => None,
+            },
             recordings: HashMap::new(),
             batch: (None, (0..=layers.len()).map(|_| Recording::new(g)).collect::<Result<_, _>>()?),
             experts: match layers.is_empty() {
@@ -1127,6 +1146,11 @@ impl State {
             m = net.leaving(i, n, all);
             let pos = if m == 1 { &last_pos } else { &every_pos };
 
+            if let Mixer::Linear(Linear { ngrams: Some(g), .. }) = &l.mixer {
+                let (_, memory) = self.linear.as_ref().expect("made for models with linear attention");
+                let r = self.ngrams.as_ref().expect("made for models with an n-gram table");
+                b.ngrams(g, &x, r, &[before, after].map(|which| memory.ngrams(which)), n, acts);
+            }
             let xn = self.xn.at(0, n as u64 * row);
             b.enter(&l.mixer_entry, &x, &xn, (n, m), rooms, acts);
             let xq = acts(xn, n);
@@ -1232,6 +1256,10 @@ impl GraphSession for State {
 
     fn input(&mut self, n: usize) -> &mut [f32] {
         self.input.floats(n * self.net.n_embd)
+    }
+
+    fn rows(&mut self, n: usize) -> &mut [f32] {
+        self.ngrams.as_mut().map_or(&mut [], |r| r.found.floats(n * self.net.n_embd))
     }
 
     fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String> {
@@ -1549,6 +1577,7 @@ impl Builder<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::spirv::HalfModes;
     use super::*;
     use std::sync::Barrier;
     use std::time::Duration;
@@ -1557,6 +1586,61 @@ mod tests {
     fn rows_must_start_where_the_card_can_bind() {
         assert!(rows_bind(576, 256) && rows_bind(100, 16));
         assert!(!rows_bind(100, 64) && !rows_bind(258, 16));
+    }
+
+    /// `values` as the kernel `halve` turns them into 16-bit floats, and the modes it was loaded with.
+    fn halved(without: Without, values: &[f32]) -> Result<(HalfModes, Vec<half::f16>), String> {
+        let gpu = Gpu::open(&std::env::var("DRAGGY_TEST_GPU").unwrap_or_default(), without)?;
+        let list = List::new(&gpu, &gpu.traits);
+        let pipe = list.add(spv!("halve"), 2, 30, 0, &[])?;
+        // Where a driver rounds to even anyway, only the code shows that the kernel asks for it.
+        let asks = |c| spirv::capabilities(&list.kernels.borrow()[0].0.code).any(|have| have == c);
+        let modes = gpu.traits.half_modes;
+        assert_eq!((asks(spirv::ROUND_EVEN), asks(spirv::KEEP_SMALL)), (modes.round_even, modes.keep_small));
+        list.compile(1, &AtomicBool::new(false))?;
+        let n = values.len().next_multiple_of(2);
+        let (from, to) = (gpu.buffer(n as u64 * 4, Place::Host)?, gpu.buffer(n as u64 * 2, Place::Host)?);
+        from.write_f32(0, values);
+        let mut push = vec![0; 30];
+        push[0] = values.len() as u32;
+        let bind = vec![(from.all(), Use::Read), (to.all(), Use::Write)];
+        let step = Step { pipe, bind, push, groups: by_512(n), work: 0, label: "halve".into() };
+        gpu.record(vec![step], None, Timing::Off)?.run()?;
+        let mut pairs = Vec::new();
+        to.read_f32(n / 2, &mut pairs);
+        let bits = pairs.iter().flat_map(|p| [p.to_bits() as u16, (p.to_bits() >> 16) as u16]);
+        Ok((modes, bits.take(values.len()).map(half::f16::from_bits).collect()))
+    }
+
+    /// `half` rounds to the nearest value, and to the even one of two that are equally near.
+    #[test]
+    fn halves_round_to_even_where_the_driver_can() {
+        let mut values = Vec::new();
+        // From the smallest value above 0 to one below the largest: exactly between two neighbours, and a little beside.
+        for bits in [1u16, 2, 3, 511, 512, 1022, 1023, 1024, 1025, 5000, 5001, 0x3bff, 0x3c00, 0x3c01, 0x3c02, 0x7bfd, 0x7bfe] {
+            let [low, high] = [bits, bits + 1].map(|b| half::f16::from_bits(b).to_f32());
+            let middle = (low + high) / 2.0;
+            for v in [low, middle.next_down(), middle, middle.next_up()] {
+                values.extend([v, -v]);
+            }
+        }
+        for without in [Without::default(), Without { half_modes: true, ..Without::default() }] {
+            let (modes, got) = match halved(without, &values) {
+                Err(e) if std::env::var("DRAGGY_TEST_GPU").is_err() => return eprintln!("skipped: {e}"),
+                done => done.unwrap(),
+            };
+            assert!(!without.half_modes || modes == HalfModes::default());
+            let small = |v: f32| v.abs() < half::f16::MIN_POSITIVE.to_f32();
+            let other: Vec<_> = values.iter().zip(&got).filter(|(v, g)| half::f16::from_f32(**v).to_bits() != g.to_bits()).collect();
+            println!(
+                "{modes:?}: {} of {} values differ from round to even, {} of them small",
+                other.len(),
+                got.len(),
+                other.iter().filter(|(v, _)| small(**v)).count()
+            );
+            let bad: Vec<_> = other.iter().filter(|(v, _)| modes.round_even && (modes.keep_small || !small(**v))).collect();
+            assert!(bad.is_empty(), "{modes:?}: {bad:?}");
+        }
     }
 
     #[test]

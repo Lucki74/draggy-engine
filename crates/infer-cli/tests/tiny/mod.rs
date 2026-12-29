@@ -64,6 +64,37 @@ pub const SCRIPTS: &[(&str, &[&str])] = &[
     ),
     ("sign", &["<s>", "!"]),
     ("turn", &["so", "<|eom_id|>", " on"]),
+    // Command R7B, with a plan before the call. The second time the plan begins and ends in the middle of a token.
+    (
+        "command",
+        &[
+            "<|START_THINKING|>",
+            "I look",
+            " it up.",
+            "<|END_THINKING|>",
+            "<|START_ACTION|>",
+            "[\n    {\"tool_call_id\": \"0\", ",
+            "\"tool_name\": \"light\", ",
+            "\"parameters\": {\"on\"",
+            ": true}}\n",
+            "]",
+            "<|END_ACTION|>",
+        ],
+    ),
+    (
+        "planned",
+        &[
+            "<|START_THIN",
+            "KING|>First <|END_",
+            "of it.<|END",
+            "_THINKING|><|START",
+            "_ACTION|>[\n    {\"tool_call_id\": \"0\", \"tool",
+            "_name\": \"light\", \"param",
+            "eters\": {\"on\": tr",
+            "ue}}\n]<|END",
+            "_ACTION|>",
+        ],
+    ),
 ];
 pub const WIDE: usize = 4000;
 /// A script with two equally likely replies.
@@ -129,7 +160,8 @@ pub fn model_with_all(templates: &[(&str, &str)], numbers: &[(&str, f32)], head:
                 // Qwen 4 marks the tags of a call as control tokens too, and Qwen 3 as text.
                 let tag = ["<think>", "</think>", "<tool_call>", "</tool_call>", "[TOOL_CALLS]"].contains(piece)
                     || ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|\"|>", "[THINK]", "[/THINK]"].contains(piece)
-                    || ["<|eom|>", "<|start|>"].contains(piece);
+                    || ["<|eom|>", "<|start|>"].contains(piece)
+                    || ["<|START_THINKING|>", "<|END_THINKING|>", "<|START_ACTION|>", "<|END_ACTION|>"].contains(piece);
                 tokens.push((text, if tag { CONTROL } else { NORMAL }));
                 tokens.len() - 1
             });

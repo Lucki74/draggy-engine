@@ -63,6 +63,25 @@ pub struct DecoderLinear<'a> {
     pub out: Weight<'a>,
     /// The gate becomes a factor through a sigmoid. Otherwise it is SiLU.
     pub sigmoid_gate: bool,
+    /// What the layer adds to the text before it reads it.
+    pub ngrams: Option<Box<DecoderNgrams<'a>>>,
+}
+
+/// The weights that turn rows of an n-gram table into a part of the text, for models with hyper-connections. The table
+/// itself stays in the file: `GraphSession::rows` gets the rows of each token, `n_embd` values in all. The names are those
+/// of `ngram`.
+pub struct DecoderNgrams<'a> {
+    pub key: Weight<'a>,
+    pub value: Weight<'a>,
+    /// Scales of the norms, one stream after the other.
+    pub norm_key: &'a [f32],
+    pub norm_query: &'a [f32],
+    pub norm_conv: &'a [f32],
+    /// `kernel` weights for each value of each stream, the oldest token first.
+    pub conv: &'a [f32],
+    pub kernel: usize,
+    /// Tokens from one that the convolution reads to the next.
+    pub apart: usize,
 }
 
 pub struct DecoderLayer<'a> {
@@ -244,6 +263,8 @@ pub enum Timing {
 /// Where the time of one `Session::forward` goes with `Timing::Whole`, by the names in its `StepTime`s.
 pub mod part {
     pub const EMBED: &str = "embeddings";
+    /// Reading the rows of the n-gram table.
+    pub const ROWS: &str = "n-gram rows";
     pub const INPUTS: &str = "positions";
     /// Until the first submit. The rest of a prompt is recorded while the GPU works.
     pub const RECORD: &str = "recording";
@@ -313,6 +334,10 @@ pub trait GraphSession: Send {
     fn max_batch(&self, all: bool) -> usize;
     /// Where the embeddings of the next `n` tokens go, `n_embd` values each. It holds what was there before.
     fn input(&mut self, n: usize) -> &mut [f32];
+    /// Where the rows of the n-gram table for the same tokens go, `n_embd` values each, if the model has a table.
+    fn rows(&mut self, _n: usize) -> &mut [f32] {
+        &mut []
+    }
     /// Runs the `n` tokens in `input` at the positions from `pos` and appends the logits of the last
     /// token, or of every token with `all`, to `logits`. Cache rows from `pos` on are overwritten, so
     /// cutting a conversation short needs no call. The queries of all the tokens have the same factor by

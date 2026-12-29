@@ -93,6 +93,8 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
     c delta_keep delta_keep.comp
     c gated_delta_net gated_delta_net.comp
     c delta_gate delta_gate.comp
+    c ngram_gate ngram_gate.comp
+    c ngram_add ngram_add.comp
     c hyper_repeat hyper_connection.comp -DHYPER_STEP=REPEAT
     c hyper_low hyper_connection.comp -DHYPER_STEP=LOW
     c hyper_mix hyper_connection.comp -DHYPER_STEP=MIX
