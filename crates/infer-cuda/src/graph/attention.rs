@@ -103,7 +103,8 @@ pub fn ptx_kv_write() -> String {
 
     mul.wide.u32 %rd5, %r1, 4;
     mul.wide.u32 %rd6, %r6, %r3;
-    add.u64 %rd6, %rd6, %r7;
+    cvt.u64.u32 %rd7, %r7;
+    add.u64 %rd6, %rd6, %rd7;
     shl.b64 %rd6, %rd6, 2;
 
     ld.param.u64 %rd1, [pk_src];
@@ -155,9 +156,9 @@ pub fn ptx_causal_gqa() -> String {
     .param .u32 pgated
 )
 {{
-    .extern .shared .align 4 .b8 smem[];
+    .extern .shared .align 16 .b8 smem[];
     .reg .pred %p<8>;
-    .reg .b32 %r<24>;
+    .reg .b32 %r<26>;
     .reg .b64 %rd<16>;
     .reg .f32 %f<20>;
 
@@ -257,17 +258,29 @@ DOT_LOOP:
     add.u32 %r21, %r21, 32;
     bra DOT_LOOP;
 DOT_DONE:
-    shfl.sync.down.b32 %f6, %f5, 16, 31, -1;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 16, 31, -1;
+    mov.b32 %f6, %r25;
     add.f32 %f5, %f5, %f6;
-    shfl.sync.down.b32 %f6, %f5, 8, 31, -1;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 8, 31, -1;
+    mov.b32 %f6, %r25;
     add.f32 %f5, %f5, %f6;
-    shfl.sync.down.b32 %f6, %f5, 4, 31, -1;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 4, 31, -1;
+    mov.b32 %f6, %r25;
     add.f32 %f5, %f5, %f6;
-    shfl.sync.down.b32 %f6, %f5, 2, 31, -1;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 2, 31, -1;
+    mov.b32 %f6, %r25;
     add.f32 %f5, %f5, %f6;
-    shfl.sync.down.b32 %f6, %f5, 1, 31, -1;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 1, 31, -1;
+    mov.b32 %f6, %r25;
     add.f32 %f5, %f5, %f6;
-    shfl.sync.idx.b32 %f5, %f5, 0, 31, -1;
+    mov.b32 %r24, %f5;
+    shfl.sync.idx.b32 %r25, %r24, 0, 31, -1;
+    mov.b32 %f5, %r25;
 
     mul.f32 %f5, %f5, %f1;
     @!%p6 bra NO_CAP;
@@ -424,6 +437,9 @@ impl AttentionOps {
         let total = n.saturating_mul(kvd);
         if total == 0 {
             return Ok(());
+        }
+        if pos0.saturating_add(n) > n_ctx {
+            return Err("kv_write position exceeds n_ctx".into());
         }
         let (mut k_src, mut v_src, mut k_cache, mut v_cache) = (k_src, v_src, k_cache, v_cache);
         let (mut kvd, mut pos0, mut n, mut n_ctx) = (kvd, pos0, n, n_ctx);
