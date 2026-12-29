@@ -25,8 +25,7 @@ pub const PACK_FROM: usize = 3;
 const PANEL_ROWS: usize = 64;
 const PANEL_BYTES: usize = 384 << 10;
 
-/// The x86-64 kernels for blocks of 32 weights other than Q8_0. Only `new` makes one, and only when the processor has
-/// AVX2.
+/// The kernels for blocks of 32 weights other than Q8_0. Only `new` makes one, and only for AVX2 or 64-bit ARM.
 #[derive(Clone, Copy)]
 enum Small {
     /// Four bits that stand for one of these values.
@@ -39,11 +38,12 @@ enum Small {
 
 impl Small {
     fn new(cpu: Cpu, ty: GgmlType) -> Option<Small> {
-        if !cfg!(target_arch = "x86_64") || cpu.level() == Level::Plain {
+        if cpu.level() == Level::Plain {
             return None;
         }
         match ty {
-            GgmlType::Q4_0 => Some(Small::Table(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7])),
+            // On ARM `vec_dot` has its own kernel for Q4_0.
+            GgmlType::Q4_0 if cfg!(target_arch = "x86_64") => Some(Small::Table(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7])),
             GgmlType::Iq4Nl => Some(Small::Table(&KVALUES_IQ4NL)),
             GgmlType::Mxfp4 => Some(Small::Mxfp4),
             GgmlType::Q4_1 => Some(Small::Q4_1),
@@ -80,7 +80,20 @@ impl Small {
                 }
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::simd::{dot_iq4nl_q8_0, dot_mxfp4_q8_0, dot_q4_1_q8_0, dot_q5_0_q8_0, dot_q5_1_q8_0};
+            let n = blocks * 32;
+            match self {
+                // IQ4_NL's is the only table `new` makes here.
+                Small::Table(_) => dot_iq4nl_q8_0(w, act, n),
+                Small::Mxfp4 => dot_mxfp4_q8_0(w, act, n),
+                Small::Q4_1 => dot_q4_1_q8_0(w, act, n),
+                Small::Q5_0 => dot_q5_0_q8_0(w, act, n),
+                Small::Q5_1 => dot_q5_1_q8_0(w, act, n),
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         unreachable!("`new` makes none here")
     }
 }
@@ -572,13 +585,26 @@ mod tests {
         }
     }
 
+    /// The tests below compare with the plain code, which a kernel that nothing calls passes too.
+    #[test]
+    fn blocks_of_32_weights_have_a_kernel() {
+        use GgmlType::*;
+        for cpu in Cpu::all() {
+            let fast = cpu.level() != Level::Plain;
+            for ty in [Iq4Nl, Mxfp4, Q4_1, Q5_0, Q5_1] {
+                assert_eq!(Small::new(cpu, ty).is_some(), fast, "{} {}", cpu.name(), ty.name());
+            }
+            assert_eq!(Small::new(cpu, Q4_0).is_some(), fast && cfg!(target_arch = "x86_64"), "{}", cpu.name());
+        }
+    }
+
     /// Random blocks hold every value of a table, and activations of all 127 are the ones that would not fit 16 bits.
     #[test]
     fn small_block_kernels_match_the_plain_code() {
         use GgmlType::*;
         let pool = Pool::new(2);
         let rows = 5;
-        for (ty, cols) in [Q4_0, Iq4Nl, Mxfp4, Q4_1, Q5_0, Q5_1].into_iter().flat_map(|ty| [32, 96, 288].map(|cols| (ty, cols))) {
+        for (ty, cols) in [Q4_0, Iq4Nl, Mxfp4, Q4_1, Q5_0, Q5_1].into_iter().flat_map(|ty| [32, 64, 96, 160, 288].map(|cols| (ty, cols))) {
             let (mut w, x) = data(ty, rows, cols, 3);
             // The first row holds only one value, the one furthest from zero: all bits clear, or all set for the types
             // whose values start at zero.
