@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+httparse = "1"
 infer-core = { path = "../crates/infer-core" }
 
 [workspace]
@@ -28,5 +29,23 @@ doc = false
 [[bin]]
 name = "template"
 path = "fuzz_targets/template.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "grammar"
+path = "fuzz_targets/grammar.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tokenizer"
+path = "fuzz_targets/tokenizer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
 test = false
 doc = false
