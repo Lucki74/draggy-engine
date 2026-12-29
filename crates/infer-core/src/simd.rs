@@ -65,10 +65,17 @@ pub fn dot_bf16_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
             return unsafe { x86::dot_bf16_f32(w.as_ptr(), act.as_ptr(), n) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if is_aarch64_feature_detected!("neon") {
+            // SAFETY: feature checked above; bounds asserted above.
+            return unsafe { neon::dot_bf16_f32(w.as_ptr(), act.as_ptr(), n) };
+        }
+    }
     plain_bf16(w, act, n)
 }
 
-fn plain_bf16(w: &[u8], act: &[u8], n: usize) -> f32 {
+pub(crate) fn plain_bf16(w: &[u8], act: &[u8], n: usize) -> f32 {
     let mut s = 0f32;
     for i in 0..n {
         s += bf16::from_bits(u16::from_le_bytes([w[i * 2], w[i * 2 + 1]])).to_f32()
