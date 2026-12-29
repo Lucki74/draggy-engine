@@ -123,12 +123,8 @@ impl Vulkan {
             l2.store(true, Ordering::SeqCst);
         });
         let info = adapter.get_info();
-        let default_mb: u64 = match info.device_type {
-            wgpu::DeviceType::DiscreteGpu => 8192,
-            wgpu::DeviceType::IntegratedGpu => 4096,
-            _ => 2048,
-        };
-        let mb = std::env::var("DRAGGY_VRAM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(default_mb);
+        let override_mb = std::env::var("DRAGGY_VRAM_MB").ok();
+        let budget = vram_budget_bytes(override_mb.as_deref(), info.device_type);
         let ubuf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
             size: 32,
@@ -140,7 +136,7 @@ impl Vulkan {
             queue,
             name,
             max_bind: al.max_storage_buffer_binding_size,
-            budget: mb << 20,
+            budget,
             lost,
             ubuf,
             state: Mutex::new(State::default()),
@@ -263,6 +259,20 @@ impl Vulkan {
     }
 }
 
+fn vram_budget_bytes(override_mb: Option<&str>, device_type: wgpu::DeviceType) -> u64 {
+    let default_mb: u64 = match device_type {
+        wgpu::DeviceType::DiscreteGpu => 8192,
+        wgpu::DeviceType::IntegratedGpu => 4096,
+        _ => 2048,
+    };
+    let mb = override_mb.and_then(|v| v.parse::<u64>().ok()).unwrap_or(default_mb);
+    mb.saturating_mul(1 << 20)
+}
+
+fn remaining_budget(budget: u64, used: u64) -> u64 {
+    budget.saturating_sub(used)
+}
+
 impl Accel for Vulkan {
     fn name(&self) -> String {
         self.name.clone()
@@ -313,6 +323,14 @@ impl Accel for Vulkan {
         }
         out[..n * rows].copy_from_slice(&tmp);
         true
+    }
+
+    fn memory_budget(&self) -> Option<u64> {
+        if self.lost.load(Ordering::SeqCst) {
+            return Some(0);
+        }
+        let st = self.state.lock().ok()?;
+        Some(remaining_budget(self.budget, st.used))
     }
 }
 
@@ -393,5 +411,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn memory_budget_respects_override_and_clamps() {
+        assert_eq!(vram_budget_bytes(None, wgpu::DeviceType::DiscreteGpu), 8192 << 20);
+        assert_eq!(vram_budget_bytes(None, wgpu::DeviceType::IntegratedGpu), 4096 << 20);
+        assert_eq!(vram_budget_bytes(None, wgpu::DeviceType::Cpu), 2048 << 20);
+        assert_eq!(vram_budget_bytes(Some("6144"), wgpu::DeviceType::DiscreteGpu), 6144 << 20);
+        assert_eq!(vram_budget_bytes(Some("bad"), wgpu::DeviceType::DiscreteGpu), 8192 << 20);
+        assert_eq!(vram_budget_bytes(Some(&u64::MAX.to_string()), wgpu::DeviceType::DiscreteGpu), u64::MAX);
+        assert_eq!(remaining_budget(100, 40), 60);
+        assert_eq!(remaining_budget(100, 150), 0);
     }
 }
