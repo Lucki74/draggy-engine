@@ -118,31 +118,42 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
         }
         let ov = std::env::var("DRAGGY_VRAM_MB").ok();
         let budget = vram_budget_bytes(ov.as_deref(), free);
+        let ctx = Arc::new(CudaCtx { api: api.clone(), raw: ctx });
         Ok(Arc::new(CudaGraphDevice { api, ctx, name, use_dp4a, budget, lock: Mutex::new(()) }))
+    }
+}
+
+/// Refcounted CUDA context handle so models and sessions outlive the `CudaGraphDevice`.
+struct CudaCtx {
+    api: Arc<GraphApi>,
+    raw: *mut c_void,
+}
+
+// SAFETY: driver context is serialized by the owner's `Mutex` and destroyed once when dropped.
+unsafe impl Send for CudaCtx {}
+unsafe impl Sync for CudaCtx {}
+
+impl Drop for CudaCtx {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `open` and no references remain.
+        unsafe {
+            let _ = (self.api.ctx_destroy)(self.raw);
+        }
     }
 }
 
 pub struct CudaGraphDevice {
     api: Arc<GraphApi>,
-    ctx: *mut c_void,
+    ctx: Arc<CudaCtx>,
     name: String,
     use_dp4a: bool,
     budget: usize,
     lock: Mutex<()>,
 }
 
-// SAFETY: driver context is serialized via `lock` and destroyed on drop.
+// SAFETY: driver context is serialized via `lock` and kept alive by `Arc<CudaCtx>`.
 unsafe impl Send for CudaGraphDevice {}
 unsafe impl Sync for CudaGraphDevice {}
-
-impl Drop for CudaGraphDevice {
-    fn drop(&mut self) {
-        // SAFETY: `ctx` was created by `open` and nothing references it after drop.
-        unsafe {
-            let _ = (self.api.ctx_destroy)(self.ctx);
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct DevWeight {
@@ -178,10 +189,10 @@ struct DevLayer {
 
 struct LoadedModel {
     api: Arc<GraphApi>,
-    ctx: *mut c_void,
     name: String,
     budget: usize,
     pool: DevPool,
+    ctx: Arc<CudaCtx>,
     ops: Ops,
     attn: AttentionOps,
     matmul: MatmulOps,
@@ -280,13 +291,13 @@ impl GraphDevice for CudaGraphDevice {
             )));
         }
         let _guard = self.lock.lock().map_err(|_| LoadError::Lost("CUDA device lock poisoned".into()))?;
-        // SAFETY: `self.ctx` is valid and serialized by `self.lock`.
+        // SAFETY: `self.ctx.raw` is valid and serialized by `self.lock`.
         unsafe {
-            if (self.api.ctx_set_current)(self.ctx) != 0 {
+            if (self.api.ctx_set_current)(self.ctx.raw) != 0 {
                 return Err(LoadError::Lost("cuCtxSetCurrent failed".into()));
             }
-            let mut pool = DevPool::new(self.api.clone(), self.ctx, total).map_err(LoadError::Unsupported)?;
-            let stream = Stream::new(self.api.clone(), self.ctx).map_err(LoadError::Unsupported)?;
+            let mut pool = DevPool::new(self.api.clone(), self.ctx.raw, total).map_err(LoadError::Unsupported)?;
+            let stream = Stream::new(self.api.clone(), self.ctx.raw).map_err(LoadError::Unsupported)?;
             let upload_bytes = |pool: &mut DevPool, bytes: &[u8]| -> Result<DevPtr, LoadError> {
                 let ptr = pool.alloc(bytes.len()).ok_or_else(|| LoadError::Unsupported("out of VRAM uploading weights".into()))?;
                 stream.htod_async(ptr, bytes).map_err(LoadError::Unsupported)?;
@@ -346,7 +357,7 @@ impl GraphDevice for CudaGraphDevice {
             let mode = if self.use_dp4a { "dp4a" } else { "sm_52" };
             Ok(Arc::new(ModelHandle(Arc::new(LoadedModel {
                 api: self.api.clone(),
-                ctx: self.ctx,
+                ctx: self.ctx.clone(),
                 name: format!("{} graph-{mode}", self.name),
                 budget: self.budget.saturating_sub(total),
                 pool,
@@ -410,13 +421,13 @@ impl GraphModel for ModelHandle {
             return Err(format!("CUDA session needs {} MiB, budget is {} MiB", need >> 20, m.budget >> 20));
         }
         let _guard = m.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
-        // SAFETY: `m.ctx` is valid and serialized by `m.lock`.
+        // SAFETY: `m.ctx.raw` is valid and serialized by `m.lock`.
         unsafe {
-            if (m.api.ctx_set_current)(m.ctx) != 0 {
+            if (m.api.ctx_set_current)(m.ctx.raw) != 0 {
                 return Err("cuCtxSetCurrent failed".into());
             }
-            let mut pool = DevPool::new(m.api.clone(), m.ctx, need)?;
-            let stream = Stream::new(m.api.clone(), m.ctx)?;
+            let mut pool = DevPool::new(m.api.clone(), m.ctx.raw, need)?;
+            let stream = Stream::new(m.api.clone(), m.ctx.raw)?;
             let kv = KvCache::new(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)?;
             let alloc = |p: &mut DevPool, b: usize| p.alloc(b).ok_or_else(|| "out of VRAM allocating scratch".to_string());
             let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, logits, q8) = (
@@ -508,7 +519,7 @@ impl GraphSession for CudaGraphSession {
                 return Err(format!("position {} exceeds n_ctx {}", pos + n, self.kv.n_ctx()));
             }
             let _guard = m.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
-            if (m.api.ctx_set_current)(m.ctx) != 0 {
+            if (m.api.ctx_set_current)(m.ctx.raw) != 0 {
                 return Err("cuCtxSetCurrent failed".into());
             }
             let (d, qd, kvd) = (m.n_embd, m.n_head * m.head_dim, m.n_head_kv * m.head_dim);

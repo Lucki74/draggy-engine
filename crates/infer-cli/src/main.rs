@@ -269,17 +269,25 @@ pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
 fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     let spec = BACKEND.get().map(|s| s.as_str()).unwrap_or("cpu");
     let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
-    if kind == "vulkan-graph" {
+    let try_graph = kind == "vulkan-graph" || kind == "cuda" || (kind == "auto" && std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_none());
+    if try_graph {
+        let graph_arg = if kind == "vulkan-graph" { arg } else { spec };
         // Opening the card and reading the file's header and vocabulary don't need each other.
-        let (dev, m) = both("open the card", || open_graph(arg), || Model::load(p));
+        let (dev, m) = both("open the card", || open_graph(graph_arg), || Model::load(p));
         let mut m = m?;
         match dev.map_err(LoadError::from).and_then(|d| m.use_graph(d.as_ref())) {
             Ok(name) => {
-                STDERR.say(format_args!("backend: {name} (vulkan-graph)"));
+                let tag = if kind == "vulkan-graph" { " (vulkan-graph)" } else { "" };
+                STDERR.say(format_args!("backend: {name}{tag}"));
                 return Ok(Arc::new(m));
             }
-            Err(LoadError::Unsupported(e)) => STDERR.say(format_args!("vulkan-graph cannot run this model: {e}. Using vulkan.")),
-            // The vulkan backend would start more work on the same card.
+            Err(LoadError::Unsupported(e)) if kind == "vulkan-graph" => {
+                STDERR.say(format_args!("vulkan-graph cannot run this model: {e}. Using vulkan."))
+            }
+            Err(LoadError::Unsupported(e)) => {
+                log::debug!("graph backend declined ({spec}): {e}");
+            }
+            // The GPU backend would start more work on the same card.
             Err(LoadError::Lost(e)) => {
                 return Err(Error::new(Code::Backend, "the GPU stopped working while the model loaded").with_detail(e))
             }
