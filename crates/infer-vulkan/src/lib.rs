@@ -48,6 +48,7 @@ struct Scratch {
 struct State {
     tensors: Vec<Tensor>,
     pipes: HashMap<GgmlType, Arc<wgpu::ComputePipeline>>,
+    lut: Option<wgpu::Buffer>,
     scratch: Option<Scratch>,
     used: u64,
 }
@@ -209,16 +210,22 @@ impl Vulkan {
         let sc = st.scratch.as_ref()?;
         let tensor = &st.tensors[t];
         let layout = pipe.get_bind_group_layout(0);
-        let bind = self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: tensor.buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: sc.x.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: sc.y.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.ubuf.as_entire_binding() },
-            ],
-        });
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: tensor.buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: sc.x.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: sc.y.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: self.ubuf.as_entire_binding() },
+        ];
+        if k.uses_lut {
+            if st.lut.is_none() {
+                let bytes = kernels::lut_bytes();
+                let buf = self.buffer(bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)?;
+                self.queue.write_buffer(&buf, 0, &bytes);
+                st.lut = Some(buf);
+            }
+            entries.push(wgpu::BindGroupEntry { binding: 4, resource: st.lut.as_ref()?.as_entire_binding() });
+        }
+        let bind = self.dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
         let mut t0 = 0;
         while t0 < n {
             let m = step.min(n - t0);
@@ -352,7 +359,7 @@ mod tests {
             return;
         };
         // (type, offsets of f16 scale fields inside a block)
-        let cases: [(GgmlType, &[usize]); 13] = [
+        let cases: [(GgmlType, &[usize]); 22] = [
             (GgmlType::F32, &[]),
             (GgmlType::F16, &[0]),
             (GgmlType::Q8_0, &[0]),
@@ -366,6 +373,15 @@ mod tests {
             (GgmlType::Q4K, &[0, 2]),
             (GgmlType::Q5K, &[0, 2]),
             (GgmlType::Q6K, &[208]),
+            (GgmlType::Iq2Xxs, &[0]),
+            (GgmlType::Iq2Xs, &[0]),
+            (GgmlType::Iq2S, &[0]),
+            (GgmlType::Iq3Xxs, &[0]),
+            (GgmlType::Iq3S, &[0]),
+            (GgmlType::Iq1S, &[0]),
+            (GgmlType::Iq1M, &[]),
+            (GgmlType::Tq1_0, &[52]),
+            (GgmlType::Tq2_0, &[64]),
         ];
         let (rows, cols, n) = (37usize, 512usize, 3usize);
         let mut seed = 7u64;
@@ -382,6 +398,20 @@ mod tests {
                 for r in 0..rows {
                     for b in 0..cols / k.be {
                         data[r * rb + b * k.bs] = 120 + (lcg(&mut seed) % 9) as u8;
+                    }
+                }
+            }
+            if ty == GgmlType::Iq1M {
+                for r in 0..rows {
+                    for b in 0..cols / k.be {
+                        // Pack f16 scale between 0.25 and 1.0 into the top 4 bits of each u16 at 48..56.
+                        let h = 0x3400u16 + (lcg(&mut seed) % 0x0400) as u16;
+                        for j in 0..4 {
+                            let at = r * rb + b * k.bs + 48 + j * 2;
+                            let prev = u16::from_le_bytes([data[at], data[at + 1]]) & 0x0fff;
+                            let nib = (h >> (j * 4)) & 0x000f;
+                            data[at..at + 2].copy_from_slice(&(prev | (nib << 12)).to_le_bytes());
+                        }
                     }
                 }
             }
