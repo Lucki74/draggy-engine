@@ -80,7 +80,35 @@ impl Data {
     fn read(&self, cpu: Cpu, at: usize, out: &mut [f32]) {
         match self {
             Data::F16(d) => from_f16(cpu, &d[at..at + out.len()], out),
-            Data::Q8_0(d) => dequantize_row(GgmlType::Q8_0, &d[q8_bytes(at)..q8_bytes(at + out.len())], out),
+            Data::Q8_0(d) => {
+                let src = &d[q8_bytes(at)..q8_bytes(at + out.len())];
+                #[cfg(target_arch = "x86_64")]
+                if cpu.level() != Level::Plain {
+                    // SAFETY: every level above plain has AVX2 and F16C; src/out hold whole Q8_0 blocks.
+                    unsafe { dequant_q8_0_avx2(src, out) };
+                    return;
+                }
+                dequantize_row(GgmlType::Q8_0, src, out);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn dequant_q8_0_avx2(src: &[u8], out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    assert!(out.len() % 32 == 0 && src.len() >= out.len() / 32 * 34);
+    for (b, y) in src.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
+        let bits = u16::from_le_bytes([b[0], b[1]]);
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)));
+        let dv = _mm256_set1_ps(d);
+        let q = b[2..34].as_ptr();
+        for i in 0..4 {
+            let v8 = _mm_loadl_epi64(q.add(i * 8).cast());
+            let v32 = _mm256_cvtepi8_epi32(v8);
+            let vf = _mm256_mul_ps(_mm256_cvtepi32_ps(v32), dv);
+            _mm256_storeu_ps(y.as_mut_ptr().add(i * 8), vf);
         }
     }
 }
@@ -469,6 +497,16 @@ fn answer_body<const F: bool>(cpu: Cpu, a: &Attention, head: usize, rows: Range<
                 q.out.iter_mut().for_each(|o| *o *= shrink);
                 q.top = top;
             }
+            #[cfg(target_arch = "x86_64")]
+            if cpu.level() != Level::Plain {
+                // SAFETY: every level above plain has AVX2 and FMA.
+                unsafe { super::math::exp_sub_avx2(&mut scores, q.top) };
+            } else {
+                for s in &mut scores {
+                    *s = exp::<F>(*s - q.top);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for s in &mut scores {
                 *s = exp::<F>(*s - q.top);
             }
