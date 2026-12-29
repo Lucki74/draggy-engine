@@ -435,6 +435,365 @@ REDUCE:
     )
 }
 
+/// Returns `true` when `ty` has an `sm_61` `dp4a.s32.s32` kernel paired with `Q8_1` activations.
+pub fn supports_dp4a(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
+}
+
+/// Bytes per 32-element `Q8_1` activation block (`f32 d`, `f32 s = d * sum(q)`, `32 * i8 q`).
+pub const Q8_1_BYTES: usize = 40;
+
+/// PTX module for `quant_q8_1(x, q, nblocks)`: one warp quantizes one 32-element F32 block
+/// into a 40-byte `Q8_1` block (`f32 d`, `f32 s`, `32 * i8 q`).
+pub fn quant_q8_1_module() -> &'static str {
+    r#".version 7.0
+.target sm_61
+.address_size 64
+
+.visible .entry quant_q8_1(
+    .param .u64 px,
+    .param .u64 pq,
+    .param .u32 pnblk
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<12>;
+
+    ld.param.u64 %rd1, [px];
+    ld.param.u64 %rd2, [pq];
+    ld.param.u32 %r1, [pnblk];
+    mov.u32 %r2, %ctaid.x;
+    setp.ge.u32 %p1, %r2, %r1;
+    @%p1 bra DONE;
+    mov.u32 %r3, %tid.x;
+    shl.b32 %r4, %r2, 5;
+    add.u32 %r4, %r4, %r3;
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd3, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd3];
+    abs.f32 %f2, %f1;
+    shfl.sync.bfly.b32 %f3, %f2, 16, 31, -1;
+    max.f32 %f2, %f2, %f3;
+    shfl.sync.bfly.b32 %f3, %f2, 8, 31, -1;
+    max.f32 %f2, %f2, %f3;
+    shfl.sync.bfly.b32 %f3, %f2, 4, 31, -1;
+    max.f32 %f2, %f2, %f3;
+    shfl.sync.bfly.b32 %f3, %f2, 2, 31, -1;
+    max.f32 %f2, %f2, %f3;
+    shfl.sync.bfly.b32 %f3, %f2, 1, 31, -1;
+    max.f32 %f2, %f2, %f3;
+    div.rn.f32 %f4, %f2, 0f42FE0000;
+    setp.gt.f32 %p2, %f2, 0f00000000;
+    mov.f32 %f5, 0f00000000;
+    @%p2 div.rn.f32 %f5, 0f42FE0000, %f2;
+    mul.f32 %f6, %f1, %f5;
+    cvt.rni.s32.f32 %r5, %f6;
+    max.s32 %r5, %r5, -127;
+    min.s32 %r5, %r5, 127;
+    mul.wide.u32 %rd4, %r2, 40;
+    add.u64 %rd4, %rd2, %rd4;
+    cvt.u64.u32 %rd5, %r3;
+    add.u64 %rd5, %rd4, %rd5;
+    st.global.s8 [%rd5+8], %r5;
+    mov.s32 %r6, %r5;
+    shfl.sync.bfly.b32 %r7, %r6, 16, 31, -1;
+    add.s32 %r6, %r6, %r7;
+    shfl.sync.bfly.b32 %r7, %r6, 8, 31, -1;
+    add.s32 %r6, %r6, %r7;
+    shfl.sync.bfly.b32 %r7, %r6, 4, 31, -1;
+    add.s32 %r6, %r6, %r7;
+    shfl.sync.bfly.b32 %r7, %r6, 2, 31, -1;
+    add.s32 %r6, %r6, %r7;
+    shfl.sync.bfly.b32 %r7, %r6, 1, 31, -1;
+    add.s32 %r6, %r6, %r7;
+    setp.ne.u32 %p3, %r3, 0;
+    @%p3 bra DONE;
+    st.global.f32 [%rd4], %f4;
+    cvt.rn.f32.s32 %f7, %r6;
+    mul.f32 %f7, %f7, %f4;
+    st.global.f32 [%rd4+4], %f7;
+DONE:
+    ret;
+}
+"#
+}
+
+/// Generates an `sm_61` `dp4a.s32.s32` PTX module for `Q4K` or `Q6K` paired with 40-byte `Q8_1`
+/// activation blocks (`mm(w, q8, y, rows, cols, row0, n, nblk, rb)`).
+pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
+    if !supports_dp4a(k.ty) {
+        return None;
+    }
+    let mut pointers = String::new();
+    let mut advance = String::new();
+    let mut sums = String::new();
+    let mut reduce = String::new();
+    let mut store = String::new();
+    let x_stride = (k.be / 32) * Q8_1_BYTES;
+    for t in 0..tile {
+        let p = 16 + t;
+        let _ = write!(
+            pointers,
+            "add.u32 %r17, %r11, {t};\nmin.u32 %r17, %r17, %r19;\nmul.wide.u32 %rd6, %r17, %r2;\nadd.u64 %rd{p}, %rd2, %rd6;\n"
+        );
+        let _ = writeln!(advance, "add.u64 %rd{p}, %rd{p}, {x_stride};");
+        let _ = writeln!(sums, "mov.f32 %a{t}, 0f00000000;");
+        for by in [16, 8, 4, 2, 1] {
+            let _ = write!(reduce, "shfl.sync.down.b32 %f1, %a{t}, {by}, 31, -1;\nadd.f32 %a{t}, %a{t}, %f1;\n");
+        }
+        let _ = write!(
+            store,
+            "add.u32 %r17, %r11, {t};\nsetp.lt.u32 %p3, %r17, %r4;\nmul.lo.u32 %r18, %r17, %r1;\nadd.u32 %r18, %r18, %r10;\nmul.wide.u32 %rd12, %r18, 4;\nadd.u64 %rd13, %rd3, %rd12;\n@%p3 st.global.f32 [%rd13], %a{t};\n"
+        );
+    }
+
+    let (prep, loop_body) = match k.ty {
+        GgmlType::Q4K => {
+            // lane = 0..31 -> sb = lane >> 2 (0..7), chunk = lane & 3 (0..3, 8 bytes/lane).
+            let prep = "\
+    shr.u32 %r20, %r12, 2;\n\
+    and.b32 %r21, %r12, 3;\n\
+    setp.eq.u32 %p5, %r21, 0;\n\
+    shr.u32 %r22, %r20, 1;\n\
+    shl.b32 %r22, %r22, 5;\n\
+    shl.b32 %r23, %r21, 3;\n\
+    add.u32 %r22, %r22, %r23;\n\
+    add.u32 %r22, %r22, 16;\n\
+    cvt.u64.u32 %rd14, %r22;\n\
+    and.b32 %r24, %r20, 1;\n\
+    shl.b32 %r24, %r24, 2;\n\
+    mul.lo.u32 %r25, %r20, 40;\n\
+    cvt.u64.u32 %rd15, %r25;\n\
+    add.u32 %r26, %r25, 8;\n\
+    add.u32 %r26, %r26, %r23;\n\
+    cvt.u64.u32 %rd24, %r26;\n";
+            let mut b = String::new();
+            b.push_str(
+                "ld.global.u16 %h0, [%rd10];\ncvt.f32.f16 %f3, %h0;\n\
+                 ld.global.u16 %h0, [%rd10+2];\ncvt.f32.f16 %f4, %h0;\n\
+                 setp.lt.u32 %p2, %r20, 4;\n\
+                 selp.u32 %r27, %r20, %r20, %p2;\n\
+                 cvt.u64.u32 %rd6, %r27;\n\
+                 add.u64 %rd6, %rd10, %rd6;\n\
+                 ld.global.u8 %r28, [%rd6+4];\n\
+                 and.b32 %r28, %r28, 63;\n\
+                 ld.global.u8 %r29, [%rd6+8];\n\
+                 and.b32 %r29, %r29, 63;\n\
+                 ld.global.u8 %r30, [%rd6+8];\n\
+                 and.b32 %r31, %r30, 15;\n\
+                 ld.global.u8 %r27, [%rd6];\n\
+                 shr.u32 %r27, %r27, 6;\n\
+                 shl.b32 %r27, %r27, 4;\n\
+                 or.b32 %r31, %r31, %r27;\n\
+                 shr.u32 %r30, %r30, 4;\n\
+                 ld.global.u8 %r27, [%rd6+4];\n\
+                 shr.u32 %r27, %r27, 6;\n\
+                 shl.b32 %r27, %r27, 4;\n\
+                 or.b32 %r30, %r30, %r27;\n\
+                 selp.u32 %r28, %r28, %r31, %p2;\n\
+                 selp.u32 %r29, %r29, %r30, %p2;\n\
+                 cvt.rn.f32.u32 %f5, %r28;\n\
+                 cvt.rn.f32.u32 %f6, %r29;\n\
+                 mul.f32 %f5, %f3, %f5;\n\
+                 mul.f32 %f6, %f4, %f6;\n\
+                 add.u64 %rd6, %rd10, %rd14;\n\
+                 ld.global.u32 %r32, [%rd6];\n\
+                 ld.global.u32 %r33, [%rd6+4];\n\
+                 shr.u32 %r32, %r32, %r24;\n\
+                 shr.u32 %r33, %r33, %r24;\n\
+                 and.b32 %r32, %r32, 0x0f0f0f0f;\n\
+                 and.b32 %r33, %r33, 0x0f0f0f0f;\n",
+            );
+            for t in 0..tile {
+                let p = 16 + t;
+                let _ = write!(
+                    b,
+                    "add.u64 %rd7, %rd{p}, %rd24;\n\
+                     ld.global.s32 %r34, [%rd7];\n\
+                     ld.global.s32 %r35, [%rd7+4];\n\
+                     mov.s32 %r36, 0;\n\
+                     dp4a.u32.s32 %r36, %r32, %r34, %r36;\n\
+                     dp4a.u32.s32 %r36, %r33, %r35, %r36;\n\
+                     cvt.rn.f32.s32 %f7, %r36;\n\
+                     add.u64 %rd7, %rd{p}, %rd15;\n\
+                     ld.global.f32 %f8, [%rd7];\n\
+                     mul.f32 %f8, %f8, %f5;\n\
+                     fma.rn.f32 %a{t}, %f8, %f7, %a{t};\n\
+                     @%p5 ld.global.f32 %f9, [%rd7+4];\n\
+                     @%p5 neg.f32 %f9, %f9;\n\
+                     @%p5 fma.rn.f32 %a{t}, %f6, %f9, %a{t};\n"
+                );
+            }
+            (prep, b)
+        }
+        GgmlType::Q6K => {
+            // lane = 0..31 -> half = lane >> 4 (0..1), sub = (lane >> 2) & 3 (0..3), k = lane & 3 (0..3, 8 bytes/lane).
+            // Uses u16 loads for ql/qh because Q6K block size is 210 (2-byte aligned).
+            let prep = "\
+    shr.u32 %r20, %r12, 4;\n\
+    shr.u32 %r21, %r12, 2;\n\
+    and.b32 %r21, %r21, 3;\n\
+    and.b32 %r22, %r12, 3;\n\
+    shl.b32 %r23, %r20, 6;\n\
+    and.b32 %r24, %r21, 1;\n\
+    shl.b32 %r24, %r24, 5;\n\
+    add.u32 %r23, %r23, %r24;\n\
+    shl.b32 %r25, %r22, 3;\n\
+    add.u32 %r23, %r23, %r25;\n\
+    cvt.u64.u32 %rd14, %r23;\n\
+    shl.b32 %r26, %r20, 5;\n\
+    add.u32 %r26, %r26, 128;\n\
+    add.u32 %r26, %r26, %r25;\n\
+    cvt.u64.u32 %rd15, %r26;\n\
+    shl.b32 %r27, %r20, 3;\n\
+    shl.b32 %r28, %r21, 1;\n\
+    add.u32 %r27, %r27, %r28;\n\
+    shr.u32 %r28, %r22, 1;\n\
+    add.u32 %r27, %r27, %r28;\n\
+    add.u32 %r27, %r27, 192;\n\
+    cvt.u64.u32 %rd25, %r27;\n\
+    and.b32 %r29, %r21, 2;\n\
+    shl.b32 %r29, %r29, 1;\n\
+    shl.b32 %r30, %r21, 1;\n\
+    shl.b32 %r31, %r20, 2;\n\
+    add.u32 %r31, %r31, %r21;\n\
+    mul.lo.u32 %r31, %r31, 40;\n\
+    cvt.u64.u32 %rd26, %r31;\n\
+    add.u32 %r31, %r31, 8;\n\
+    add.u32 %r31, %r31, %r25;\n\
+    cvt.u64.u32 %rd24, %r31;\n";
+            let mut b = String::new();
+            b.push_str(
+                "ld.global.u16 %h0, [%rd10+208];\ncvt.f32.f16 %f3, %h0;\n\
+                 add.u64 %rd6, %rd10, %rd25;\n\
+                 ld.global.s8 %r32, [%rd6];\n\
+                 cvt.rn.f32.s32 %f4, %r32;\n\
+                 mul.f32 %f4, %f3, %f4;\n\
+                 add.u64 %rd6, %rd10, %rd14;\n\
+                 ld.global.u16 %r32, [%rd6];\n\
+                 ld.global.u16 %r33, [%rd6+2];\n\
+                 shl.b32 %r33, %r33, 16;\n\
+                 or.b32 %r32, %r32, %r33;\n\
+                 ld.global.u16 %r33, [%rd6+4];\n\
+                 ld.global.u16 %r34, [%rd6+6];\n\
+                 shl.b32 %r34, %r34, 16;\n\
+                 or.b32 %r33, %r33, %r34;\n\
+                 shr.u32 %r32, %r32, %r29;\n\
+                 shr.u32 %r33, %r33, %r29;\n\
+                 and.b32 %r32, %r32, 0x0f0f0f0f;\n\
+                 and.b32 %r33, %r33, 0x0f0f0f0f;\n\
+                 add.u64 %rd6, %rd10, %rd15;\n\
+                 ld.global.u16 %r34, [%rd6];\n\
+                 ld.global.u16 %r35, [%rd6+2];\n\
+                 shl.b32 %r35, %r35, 16;\n\
+                 or.b32 %r34, %r34, %r35;\n\
+                 ld.global.u16 %r35, [%rd6+4];\n\
+                 ld.global.u16 %r36, [%rd6+6];\n\
+                 shl.b32 %r36, %r36, 16;\n\
+                 or.b32 %r35, %r35, %r36;\n\
+                 shr.u32 %r34, %r34, %r30;\n\
+                 shr.u32 %r35, %r35, %r30;\n\
+                 and.b32 %r34, %r34, 0x03030303;\n\
+                 and.b32 %r35, %r35, 0x03030303;\n\
+                 shl.b32 %r34, %r34, 4;\n\
+                 shl.b32 %r35, %r35, 4;\n\
+                 or.b32 %r32, %r32, %r34;\n\
+                 or.b32 %r33, %r33, %r35;\n",
+            );
+            for t in 0..tile {
+                let p = 16 + t;
+                let _ = write!(
+                    b,
+                    "add.u64 %rd7, %rd{p}, %rd24;\n\
+                     ld.global.s32 %r34, [%rd7];\n\
+                     ld.global.s32 %r35, [%rd7+4];\n\
+                     mov.s32 %r36, 0;\n\
+                     mov.s32 %r37, 0;\n\
+                     dp4a.u32.s32 %r36, %r32, %r34, %r36;\n\
+                     dp4a.u32.s32 %r36, %r33, %r35, %r36;\n\
+                     dp4a.u32.s32 %r37, 0x01010101, %r34, %r37;\n\
+                     dp4a.u32.s32 %r37, 0x01010101, %r35, %r37;\n\
+                     shl.b32 %r37, %r37, 5;\n\
+                     sub.s32 %r36, %r36, %r37;\n\
+                     cvt.rn.f32.s32 %f7, %r36;\n\
+                     add.u64 %rd7, %rd{p}, %rd26;\n\
+                     ld.global.f32 %f8, [%rd7];\n\
+                     mul.f32 %f8, %f8, %f4;\n\
+                     fma.rn.f32 %a{t}, %f8, %f7, %a{t};\n"
+                );
+            }
+            (prep, b)
+        }
+        _ => return None,
+    };
+
+    Some(format!(
+        r#".version 7.0
+.target sm_61
+.address_size 64
+
+.visible .entry mm(
+    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols,
+    .param .u32 prow0,
+    .param .u32 pn,
+    .param .u32 pnblk,
+    .param .u32 prb
+)
+{{
+    .reg .pred %p<8>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<48>;
+    .reg .b64 %rd<32>;
+    .reg .f32 %f<24>;
+    .reg .f32 %a<{tile}>;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [px];
+    ld.param.u64 %rd3, [py];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+    ld.param.u32 %r3, [prow0];
+    ld.param.u32 %r4, [pn];
+    ld.param.u32 %r5, [pnblk];
+    ld.param.u32 %r6, [prb];
+    mov.u32 %r7, %ctaid.x;
+    mov.u32 %r12, %tid.x;
+    div.u32 %r9, %r7, %r1;
+    mul.lo.u32 %r10, %r9, %r1;
+    sub.u32 %r10, %r7, %r10;
+    mul.lo.u32 %r11, %r9, {tile};
+    add.u32 %r8, %r3, %r10;
+    mul.wide.u32 %rd4, %r8, %r6;
+    add.u64 %rd5, %rd1, %rd4;
+    sub.u32 %r19, %r4, 1;
+    // Stride of one token row of Q8_1 blocks in bytes: (cols / 32) * 40.
+    shr.u32 %r2, %r2, 5;
+    mul.lo.u32 %r2, %r2, 40;
+{prep}{pointers}{sums}    mov.u64 %rd10, %rd5;
+    mov.u32 %r13, 0;
+LOOP:
+    setp.ge.u32 %p1, %r13, %r5;
+    @%p1 bra REDUCE;
+{loop_body}    add.u64 %rd10, %rd10, {stride};
+{advance}    add.u32 %r13, %r13, 1;
+    bra LOOP;
+REDUCE:
+{reduce}    setp.ne.u32 %p4, %r12, 0;
+    @%p4 bra DONE;
+{store}DONE:
+    ret;
+}}
+"#,
+        stride = k.bs
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,8 +875,23 @@ mod tests {
                 if k.bs % 2 != 0 {
                     assert!(!src.contains("ld.global.u16"), "{ctx}: unaligned u16 load for block size {}", k.bs);
                 }
+                if supports_dp4a(ty) {
+                    let dsrc = module_dp4a(&k, tile).unwrap();
+                    let dctx = format!("{ty:?} dp4a tile={tile}");
+                    assert!(dsrc.contains(".target sm_61"), "{dctx}: missing sm_61");
+                    assert!(dsrc.contains("dp4a."), "{dctx}: missing dp4a");
+                    check_reg_bounds(&dsrc, "%r", 48, &dctx);
+                    check_reg_bounds(&dsrc, "%rd", 32, &dctx);
+                    check_reg_bounds(&dsrc, "%f", 24, &dctx);
+                    check_reg_bounds(&dsrc, "%a", tile, &dctx);
+                    if k.bs % 4 != 0 {
+                        assert!(!dsrc.contains("ld.global.u32"), "{dctx}: unaligned u32 load for block size {}", k.bs);
+                    }
+                }
             }
         }
+        let qsrc = quant_q8_1_module();
+        assert!(qsrc.contains(".target sm_61") && qsrc.contains(".entry quant_q8_1("));
     }
 
     #[test]

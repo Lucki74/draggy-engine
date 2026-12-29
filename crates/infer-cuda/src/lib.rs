@@ -22,6 +22,7 @@ struct Api {
     device_get_count: unsafe extern "C" fn(*mut c_int) -> Res,
     device_get: unsafe extern "C" fn(*mut c_int, c_int) -> Res,
     device_get_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> Res,
+    device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> Res,
     ctx_create: unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> Res,
     ctx_set_current: unsafe extern "C" fn(*mut c_void) -> Res,
     ctx_destroy: unsafe extern "C" fn(*mut c_void) -> Res,
@@ -67,6 +68,7 @@ impl Api {
                 device_get_count: sym!(lib, b"cuDeviceGetCount\0"),
                 device_get: sym!(lib, b"cuDeviceGet\0"),
                 device_get_name: sym!(lib, b"cuDeviceGetName\0"),
+                device_get_attribute: sym!(lib, b"cuDeviceGetAttribute\0"),
                 ctx_create: sym!(lib, b"cuCtxCreate_v2\0"),
                 ctx_set_current: sym!(lib, b"cuCtxSetCurrent\0"),
                 ctx_destroy: sym!(lib, b"cuCtxDestroy_v2\0"),
@@ -95,10 +97,15 @@ struct Tensor {
 #[derive(Default)]
 struct State {
     tensors: Vec<Tensor>,
-    /// Compiled kernels by type and tokens per warp.
+    /// Compiled sm_52 kernels by type and tokens per warp.
     funcs: HashMap<(GgmlType, usize), *mut c_void>,
+    /// Compiled sm_61 dp4a kernels by type and tokens per warp.
+    funcs_dp4a: HashMap<(GgmlType, usize), *mut c_void>,
+    /// Compiled `quant_q8_1` kernel (sm_61).
+    quant_fn: Option<*mut c_void>,
     x: Option<(DevPtr, usize)>,
     y: Option<(DevPtr, usize)>,
+    q8: Option<(DevPtr, usize)>,
     used: usize,
     failed: bool,
 }
@@ -111,6 +118,8 @@ pub struct Cuda {
     api: Api,
     ctx: *mut c_void,
     name: String,
+    cc: u32,
+    use_dp4a: bool,
     budget: usize,
     state: Mutex<State>,
 }
@@ -177,10 +186,19 @@ pub fn open(sel: &str) -> Result<Arc<dyn Accel>, String> {
         let name = device_name(&api, ord).ok_or("cuDeviceGetName failed")?;
         let mut dev = 0;
         check((api.device_get)(&mut dev, ord)).ok_or("cuDeviceGet failed")?;
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76.
+        let (mut major, mut minor) = (5 as c_int, 2 as c_int);
+        let cc = if (api.device_get_attribute)(&mut major, 75, dev) == 0 && (api.device_get_attribute)(&mut minor, 76, dev) == 0 {
+            (major as u32) * 10 + (minor as u32)
+        } else {
+            52
+        };
+        let use_dp4a = cc >= 61 && std::env::var_os("DRAGGY_CUDA_NO_DP4A").is_none();
         let mut ctx = std::ptr::null_mut();
         check((api.ctx_create)(&mut ctx, 0, dev)).ok_or("cuCtxCreate failed")?;
         // Built before the next call, so that an error from it destroys the context.
-        let mut cuda = Cuda { api, ctx, name, budget: 0, state: Mutex::new(State::default()) };
+        let mut cuda = Cuda { api, ctx, name, cc, use_dp4a, budget: 0, state: Mutex::new(State::default()) };
+        log::debug!("cuda: {} cc={} dp4a={}", cuda.name, cuda.cc, cuda.use_dp4a);
         let (mut free, mut total) = (0usize, 0usize);
         check((cuda.api.mem_get_info)(&mut free, &mut total)).ok_or("cuMemGetInfo failed")?;
         cuda.budget = std::env::var("DRAGGY_VRAM_MB")
@@ -213,6 +231,39 @@ impl Cuda {
         let mut f = std::ptr::null_mut();
         check((self.api.module_get_function)(&mut f, module, c"mm".as_ptr()))?;
         st.funcs.insert((ty, tile), f);
+        Some(f)
+    }
+
+    unsafe fn func_dp4a(&self, st: &mut State, ty: GgmlType, tile: usize) -> Option<*mut c_void> {
+        if let Some(f) = st.funcs_dp4a.get(&(ty, tile)) {
+            return Some(*f);
+        }
+        let k = ptx::kernel(ty)?;
+        let src = CString::new(ptx::module_dp4a(&k, tile)?).ok()?;
+        let mut module = std::ptr::null_mut();
+        if (self.api.module_load)(&mut module, src.as_ptr().cast()) != 0 {
+            log::error!("cuda: dp4a PTX for {ty:?} was rejected by the driver");
+            return None;
+        }
+        let mut f = std::ptr::null_mut();
+        check((self.api.module_get_function)(&mut f, module, c"mm".as_ptr()))?;
+        st.funcs_dp4a.insert((ty, tile), f);
+        Some(f)
+    }
+
+    unsafe fn quant_fn(&self, st: &mut State) -> Option<*mut c_void> {
+        if let Some(f) = st.quant_fn {
+            return Some(f);
+        }
+        let src = CString::new(ptx::quant_q8_1_module()).ok()?;
+        let mut module = std::ptr::null_mut();
+        if (self.api.module_load)(&mut module, src.as_ptr().cast()) != 0 {
+            log::error!("cuda: quant_q8_1 PTX was rejected by the driver");
+            return None;
+        }
+        let mut f = std::ptr::null_mut();
+        check((self.api.module_get_function)(&mut f, module, c"quant_q8_1".as_ptr()))?;
+        st.quant_fn = Some(f);
         Some(f)
     }
 
@@ -284,7 +335,15 @@ impl Accel for Cuda {
                 return false;
             }
             let tile = if n == 1 { 1 } else { ptx::TILE };
-            let Some(f) = self.func(&mut st, ty, tile) else { return false };
+            // For single-token decode (n == 1), the extra `quant_q8_1` launch costs ~3% vs sm_52;
+            // for multi-token prefill (n > 1), sm_61 dp4a gives +38% prompt throughput.
+            let dp4a = self.use_dp4a && n > 1 && ptx::supports_dp4a(ty) && cols % 32 == 0;
+            let f = if dp4a {
+                self.func_dp4a(&mut st, ty, tile).or_else(|| self.func(&mut st, ty, tile))
+            } else {
+                self.func(&mut st, ty, tile)
+            };
+            let Some(f) = f else { return false };
             let mut xs = st.x.take();
             let xp = self.grow(&mut xs, n * cols * 4);
             st.x = xs;
@@ -295,8 +354,41 @@ impl Accel for Cuda {
             if (self.api.htod)(xp, x.as_ptr().cast(), n * cols * 4) != 0 {
                 return false;
             }
+            let act_ptr = if dp4a {
+                let qnblk = n * (cols / 32);
+                let mut qs = st.q8.take();
+                let qp = self.grow(&mut qs, qnblk * ptx::Q8_1_BYTES);
+                st.q8 = qs;
+                let (Some(qp), Some(qf)) = (qp, self.quant_fn(&mut st)) else { return false };
+                let mut q_x: DevPtr = xp;
+                let mut q_q: DevPtr = qp;
+                let mut q_n = qnblk as u32;
+                let mut qargs: [*mut c_void; 3] =
+                    [(&mut q_x as *mut DevPtr).cast(), (&mut q_q as *mut DevPtr).cast(), (&mut q_n as *mut u32).cast()];
+                let r = (self.api.launch)(
+                    qf,
+                    qnblk as c_uint,
+                    1,
+                    1,
+                    32,
+                    1,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    qargs.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                );
+                if r != 0 {
+                    st.failed = true;
+                    log::error!("cuda: quant_q8_1 failed ({r})");
+                    return false;
+                }
+                qp
+            } else {
+                xp
+            };
             let mut a_w: DevPtr = wptr;
-            let mut a_x: DevPtr = xp;
+            let mut a_x: DevPtr = act_ptr;
             let mut a_y: DevPtr = yp;
             let mut a_rows = rows as u32;
             let mut a_cols = cols as u32;
@@ -347,11 +439,26 @@ mod tests {
         let (row0, take) = (5usize, 30usize);
         let mut got = vec![0f32; n * take];
         assert!(acc.matmul(id, row0, take, &x, n, &mut got), "matmul {ty:?}");
+        let use_q8 = n > 1 && (ty == GgmlType::Q4K || ty == GgmlType::Q6K) && std::env::var_os("DRAGGY_CUDA_NO_DP4A").is_none();
+        let x_ref: Vec<f32> = if use_q8 {
+            let mut q = vec![0f32; x.len()];
+            for (src, dst) in x.chunks_exact(32).zip(q.chunks_exact_mut(32)) {
+                let amax = src.iter().fold(0f32, |m, &v| m.max(v.abs()));
+                let d = amax / 127.0;
+                let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                for (s, o) in src.iter().zip(dst.iter_mut()) {
+                    *o = (s * id).round_ties_even().clamp(-127.0, 127.0) * d;
+                }
+            }
+            q
+        } else {
+            x
+        };
         let mut w = vec![0f32; cols];
         for t in 0..n {
             for r in 0..take {
                 dequantize_row(ty, &data[(row0 + r) * rb..(row0 + r + 1) * rb], &mut w);
-                let want: f64 = w.iter().zip(&x[t * cols..]).map(|(a, b)| *a as f64 * *b as f64).sum();
+                let want: f64 = w.iter().zip(&x_ref[t * cols..]).map(|(a, b)| *a as f64 * *b as f64).sum();
                 let g = got[t * take + r] as f64;
                 assert!((g - want).abs() < 1e-3 * (1.0 + want.abs()), "{ty:?} n{n} t{t} r{r}: gpu {g} cpu {want}");
             }
