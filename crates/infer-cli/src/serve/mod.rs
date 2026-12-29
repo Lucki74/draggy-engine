@@ -1404,6 +1404,7 @@ mod tests {
             let _ = server.while_there(&mut sock, true, |_, _| panic!("made up"));
         });
         assert!(answer.join().is_err());
-        assert_eq!(client.read(&mut [0]).expect("the server closes the connection"), 0);
+        let end = client.read(&mut [0]).or_else(|e| if e.kind() == io::ErrorKind::ConnectionReset { Ok(0) } else { Err(e) });
+        assert_eq!(end.expect("the server closes the connection"), 0);
     }
 }
