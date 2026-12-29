@@ -11,7 +11,9 @@ use super::math::{exp, fma, from_f16, per_level, quantize, to_f16};
 #[cfg(target_arch = "x86_64")]
 use super::{x86, Level};
 use super::{Cpu, Parts, Pool};
-use crate::quant::{dequantize_row, ActFmt, GgmlType};
+use crate::quant::ActFmt;
+#[cfg(any(not(target_arch = "aarch64"), test))]
+use crate::quant::{dequantize_row, GgmlType};
 use std::ops::Range;
 
 /// Storage type of the key/value cache.
