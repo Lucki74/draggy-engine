@@ -78,13 +78,14 @@ pub fn ptx_kv_write() -> String {
 )
 {
     .reg .pred %p<3>;
-    .reg .b32 %r<8>;
+    .reg .b32 %r<9>;
     .reg .b64 %rd<8>;
     .reg .f32 %f<3>;
 
     mov.u32 %r1, %ctaid.x;
     mov.u32 %r2, %ntid.x;
-    mad.lo.u32 %r1, %r1, %r2, %tid.x;
+    mov.u32 %r8, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r8;
 
     ld.param.u32 %r3, [pkvd];
     ld.param.u32 %r4, [pn];
