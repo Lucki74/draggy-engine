@@ -365,7 +365,7 @@ mod tests {
             eprintln!("no CUDA device, skipping");
             return;
         };
-        let cases: [(GgmlType, &[usize]); 12] = [
+        let cases: [(GgmlType, &[usize]); 16] = [
             (GgmlType::F32, &[]),
             (GgmlType::F16, &[0]),
             (GgmlType::Bf16, &[]),
@@ -375,6 +375,10 @@ mod tests {
             (GgmlType::Q5_0, &[0]),
             (GgmlType::Q5_1, &[0, 2]),
             (GgmlType::Mxfp4, &[]),
+            (GgmlType::Iq4Nl, &[0]),
+            (GgmlType::Iq4Xs, &[0]),
+            (GgmlType::Q2K, &[80, 82]),
+            (GgmlType::Q3K, &[108]),
             (GgmlType::Q4K, &[0, 2]),
             (GgmlType::Q5K, &[0, 2]),
             (GgmlType::Q6K, &[208]),
