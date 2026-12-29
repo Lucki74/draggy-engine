@@ -12,6 +12,8 @@ pub(crate) mod neon;
 pub mod pool;
 #[cfg(target_arch = "x86_64")]
 mod x86;
+#[cfg(target_arch = "x86_64")]
+mod x86_ultra;
 
 pub use pool::Pool;
 use std::sync::OnceLock;

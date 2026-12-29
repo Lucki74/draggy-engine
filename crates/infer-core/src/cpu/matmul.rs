@@ -137,6 +137,77 @@ impl FourRows {
     }
 }
 
+/// The x86-64 AVX2 kernels for 256-weight ultra-low-bit formats (`IQ1_S`, `IQ1_M`, `TQ1_0`, `TQ2_0`) paired with
+/// `Q8_K` activations. Only `new` makes one, and only when the processor has AVX2.
+#[derive(Clone, Copy)]
+enum Ultra {
+    Iq1S,
+    Iq1M,
+    Tq1_0,
+    Tq2_0,
+}
+
+impl Ultra {
+    fn new(cpu: Cpu, ty: GgmlType) -> Option<Ultra> {
+        if !cfg!(target_arch = "x86_64") || cpu.level() == Level::Plain {
+            return None;
+        }
+        match ty {
+            GgmlType::Iq1S => Some(Ultra::Iq1S),
+            GgmlType::Iq1M => Some(Ultra::Iq1M),
+            GgmlType::Tq1_0 => Some(Ultra::Tq1_0),
+            GgmlType::Tq2_0 => Some(Ultra::Tq2_0),
+            _ => None,
+        }
+    }
+
+    fn size(self) -> usize {
+        match self {
+            Ultra::Iq1S => 50,
+            Ultra::Iq1M => 56,
+            Ultra::Tq1_0 => 54,
+            Ultra::Tq2_0 => 66,
+        }
+    }
+
+    fn dot(self, w: &[u8], act: &[u8]) -> f32 {
+        let blocks = act.len() / 292;
+        assert!(w.len() >= blocks * self.size());
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `new` saw that the processor has AVX2/FMA/F16C, and both slices hold `blocks` blocks.
+        return unsafe {
+            match self {
+                Ultra::Iq1S => super::x86_ultra::dot_iq1s(w.as_ptr(), act.as_ptr(), blocks),
+                Ultra::Iq1M => super::x86_ultra::dot_iq1m(w.as_ptr(), act.as_ptr(), blocks),
+                Ultra::Tq1_0 => super::x86_ultra::dot_tq1_0(w.as_ptr(), act.as_ptr(), blocks),
+                Ultra::Tq2_0 => super::x86_ultra::dot_tq2_0(w.as_ptr(), act.as_ptr(), blocks),
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("`new` makes none here")
+    }
+
+    fn dot4(self, w: &[u8], acts: &[u8]) -> [f32; 4] {
+        let blocks = w.len() / self.size();
+        let row = acts.len() / 4;
+        assert!(row >= blocks * 292);
+        #[cfg(target_arch = "x86_64")]
+        let a = std::array::from_fn(|i| acts[i * row..][..row].as_ptr());
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `new` saw that the processor has AVX2/FMA/F16C, and every slice holds `blocks` blocks.
+        return unsafe {
+            match self {
+                Ultra::Iq1S => super::x86_ultra::dot_iq1s_4(w.as_ptr(), a, blocks),
+                Ultra::Iq1M => super::x86_ultra::dot_iq1m_4(w.as_ptr(), a, blocks),
+                Ultra::Tq1_0 => super::x86_ultra::dot_tq1_0_4(w.as_ptr(), a, blocks),
+                Ultra::Tq2_0 => super::x86_ultra::dot_tq2_0_4(w.as_ptr(), a, blocks),
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("`new` makes none here")
+    }
+}
+
 /// A `Product` cut into tasks of `step` rows.
 struct Cut<'a> {
     ty: GgmlType,
@@ -144,6 +215,7 @@ struct Cut<'a> {
     /// The kernel unpacks the weights into panels.
     panels: bool,
     small: Option<Small>,
+    ultra: Option<Ultra>,
     cols: usize,
     row_bytes: usize,
     weights: &'a [u8],
@@ -195,6 +267,7 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
         kernel,
         panels,
         small: Small::new(cpu, p.ty),
+        ultra: Ultra::new(cpu, p.ty),
         cols: p.cols,
         row_bytes,
         weights: p.weights,
@@ -217,15 +290,16 @@ impl Cut<'_> {
         match self.kernel {
             Some(k) if self.panels => PANELS.with_borrow_mut(|p| self.run_panels(k, p, from, to)),
             _ => {
-                let done = self.run_four_rows(from, to);
+                let done = if self.ultra.is_some() { self.run_ultra_four(from, to) } else { self.run_four_rows(from, to) };
                 for r in from..to {
                     let w = self.row(r);
                     for (t, a) in self.act.chunks_exact(self.act_bytes).enumerate().skip(done) {
                         let v = match self.kernel {
                             Some(k) => k.dot(w, a),
-                            None => match self.small {
-                                Some(k) => k.dot(w, a),
-                                None => vec_dot(self.ty, w, a, self.cols),
+                            None => match (self.small, self.ultra) {
+                                (Some(k), _) => k.dot(w, a),
+                                (_, Some(u)) => u.dot(w, a),
+                                (None, None) => vec_dot(self.ty, w, a, self.cols),
                             },
                         };
                         // SAFETY: only the task that has row `r` writes to it.
@@ -234,6 +308,21 @@ impl Cut<'_> {
                 }
             }
         }
+    }
+
+    fn run_ultra_four(&self, from: usize, to: usize) -> usize {
+        let Some(u) = self.ultra else { return 0 };
+        let mut done = 0;
+        for acts in self.act.chunks_exact(self.act_bytes * 4) {
+            for r in from..to {
+                for (i, v) in u.dot4(self.row(r), acts).into_iter().enumerate() {
+                    // SAFETY: only the task that has row `r` writes to it.
+                    unsafe { self.out.slice((done + i) * self.rows + r, 1)[0] = v };
+                }
+            }
+            done += 4;
+        }
+        done
     }
 
     fn row(&self, r: usize) -> &[u8] {
@@ -303,12 +392,29 @@ mod tests {
             GgmlType::Q6K => &[208],
             GgmlType::Q3K => &[108],
             GgmlType::Q2K => &[80, 82],
+            GgmlType::Tq1_0 => &[52],
+            GgmlType::Tq2_0 => &[64],
             _ => &[0],
         };
         if ty == GgmlType::Mxfp4 {
             for (i, b) in w.chunks_exact_mut(ty.type_size()).enumerate() {
                 // E8M0 exponents around 2^-9..2^-2 keep magnitudes comparable to the f16-scaled types.
                 b[0] = 119 + (i % 8) as u8;
+            }
+        } else if ty == GgmlType::Iq1M {
+            // Keep the packed f16 scale bits in the top nibble of each u16 finite and small.
+            for b in w.chunks_exact_mut(ty.type_size()) {
+                for o in [48usize, 50, 52, 54] {
+                    let v = u16::from_le_bytes([b[o], b[o + 1]]);
+                    let nib = match o {
+                        48 => 0x0,
+                        50 => 0x0,
+                        52 => 0x1,
+                        _ => 0x0,
+                    };
+                    let v = (v & 0x0fff) | (nib << 12);
+                    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+                }
             }
         } else {
             // The other numbers in an IQ4_XS weight reach 127 and 32, so this keeps the weights as small as the others.
@@ -327,7 +433,7 @@ mod tests {
     fn every_level_agrees_with_plain() {
         let pool = Pool::new(3);
         use GgmlType::*;
-        for ty in [Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Xs, Iq3Xxs, Iq3S, Iq2Xxs, Iq2Xs, Iq2S, Q8_0] {
+        for ty in [Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Xs, Iq3Xxs, Iq3S, Iq2Xxs, Iq2Xs, Iq2S, Iq1S, Iq1M, Tq1_0, Tq2_0, Q8_0] {
             // With 45 rows, a task has full panels and then a part of one.
             for (rows, cols, n) in [(1, 256, 1), (37, 512, 1), (70, 768, 2), (16, 256, 3), (45, 256, 4), (131, 512, 15), (65, 2048, 22)] {
                 let (w, x) = data(ty, rows, cols, n);
@@ -503,5 +609,29 @@ mod tests {
             products(cpu, &pool, vec![Product { ty: GgmlType::Q4K, cols, weights: w, act, out }]);
         }
         assert_eq!(once, both);
+    }
+
+    #[test]
+    fn ultra_four_rows_equal_one_at_a_time() {
+        let pool = Pool::new(2);
+        for ty in [GgmlType::Iq1S, GgmlType::Iq1M, GgmlType::Tq1_0, GgmlType::Tq2_0] {
+            for (rows, cols, n) in [(1, 256, 4), (9, 512, 5), (17, 768, 7), (3, 256, 3)] {
+                let (w, x) = data(ty, rows, cols, n);
+                let fmt = act_format(ty);
+                let mut act = vec![0u8; n * fmt.row_bytes(cols)];
+                quantize(Cpu::all()[0], fmt, &x, &mut act);
+                for cpu in Cpu::all() {
+                    let mut out = vec![f32::NAN; n * rows];
+                    products(cpu, &pool, vec![Product { ty, cols, weights: &w, act: &act, out: &mut out }]);
+                    for (t, a) in act.chunks_exact(fmt.row_bytes(cols)).enumerate() {
+                        let mut one = vec![f32::NAN; rows];
+                        products(cpu, &pool, vec![Product { ty, cols, weights: &w, act: a, out: &mut one }]);
+                        let got: Vec<u32> = out[t * rows..][..rows].iter().map(|v| v.to_bits()).collect();
+                        let want: Vec<u32> = one.iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(got, want, "{} {} {rows}x{cols}x{n} token {t}", cpu.name(), ty.name());
+                    }
+                }
+            }
+        }
     }
 }
