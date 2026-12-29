@@ -271,11 +271,37 @@ pub unsafe fn dot_f32(w: *const u8, a: *const u8, n: usize) -> f32 {
     total
 }
 
+/// A row of `n` little-endian brain floats times a row of floats.
+///
+/// # Safety
+/// Needs NEON. `w` holds `2 * n` bytes and `a` holds `4 * n`.
+#[target_feature(enable = "neon")]
+pub unsafe fn dot_bf16_f32(w: *const u8, a: *const u8, n: usize) -> f32 {
+    let load = |at: usize| vreinterpretq_f32_u8(vld1q_u8(a.add(at * 4)));
+    let mut s = [vdupq_n_f32(0.0); 4];
+    let whole = n / 16 * 16;
+    for i in (0..whole).step_by(16) {
+        for k in 0..2 {
+            let raw = vreinterpretq_u16_u8(vld1q_u8(w.add((i + k * 8) * 2)));
+            let low = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(raw))));
+            let high = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_high_u16(raw))));
+            s[k * 2] = vfmaq_f32(s[k * 2], low, load(i + k * 8));
+            s[k * 2 + 1] = vfmaq_f32(s[k * 2 + 1], high, load(i + k * 8 + 4));
+        }
+    }
+    let mut total = vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])));
+    for i in whole..n {
+        let bits = u32::from((w.add(i * 2) as *const u16).read_unaligned()) << 16;
+        total += f32::from_bits(bits) * (a.add(i * 4) as *const f32).read_unaligned();
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::quant::{vec_dot, GgmlType};
-    use crate::simd::{plain_f32, plain_q4_0, plain_q8_0};
+    use crate::simd::{plain_bf16, plain_f32, plain_q4_0, plain_q8_0};
 
     type Dot = unsafe fn(*const u8, *const u8, usize) -> f32;
 
@@ -410,5 +436,30 @@ mod tests {
             let size: f32 = (0..n).map(|i| plain_f32(&w[1 + i * 4..], &a[1 + i * 4..], 1).abs()).sum();
             assert!((got - want).abs() <= 1e-6 * size, "{n}: {got} {want}");
         }
+    }
+
+    #[test]
+    fn bf16_is_close_to_the_plain_code() {
+        for n in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 33, 1000, 4096] {
+            // One byte in front, so that nothing lies on a boundary of 2.
+            let w: Vec<u8> = std::iter::once(0)
+                .chain((0..n).flat_map(|i| half::bf16::from_f32(((i * 37) % 101) as f32 * 0.13 - 6.5).to_bits().to_le_bytes()))
+                .collect();
+            let a: Vec<u8> = std::iter::once(0).chain((0..n).flat_map(|i| (((i * 11) % 101) as f32 * 0.13 - 6.5).to_le_bytes())).collect();
+            // SAFETY: NEON is part of the target, and the slices hold `n` numbers.
+            let got = unsafe { dot_bf16_f32(w[1..].as_ptr(), a[1..].as_ptr(), n) };
+            let want = plain_bf16(&w[1..], &a[1..], n);
+            let size: f32 = (0..n).map(|i| plain_bf16(&w[1 + i * 2..], &a[1 + i * 4..], 1).abs()).sum();
+            assert!((got - want).abs() <= 1e-6 * size, "{n}: {got} {want}");
+        }
+        // Negative, large, zero, and subnormal BF16 values with both SIMD and tail lanes.
+        let special: [u16; 9] = [0x0000, 0x8000, 0x0001, 0x007f, 0x807f, 0x3f80, 0xbf80, 0x4640, 0xc640];
+        let w: Vec<u8> = std::iter::once(0).chain(special.iter().flat_map(|b| b.to_le_bytes())).collect();
+        let a: Vec<u8> = std::iter::once(0).chain((0..special.len()).flat_map(|i| (i as f32 - 4.0).to_le_bytes())).collect();
+        // SAFETY: NEON is part of the target, and the slices hold `special.len()` numbers.
+        let got = unsafe { dot_bf16_f32(w[1..].as_ptr(), a[1..].as_ptr(), special.len()) };
+        let want = plain_bf16(&w[1..], &a[1..], special.len());
+        let size: f32 = (0..special.len()).map(|i| plain_bf16(&w[1 + i * 2..], &a[1 + i * 4..], 1).abs()).sum();
+        assert!((got - want).abs() <= 1e-6 * size, "special: {got} {want}");
     }
 }
