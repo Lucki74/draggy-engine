@@ -1,5 +1,6 @@
 //! draggy-engine command line.
 
+mod bench;
 mod chat;
 mod models;
 mod offload;
@@ -121,6 +122,9 @@ enum Cmd {
         /// Times to run the prompt and the generation. A GPU that sat idle is slower on the first.
         #[arg(long, default_value_t = 1)]
         repeat: usize,
+        /// Compare against a baseline JSON file or shell command using alternating paired runs
+        #[arg(long)]
+        compare: Option<String>,
         /// Then measure how long the GPU works, as a whole and per kernel (whole-token graph only)
         #[arg(long)]
         times: bool,
@@ -535,7 +539,7 @@ fn run() -> Result<()> {
             let n = texts.len();
             eprintln!("{n} texts, {count} tokens in {seconds:.3} s ({:.1} texts/s, {:.0} t/s)", n as f64 / seconds, count as f64 / seconds);
         }
-        Cmd::Bench { c, prompt_len, gen, repeat, times, kernels } => {
+        Cmd::Bench { c, prompt_len, gen, repeat, compare, times, kernels } => {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let n_vocab = m.hp.n_vocab as u32;
@@ -544,13 +548,13 @@ fn run() -> Result<()> {
             mark("the session has its memory");
             let mut sampler = Sampler::new(SamplerParams::greedy());
             println!("model {} ({:.2} GiB)", m.name, m.file_bytes as f64 / 1073741824.0);
-            for i in 0..repeat.max(1) {
+            let mut once = |first: bool| -> Result<bench::Sample> {
                 let _ = s.truncate(0);
                 // ignore end tokens so the run always produces `gen` tokens
                 let t = Instant::now();
                 let mut logits = s.forward(&ids, false)?;
                 let pre = t.elapsed();
-                if i == 0 {
+                if first {
                     println!("first token {} ms after the program started", since_start());
                     mark("the first token");
                 }
@@ -561,8 +565,10 @@ fn run() -> Result<()> {
                     s.forward_into(&[id], false, &mut logits)?;
                 }
                 let dec = t.elapsed();
-                println!("prompt   {:>4} tok  {:>8.1} t/s", prompt_len, prompt_len as f64 / pre.as_secs_f64());
-                println!("generate {:>4} tok  {:>8.1} t/s", gen, gen as f64 / dec.as_secs_f64());
+                let prompt_tok_s = prompt_len as f64 / pre.as_secs_f64();
+                let gen_tok_s = gen as f64 / dec.as_secs_f64();
+                println!("prompt   {:>4} tok  {:>8.1} t/s", prompt_len, prompt_tok_s);
+                println!("generate {:>4} tok  {:>8.1} t/s", gen, gen_tok_s);
                 if let (Some(a), Some(b)) = (before, s.graph_stats()) {
                     let per = |n: u64| n as f64 / gen.max(1) as f64;
                     println!(
@@ -570,6 +576,19 @@ fn run() -> Result<()> {
                         per(b.submits - a.submits),
                         per(b.dispatches - a.dispatches)
                     );
+                }
+                Ok(bench::Sample { prompt_tok_s, gen_tok_s })
+            };
+            if let Some(target) = compare {
+                let mut first = true;
+                bench::compare(&target, repeat.max(1), || {
+                    let res = once(first);
+                    first = false;
+                    res
+                })?;
+            } else {
+                for i in 0..repeat.max(1) {
+                    once(i == 0)?;
                 }
             }
             if times {
