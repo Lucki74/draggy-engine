@@ -439,7 +439,19 @@ REDUCE:
 pub fn supports_dp4a(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1
+        GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Q8_0
+            | GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Mxfp4
+            | GgmlType::Iq4Nl
+            | GgmlType::Iq4Xs
     )
 }
 
@@ -523,8 +535,37 @@ DONE:
 "#
 }
 
-/// Generates an `sm_61` `dp4a.s32.s32` PTX module for `Q4K` or `Q6K` paired with 40-byte `Q8_1`
-/// activation blocks (`mm(w, q8, y, rows, cols, row0, n, nblk, rb)`).
+/// Packs 4 low nibbles (at byte positions 0..3 of `src`) through `KVALUES_IQ4NL` into 4
+/// signed `i8` bytes in `dst` for `dp4a.s32.s32`. Clobbers `%r27`, `%r28`, `%r29`, `%rd28`, `%rd29`, `%p6`.
+fn emit_pack_iq4(s: &mut String, src: &str, dst: &str) {
+    s.push_str("mov.u64 %rd28, 0xF6EADDCFBFAD9881;\nmov.u64 %rd29, 0x7159453526190D01;\nmov.u32 ");
+    s.push_str(dst);
+    s.push_str(", 0;\n");
+    for byte in 0..4 {
+        let shift = byte * 8;
+        let _ = writeln!(
+            s,
+            "shr.u32 %r27, {src}, {shift};\nand.b32 %r27, %r27, 15;\nsetp.ge.u32 %p6, %r27, 8;\nselp.u64 %rd6, %rd29, %rd28, %p6;\nand.b32 %r28, %r27, 7;\nshl.b32 %r28, %r28, 3;\nshr.u64 %rd6, %rd6, %r28;\ncvt.u32.u64 %r28, %rd6;\nand.b32 %r28, %r28, 255;\nshl.b32 %r28, %r28, {shift};\nor.b32 {dst}, {dst}, %r28;"
+        );
+    }
+}
+
+/// Packs 4 low nibbles (at byte positions 0..3 of `src`) through `KVALUES_FP4` (`0xC864_3210`
+/// with sign bit) into 4 signed `i8` bytes in `dst` for `dp4a.s32.s32`.
+/// Clobbers `%r27`, `%r28`, `%r29`, `%p6`.
+fn emit_pack_mxfp4(s: &mut String, src: &str, dst: &str) {
+    let _ = writeln!(s, "mov.u32 {dst}, 0;");
+    for byte in 0..4 {
+        let shift = byte * 8;
+        let _ = writeln!(
+            s,
+            "shr.u32 %r27, {src}, {shift};\nand.b32 %r27, %r27, 15;\nand.b32 %r28, %r27, 7;\nshl.b32 %r28, %r28, 2;\nmov.u32 %r29, 3362009616;\nshr.u32 %r29, %r29, %r28;\nand.b32 %r29, %r29, 15;\nneg.s32 %r28, %r29;\nsetp.ge.u32 %p6, %r27, 8;\nselp.s32 %r29, %r28, %r29, %p6;\nand.b32 %r29, %r29, 255;\nshl.b32 %r29, %r29, {shift};\nor.b32 {dst}, {dst}, %r29;"
+        );
+    }
+}
+
+/// Generates an `sm_61` `dp4a.s32.s32` PTX module for any supported block-quantized type
+/// paired with 40-byte `Q8_1` activation blocks (`mm(w, q8, y, rows, cols, row0, n, nblk, rb)`).
 pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
     if !supports_dp4a(k.ty) {
         return None;
@@ -536,7 +577,9 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
     let mut store = String::new();
     let (step, stride, x_stride) = match k.ty {
         GgmlType::Q8_0 => (4usize, 4 * k.bs, 4 * Q8_1_BYTES),
-        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => (8, 8 * k.bs, 8 * Q8_1_BYTES),
+        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Mxfp4 | GgmlType::Iq4Nl => {
+            (8, 8 * k.bs, 8 * Q8_1_BYTES)
+        }
         _ => (1, k.bs, (k.be / 32) * Q8_1_BYTES),
     };
     for t in 0..tile {
@@ -913,6 +956,334 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
             }
             (prep, b)
         }
+        GgmlType::Q2K => {
+            // lane = 0..31 -> n = lane >> 4 (0..1), sh = (lane >> 2) & 3 (0..3), c = lane & 3 (8 bytes/lane).
+            // hf = c >> 1 (0..1 selects 16-elem sub-block scale/min).
+            let prep = "\
+    shr.u32 %r20, %r12, 4;\n\
+    shr.u32 %r21, %r12, 2;\n\
+    and.b32 %r21, %r21, 3;\n\
+    and.b32 %r22, %r12, 3;\n\
+    shr.u32 %r23, %r22, 1;\n\
+    shl.b32 %r24, %r20, 3;\n\
+    shl.b32 %r25, %r21, 1;\n\
+    add.u32 %r24, %r24, %r25;\n\
+    add.u32 %r24, %r24, %r23;\n\
+    cvt.u64.u32 %rd14, %r24;\n\
+    shl.b32 %r24, %r20, 5;\n\
+    shl.b32 %r25, %r22, 3;\n\
+    add.u32 %r24, %r24, %r25;\n\
+    add.u32 %r24, %r24, 16;\n\
+    cvt.u64.u32 %rd15, %r24;\n\
+    shl.b32 %r24, %r21, 1;\n\
+    shl.b32 %r26, %r20, 2;\n\
+    add.u32 %r26, %r26, %r21;\n\
+    mul.lo.u32 %r26, %r26, 40;\n\
+    cvt.u64.u32 %rd24, %r26;\n\
+    add.u32 %r26, %r26, 8;\n\
+    add.u32 %r26, %r26, %r25;\n\
+    cvt.u64.u32 %rd25, %r26;\n"
+                .to_string();
+            let mut b = String::new();
+            b.push_str(
+                "ld.global.u16 %h0, [%rd10+80];\ncvt.f32.f16 %f3, %h0;\n\
+                 ld.global.u16 %h0, [%rd10+82];\ncvt.f32.f16 %f4, %h0;\n\
+                 add.u64 %rd6, %rd10, %rd14;\n\
+                 ld.global.u8 %r27, [%rd6];\n\
+                 and.b32 %r28, %r27, 15;\n\
+                 shr.u32 %r27, %r27, 4;\n\
+                 cvt.rn.f32.u32 %f5, %r28;\n\
+                 cvt.rn.f32.u32 %f6, %r27;\n\
+                 mul.f32 %f5, %f3, %f5;\n\
+                 mul.f32 %f6, %f4, %f6;\n\
+                 add.u64 %rd6, %rd10, %rd15;\n\
+                 ld.global.u32 %r32, [%rd6];\n\
+                 ld.global.u32 %r33, [%rd6+4];\n\
+                 shr.u32 %r32, %r32, %r24;\n\
+                 shr.u32 %r33, %r33, %r24;\n\
+                 and.b32 %r32, %r32, 0x03030303;\n\
+                 and.b32 %r33, %r33, 0x03030303;\n",
+            );
+            for t in 0..tile {
+                let p = 16 + t;
+                let _ = write!(
+                    b,
+                    "add.u64 %rd7, %rd{p}, %rd25;\n\
+                     ld.global.s32 %r34, [%rd7];\n\
+                     ld.global.s32 %r35, [%rd7+4];\n\
+                     mov.s32 %r36, 0;\n\
+                     mov.s32 %r37, 0;\n\
+                     dp4a.u32.s32 %r36, %r32, %r34, %r36;\n\
+                     dp4a.u32.s32 %r36, %r33, %r35, %r36;\n\
+                     dp4a.u32.s32 %r37, 0x01010101, %r34, %r37;\n\
+                     dp4a.u32.s32 %r37, 0x01010101, %r35, %r37;\n\
+                     cvt.rn.f32.s32 %f7, %r36;\n\
+                     cvt.rn.f32.s32 %f9, %r37;\n\
+                     add.u64 %rd7, %rd{p}, %rd24;\n\
+                     ld.global.f32 %f8, [%rd7];\n\
+                     mul.f32 %f10, %f8, %f5;\n\
+                     fma.rn.f32 %a{t}, %f10, %f7, %a{t};\n\
+                     mul.f32 %f10, %f8, %f6;\n\
+                     neg.f32 %f10, %f10;\n\
+                     fma.rn.f32 %a{t}, %f10, %f9, %a{t};\n"
+                );
+            }
+            (prep, b)
+        }
+        GgmlType::Q3K => {
+            // lane = 0..31 -> n = lane >> 4 (0..1), sh = (lane >> 2) & 3 (0..3), c = lane & 3 (8 bytes/lane).
+            // Uses byte/u16 loads for weights because Q3K block size is 110 (2-byte aligned).
+            let prep = "\
+    shr.u32 %r20, %r12, 4;\n\
+    shr.u32 %r21, %r12, 2;\n\
+    and.b32 %r21, %r21, 3;\n\
+    and.b32 %r22, %r12, 3;\n\
+    shr.u32 %r23, %r12, 2;\n\
+    shr.u32 %r24, %r22, 1;\n\
+    shl.b32 %r25, %r23, 1;\n\
+    add.u32 %r25, %r25, %r24;\n\
+    and.b32 %r26, %r25, 7;\n\
+    add.u32 %r26, %r26, 96;\n\
+    cvt.u64.u32 %rd14, %r26;\n\
+    and.b32 %r26, %r25, 3;\n\
+    add.u32 %r26, %r26, 104;\n\
+    cvt.u64.u32 %rd26, %r26;\n\
+    shr.u32 %r26, %r25, 3;\n\
+    shl.b32 %r26, %r26, 2;\n\
+    mov.u32 %r27, %r26;\n\
+    shr.u32 %r28, %r25, 2;\n\
+    shl.b32 %r28, %r28, 1;\n\
+    shl.b32 %r24, %r20, 5;\n\
+    shl.b32 %r25, %r22, 3;\n\
+    add.u32 %r24, %r24, %r25;\n\
+    add.u32 %r24, %r24, 32;\n\
+    cvt.u64.u32 %rd15, %r24;\n\
+    cvt.u64.u32 %rd27, %r25;\n\
+    shl.b32 %r24, %r21, 1;\n\
+    mul.lo.u32 %r26, %r23, 40;\n\
+    cvt.u64.u32 %rd24, %r26;\n\
+    add.u32 %r26, %r26, 8;\n\
+    add.u32 %r26, %r26, %r25;\n\
+    cvt.u64.u32 %rd25, %r26;\n"
+                .to_string();
+            let mut b = String::new();
+            b.push_str(
+                "ld.global.u16 %h0, [%rd10+108];\ncvt.f32.f16 %f3, %h0;\n\
+                 add.u64 %rd6, %rd10, %rd14;\n\
+                 ld.global.u8 %r29, [%rd6];\n\
+                 shr.u32 %r29, %r29, %r27;\n\
+                 and.b32 %r29, %r29, 15;\n\
+                 add.u64 %rd6, %rd10, %rd26;\n\
+                 ld.global.u8 %r30, [%rd6];\n\
+                 shr.u32 %r30, %r30, %r28;\n\
+                 and.b32 %r30, %r30, 3;\n\
+                 shl.b32 %r30, %r30, 4;\n\
+                 or.b32 %r29, %r29, %r30;\n\
+                 shl.b32 %r29, %r29, 24;\n\
+                 shr.s32 %r29, %r29, 24;\n\
+                 sub.s32 %r29, %r29, 32;\n\
+                 cvt.rn.f32.s32 %f4, %r29;\n\
+                 mul.f32 %f4, %f3, %f4;\n\
+                 add.u64 %rd6, %rd10, %rd15;\n\
+                 ld.global.u16 %r32, [%rd6];\n\
+                 ld.global.u16 %r33, [%rd6+2];\n\
+                 shl.b32 %r33, %r33, 16;\n\
+                 or.b32 %r32, %r32, %r33;\n\
+                 ld.global.u16 %r33, [%rd6+4];\n\
+                 ld.global.u16 %r34, [%rd6+6];\n\
+                 shl.b32 %r34, %r34, 16;\n\
+                 or.b32 %r33, %r33, %r34;\n\
+                 shr.u32 %r32, %r32, %r24;\n\
+                 shr.u32 %r33, %r33, %r24;\n\
+                 and.b32 %r32, %r32, 0x03030303;\n\
+                 and.b32 %r33, %r33, 0x03030303;\n\
+                 add.u64 %rd6, %rd10, %rd27;\n\
+                 ld.global.u16 %r34, [%rd6];\n\
+                 ld.global.u16 %r35, [%rd6+2];\n\
+                 shl.b32 %r35, %r35, 16;\n\
+                 or.b32 %r34, %r34, %r35;\n\
+                 ld.global.u16 %r35, [%rd6+4];\n\
+                 ld.global.u16 %r36, [%rd6+6];\n\
+                 shl.b32 %r36, %r36, 16;\n\
+                 or.b32 %r35, %r35, %r36;\n\
+                 shr.u32 %r34, %r34, %r23;\n\
+                 shr.u32 %r35, %r35, %r23;\n\
+                 and.b32 %r34, %r34, 0x01010101;\n\
+                 and.b32 %r35, %r35, 0x01010101;\n\
+                 shl.b32 %r34, %r34, 2;\n\
+                 shl.b32 %r35, %r35, 2;\n\
+                 or.b32 %r32, %r32, %r34;\n\
+                 or.b32 %r33, %r33, %r35;\n",
+            );
+            for t in 0..tile {
+                let p = 16 + t;
+                let _ = write!(
+                    b,
+                    "add.u64 %rd7, %rd{p}, %rd25;\n\
+                     ld.global.s32 %r34, [%rd7];\n\
+                     ld.global.s32 %r35, [%rd7+4];\n\
+                     mov.s32 %r36, 0;\n\
+                     mov.s32 %r37, 0;\n\
+                     dp4a.u32.s32 %r36, %r32, %r34, %r36;\n\
+                     dp4a.u32.s32 %r36, %r33, %r35, %r36;\n\
+                     dp4a.u32.s32 %r37, 0x01010101, %r34, %r37;\n\
+                     dp4a.u32.s32 %r37, 0x01010101, %r35, %r37;\n\
+                     shl.b32 %r37, %r37, 2;\n\
+                     sub.s32 %r36, %r36, %r37;\n\
+                     cvt.rn.f32.s32 %f7, %r36;\n\
+                     add.u64 %rd7, %rd{p}, %rd24;\n\
+                     ld.global.f32 %f8, [%rd7];\n\
+                     mul.f32 %f8, %f8, %f4;\n\
+                     fma.rn.f32 %a{t}, %f8, %f7, %a{t};\n"
+                );
+            }
+            (prep, b)
+        }
+        GgmlType::Mxfp4 | GgmlType::Iq4Nl => {
+            let is_mxfp4 = k.ty == GgmlType::Mxfp4;
+            let bs = k.bs;
+            let qs_off = if is_mxfp4 { 1 } else { 2 };
+            // 8 blocks/iteration: g = lane >> 2 (0..7), j = lane & 3 (0..3, 4 qs bytes = 8 elems/lane).
+            // Byte-only loads for MXFP4 (17B blocks), u16 for IQ4_NL scale (18B blocks).
+            let prep = format!(
+                "\
+    shr.u32 %r20, %r12, 2;\n\
+    and.b32 %r21, %r12, 3;\n\
+    mul.lo.u32 %r22, %r20, {bs};\n\
+    cvt.u64.u32 %rd14, %r22;\n\
+    shl.b32 %r23, %r21, 2;\n\
+    add.u32 %r24, %r22, {qs_off};\n\
+    add.u32 %r24, %r24, %r23;\n\
+    cvt.u64.u32 %rd15, %r24;\n\
+    mul.lo.u32 %r25, %r20, 40;\n\
+    cvt.u64.u32 %rd24, %r25;\n\
+    add.u32 %r25, %r25, 8;\n\
+    add.u32 %r25, %r25, %r23;\n\
+    cvt.u64.u32 %rd25, %r25;\n"
+            );
+            let mut b = String::new();
+            b.push_str("add.u32 %r26, %r13, %r20;\nsetp.lt.u32 %p2, %r26, %r5;\n@%p2 add.u64 %rd6, %rd10, %rd14;\n");
+            if is_mxfp4 {
+                b.push_str(
+                    "@%p2 ld.global.u8 %r27, [%rd6];\n\
+                     @%p2 setp.lt.u32 %p6, %r27, 2;\n\
+                     @%p2 mov.u32 %r28, 2097152;\n\
+                     @%p2 shl.b32 %r28, %r28, %r27;\n\
+                     @%p2 sub.u32 %r29, %r27, 1;\n\
+                     @%p2 shl.b32 %r29, %r29, 23;\n\
+                     @%p2 selp.u32 %r27, %r28, %r29, %p6;\n\
+                     @%p2 mov.b32 %f3, %r27;\n\
+                     @%p2 add.u64 %rd6, %rd10, %rd15;\n\
+                     @%p2 ld.global.u8 %r30, [%rd6];\n\
+                     @%p2 ld.global.u8 %r27, [%rd6+1];\n\
+                     @%p2 shl.b32 %r27, %r27, 8;\n\
+                     @%p2 or.b32 %r30, %r30, %r27;\n\
+                     @%p2 ld.global.u8 %r27, [%rd6+2];\n\
+                     @%p2 shl.b32 %r27, %r27, 16;\n\
+                     @%p2 or.b32 %r30, %r30, %r27;\n\
+                     @%p2 ld.global.u8 %r27, [%rd6+3];\n\
+                     @%p2 shl.b32 %r27, %r27, 24;\n\
+                     @%p2 or.b32 %r30, %r30, %r27;\n\
+                     @%p2 shr.u32 %r31, %r30, 4;\n",
+                );
+                emit_pack_mxfp4(&mut b, "%r30", "%r32");
+                emit_pack_mxfp4(&mut b, "%r31", "%r33");
+            } else {
+                b.push_str(
+                    "@%p2 ld.global.u16 %h0, [%rd6];\n\
+                     @%p2 cvt.f32.f16 %f3, %h0;\n\
+                     @%p2 add.u64 %rd6, %rd10, %rd15;\n\
+                     @%p2 ld.global.u16 %r30, [%rd6];\n\
+                     @%p2 ld.global.u16 %r27, [%rd6+2];\n\
+                     @%p2 shl.b32 %r27, %r27, 16;\n\
+                     @%p2 or.b32 %r30, %r30, %r27;\n\
+                     @%p2 shr.u32 %r31, %r30, 4;\n",
+                );
+                emit_pack_iq4(&mut b, "%r30", "%r32");
+                emit_pack_iq4(&mut b, "%r31", "%r33");
+            }
+            for t in 0..tile {
+                let p = 16 + t;
+                let _ = write!(
+                    b,
+                    "@%p2 add.u64 %rd7, %rd{p}, %rd25;\n\
+                     @%p2 ld.global.s32 %r34, [%rd7];\n\
+                     @%p2 ld.global.s32 %r35, [%rd7+16];\n\
+                     mov.s32 %r36, 0;\n\
+                     @%p2 dp4a.s32.s32 %r36, %r32, %r34, %r36;\n\
+                     @%p2 dp4a.s32.s32 %r36, %r33, %r35, %r36;\n\
+                     @%p2 cvt.rn.f32.s32 %f7, %r36;\n\
+                     @%p2 add.u64 %rd7, %rd{p}, %rd24;\n\
+                     @%p2 ld.global.f32 %f8, [%rd7];\n\
+                     @%p2 mul.f32 %f8, %f8, %f3;\n\
+                     @%p2 fma.rn.f32 %a{t}, %f8, %f7, %a{t};\n"
+                );
+            }
+            (prep, b)
+        }
+        GgmlType::Iq4Xs => {
+            // lane = 0..31 -> ib = lane >> 2 (0..7), j = lane & 3 (0..3, 4 qs bytes = 8 elems/lane).
+            // 136-byte blocks (4-byte aligned).
+            let prep = "\
+    shr.u32 %r20, %r12, 2;\n\
+    and.b32 %r21, %r12, 3;\n\
+    shr.u32 %r22, %r20, 1;\n\
+    add.u32 %r22, %r22, 4;\n\
+    cvt.u64.u32 %rd14, %r22;\n\
+    and.b32 %r23, %r20, 1;\n\
+    shl.b32 %r23, %r23, 2;\n\
+    shl.b32 %r24, %r20, 1;\n\
+    shl.b32 %r25, %r21, 2;\n\
+    shl.b32 %r26, %r20, 4;\n\
+    add.u32 %r26, %r26, %r25;\n\
+    add.u32 %r26, %r26, 8;\n\
+    cvt.u64.u32 %rd15, %r26;\n\
+    mul.lo.u32 %r26, %r20, 40;\n\
+    cvt.u64.u32 %rd24, %r26;\n\
+    add.u32 %r26, %r26, 8;\n\
+    add.u32 %r26, %r26, %r25;\n\
+    cvt.u64.u32 %rd25, %r26;\n"
+                .to_string();
+            let mut b = String::new();
+            b.push_str(
+                "ld.global.u16 %h0, [%rd10];\ncvt.f32.f16 %f3, %h0;\n\
+                 ld.global.u16 %r27, [%rd10+2];\n\
+                 add.u64 %rd6, %rd10, %rd14;\n\
+                 ld.global.u8 %r28, [%rd6];\n\
+                 shr.u32 %r28, %r28, %r23;\n\
+                 and.b32 %r28, %r28, 15;\n\
+                 shr.u32 %r27, %r27, %r24;\n\
+                 and.b32 %r27, %r27, 3;\n\
+                 shl.b32 %r27, %r27, 4;\n\
+                 or.b32 %r28, %r28, %r27;\n\
+                 sub.s32 %r28, %r28, 32;\n\
+                 cvt.rn.f32.s32 %f4, %r28;\n\
+                 mul.f32 %f4, %f3, %f4;\n\
+                 add.u64 %rd6, %rd10, %rd15;\n\
+                 ld.global.u32 %r30, [%rd6];\n\
+                 shr.u32 %r31, %r30, 4;\n",
+            );
+            emit_pack_iq4(&mut b, "%r30", "%r32");
+            emit_pack_iq4(&mut b, "%r31", "%r33");
+            for t in 0..tile {
+                let p = 16 + t;
+                let _ = write!(
+                    b,
+                    "add.u64 %rd7, %rd{p}, %rd25;\n\
+                     ld.global.s32 %r34, [%rd7];\n\
+                     ld.global.s32 %r35, [%rd7+16];\n\
+                     mov.s32 %r36, 0;\n\
+                     dp4a.s32.s32 %r36, %r32, %r34, %r36;\n\
+                     dp4a.s32.s32 %r36, %r33, %r35, %r36;\n\
+                     cvt.rn.f32.s32 %f7, %r36;\n\
+                     add.u64 %rd7, %rd{p}, %rd24;\n\
+                     ld.global.f32 %f8, [%rd7];\n\
+                     mul.f32 %f8, %f8, %f4;\n\
+                     fma.rn.f32 %a{t}, %f8, %f7, %a{t};\n"
+                );
+            }
+            (prep, b)
+        }
         _ => return None,
     };
 
@@ -1074,6 +1445,9 @@ mod tests {
                     check_reg_bounds(&dsrc, "%a", tile, &dctx);
                     if k.bs % 4 != 0 {
                         assert!(!dsrc.contains("ld.global.u32"), "{dctx}: unaligned u32 load for block size {}", k.bs);
+                    }
+                    if k.bs % 2 != 0 {
+                        assert!(!dsrc.contains("ld.global.u16"), "{dctx}: unaligned u16 load for block size {}", k.bs);
                     }
                 }
             }
