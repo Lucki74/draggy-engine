@@ -343,12 +343,10 @@ impl Accel for Cuda {
             // For single-token decode (n == 1), the extra `quant_q8_1` launch costs ~3% vs sm_52;
             // for multi-token prefill (n > 1), sm_61 dp4a gives +38% prompt throughput.
             let dp4a = self.use_dp4a && n > 1 && ptx::supports_dp4a(ty) && cols % 32 == 0;
-            let f = if dp4a {
-                self.func_dp4a(&mut st, ty, tile).or_else(|| self.func(&mut st, ty, tile))
-            } else {
-                self.func(&mut st, ty, tile)
-            };
-            let Some(f) = f else { return false };
+            // The dp4a kernel reads quantized activations and the other one floats, so the two
+            // dp4a functions are taken together or not at all.
+            let fast = if dp4a { self.func_dp4a(&mut st, ty, tile).zip(self.quant_fn(&mut st)) } else { None };
+            let Some(f) = fast.map(|(f, _)| f).or_else(|| self.func(&mut st, ty, tile)) else { return false };
             let mut xs = st.x.take();
             let xp = self.grow(&mut xs, n * cols * 4);
             st.x = xs;
@@ -359,12 +357,12 @@ impl Accel for Cuda {
             if (self.api.htod)(xp, x.as_ptr().cast(), n * cols * 4) != 0 {
                 return false;
             }
-            let act_ptr = if dp4a {
+            let act_ptr = if let Some((_, qf)) = fast {
                 let qnblk = n * (cols / 32);
                 let mut qs = st.q8.take();
                 let qp = self.grow(&mut qs, qnblk * ptx::Q8_1_BYTES);
                 st.q8 = qs;
-                let (Some(qp), Some(qf)) = (qp, self.quant_fn(&mut st)) else { return false };
+                let Some(qp) = qp else { return false };
                 let mut q_x: DevPtr = xp;
                 let mut q_q: DevPtr = qp;
                 let mut q_n = qnblk as u32;
@@ -544,5 +542,151 @@ mod tests {
         };
         let b = acc.memory_budget().expect("CUDA reports memory_budget");
         assert!(b > 0, "expected positive VRAM budget, got {b}");
+    }
+
+    /// A driver made of host memory that refuses the dp4a matrix modules and takes the others.
+    /// Its `launch` does what the quantizer and the sm_52 Q8_0 kernel do.
+    mod no_dp4a_driver {
+        use super::*;
+
+        #[cfg(windows)]
+        fn this() -> Library {
+            libloading::os::windows::Library::this().unwrap().into()
+        }
+        #[cfg(unix)]
+        fn this() -> Library {
+            libloading::os::unix::Library::this().into()
+        }
+
+        const MM: *mut c_void = 0x100 as *mut c_void;
+        const QUANT: *mut c_void = 0x200 as *mut c_void;
+
+        unsafe extern "C" fn init(_: c_uint) -> Res {
+            0
+        }
+        unsafe extern "C" fn count(_: *mut c_int) -> Res {
+            0
+        }
+        unsafe extern "C" fn device_get(_: *mut c_int, _: c_int) -> Res {
+            0
+        }
+        unsafe extern "C" fn device_name(_: *mut c_char, _: c_int, _: c_int) -> Res {
+            0
+        }
+        unsafe extern "C" fn attribute(_: *mut c_int, _: c_int, _: c_int) -> Res {
+            0
+        }
+        unsafe extern "C" fn ctx_create(_: *mut *mut c_void, _: c_uint, _: c_int) -> Res {
+            0
+        }
+        unsafe extern "C" fn ctx(_: *mut c_void) -> Res {
+            0
+        }
+        unsafe extern "C" fn mem_info(_: *mut usize, _: *mut usize) -> Res {
+            0
+        }
+        // Leaked, which a test can afford.
+        unsafe extern "C" fn alloc(p: *mut DevPtr, bytes: usize) -> Res {
+            *p = vec![0u64; bytes.div_ceil(8)].leak().as_mut_ptr() as DevPtr;
+            0
+        }
+        unsafe extern "C" fn free(_: DevPtr) -> Res {
+            0
+        }
+        unsafe extern "C" fn htod(dst: DevPtr, src: *const c_void, n: usize) -> Res {
+            std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst as *mut u8, n);
+            0
+        }
+        unsafe extern "C" fn dtoh(dst: *mut c_void, src: DevPtr, n: usize) -> Res {
+            std::ptr::copy_nonoverlapping(src as *const u8, dst.cast::<u8>(), n);
+            0
+        }
+        unsafe extern "C" fn module_load(m: *mut *mut c_void, src: *const c_void) -> Res {
+            let src = CStr::from_ptr(src.cast()).to_str().unwrap();
+            *m = std::ptr::null_mut();
+            c_int::from(src.contains(".target sm_61") && src.contains(".entry mm("))
+        }
+        unsafe extern "C" fn get_function(f: *mut *mut c_void, _: *mut c_void, name: *const c_char) -> Res {
+            *f = if CStr::from_ptr(name) == c"mm" { MM } else { QUANT };
+            0
+        }
+        #[allow(clippy::too_many_arguments)]
+        unsafe extern "C" fn launch(
+            f: *mut c_void,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: *mut c_void,
+            args: *mut *mut c_void,
+            _: *mut *mut c_void,
+        ) -> Res {
+            let ptr = |i: usize| *(*args.add(i)).cast::<DevPtr>();
+            let int = |i: usize| *(*args.add(i)).cast::<u32>() as usize;
+            if f == QUANT {
+                for b in 0..int(2) {
+                    let x = std::slice::from_raw_parts((ptr(0) as *const f32).add(b * 32), 32);
+                    let d = x.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                    let out = (ptr(1) as *mut u8).add(b * ptx::Q8_1_BYTES);
+                    *out.cast::<f32>() = d;
+                    for (i, v) in x.iter().enumerate() {
+                        *out.add(8 + i).cast::<i8>() = (v / d).round() as i8;
+                    }
+                }
+                return 0;
+            }
+            let (rows, cols, row0, n, rb) = (int(3), int(4), int(5), int(6), int(8));
+            let mut w = vec![0f32; cols];
+            for r in 0..rows {
+                let row = std::slice::from_raw_parts((ptr(0) as *const u8).add((row0 + r) * rb), rb);
+                dequantize_row(GgmlType::Q8_0, row, &mut w);
+                for t in 0..n {
+                    let x = std::slice::from_raw_parts((ptr(1) as *const f32).add(t * cols), cols);
+                    *(ptr(2) as *mut f32).add(t * rows + r) = w.iter().zip(x).map(|(a, b)| a * b).sum();
+                }
+            }
+            0
+        }
+
+        pub fn open() -> Cuda {
+            let api = Api {
+                _lib: this(),
+                init,
+                device_get_count: count,
+                device_get,
+                device_get_name: device_name,
+                device_get_attribute: attribute,
+                ctx_create,
+                ctx_set_current: ctx,
+                ctx_destroy: ctx,
+                mem_get_info: mem_info,
+                mem_alloc: alloc,
+                mem_free: free,
+                htod,
+                dtoh,
+                module_load,
+                module_get_function: get_function,
+                launch,
+            };
+            let state = Mutex::new(State::default());
+            Cuda { api, ctx: std::ptr::null_mut(), name: "fake".into(), cc: 61, use_dp4a: true, budget: 1 << 20, state }
+        }
+    }
+
+    /// When the driver refuses the dp4a module, the float kernel has to get float activations.
+    #[test]
+    fn refused_dp4a_module_falls_back_to_float_activations() {
+        let acc = no_dp4a_driver::open();
+        let (cols, n) = (32usize, 2usize);
+        let mut block = vec![0x00, 0x3C]; // A scale of 1.0, then 32 weights of 1.
+        block.resize(34, 1u8);
+        let id = acc.upload(GgmlType::Q8_0, 1, cols, &block).unwrap();
+        let x: Vec<f32> = (0..n * cols).map(|i| if i < cols { 1.0 } else { 2.0 }).collect();
+        let mut got = [0f32; 2];
+        assert!(acc.matmul(id, 0, 1, &x, n, &mut got));
+        assert_eq!(got, [32.0, 64.0]);
     }
 }
