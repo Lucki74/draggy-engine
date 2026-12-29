@@ -297,7 +297,7 @@ The ternary types TQ1_0 and TQ2_0 are only checked on single tensors, because in
 cargo test --release --workspace -q
 ```
 
-Tests that need a model read its path from `DRAGGY_TEST_MODEL` and skip without it. A small GGUF such as SmolLM2-135M Q8_0 is enough. CI runs the tests with that model on Linux, Windows and Linux on ARM. It also fuzzes the GGUF, safetensors and chat template parsers.
+Tests that need a model read its path from `DRAGGY_TEST_MODEL` and skip without it. A small GGUF such as SmolLM2-135M Q8_0 is enough. CI runs the tests with that model on Linux, Windows and Linux on ARM. It also fuzzes the GGUF, safetensors, chat template, grammar, tokenizer and HTTP head parsers.
 
 | Crate | Contents |
 | --- | --- |

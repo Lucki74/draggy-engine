@@ -135,4 +135,8 @@ jobs:
           for t in gguf safetensors template; do
             cargo +nightly fuzz run $t -- -max_total_time=60 -rss_limit_mb=2048
           done
+          # A short run that shows the newer targets still build and start.
+          for t in grammar tokenizer http; do
+            cargo +nightly fuzz run $t -- -max_total_time=20 -rss_limit_mb=2048
+          done
         working-directory: .
