@@ -1624,3 +1624,21 @@ fn handles_utf8_stop_boundaries_malformed_schemas_and_http_framing() {
     refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", (16 << 20) + 1)), 413, "E7002");
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
 }
+
+#[test]
+fn reports_all_timings_and_usage_fields() {
+    let s = Server::start(256);
+    let (status, v) = s.chat("hello", json!({}));
+    assert_eq!(status, 200);
+    let usage = &v["usage"];
+    let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap();
+    let completion_tokens = usage["completion_tokens"].as_u64().unwrap();
+    let total_tokens = usage["total_tokens"].as_u64().unwrap();
+    assert_eq!(total_tokens, prompt_tokens + completion_tokens);
+    let timings = &v["timings"];
+    assert_eq!(timings["prompt_n"].as_u64().unwrap(), prompt_tokens);
+    assert_eq!(timings["predicted_n"].as_u64().unwrap(), completion_tokens);
+    for key in ["prompt_ms", "prompt_per_second", "predicted_ms", "predicted_per_second"] {
+        assert!(timings[key].as_f64().is_some_and(|x| x.is_finite() && x >= 0.0), "{key}: {timings}");
+    }
+}
