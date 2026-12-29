@@ -134,9 +134,139 @@ pub enum Act {
     GeluErf,
 }
 
-per_level! {
-    /// `g = act(g) * u`.
-    pub fn gated_act = gated_act_body(g: &mut [f32], u: &[f32], act: Act)
+/// `g = act(g) * u`.
+pub fn gated_act(cpu: Cpu, g: &mut [f32], u: &[f32], act: Act) {
+    #[cfg(target_arch = "x86_64")]
+    if cpu.level() != Level::Plain {
+        // SAFETY: every level above plain has AVX2 and FMA.
+        unsafe { gated_act_avx2(g, u, act) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if cpu.level() == Level::Plain {
+        gated_act_body::<false>(g, u, act);
+        return;
+    }
+    let _ = cpu;
+    gated_act_body::<{ cfg!(target_arch = "aarch64") }>(g, u, act);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn exp8_avx2(x: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+    let lowest = _mm256_set1_ps(LOWEST);
+    let highest = _mm256_set1_ps(88.0);
+    let round = _mm256_set1_ps(12_582_912.0);
+    let log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let ln2_hi = _mm256_set1_ps(-0.693_145_75);
+    let ln2_lo = _mm256_set1_ps(-1.428_606_8e-6);
+    // Keep `x` as the second operand so NaN passes through like `f32::clamp`.
+    let v = _mm256_min_ps(highest, _mm256_max_ps(lowest, x));
+    let z = _mm256_fmadd_ps(v, log2e, round);
+    let n = _mm256_sub_ps(z, round);
+    let r = _mm256_fmadd_ps(n, ln2_lo, _mm256_fmadd_ps(n, ln2_hi, v));
+    let mut p = _mm256_set1_ps(1.0 / 720.0);
+    for c in [1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0, 1.0] {
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(c));
+    }
+    let zi = _mm256_castps_si256(z);
+    let two_n = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(zi, 23), _mm256_set1_epi32(0x3f80_0000)));
+    let res = _mm256_mul_ps(p, two_n);
+    // `_CMP_LT_OQ` is false for NaN, matching scalar `if x < LOWEST { 0.0 }`.
+    let mask = _mm256_cmp_ps(x, lowest, _CMP_LT_OQ);
+    _mm256_andnot_ps(mask, res)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn erfc8_avx2(x: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.0);
+    let t = _mm256_div_ps(one, _mm256_fmadd_ps(_mm256_set1_ps(0.327_591_1), x, one));
+    let mut p = _mm256_set1_ps(1.061_405_4);
+    for c in [-1.453_152_1, 1.421_413_8, -0.284_496_72, 0.254_829_6, 0.0] {
+        p = _mm256_fmadd_ps(p, t, _mm256_set1_ps(c));
+    }
+    let neg_x2 = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(x, x));
+    _mm256_mul_ps(p, exp8_avx2(neg_x2))
+}
+
+/// Replaces each element with `exp(x[i] - sub)` using AVX2/FMA.
+///
+/// # Safety
+/// Caller must ensure the CPU supports AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn exp_sub_avx2(x: &mut [f32], sub: f32) {
+    use core::arch::x86_64::*;
+    let s = _mm256_set1_ps(sub);
+    let (chunks, rest) = x.as_chunks_mut::<8>();
+    for c in chunks {
+        let v = _mm256_sub_ps(_mm256_loadu_ps(c.as_ptr()), s);
+        _mm256_storeu_ps(c.as_mut_ptr(), exp8_avx2(v));
+    }
+    for v in rest {
+        *v = exp::<true>(*v - sub);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gated_act_avx2(g: &mut [f32], u: &[f32], act: Act) {
+    use core::arch::x86_64::*;
+    let n = g.len().min(u.len());
+    let pairs = n / 8;
+    let one = _mm256_set1_ps(1.0);
+    let zero = _mm256_setzero_ps();
+    match act {
+        Act::Silu => {
+            for i in 0..pairs {
+                let off = i * 8;
+                let a = _mm256_loadu_ps(g.as_ptr().add(off));
+                let b = _mm256_loadu_ps(u.as_ptr().add(off));
+                let e = exp8_avx2(_mm256_sub_ps(zero, a));
+                let out = _mm256_mul_ps(_mm256_div_ps(a, _mm256_add_ps(one, e)), b);
+                _mm256_storeu_ps(g.as_mut_ptr().add(off), out);
+            }
+        }
+        Act::Gelu => {
+            let c0 = _mm256_set1_ps(1.595_769);
+            let c1 = _mm256_set1_ps(0.044715);
+            for i in 0..pairs {
+                let off = i * 8;
+                let a = _mm256_loadu_ps(g.as_ptr().add(off));
+                let b = _mm256_loadu_ps(u.as_ptr().add(off));
+                let a3 = _mm256_mul_ps(_mm256_mul_ps(a, a), a);
+                let t = _mm256_mul_ps(c0, _mm256_add_ps(a, _mm256_mul_ps(c1, a3)));
+                let e = exp8_avx2(_mm256_sub_ps(zero, t));
+                let out = _mm256_mul_ps(_mm256_div_ps(a, _mm256_add_ps(one, e)), b);
+                _mm256_storeu_ps(g.as_mut_ptr().add(off), out);
+            }
+        }
+        Act::GeluErf => {
+            let half = _mm256_set1_ps(0.5);
+            let inv_sqrt2 = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
+            let sign_mask = _mm256_set1_ps(-0.0);
+            for i in 0..pairs {
+                let off = i * 8;
+                let a = _mm256_loadu_ps(g.as_ptr().add(off));
+                let b = _mm256_loadu_ps(u.as_ptr().add(off));
+                let abs_a = _mm256_andnot_ps(sign_mask, a);
+                let lost = _mm256_mul_ps(half, erfc8_avx2(_mm256_mul_ps(abs_a, inv_sqrt2)));
+                let neg = _mm256_cmp_ps(a, zero, _CMP_LT_OQ);
+                let share = _mm256_blendv_ps(_mm256_sub_ps(one, lost), lost, neg);
+                let out = _mm256_mul_ps(a, _mm256_mul_ps(share, b));
+                _mm256_storeu_ps(g.as_mut_ptr().add(off), out);
+            }
+        }
+    }
+    let done = pairs * 8;
+    if done < n {
+        gated_act_body::<true>(&mut g[done..n], &u[done..n], act);
+    }
 }
 
 #[inline(always)]
