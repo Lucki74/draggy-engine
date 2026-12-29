@@ -287,6 +287,10 @@ impl Accel for Cuda {
         self.name.clone()
     }
 
+    fn memory_budget(&self) -> Option<u64> {
+        Some(self.budget as u64)
+    }
+
     fn upload(&self, ty: GgmlType, rows: usize, cols: usize, data: &[u8]) -> Option<u64> {
         let k = ptx::kernel(ty)?;
         if cols % k.be != 0 || rows == 0 || data.len() != rows * (cols / k.be) * k.bs {
@@ -439,7 +443,7 @@ mod tests {
         let (row0, take) = (5usize, 30usize);
         let mut got = vec![0f32; n * take];
         assert!(acc.matmul(id, row0, take, &x, n, &mut got), "matmul {ty:?}");
-        let use_q8 = n > 1 && (ty == GgmlType::Q4K || ty == GgmlType::Q6K) && std::env::var_os("DRAGGY_CUDA_NO_DP4A").is_none();
+        let use_q8 = n > 1 && ptx::supports_dp4a(ty) && std::env::var_os("DRAGGY_CUDA_NO_DP4A").is_none();
         let x_ref: Vec<f32> = if use_q8 {
             let mut q = vec![0f32; x.len()];
             for (src, dst) in x.chunks_exact(32).zip(q.chunks_exact_mut(32)) {
@@ -529,5 +533,15 @@ mod tests {
                 check_product(&*acc, id, ty, &data, cols, n, &mut seed);
             }
         }
+    }
+
+    #[test]
+    fn memory_budget_reports_positive_bytes() {
+        let Ok(acc) = open("auto") else {
+            eprintln!("no CUDA device, skipping");
+            return;
+        };
+        let b = acc.memory_budget().expect("CUDA reports memory_budget");
+        assert!(b > 0, "expected positive VRAM budget, got {b}");
     }
 }
