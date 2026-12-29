@@ -141,6 +141,8 @@ pub fn ptx_causal_gqa() -> String {
 .target sm_52
 .address_size 64
 
+.extern .shared .align 16 .b8 smem[];
+
 .visible .entry causal_gqa(
     .param .u64 pq,
     .param .u64 pk_cache,
@@ -157,7 +159,6 @@ pub fn ptx_causal_gqa() -> String {
     .param .u32 pgated
 )
 {{
-    .extern .shared .align 16 .b8 smem[];
     .reg .pred %p<8>;
     .reg .b32 %r<26>;
     .reg .b64 %rd<18>;
@@ -216,15 +217,15 @@ pub fn ptx_causal_gqa() -> String {
     sub.u32 %r19, %r18, %r6;
     selp.u32 %r19, 0, %r19, %p3;
 
-    // Shared memory accumulator base (64-bit under .address_size 64).
-    mov.u64 %rd16, smem;
+    // Shared memory accumulator base (generic 64-bit pointer via cvta.shared.u64).
+    cvta.shared.u64 %rd16, smem;
     mov.u32 %r21, %r9;
 INIT_LOOP:
     setp.ge.u32 %p5, %r21, %r3;
     @%p5 bra INIT_DONE;
     mul.wide.u32 %rd17, %r21, 4;
     add.u64 %rd17, %rd16, %rd17;
-    st.shared.f32 [%rd17], 0f00000000;
+    st.f32 [%rd17], 0f00000000;
     add.u32 %r21, %r21, 32;
     bra INIT_LOOP;
 INIT_DONE:
@@ -317,12 +318,12 @@ ACC_LOOP:
     @%p5 bra ACC_DONE;
     mul.wide.u32 %rd12, %r21, 4;
     add.u64 %rd17, %rd16, %rd12;
-    ld.shared.f32 %f16, [%rd17];
+    ld.f32 %f16, [%rd17];
     add.u64 %rd15, %rd11, %rd12;
     ld.global.f32 %f17, [%rd15];
     mul.f32 %f16, %f16, %f14;
     fma.rn.f32 %f16, %f17, %f15, %f16;
-    st.shared.f32 [%rd17], %f16;
+    st.f32 [%rd17], %f16;
     add.u32 %r21, %r21, 32;
     bra ACC_LOOP;
 ACC_DONE:
@@ -340,7 +341,7 @@ OUT_LOOP:
     @%p5 bra DONE;
     mul.wide.u32 %rd12, %r21, 4;
     add.u64 %rd17, %rd16, %rd12;
-    ld.shared.f32 %f16, [%rd17];
+    ld.f32 %f16, [%rd17];
     mul.f32 %f16, %f16, %f18;
     @!%p2 bra NO_GATE;
     add.u64 %rd13, %rd6, %rd12;
