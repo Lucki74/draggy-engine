@@ -520,13 +520,22 @@ impl Tokenizer {
     /// (`tokenizer.json` plus optional `tokenizer_config.json`). The vocabulary is padded
     /// to `n_vocab` entries when the checkpoint's embedding matrix is larger.
     pub fn from_hf_dir(dir: &std::path::Path, n_vocab: usize) -> Result<Tokenizer> {
+        use std::io::Read;
+        const MAX_JSON_FILE: u64 = 100 * 1024 * 1024;
+        const MAX_PRETOK_DEPTH: usize = 32;
         let bad = |what: &str| Error::new(Code::MissingTokenizer, "tokenizer.json is not usable").with_detail(what.to_string());
         let read = |name: &str| -> Result<Option<serde_json::Value>> {
-            match std::fs::read(dir.join(name)) {
-                Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| bad(&format!("{name}: {e}"))),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
+            let file = match std::fs::File::open(dir.join(name)) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let mut b = Vec::new();
+            file.take(MAX_JSON_FILE + 1).read_to_end(&mut b)?;
+            if b.len() as u64 > MAX_JSON_FILE {
+                return Err(bad(&format!("{name}: exceeds size limit")));
             }
+            serde_json::from_slice(&b).map(Some).map_err(|e| bad(&format!("{name}: {e}")))
         };
         let tj = read("tokenizer.json")?.ok_or_else(|| bad("tokenizer.json not found"))?;
         let cfg = read("tokenizer_config.json")?.unwrap_or(serde_json::Value::Null);
@@ -546,6 +555,10 @@ impl Tokenizer {
         for id in vocab.values().map(Some).chain(added.iter().map(|a| a.get("id"))) {
             let id = id.and_then(|v| v.as_u64()).filter(|id| *id < ids).ok_or_else(|| bad("a token has no possible id"))?;
             size = size.max(id as usize + 1);
+        }
+        let defined = vocab.len().saturating_add(added.len());
+        if n_vocab == 0 && size > defined.saturating_mul(4).saturating_add(4096) {
+            return Err(bad("vocabulary ids are too sparse"));
         }
         let mut tokens: Vec<String> = (0..size).map(|i| format!("<unused_{i}>")).collect();
         let mut kinds = vec![TokKind::Unused; size];
@@ -581,11 +594,15 @@ impl Tokenizer {
         }
         // pre-tokenizer: collect Split regexes, Digits and ByteLevel in order
         let mut patterns: Vec<String> = Vec::new();
-        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>, depth: usize) -> Result<()> {
+            if depth > MAX_PRETOK_DEPTH {
+                return Err(Error::new(Code::MissingTokenizer, "tokenizer.json is not usable")
+                    .with_detail("pre-tokenizer sequence is nested too deeply"));
+            }
             match v.get("type").and_then(|t| t.as_str()) {
                 Some("Sequence") => {
                     for c in v.get("pretokenizers").and_then(|p| p.as_array()).into_iter().flatten() {
-                        walk(c, out);
+                        walk(c, out, depth + 1)?;
                     }
                 }
                 Some("Split") => {
@@ -601,9 +618,10 @@ impl Tokenizer {
                 Some("ByteLevel") if v.get("use_regex").and_then(|b| b.as_bool()).unwrap_or(true) => out.push(GPT2.to_string()),
                 _ => {}
             }
+            Ok(())
         }
         if let Some(p) = tj.get("pre_tokenizer").filter(|p| !p.is_null()) {
-            walk(p, &mut patterns);
+            walk(p, &mut patterns, 0)?;
         }
         if patterns.is_empty() {
             patterns.push(GPT2.to_string());
@@ -1226,6 +1244,34 @@ mod tests {
         let mut tk = tokenizer(vec!["<tool_call>".into(), "<|im_end|>".into()]);
         tk.kinds = vec![TokKind::UserDefined, TokKind::Control];
         assert_eq!(tk.decode(&[0, 1], false), "<tool_call>");
+    }
+
+    #[test]
+    fn from_hf_dir_rejects_sparse_vocab_ids() {
+        let dir = std::env::temp_dir().join(format!("draggy-tok-sparse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = r#"{"model":{"type":"BPE","vocab":{"a":3999999},"merges":[]}}"#;
+        std::fs::write(dir.join("tokenizer.json"), body).unwrap();
+        let e = Tokenizer::from_hf_dir(&dir, 0).err().unwrap();
+        assert!(e.detail.contains("too sparse"), "{e} {}", e.detail);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_hf_dir_rejects_deeply_nested_pretokenizer() {
+        let dir = std::env::temp_dir().join(format!("draggy-tok-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pre = serde_json::json!({"type": "ByteLevel"});
+        for _ in 0..40 {
+            pre = serde_json::json!({"type": "Sequence", "pretokenizers": [pre]});
+        }
+        let body = serde_json::json!({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}, "pre_tokenizer": pre});
+        std::fs::write(dir.join("tokenizer.json"), body.to_string()).unwrap();
+        let e = Tokenizer::from_hf_dir(&dir, 0).err().unwrap();
+        assert!(e.detail.contains("nested too deeply"), "{e} {}", e.detail);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Knows these tokens and nothing about how they are joined.
