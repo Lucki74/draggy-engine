@@ -53,7 +53,7 @@ fn too_large(message: String) -> Refusal {
 }
 
 /// Reads the head from the start of `bytes`. `None` when its end has not arrived.
-fn parse_head(bytes: &[u8]) -> Result<Option<(Head, usize)>, Refusal> {
+pub fn parse_head(bytes: &[u8]) -> Result<Option<(Head, usize)>, Refusal> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
     let size = match req.parse(bytes) {
