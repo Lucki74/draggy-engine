@@ -11,7 +11,9 @@ use super::math::{exp, fma, from_f16, per_level, quantize, to_f16};
 #[cfg(target_arch = "x86_64")]
 use super::{x86, Level};
 use super::{Cpu, Parts, Pool};
-use crate::quant::{dequantize_row, ActFmt, GgmlType};
+use crate::quant::ActFmt;
+#[cfg(any(not(target_arch = "aarch64"), test))]
+use crate::quant::{dequantize_row, GgmlType};
 use std::ops::Range;
 
 /// Storage type of the key/value cache.
@@ -86,8 +88,16 @@ impl Data {
                 if cpu.level() != Level::Plain {
                     // SAFETY: every level above plain has AVX2 and F16C; src/out hold whole Q8_0 blocks.
                     unsafe { dequant_q8_0_avx2(src, out) };
-                    return;
+                } else {
+                    dequantize_row(GgmlType::Q8_0, src, out);
                 }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = cpu;
+                    // SAFETY: AArch64 baseline guarantees NEON; src/out hold whole Q8_0 blocks.
+                    unsafe { dequant_q8_0_neon(src, out) };
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 dequantize_row(GgmlType::Q8_0, src, out);
             }
         }
@@ -109,6 +119,28 @@ unsafe fn dequant_q8_0_avx2(src: &[u8], out: &mut [f32]) {
             let v32 = _mm256_cvtepi8_epi32(v8);
             let vf = _mm256_mul_ps(_mm256_cvtepi32_ps(v32), dv);
             _mm256_storeu_ps(y.as_mut_ptr().add(i * 8), vf);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dequant_q8_0_neon(src: &[u8], out: &mut [f32]) {
+    use core::arch::aarch64::*;
+    assert!(out.len() % 32 == 0 && src.len() >= out.len() / 32 * 34);
+    for (b, y) in src.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
+        let d = half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32();
+        let dv = vdupq_n_f32(d);
+        let q = b[2..34].as_ptr();
+        let yp = y.as_mut_ptr();
+        for half in 0..2 {
+            let v8 = vld1q_s8(q.add(half * 16).cast());
+            let lo16 = vmovl_s8(vget_low_s8(v8));
+            let hi16 = vmovl_s8(vget_high_s8(v8));
+            let dst = yp.add(half * 16);
+            vst1q_f32(dst, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), dv));
+            vst1q_f32(dst.add(4), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), dv));
+            vst1q_f32(dst.add(8), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), dv));
+            vst1q_f32(dst.add(12), vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), dv));
         }
     }
 }
@@ -506,7 +538,12 @@ fn answer_body<const F: bool>(cpu: Cpu, a: &Attention, head: usize, rows: Range<
                     *s = exp::<F>(*s - q.top);
                 }
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 baseline guarantees NEON.
+            unsafe {
+                super::math::exp_sub_neon(&mut scores, q.top)
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             for s in &mut scores {
                 *s = exp::<F>(*s - q.top);
             }
@@ -799,5 +836,32 @@ mod tests {
         let a = Attention { cache: &cache, heads: 1, scale: 1.0, softcap: 0.0, window: usize::MAX, sinks: None, sees: None };
         a.run(Cpu::get(), &pool, &[1.0; 32], 0, &mut out);
         assert!(out.iter().all(|v| v.is_nan()));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_dequant_q8_0_matches_scalar() {
+        // Scales: normal, zero, subnormal, +inf, NaN across 5 unaligned 34B blocks.
+        let scales: [u16; 5] = [0x3800, 0x0000, 0x0001, 0x7c00, 0x7e00];
+        let mut src = vec![0u8; scales.len() * 34];
+        for (i, s) in scales.iter().enumerate() {
+            let b = &mut src[i * 34..(i + 1) * 34];
+            b[0..2].copy_from_slice(&s.to_le_bytes());
+            for (j, q) in b[2..34].iter_mut().enumerate() {
+                *q = ((i * 53 + j * 17) as i16 - 128) as i8 as u8;
+            }
+        }
+        let mut got = vec![0f32; scales.len() * 32];
+        let mut want = vec![0f32; scales.len() * 32];
+        // SAFETY: AArch64 baseline guarantees NEON; src/got hold whole Q8_0 blocks.
+        unsafe { dequant_q8_0_neon(&src, &mut got) };
+        dequantize_row(GgmlType::Q8_0, &src, &mut want);
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            if w.is_nan() {
+                assert!(g.is_nan(), "i={i}: got {g} want NaN");
+            } else {
+                assert_eq!(g.to_bits(), w.to_bits(), "i={i}: got {g} want {w}");
+            }
+        }
     }
 }
