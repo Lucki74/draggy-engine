@@ -980,6 +980,95 @@ pub unsafe fn dot_split<const SIZE: usize, const FIRST: usize, const FIVE: bool,
     sum(acc)
 }
 
+/// Four-row version of `dot_split` for Q4_1, Q5_0 and Q5_1. Unpacks each weight block once and reuses it across
+/// four Q8_0 activation rows; each result matches `dot_split` to the bit.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `nb` blocks of `SIZE` bytes and each of `a` holds `nb` of 34.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_split_rows<const SIZE: usize, const FIRST: usize, const FIVE: bool, const MIN: bool>(
+    w: *const u8,
+    a: [*const u8; 4],
+    nb: usize,
+) -> [f32; 4] {
+    let (low, ones, one_u8) = (_mm_set1_epi8(15), _mm256_set1_epi16(1), _mm256_set1_epi8(1));
+    let scale = |p: *const u8| _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned()))));
+    let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for i in 0..nb {
+        let wb = w.add(i * SIZE);
+        let packed = _mm_loadu_si128(wb.add(FIRST).cast());
+        let mut x = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(packed), low), _mm_and_si128(packed, low));
+        if FIVE {
+            let high = _mm256_set1_epi32(wb.add(FIRST - 4).cast::<i32>().read_unaligned());
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(high, spread), bits), bits);
+            x = _mm256_or_si256(x, _mm256_and_si256(set, _mm256_set1_epi8(16)));
+        }
+        let d = scale(wb);
+        let min = if MIN { scale(wb.add(2)) } else { -16.0 * d };
+        for (acc, a) in acc.iter_mut().zip(a) {
+            let ab = a.add(i * 34);
+            let y = _mm256_loadu_si256(ab.add(2).cast());
+            let products = _mm256_madd_epi16(_mm256_maddubs_epi16(x, y), ones);
+            let activations = _mm256_madd_epi16(_mm256_maddubs_epi16(one_u8, y), ones);
+            let da = scale(ab);
+            *acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(products), _mm256_set1_ps(d * da), *acc);
+            *acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(activations), _mm256_set1_ps(min * da), *acc);
+        }
+    }
+    acc.map(|acc| sum(acc))
+}
+
+/// A row of `n` little-endian f16 weights times four f32 activation rows, unpacking each weight once.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `2 * n` bytes and each of `a` holds `4 * n`.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_f16_rows(w: *const u8, a: [*const u8; 4], n: usize) -> [f32; 4] {
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let whole = n / 8 * 8;
+    for i in (0..whole).step_by(8) {
+        let wv = _mm256_cvtph_ps(_mm_loadu_si128(w.add(i * 2).cast()));
+        for (acc, a) in acc.iter_mut().zip(a) {
+            *acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(a.add(i * 4).cast()), *acc);
+        }
+    }
+    let mut out = acc.map(|acc| sum(acc));
+    for i in whole..n {
+        let wv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(w.add(i * 2).cast::<u16>().read_unaligned()))));
+        for (o, a) in out.iter_mut().zip(a) {
+            *o += wv * a.add(i * 4).cast::<f32>().read_unaligned();
+        }
+    }
+    out
+}
+
+/// A row of `n` little-endian bf16 weights times four f32 activation rows, unpacking each weight once.
+///
+/// # Safety
+/// Needs AVX2 and FMA. `w` holds `2 * n` bytes and each of `a` holds `4 * n`.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_bf16_rows(w: *const u8, a: [*const u8; 4], n: usize) -> [f32; 4] {
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let whole = n / 8 * 8;
+    for i in (0..whole).step_by(8) {
+        let raw = _mm256_cvtepu16_epi32(_mm_loadu_si128(w.add(i * 2).cast()));
+        let wv = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(raw));
+        for (acc, a) in acc.iter_mut().zip(a) {
+            *acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(a.add(i * 4).cast()), *acc);
+        }
+    }
+    let mut out = acc.map(|acc| sum(acc));
+    for i in whole..n {
+        let wv = f32::from_bits(u32::from(w.add(i * 2).cast::<u16>().read_unaligned()) << 16);
+        for (o, a) in out.iter_mut().zip(a) {
+            *o += wv * a.add(i * 4).cast::<f32>().read_unaligned();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use crate::iq_tables::*;
