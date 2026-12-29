@@ -363,6 +363,345 @@ DONE:
     )
 }
 
+const FAST_WARPS: u32 = 8;
+
+/// Returns true when `head_dim` can use the register-resident 8-warp split-K `v4.f32` attention kernel.
+pub fn uses_fast_gqa(head_dim: u32) -> bool {
+    head_dim > 0 && head_dim <= 128 && head_dim % 4 == 0
+}
+
+/// PTX kernel for fast causal GQA decode/prefill (`head_dim <= 128 && head_dim % 4 == 0`).
+/// Uses 8 warps (256 threads) per `(token, q_head)` splitting `start_p..end_p` across warps,
+/// keeping `q` and `acc[4]` in registers with `ld.global.v4.f32` and combining once in shared memory.
+pub fn ptx_causal_gqa_fast() -> String {
+    let log2e = f32_hex(std::f32::consts::LOG2_E);
+    let neg_2log2e = f32_hex(-2.0_f32 * std::f32::consts::LOG2_E);
+    let neg_log2e = f32_hex(-std::f32::consts::LOG2_E);
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.extern .shared .align 16 .b8 smem[];
+
+.visible .entry causal_gqa_fast(
+    .param .u64 pq,
+    .param .u64 pk_cache,
+    .param .u64 pv_cache,
+    .param .u64 pout,
+    .param .u32 pn_head,
+    .param .u32 pn_head_kv,
+    .param .u32 phead_dim,
+    .param .u32 ppos0,
+    .param .u32 pn_ctx,
+    .param .f32 pattn_scale,
+    .param .f32 psoftcap,
+    .param .u32 pwindow,
+    .param .u32 pgated
+)
+{{
+    .reg .pred %p<10>;
+    .reg .b32 %r<30>;
+    .reg .b64 %rd<18>;
+    .reg .f32 %f<36>;
+
+    ld.param.u64 %rd1, [pq];
+    ld.param.u64 %rd2, [pk_cache];
+    ld.param.u64 %rd3, [pv_cache];
+    ld.param.u64 %rd4, [pout];
+    ld.param.u32 %r1, [pn_head];
+    ld.param.u32 %r2, [pn_head_kv];
+    ld.param.u32 %r3, [phead_dim];
+    ld.param.u32 %r4, [ppos0];
+    ld.param.u32 %r5, [pn_ctx];
+    ld.param.f32 %f1, [pattn_scale];
+    ld.param.f32 %f2, [psoftcap];
+    ld.param.u32 %r6, [pwindow];
+    ld.param.u32 %r7, [pgated];
+
+    mov.u32 %r8, %ctaid.x;
+    mov.u32 %r9, %tid.x;
+    and.b32 %r20, %r9, 31;
+    shr.u32 %r21, %r9, 5;
+    shl.b32 %r22, %r20, 2;
+    setp.lt.u32 %p5, %r22, %r3;
+
+    div.u32 %r10, %r8, %r1;
+    mul.lo.u32 %r11, %r10, %r1;
+    sub.u32 %r11, %r8, %r11;
+
+    add.u32 %r12, %r10, %r4;
+    setp.ge.u32 %p1, %r12, %r5;
+    @%p1 bra DONE;
+
+    div.u32 %r13, %r1, %r2;
+    div.u32 %r14, %r11, %r13;
+    mul.lo.u32 %r15, %r2, %r3;
+
+    // Query and optional gate pointers (`[q; gate]` per head when gated != 0).
+    setp.ne.u32 %p2, %r7, 0;
+    mul.lo.u32 %r16, %r10, %r1;
+    add.u32 %r16, %r16, %r11;
+    shl.b32 %r17, %r16, 1;
+    selp.u32 %r17, %r17, %r16, %p2;
+    mul.wide.u32 %rd5, %r17, %r3;
+    shl.b64 %rd5, %rd5, 2;
+    add.u64 %rd5, %rd1, %rd5;
+    mul.wide.u32 %rd6, %r3, 4;
+    add.u64 %rd6, %rd5, %rd6;
+
+    // Output base pointer for (tok, q_head).
+    mul.wide.u32 %rd7, %r16, %r3;
+    shl.b64 %rd7, %rd7, 2;
+    add.u64 %rd7, %rd4, %rd7;
+
+    // Causal + sliding window range [start_p, end_p).
+    add.u32 %r18, %r12, 1;
+    setp.eq.u32 %p3, %r6, 0;
+    setp.le.u32 %p4, %r18, %r6;
+    or.pred %p3, %p3, %p4;
+    sub.u32 %r19, %r18, %r6;
+    selp.u32 %r19, 0, %r19, %p3;
+
+    // Load Q once into registers (%f10..%f13).
+    mov.f32 %f10, 0f00000000;
+    mov.f32 %f11, 0f00000000;
+    mov.f32 %f12, 0f00000000;
+    mov.f32 %f13, 0f00000000;
+    mul.wide.u32 %rd12, %r22, 4;
+    add.u64 %rd13, %rd5, %rd12;
+    @%p5 ld.global.v4.f32 {{%f10, %f11, %f12, %f13}}, [%rd13];
+
+    // Per-warp online softmax state in registers.
+    mov.f32 %f14, 0f00000000;
+    mov.f32 %f15, 0f00000000;
+    mov.f32 %f16, 0f00000000;
+    mov.f32 %f17, 0f00000000;
+    mov.f32 %f3, 0fFF800000;
+    mov.f32 %f4, 0f00000000;
+    mov.u32 %r24, 1;
+    setp.ne.f32 %p6, %f2, 0f00000000;
+
+    add.u32 %r23, %r19, %r21;
+POS_LOOP:
+    setp.ge.u32 %p7, %r23, %r18;
+    @%p7 bra POS_DONE;
+
+    // K/V vector address for (pos=%r23, kv_head=%r14, d_base=%r22).
+    mul.wide.u32 %rd8, %r23, %r15;
+    mul.wide.u32 %rd9, %r14, %r3;
+    add.u64 %rd8, %rd8, %rd9;
+    shl.b64 %rd8, %rd8, 2;
+    add.u64 %rd10, %rd2, %rd8;
+    add.u64 %rd10, %rd10, %rd12;
+    add.u64 %rd11, %rd3, %rd8;
+    add.u64 %rd11, %rd11, %rd12;
+
+    mov.f32 %f18, 0f00000000;
+    mov.f32 %f19, 0f00000000;
+    mov.f32 %f20, 0f00000000;
+    mov.f32 %f21, 0f00000000;
+    @%p5 ld.global.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd10];
+
+    mul.f32 %f5, %f10, %f18;
+    fma.rn.f32 %f5, %f11, %f19, %f5;
+    fma.rn.f32 %f5, %f12, %f20, %f5;
+    fma.rn.f32 %f5, %f13, %f21, %f5;
+
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 16, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 8, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 4, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 2, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 1, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.idx.b32 %r26, %r25, 0, 31, -1;
+    mov.b32 %f5, %r26;
+
+    mul.f32 %f5, %f5, %f1;
+    @!%p6 bra NO_CAP;
+    div.rn.f32 %f8, %f5, %f2;
+    abs.f32 %f9, %f8;
+    mul.f32 %f9, %f9, {neg_2log2e};
+    ex2.approx.f32 %f9, %f9;
+    sub.f32 %f22, 0f3F800000, %f9;
+    add.f32 %f23, 0f3F800000, %f9;
+    div.rn.f32 %f22, %f22, %f23;
+    neg.f32 %f24, %f22;
+    setp.lt.f32 %p8, %f8, 0f00000000;
+    selp.f32 %f22, %f24, %f22, %p8;
+    mul.f32 %f5, %f2, %f22;
+NO_CAP:
+    max.f32 %f25, %f3, %f5;
+    setp.ne.u32 %p8, %r24, 0;
+    sub.f32 %f26, %f3, %f25;
+    mul.f32 %f26, %f26, {log2e};
+    ex2.approx.f32 %f26, %f26;
+    selp.f32 %f26, 0f00000000, %f26, %p8;
+
+    sub.f32 %f27, %f5, %f25;
+    mul.f32 %f27, %f27, {log2e};
+    ex2.approx.f32 %f27, %f27;
+
+    fma.rn.f32 %f4, %f4, %f26, %f27;
+    mov.f32 %f3, %f25;
+    mov.u32 %r24, 0;
+
+    mov.f32 %f18, 0f00000000;
+    mov.f32 %f19, 0f00000000;
+    mov.f32 %f20, 0f00000000;
+    mov.f32 %f21, 0f00000000;
+    @%p5 ld.global.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd11];
+
+    mul.f32 %f14, %f14, %f26;
+    fma.rn.f32 %f14, %f18, %f27, %f14;
+    mul.f32 %f15, %f15, %f26;
+    fma.rn.f32 %f15, %f19, %f27, %f15;
+    mul.f32 %f16, %f16, %f26;
+    fma.rn.f32 %f16, %f20, %f27, %f16;
+    mul.f32 %f17, %f17, %f26;
+    fma.rn.f32 %f17, %f21, %f27, %f17;
+
+    add.u32 %r23, %r23, 8;
+    bra POS_LOOP;
+
+POS_DONE:
+    // Write per-warp (acc[0..head_dim], m, l) to shared memory once.
+    // w_stride = (head_dim + 4) floats (16-byte aligned since head_dim % 4 == 0).
+    cvta.shared.u64 %rd16, smem;
+    add.u32 %r27, %r3, 4;
+    mul.wide.u32 %rd14, %r21, %r27;
+    shl.b64 %rd14, %rd14, 2;
+    add.u64 %rd14, %rd16, %rd14;
+    add.u64 %rd15, %rd14, %rd12;
+    @%p5 st.v4.f32 [%rd15], {{%f14, %f15, %f16, %f17}};
+
+    setp.eq.u32 %p9, %r20, 0;
+    mul.wide.u32 %rd15, %r3, 4;
+    add.u64 %rd15, %rd14, %rd15;
+    @%p9 st.f32 [%rd15], %f3;
+    @%p9 st.f32 [%rd15+4], %f4;
+
+    bar.sync 0;
+
+    setp.ne.u32 %p9, %r21, 0;
+    @%p9 bra DONE;
+
+    // Warp 0 combines the 8 warps' online softmax states.
+    mov.f32 %f3, 0fFF800000;
+    mov.u32 %r28, 0;
+MAX_LOOP:
+    setp.ge.u32 %p9, %r28, 8;
+    @%p9 bra MAX_DONE;
+    mul.wide.u32 %rd14, %r28, %r27;
+    shl.b64 %rd14, %rd14, 2;
+    add.u64 %rd14, %rd16, %rd14;
+    mul.wide.u32 %rd15, %r3, 4;
+    add.u64 %rd15, %rd14, %rd15;
+    ld.f32 %f28, [%rd15];
+    ld.f32 %f29, [%rd15+4];
+    setp.gt.f32 %p8, %f29, 0f00000000;
+    @%p8 max.f32 %f3, %f3, %f28;
+    add.u32 %r28, %r28, 1;
+    bra MAX_LOOP;
+MAX_DONE:
+    mov.f32 %f4, 0f00000000;
+    mov.f32 %f14, 0f00000000;
+    mov.f32 %f15, 0f00000000;
+    mov.f32 %f16, 0f00000000;
+    mov.f32 %f17, 0f00000000;
+    mov.u32 %r28, 0;
+COMB_LOOP:
+    setp.ge.u32 %p9, %r28, 8;
+    @%p9 bra COMB_DONE;
+    mul.wide.u32 %rd14, %r28, %r27;
+    shl.b64 %rd14, %rd14, 2;
+    add.u64 %rd14, %rd16, %rd14;
+    mul.wide.u32 %rd15, %r3, 4;
+    add.u64 %rd15, %rd14, %rd15;
+    ld.f32 %f28, [%rd15];
+    ld.f32 %f29, [%rd15+4];
+    setp.le.f32 %p8, %f29, 0f00000000;
+    @%p8 bra COMB_NEXT;
+
+    sub.f32 %f30, %f28, %f3;
+    mul.f32 %f30, %f30, {log2e};
+    ex2.approx.f32 %f30, %f30;
+    fma.rn.f32 %f4, %f29, %f30, %f4;
+
+    mov.f32 %f18, 0f00000000;
+    mov.f32 %f19, 0f00000000;
+    mov.f32 %f20, 0f00000000;
+    mov.f32 %f21, 0f00000000;
+    add.u64 %rd17, %rd14, %rd12;
+    @%p5 ld.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd17];
+    fma.rn.f32 %f14, %f18, %f30, %f14;
+    fma.rn.f32 %f15, %f19, %f30, %f15;
+    fma.rn.f32 %f16, %f20, %f30, %f16;
+    fma.rn.f32 %f17, %f21, %f30, %f17;
+COMB_NEXT:
+    add.u32 %r28, %r28, 1;
+    bra COMB_LOOP;
+COMB_DONE:
+    setp.gt.f32 %p8, %f4, 0f00000000;
+    div.rn.f32 %f31, 0f3F800000, %f4;
+    selp.f32 %f31, %f31, 0f00000000, %p8;
+    mul.f32 %f14, %f14, %f31;
+    mul.f32 %f15, %f15, %f31;
+    mul.f32 %f16, %f16, %f31;
+    mul.f32 %f17, %f17, %f31;
+
+    @!%p2 bra NO_GATE_FAST;
+    mov.f32 %f32, 0f00000000;
+    mov.f32 %f33, 0f00000000;
+    mov.f32 %f34, 0f00000000;
+    mov.f32 %f35, 0f00000000;
+    add.u64 %rd13, %rd6, %rd12;
+    @%p5 ld.global.v4.f32 {{%f32, %f33, %f34, %f35}}, [%rd13];
+    mul.f32 %f32, %f32, {neg_log2e};
+    ex2.approx.f32 %f32, %f32;
+    add.f32 %f32, %f32, 0f3F800000;
+    div.rn.f32 %f32, 0f3F800000, %f32;
+    mul.f32 %f14, %f14, %f32;
+    mul.f32 %f33, %f33, {neg_log2e};
+    ex2.approx.f32 %f33, %f33;
+    add.f32 %f33, %f33, 0f3F800000;
+    div.rn.f32 %f33, 0f3F800000, %f33;
+    mul.f32 %f15, %f15, %f33;
+    mul.f32 %f34, %f34, {neg_log2e};
+    ex2.approx.f32 %f34, %f34;
+    add.f32 %f34, %f34, 0f3F800000;
+    div.rn.f32 %f34, 0f3F800000, %f34;
+    mul.f32 %f16, %f16, %f34;
+    mul.f32 %f35, %f35, {neg_log2e};
+    ex2.approx.f32 %f35, %f35;
+    add.f32 %f35, %f35, 0f3F800000;
+    div.rn.f32 %f35, 0f3F800000, %f35;
+    mul.f32 %f17, %f17, %f35;
+NO_GATE_FAST:
+    add.u64 %rd13, %rd7, %rd12;
+    @%p5 st.global.v4.f32 [%rd13], {{%f14, %f15, %f16, %f17}};
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
 /// Parameters for [`AttentionOps::launch_gqa`].
 #[derive(Debug, Clone, Copy)]
 pub struct AttnParams {
@@ -383,6 +722,7 @@ pub struct AttentionOps {
     api: Arc<GraphApi>,
     kv_write: *mut c_void,
     causal_gqa: *mut c_void,
+    causal_gqa_fast: *mut c_void,
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -412,6 +752,7 @@ impl AttentionOps {
         Ok(AttentionOps {
             kv_write: compile(&api, &ptx_kv_write(), "kv_write")?,
             causal_gqa: compile(&api, &ptx_causal_gqa(), "causal_gqa")?,
+            causal_gqa_fast: compile(&api, &ptx_causal_gqa_fast(), "causal_gqa_fast")?,
             api,
         })
     }
@@ -498,8 +839,12 @@ impl AttentionOps {
             std::ptr::from_mut(&mut gated).cast(),
         ];
         let grid = p.n.saturating_mul(p.n_head);
-        let smem = p.head_dim.saturating_mul(4);
-        if (self.api.launch)(self.causal_gqa, grid, 1, 1, 32, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        let (func, block_x, smem) = if uses_fast_gqa(p.head_dim) {
+            (self.causal_gqa_fast, FAST_WARPS * 32, FAST_WARPS.saturating_mul(p.head_dim.saturating_add(4)).saturating_mul(4))
+        } else {
+            (self.causal_gqa, 32, p.head_dim.saturating_mul(4))
+        };
+        if (self.api.launch)(func, grid, 1, 1, block_x, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("causal_gqa launch failed".into());
         }
         Ok(())
@@ -537,6 +882,88 @@ mod tests {
         assert!(total >= 8 * kv_layer_bytes(37, 2, 17).unwrap());
         check_ptx("kv_write", &ptx_kv_write());
         check_ptx("causal_gqa", &ptx_causal_gqa());
+        check_ptx("causal_gqa_fast", &ptx_causal_gqa_fast());
+        assert!(uses_fast_gqa(64));
+        assert!(uses_fast_gqa(128));
+        assert!(!uses_fast_gqa(37));
+        assert!(!uses_fast_gqa(160));
+    }
+
+    #[test]
+    fn cuda_gpu_causal_gqa_fast_matches_cpu() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                eprintln!("cuInit failed, skipping");
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                eprintln!("no CUDA device, skipping");
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 32 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = AttentionOps::new(api.clone()).unwrap();
+                let mut seed = 91u64;
+                for head_dim in [64usize, 128] {
+                    let (n_ctx, n_head, n_head_kv) = (520usize, 8usize, 2usize);
+                    let kv = KvCache::new(&mut pool, 1, n_ctx, n_head_kv, head_dim).unwrap();
+                    let (kc, vc) = kv.layer(0).unwrap();
+                    let kvd = n_head_kv * head_dim;
+                    let host_k: Vec<f32> = (0..n_ctx * kvd).map(|_| lcg(&mut seed)).collect();
+                    let host_v: Vec<f32> = (0..n_ctx * kvd).map(|_| lcg(&mut seed)).collect();
+                    stream.htod_async(kc, as_bytes(&host_k)).unwrap();
+                    stream.htod_async(vc, as_bytes(&host_v)).unwrap();
+
+                    for (pos0, n, window, softcap, gated) in [
+                        (0usize, 3usize, 0u32, 0.0f32, false), // < 8 positions (empty warps)
+                        (512, 1, 0, 0.0, false),               // decode at pos=512
+                        (200, 12, 16, 30.0, false),            // prefill + window + softcap
+                        (120, 2, 0, 0.0, true),                // gated query
+                    ] {
+                        let q_len = n * n_head * head_dim * if gated { 2 } else { 1 };
+                        let q: Vec<f32> = (0..q_len).map(|_| lcg(&mut seed)).collect();
+                        let dq = pool.alloc(q.len() * 4).unwrap();
+                        let dout = pool.alloc(n * n_head * head_dim * 4).unwrap();
+                        stream.htod_async(dq, as_bytes(&q)).unwrap();
+                        let p = AttnParams {
+                            n_head: n_head as u32,
+                            n_head_kv: n_head_kv as u32,
+                            head_dim: head_dim as u32,
+                            pos0: pos0 as u32,
+                            n: n as u32,
+                            n_ctx: n_ctx as u32,
+                            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+                            attn_softcap: softcap,
+                            window,
+                            gated,
+                        };
+                        ops.launch_gqa(&stream, dq, kc, vc, dout, p).unwrap();
+                        let mut got = vec![0f32; n * n_head * head_dim];
+                        stream.dtoh_async(as_bytes_mut(&mut got), dout).unwrap();
+                        stream.sync().unwrap();
+                        let want = cpu_gqa(&q, &host_k, &host_v, p);
+                        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                            assert!(
+                                (g - w).abs() < 1e-4 * (1.0 + w.abs()),
+                                "hd={head_dim} pos0={pos0} n={n} win={window} cap={softcap} gate={gated} i={i}: {g} vs {w}"
+                            );
+                        }
+                    }
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
     }
 
     fn lcg(seed: &mut u64) -> f32 {
