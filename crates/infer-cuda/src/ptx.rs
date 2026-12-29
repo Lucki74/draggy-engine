@@ -437,7 +437,10 @@ REDUCE:
 
 /// Returns `true` when `ty` has an `sm_61` `dp4a.s32.s32` kernel paired with `Q8_1` activations.
 pub fn supports_dp4a(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
+    matches!(
+        ty,
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1
+    )
 }
 
 /// Bytes per 32-element `Q8_1` activation block (`f32 d`, `f32 s = d * sum(q)`, `32 * i8 q`).
@@ -531,7 +534,11 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
     let mut sums = String::new();
     let mut reduce = String::new();
     let mut store = String::new();
-    let x_stride = (k.be / 32) * Q8_1_BYTES;
+    let (step, stride, x_stride) = match k.ty {
+        GgmlType::Q8_0 => (4usize, 4 * k.bs, 4 * Q8_1_BYTES),
+        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => (8, 8 * k.bs, 8 * Q8_1_BYTES),
+        _ => (1, k.bs, (k.be / 32) * Q8_1_BYTES),
+    };
     for t in 0..tile {
         let p = 16 + t;
         let _ = write!(
@@ -550,9 +557,12 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
     }
 
     let (prep, loop_body) = match k.ty {
-        GgmlType::Q4K => {
+        GgmlType::Q4K | GgmlType::Q5K => {
+            let five = k.ty == GgmlType::Q5K;
+            let qs_base = if five { 48 } else { 16 };
             // lane = 0..31 -> sb = lane >> 2 (0..7), chunk = lane & 3 (0..3, 8 bytes/lane).
-            let prep = "\
+            let prep = format!(
+                "\
     shr.u32 %r20, %r12, 2;\n\
     and.b32 %r21, %r12, 3;\n\
     setp.eq.u32 %p5, %r21, 0;\n\
@@ -560,7 +570,7 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
     shl.b32 %r22, %r22, 5;\n\
     shl.b32 %r23, %r21, 3;\n\
     add.u32 %r22, %r22, %r23;\n\
-    add.u32 %r22, %r22, 16;\n\
+    add.u32 %r22, %r22, {qs_base};\n\
     cvt.u64.u32 %rd14, %r22;\n\
     and.b32 %r24, %r20, 1;\n\
     shl.b32 %r24, %r24, 2;\n\
@@ -568,14 +578,16 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
     cvt.u64.u32 %rd15, %r25;\n\
     add.u32 %r26, %r25, 8;\n\
     add.u32 %r26, %r26, %r23;\n\
-    cvt.u64.u32 %rd24, %r26;\n";
+    cvt.u64.u32 %rd24, %r26;\n\
+    add.u32 %r26, %r23, 16;\n\
+    cvt.u64.u32 %rd25, %r26;\n"
+            );
             let mut b = String::new();
             b.push_str(
                 "ld.global.u16 %h0, [%rd10];\ncvt.f32.f16 %f3, %h0;\n\
                  ld.global.u16 %h0, [%rd10+2];\ncvt.f32.f16 %f4, %h0;\n\
                  setp.lt.u32 %p2, %r20, 4;\n\
-                 selp.u32 %r27, %r20, %r20, %p2;\n\
-                 cvt.u64.u32 %rd6, %r27;\n\
+                 cvt.u64.u32 %rd6, %r20;\n\
                  add.u64 %rd6, %rd10, %rd6;\n\
                  ld.global.u8 %r28, [%rd6+4];\n\
                  and.b32 %r28, %r28, 63;\n\
@@ -606,6 +618,21 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
                  and.b32 %r32, %r32, 0x0f0f0f0f;\n\
                  and.b32 %r33, %r33, 0x0f0f0f0f;\n",
             );
+            if five {
+                b.push_str(
+                    "add.u64 %rd6, %rd10, %rd25;\n\
+                     ld.global.u32 %r34, [%rd6];\n\
+                     ld.global.u32 %r35, [%rd6+4];\n\
+                     shr.u32 %r34, %r34, %r20;\n\
+                     shr.u32 %r35, %r35, %r20;\n\
+                     and.b32 %r34, %r34, 0x01010101;\n\
+                     and.b32 %r35, %r35, 0x01010101;\n\
+                     shl.b32 %r34, %r34, 4;\n\
+                     shl.b32 %r35, %r35, 4;\n\
+                     or.b32 %r32, %r32, %r34;\n\
+                     or.b32 %r33, %r33, %r35;\n",
+                );
+            }
             for t in 0..tile {
                 let p = 16 + t;
                 let _ = write!(
@@ -624,6 +651,165 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
                      @%p5 ld.global.f32 %f9, [%rd7+4];\n\
                      @%p5 neg.f32 %f9, %f9;\n\
                      @%p5 fma.rn.f32 %a{t}, %f6, %f9, %a{t};\n"
+                );
+            }
+            (prep, b)
+        }
+        GgmlType::Q8_0 => {
+            // 4 blocks/iteration: g = lane >> 3 (0..3), j = lane & 7 (0..7, 4 bytes/lane).
+            // Uses u16 pairs for weights because Q8_0 block size is 34 (2-byte aligned).
+            let prep = "\
+    shr.u32 %r20, %r12, 3;\n\
+    and.b32 %r21, %r12, 7;\n\
+    mul.lo.u32 %r22, %r20, 34;\n\
+    cvt.u64.u32 %rd14, %r22;\n\
+    shl.b32 %r23, %r21, 2;\n\
+    add.u32 %r23, %r23, %r22;\n\
+    add.u32 %r23, %r23, 2;\n\
+    cvt.u64.u32 %rd15, %r23;\n\
+    mul.lo.u32 %r24, %r20, 40;\n\
+    cvt.u64.u32 %rd24, %r24;\n\
+    shl.b32 %r25, %r21, 2;\n\
+    add.u32 %r25, %r25, %r24;\n\
+    add.u32 %r25, %r25, 8;\n\
+    cvt.u64.u32 %rd25, %r25;\n"
+                .to_string();
+            let mut b = String::new();
+            b.push_str(
+                "add.u32 %r26, %r13, %r20;\n\
+                 setp.lt.u32 %p2, %r26, %r5;\n\
+                 @%p2 add.u64 %rd6, %rd10, %rd14;\n\
+                 @%p2 ld.global.u16 %h0, [%rd6];\n\
+                 @%p2 cvt.f32.f16 %f3, %h0;\n\
+                 @%p2 add.u64 %rd6, %rd10, %rd15;\n\
+                 @%p2 ld.global.u16 %r32, [%rd6];\n\
+                 @%p2 ld.global.u16 %r33, [%rd6+2];\n\
+                 @%p2 shl.b32 %r33, %r33, 16;\n\
+                 @%p2 or.b32 %r32, %r32, %r33;\n",
+            );
+            for t in 0..tile {
+                let p = 16 + t;
+                let _ = write!(
+                    b,
+                    "@%p2 add.u64 %rd7, %rd{p}, %rd25;\n\
+                     @%p2 ld.global.s32 %r34, [%rd7];\n\
+                     mov.s32 %r36, 0;\n\
+                     @%p2 dp4a.s32.s32 %r36, %r32, %r34, %r36;\n\
+                     @%p2 cvt.rn.f32.s32 %f7, %r36;\n\
+                     @%p2 add.u64 %rd7, %rd{p}, %rd24;\n\
+                     @%p2 ld.global.f32 %f8, [%rd7];\n\
+                     @%p2 mul.f32 %f8, %f8, %f3;\n\
+                     @%p2 fma.rn.f32 %a{t}, %f8, %f7, %a{t};\n"
+                );
+            }
+            (prep, b)
+        }
+        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
+            let has_m = matches!(k.ty, GgmlType::Q4_1 | GgmlType::Q5_1);
+            let has_qh = matches!(k.ty, GgmlType::Q5_0 | GgmlType::Q5_1);
+            let qs_off = match k.ty {
+                GgmlType::Q4_0 => 2,
+                GgmlType::Q4_1 => 4,
+                GgmlType::Q5_0 => 6,
+                _ => 8,
+            };
+            let qh_off = if has_m { 4 } else { 2 };
+            let bs = k.bs;
+            // 8 blocks/iteration: g = lane >> 2 (0..7), j = lane & 3 (0..3, 4 qs bytes = 8 elems/lane).
+            let prep = format!(
+                "\
+    shr.u32 %r20, %r12, 2;\n\
+    and.b32 %r21, %r12, 3;\n\
+    setp.eq.u32 %p5, %r21, 0;\n\
+    mul.lo.u32 %r22, %r20, {bs};\n\
+    cvt.u64.u32 %rd14, %r22;\n\
+    shl.b32 %r23, %r21, 2;\n\
+    add.u32 %r24, %r22, {qs_off};\n\
+    add.u32 %r24, %r24, %r23;\n\
+    cvt.u64.u32 %rd15, %r24;\n\
+    add.u32 %r24, %r22, {qh_off};\n\
+    cvt.u64.u32 %rd26, %r24;\n\
+    mul.lo.u32 %r25, %r20, 40;\n\
+    cvt.u64.u32 %rd24, %r25;\n\
+    add.u32 %r25, %r25, 8;\n\
+    add.u32 %r25, %r25, %r23;\n\
+    cvt.u64.u32 %rd25, %r25;\n"
+            );
+            let mut b = String::new();
+            b.push_str(
+                "add.u32 %r26, %r13, %r20;\n\
+                 setp.lt.u32 %p2, %r26, %r5;\n\
+                 and.pred %p6, %p2, %p5;\n\
+                 @%p2 add.u64 %rd6, %rd10, %rd14;\n\
+                 @%p2 ld.global.u16 %h0, [%rd6];\n\
+                 @%p2 cvt.f32.f16 %f3, %h0;\n",
+            );
+            if has_m {
+                b.push_str("@%p2 ld.global.u16 %h0, [%rd6+2];\n@%p2 cvt.f32.f16 %f4, %h0;\n");
+            } else {
+                let neg_bias = if has_qh { "0fC1800000" } else { "0fC1000000" }; // -16.0 or -8.0
+                let _ = writeln!(b, "@%p2 mul.f32 %f4, %f3, {neg_bias};");
+            }
+            if bs % 4 == 0 {
+                b.push_str("@%p2 add.u64 %rd6, %rd10, %rd15;\n@%p2 ld.global.u32 %r32, [%rd6];\n");
+            } else {
+                b.push_str(
+                    "@%p2 add.u64 %rd6, %rd10, %rd15;\n\
+                     @%p2 ld.global.u16 %r32, [%rd6];\n\
+                     @%p2 ld.global.u16 %r33, [%rd6+2];\n\
+                     @%p2 shl.b32 %r33, %r33, 16;\n\
+                     @%p2 or.b32 %r32, %r32, %r33;\n",
+                );
+            }
+            b.push_str(
+                "@%p2 shr.u32 %r33, %r32, 4;\n\
+                 @%p2 and.b32 %r32, %r32, 0x0f0f0f0f;\n\
+                 @%p2 and.b32 %r33, %r33, 0x0f0f0f0f;\n",
+            );
+            if has_qh {
+                if bs % 4 == 0 {
+                    b.push_str("@%p2 add.u64 %rd6, %rd10, %rd26;\n@%p2 ld.global.u32 %r30, [%rd6];\n");
+                } else {
+                    b.push_str(
+                        "@%p2 add.u64 %rd6, %rd10, %rd26;\n\
+                         @%p2 ld.global.u16 %r30, [%rd6];\n\
+                         @%p2 ld.global.u16 %r31, [%rd6+2];\n\
+                         @%p2 shl.b32 %r31, %r31, 16;\n\
+                         @%p2 or.b32 %r30, %r30, %r31;\n",
+                    );
+                }
+                // Expand 4 high bits via multiply-mask (`0x02040810`) into 0x10 per byte.
+                b.push_str(
+                    "@%p2 shr.u32 %r31, %r30, %r23;\n\
+                     @%p2 and.b32 %r31, %r31, 15;\n\
+                     @%p2 mul.lo.u32 %r31, %r31, 0x02040810;\n\
+                     @%p2 and.b32 %r31, %r31, 0x10101010;\n\
+                     @%p2 or.b32 %r32, %r32, %r31;\n\
+                     @%p2 add.u32 %r27, %r23, 16;\n\
+                     @%p2 shr.u32 %r31, %r30, %r27;\n\
+                     @%p2 and.b32 %r31, %r31, 15;\n\
+                     @%p2 mul.lo.u32 %r31, %r31, 0x02040810;\n\
+                     @%p2 and.b32 %r31, %r31, 0x10101010;\n\
+                     @%p2 or.b32 %r33, %r33, %r31;\n",
+                );
+            }
+            for t in 0..tile {
+                let p = 16 + t;
+                let _ = write!(
+                    b,
+                    "@%p2 add.u64 %rd7, %rd{p}, %rd25;\n\
+                     @%p2 ld.global.s32 %r34, [%rd7];\n\
+                     @%p2 ld.global.s32 %r35, [%rd7+16];\n\
+                     mov.s32 %r36, 0;\n\
+                     @%p2 dp4a.u32.s32 %r36, %r32, %r34, %r36;\n\
+                     @%p2 dp4a.u32.s32 %r36, %r33, %r35, %r36;\n\
+                     @%p2 cvt.rn.f32.s32 %f7, %r36;\n\
+                     @%p2 add.u64 %rd7, %rd{p}, %rd24;\n\
+                     @%p2 ld.global.f32 %f8, [%rd7];\n\
+                     @%p2 mul.f32 %f8, %f8, %f3;\n\
+                     @%p2 fma.rn.f32 %a{t}, %f8, %f7, %a{t};\n\
+                     @%p6 ld.global.f32 %f9, [%rd7+4];\n\
+                     @%p6 fma.rn.f32 %a{t}, %f4, %f9, %a{t};\n"
                 );
             }
             (prep, b)
@@ -663,7 +849,8 @@ pub fn module_dp4a(k: &Kernel, tile: usize) -> Option<String> {
     cvt.u64.u32 %rd26, %r31;\n\
     add.u32 %r31, %r31, 8;\n\
     add.u32 %r31, %r31, %r25;\n\
-    cvt.u64.u32 %rd24, %r31;\n";
+    cvt.u64.u32 %rd24, %r31;\n"
+                .to_string();
             let mut b = String::new();
             b.push_str(
                 "ld.global.u16 %h0, [%rd10+208];\ncvt.f32.f16 %f3, %h0;\n\
@@ -781,7 +968,7 @@ LOOP:
     setp.ge.u32 %p1, %r13, %r5;
     @%p1 bra REDUCE;
 {loop_body}    add.u64 %rd10, %rd10, {stride};
-{advance}    add.u32 %r13, %r13, 1;
+{advance}    add.u32 %r13, %r13, {step};
     bra LOOP;
 REDUCE:
 {reduce}    setp.ne.u32 %p4, %r12, 0;
@@ -790,7 +977,8 @@ REDUCE:
     ret;
 }}
 "#,
-        stride = k.bs
+        stride = stride,
+        step = step,
     ))
 }
 
