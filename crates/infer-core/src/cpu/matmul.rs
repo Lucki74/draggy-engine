@@ -31,6 +31,7 @@ const PANEL_BYTES: usize = 384 << 10;
 enum Small {
     /// Four bits that stand for one of these values.
     Table(&'static [i8; 16]),
+    Mxfp4,
     Q4_1,
     Q5_0,
     Q5_1,
@@ -44,6 +45,7 @@ impl Small {
         match ty {
             GgmlType::Q4_0 => Some(Small::Table(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7])),
             GgmlType::Iq4Nl => Some(Small::Table(&KVALUES_IQ4NL)),
+            GgmlType::Mxfp4 => Some(Small::Mxfp4),
             GgmlType::Q4_1 => Some(Small::Q4_1),
             GgmlType::Q5_0 => Some(Small::Q5_0),
             GgmlType::Q5_1 => Some(Small::Q5_1),
@@ -57,6 +59,7 @@ impl Small {
         let size = match self {
             // A scale and half a byte for each of its two weights per table value.
             Small::Table(table) => 2 + table.len(),
+            Small::Mxfp4 => 17,
             Small::Q4_1 => 20,
             Small::Q5_0 => 22,
             Small::Q5_1 => 24,
@@ -64,12 +67,13 @@ impl Small {
         assert!(w.len() >= blocks * size);
         #[cfg(target_arch = "x86_64")]
         {
-            use super::x86::{dot_4bit, dot_split};
+            use super::x86::{dot_4bit, dot_mxfp4, dot_split};
             let (w, a) = (w.as_ptr(), act.as_ptr());
             // SAFETY: `new` saw that the processor has the features, and both slices hold `blocks` blocks.
             unsafe {
                 match self {
                     Small::Table(table) => dot_4bit(table, w, a, blocks),
+                    Small::Mxfp4 => dot_mxfp4(w, a, blocks),
                     Small::Q4_1 => dot_split::<20, 4, false, true>(w, a, blocks),
                     Small::Q5_0 => dot_split::<22, 6, true, false>(w, a, blocks),
                     Small::Q5_1 => dot_split::<24, 8, true, true>(w, a, blocks),
@@ -81,11 +85,15 @@ impl Small {
     }
 }
 
-/// The x86-64 kernel for a row of Q8_0 weights, or of four bits with a scale per 32, times `FourRows::N` activation
-/// rows at once, which reads and unpacks the weights a single time. Its results are the same to the bit as one row at a
-/// time. Holds the values the four bits stand for. Only `new` makes one, and only when the processor has AVX2.
+/// The x86-64 kernel for a row of Q8_0 weights, of four bits with a scale per 32, or of MXFP4, times `FourRows::N`
+/// activation rows at once, which reads and unpacks the weights a single time. Its results are the same to the bit as
+/// one row at a time. Only `new` makes one, and only when the processor has AVX2.
 #[derive(Clone, Copy)]
-struct FourRows(Option<&'static [i8; 16]>);
+enum FourRows {
+    Q8_0,
+    Table(&'static [i8; 16]),
+    Mxfp4,
+}
 
 impl FourRows {
     const N: usize = 4;
@@ -95,16 +103,22 @@ impl FourRows {
             return None;
         }
         match ty {
-            GgmlType::Q8_0 => Some(FourRows(None)),
-            GgmlType::Q4_0 => Some(FourRows(Some(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7]))),
-            GgmlType::Iq4Nl => Some(FourRows(Some(&KVALUES_IQ4NL))),
+            GgmlType::Q8_0 => Some(FourRows::Q8_0),
+            GgmlType::Q4_0 => Some(FourRows::Table(&[-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7])),
+            GgmlType::Iq4Nl => Some(FourRows::Table(&KVALUES_IQ4NL)),
+            GgmlType::Mxfp4 => Some(FourRows::Mxfp4),
             _ => None,
         }
     }
 
     /// Dot products of a weight row with the `N` activation rows that fill `acts`.
     fn dot(self, w: &[u8], acts: &[u8]) -> [f32; FourRows::N] {
-        let blocks = w.len() / if self.0.is_some() { 18 } else { 34 };
+        let size = match self {
+            FourRows::Q8_0 => 34,
+            FourRows::Table(_) => 18,
+            FourRows::Mxfp4 => 17,
+        };
+        let blocks = w.len() / size;
         let row = acts.len() / FourRows::N;
         assert!(row >= blocks * 34);
         #[cfg(target_arch = "x86_64")]
@@ -112,9 +126,10 @@ impl FourRows {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `new` saw that the processor has the features, and every slice holds `blocks` blocks.
         return unsafe {
-            match self.0 {
-                Some(table) => super::x86::dot_rows::<true>(table, w.as_ptr(), a, blocks),
-                None => super::x86::dot_rows::<false>(&[0; 16], w.as_ptr(), a, blocks),
+            match self {
+                FourRows::Table(table) => super::x86::dot_rows::<true>(table, w.as_ptr(), a, blocks),
+                FourRows::Q8_0 => super::x86::dot_rows::<false>(&[0; 16], w.as_ptr(), a, blocks),
+                FourRows::Mxfp4 => super::x86::dot_mxfp4_rows(w.as_ptr(), a, blocks),
             }
         };
         #[cfg(not(target_arch = "x86_64"))]
@@ -290,12 +305,19 @@ mod tests {
             GgmlType::Q2K => &[80, 82],
             _ => &[0],
         };
-        // The other numbers in an IQ4_XS weight reach 127 and 32, so this keeps the weights as small as the others.
-        let unit = if ty == GgmlType::Iq4Xs { 0.0002 } else { 0.001 };
-        for (i, b) in w.chunks_exact_mut(ty.type_size()).enumerate() {
-            for (j, at) in scales.iter().enumerate() {
-                let d = half::f16::from_f32(unit * (1 + (i * 3 + j) % 9) as f32);
-                b[*at..at + 2].copy_from_slice(&d.to_le_bytes());
+        if ty == GgmlType::Mxfp4 {
+            for (i, b) in w.chunks_exact_mut(ty.type_size()).enumerate() {
+                // E8M0 exponents around 2^-9..2^-2 keep magnitudes comparable to the f16-scaled types.
+                b[0] = 119 + (i % 8) as u8;
+            }
+        } else {
+            // The other numbers in an IQ4_XS weight reach 127 and 32, so this keeps the weights as small as the others.
+            let unit = if ty == GgmlType::Iq4Xs { 0.0002 } else { 0.001 };
+            for (i, b) in w.chunks_exact_mut(ty.type_size()).enumerate() {
+                for (j, at) in scales.iter().enumerate() {
+                    let d = half::f16::from_f32(unit * (1 + (i * 3 + j) % 9) as f32);
+                    b[*at..at + 2].copy_from_slice(&d.to_le_bytes());
+                }
             }
         }
         (w, (0..n * cols).map(|_| next() as f32 * 0.02 - 2.5).collect())
@@ -332,13 +354,17 @@ mod tests {
     #[test]
     fn four_rows_at_once_equal_one_at_a_time() {
         let pool = Pool::new(2);
-        for ty in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Iq4Nl] {
+        for ty in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Iq4Nl, GgmlType::Mxfp4] {
             // 32 weights to a block, and activation rows that do and don't fill groups of four.
             for (rows, cols, n) in [(1, 32, 4), (9, 96, 5), (20, 288, 7), (3, 64, 3), (11, 2048, 13)] {
                 let (mut w, x) = data(ty, rows, cols, n);
                 // A first row of the largest weights.
                 for b in w[..ty.row_bytes(cols)].chunks_exact_mut(ty.type_size()) {
-                    b[2..].fill(if ty == GgmlType::Q8_0 { 0x80 } else { 0 });
+                    match ty {
+                        GgmlType::Q8_0 => b[2..].fill(0x80),
+                        GgmlType::Mxfp4 => b[1..].fill(0x77),
+                        _ => b[2..].fill(0),
+                    }
                 }
                 let fmt = act_format(ty);
                 let mut act = vec![0u8; n * fmt.row_bytes(cols)];
@@ -412,11 +438,12 @@ mod tests {
         use GgmlType::*;
         let pool = Pool::new(2);
         let rows = 5;
-        for (ty, cols) in [Q4_0, Iq4Nl, Q4_1, Q5_0, Q5_1].into_iter().flat_map(|ty| [32, 96, 288].map(|cols| (ty, cols))) {
+        for (ty, cols) in [Q4_0, Iq4Nl, Mxfp4, Q4_1, Q5_0, Q5_1].into_iter().flat_map(|ty| [32, 96, 288].map(|cols| (ty, cols))) {
             let (mut w, x) = data(ty, rows, cols, 3);
             // The first row holds only one value, the one furthest from zero: all bits clear, or all set for the types
             // whose values start at zero.
             let (scales, bits) = match ty {
+                Mxfp4 => (1, 0x77),
                 Q4_1 | Q5_1 => (4, 0xff),
                 _ => (2, 0),
             };
