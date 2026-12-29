@@ -28,6 +28,10 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
         GgmlType::Q5_0 => (22, 32),
         GgmlType::Q5_1 => (24, 32),
         GgmlType::Mxfp4 => (17, 32),
+        GgmlType::Iq4Nl => (18, 32),
+        GgmlType::Iq4Xs => (136, 256),
+        GgmlType::Q2K => (84, 256),
+        GgmlType::Q3K => (110, 256),
         GgmlType::Q4K => (144, 256),
         GgmlType::Q5K => (176, 256),
         GgmlType::Q6K => (210, 256),
@@ -60,6 +64,10 @@ fn body(k: &Kernel, tile: usize) -> String {
         GgmlType::Q5_0 => q5_0(tile),
         GgmlType::Q5_1 => q5_1(tile),
         GgmlType::Mxfp4 => mxfp4(tile),
+        GgmlType::Iq4Nl => iq4_nl(tile),
+        GgmlType::Iq4Xs => iq4_xs(tile),
+        GgmlType::Q2K => q2k(tile),
+        GgmlType::Q3K => q3k(tile),
         GgmlType::Q4K => q45k(false, tile),
         GgmlType::Q5K => q45k(true, tile),
         _ => q6k(tile),
@@ -139,6 +147,108 @@ fn mxfp4(tile: usize) -> String {
         "ld.global.u8 %r20, [%rd10];\nsetp.lt.u32 %p2, %r20, 2;\nmov.u32 %r21, 2097152;\nshl.b32 %r21, %r21, %r20;\nsub.u32 %r22, %r20, 1;\nshl.b32 %r22, %r22, 23;\nselp.u32 %r20, %r21, %r22, %p2;\nmov.b32 %f3, %r20;\nld.global.u8 %r20, [%rd15+1];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nand.b32 %r21, %r20, 7;\nshl.b32 %r21, %r21, 2;\nmov.u32 %r22, 3362009616;\nshr.u32 %r22, %r22, %r21;\nand.b32 %r22, %r22, 15;\nneg.s32 %r23, %r22;\nsetp.ge.u32 %p2, %r20, 8;\nselp.s32 %r22, %r23, %r22, %p2;\ncvt.rn.f32.s32 %f5, %r22;\nmul.f32 %f2, %f3, %f5;\n",
     );
     accumulate(&mut s, tile, 0);
+    s
+}
+
+/// Emits a non-linear 4-bit codebook lookup for `KVALUES_IQ4NL` on the nibble in `%r20`,
+/// writing the signed float value into `%f5`. Uses `%rd24`, `%rd25`, `%r21`, `%p2`.
+fn iq4_lut(s: &mut String) {
+    s.push_str(
+        "mov.u64 %rd24, 0xF6EADDCFBFAD9881;\nmov.u64 %rd25, 0x7159453526190D01;\nsetp.ge.u32 %p2, %r20, 8;\nselp.u64 %rd24, %rd25, %rd24, %p2;\nand.b32 %r21, %r20, 7;\nshl.b32 %r21, %r21, 3;\nshr.u64 %rd24, %rd24, %r21;\ncvt.u32.u64 %r21, %rd24;\nand.b32 %r21, %r21, 255;\nshl.b32 %r21, %r21, 24;\nshr.s32 %r21, %r21, 24;\ncvt.rn.f32.s32 %f5, %r21;\n",
+    );
+}
+
+/// 18-byte blocks (f16 scale + 16 nibble bytes). Byte-only loads for qs, u16 for scale.
+fn iq4_nl(tile: usize) -> String {
+    let mut s = String::new();
+    half_at(&mut s, "%f3", 0);
+    s.push_str("ld.global.u8 %r20, [%rd15+2];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\n");
+    iq4_lut(&mut s);
+    s.push_str("mul.f32 %f2, %f3, %f5;\n");
+    accumulate(&mut s, tile, 0);
+    s
+}
+
+/// 136-byte super-blocks (f16 `d`, u16 `sh`, 4B `sl`, 128B `qs`).
+fn iq4_xs(tile: usize) -> String {
+    let mut s = String::new();
+    half_at(&mut s, "%f3", 0);
+    s.push_str("ld.global.u16 %r28, [%rd10+2];\n");
+    for ib in 0..8 {
+        let _ = writeln!(
+            s,
+            "ld.global.u8 %r20, [%rd10+{}];\nshr.u32 %r20, %r20, {};\nand.b32 %r20, %r20, 15;\nshr.u32 %r21, %r28, {};\nand.b32 %r21, %r21, 3;\nshl.b32 %r21, %r21, 4;\nor.b32 %r20, %r20, %r21;\nsub.s32 %r20, %r20, 32;\ncvt.rn.f32.s32 %f4, %r20;\nmul.f32 %f4, %f3, %f4;\nld.global.u8 %r20, [%rd15+{}];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;",
+            4 + ib / 2,
+            4 * (ib % 2),
+            2 * ib,
+            8 + ib * 16,
+        );
+        iq4_lut(&mut s);
+        s.push_str("mul.f32 %f2, %f4, %f5;\n");
+        accumulate(&mut s, tile, ib * 128);
+    }
+    s
+}
+
+/// 84-byte super-blocks (16B `sc`, 64B `qs`, f16 `d`, f16 `dmin`).
+/// `%rd15` holds `block + (lane >> 4)`, `%rd14` holds `block + lane`.
+fn q2k(tile: usize) -> String {
+    let mut s = String::new();
+    half_at(&mut s, "%f3", 80);
+    half_at(&mut s, "%f4", 82);
+    for n in 0..2 {
+        for sh in 0..4 {
+            let _ = writeln!(
+                s,
+                "ld.global.u8 %r20, [%rd15+{}];\nand.b32 %r21, %r20, 15;\nshr.u32 %r20, %r20, 4;\ncvt.rn.f32.u32 %f6, %r21;\ncvt.rn.f32.u32 %f7, %r20;\nmul.f32 %f8, %f3, %f6;\nmul.f32 %f9, %f4, %f7;\nneg.f32 %f9, %f9;\nld.global.u8 %r22, [%rd14+{}];\nshr.u32 %r22, %r22, {};\nand.b32 %r22, %r22, 3;\ncvt.rn.f32.u32 %f5, %r22;\nfma.rn.f32 %f2, %f8, %f5, %f9;",
+                (n * 4 + sh) * 2,
+                16 + n * 32,
+                sh * 2,
+            );
+            accumulate(&mut s, tile, n * 512 + sh * 128);
+        }
+    }
+    s
+}
+
+/// Loads a little-endian `u32` at `[%rd10 + off]` using byte loads (safe for 110-byte blocks).
+fn load_u32_bytes(s: &mut String, dst: &str, off: usize) {
+    let _ = writeln!(
+        s,
+        "ld.global.u8 {dst}, [%rd10+{off}];\nld.global.u8 %r21, [%rd10+{}];\nshl.b32 %r21, %r21, 8;\nor.b32 {dst}, {dst}, %r21;\nld.global.u8 %r21, [%rd10+{}];\nshl.b32 %r21, %r21, 16;\nor.b32 {dst}, {dst}, %r21;\nld.global.u8 %r21, [%rd10+{}];\nshl.b32 %r21, %r21, 24;\nor.b32 {dst}, {dst}, %r21;",
+        off + 1,
+        off + 2,
+        off + 3,
+    );
+}
+
+/// 110-byte super-blocks (32B `hm`, 64B `qs`, 12B packed `scales`, f16 `d_all`).
+/// Uses byte loads for `scales` because 110 is only 2-byte aligned.
+fn q3k(tile: usize) -> String {
+    let mut s = String::new();
+    half_at(&mut s, "%f3", 108);
+    load_u32_bytes(&mut s, "%r24", 96);
+    load_u32_bytes(&mut s, "%r25", 100);
+    load_u32_bytes(&mut s, "%r26", 104);
+    // Unpack 16 signed 6-bit scales (in four u32 words %r27..%r30), matching infer-core.
+    s.push_str(
+        "and.b32 %r27, %r24, 252645135;\nand.b32 %r21, %r26, 50529027;\nshl.b32 %r21, %r21, 4;\nor.b32 %r27, %r27, %r21;\nand.b32 %r28, %r25, 252645135;\nshr.u32 %r21, %r26, 2;\nand.b32 %r21, %r21, 50529027;\nshl.b32 %r21, %r21, 4;\nor.b32 %r28, %r28, %r21;\nshr.u32 %r29, %r24, 4;\nand.b32 %r29, %r29, 252645135;\nshr.u32 %r21, %r26, 4;\nand.b32 %r21, %r21, 50529027;\nshl.b32 %r21, %r21, 4;\nor.b32 %r29, %r29, %r21;\nshr.u32 %r30, %r25, 4;\nand.b32 %r30, %r30, 252645135;\nshr.u32 %r21, %r26, 6;\nand.b32 %r21, %r21, 50529027;\nshl.b32 %r21, %r21, 4;\nor.b32 %r30, %r30, %r21;\nld.global.u8 %r23, [%rd14];\nshl.b32 %r31, %r14, 3;\n",
+    );
+    for n in 0..2 {
+        for sh in 0..4 {
+            let g = n * 4 + sh;
+            let aux_reg = 27 + g / 2;
+            let base_shift = (g % 2) * 16;
+            let _ = writeln!(
+                s,
+                "add.u32 %r21, %r31, {base_shift};\nshr.u32 %r20, %r{aux_reg}, %r21;\nand.b32 %r20, %r20, 255;\nshl.b32 %r20, %r20, 24;\nshr.s32 %r20, %r20, 24;\nsub.s32 %r20, %r20, 32;\ncvt.rn.f32.s32 %f4, %r20;\nmul.f32 %f4, %f3, %f4;\nld.global.u8 %r22, [%rd14+{}];\nshr.u32 %r22, %r22, {};\nand.b32 %r22, %r22, 3;\nand.b32 %r21, %r23, {};\nsetp.eq.u32 %p2, %r21, 0;\n@%p2 sub.s32 %r22, %r22, 4;\ncvt.rn.f32.s32 %f5, %r22;\nmul.f32 %f2, %f4, %f5;",
+                32 + n * 32,
+                sh * 2,
+                1u32 << g,
+            );
+            accumulate(&mut s, tile, n * 512 + sh * 128);
+        }
+    }
     s
 }
 
@@ -222,8 +332,10 @@ pub fn module(k: &Kernel, tile: usize) -> String {
     let (stride, x_stride) = if scalar { (32 * k.bs, 32 * 4) } else { (k.bs, k.be * 4) };
     let lane_bytes = if scalar { k.bs } else { 1 };
     let extra = match k.ty {
-        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Mxfp4 => "and.b32 %r14, %r12, 15;\n",
-        GgmlType::Q6K => "shr.u32 %r14, %r12, 4;\n",
+        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Mxfp4 | GgmlType::Iq4Nl | GgmlType::Iq4Xs => {
+            "and.b32 %r14, %r12, 15;\n"
+        }
+        GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q6K => "shr.u32 %r14, %r12, 4;\n",
         _ => "mov.u32 %r14, 0;\n",
     };
     let block_start = if scalar { "%rd14" } else { "%rd5" };
@@ -328,7 +440,7 @@ mod tests {
     use super::*;
     use infer_core::quant::dequantize_row;
 
-    const ALL: [GgmlType; 12] = [
+    const ALL: [GgmlType; 16] = [
         GgmlType::F32,
         GgmlType::F16,
         GgmlType::Bf16,
@@ -338,6 +450,10 @@ mod tests {
         GgmlType::Q5_0,
         GgmlType::Q5_1,
         GgmlType::Mxfp4,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq4Xs,
+        GgmlType::Q2K,
+        GgmlType::Q3K,
         GgmlType::Q4K,
         GgmlType::Q5K,
         GgmlType::Q6K,
@@ -530,6 +646,126 @@ mod tests {
                 let val = if q >= 8 { -mag } else { mag } as f32;
                 let got = d * val;
                 assert_eq!(got.to_bits(), want[e * 32 + lane].to_bits(), "MXFP4 e={e} lane={lane}");
+            }
+        }
+
+        // IQ4_NL LUT bit-packed constants match dequantize_row across all 16 indices.
+        const LUT_LO: u64 = 0xF6EA_DDCF_BFAD_9881;
+        const LUT_HI: u64 = 0x7159_4535_2619_0D01;
+        let lut = |q: u32| -> i32 {
+            let word = if q >= 8 { LUT_HI } else { LUT_LO };
+            (((word >> ((q & 7) << 3)) as u32 & 255) << 24) as i32 >> 24
+        };
+        let mut raw = vec![0u8; 18];
+        let d_bits = 0x3C00u16; // 1.0
+        raw[0..2].copy_from_slice(&d_bits.to_le_bytes());
+        for j in 0..16 {
+            raw[2 + j] = (j as u8) | ((15 - j as u8) << 4);
+        }
+        let mut want = vec![0f32; 32];
+        dequantize_row(GgmlType::Iq4Nl, &raw, &mut want);
+        for lane in 0..32usize {
+            let shift = ((lane * 4) & 64) >> 4;
+            let q = ((raw[2 + (lane & 15)] >> shift) & 15) as u32;
+            let got = lut(q) as f32;
+            assert_eq!(got.to_bits(), want[lane].to_bits(), "IQ4_NL lane={lane}");
+        }
+
+        // IQ4_XS: 2 super-blocks (512 elems).
+        let mut raw = vec![0u8; 2 * 136];
+        for b in raw.chunks_exact_mut(136) {
+            for x in b.iter_mut() {
+                *x = next_u8();
+            }
+            b[0..2].copy_from_slice(&(0x3400u16 + (next_u8() as u16) * 2).to_le_bytes());
+        }
+        let mut want = vec![0f32; 2 * 256];
+        dequantize_row(GgmlType::Iq4Xs, &raw, &mut want);
+        for (bi, b) in raw.chunks_exact(136).enumerate() {
+            let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            let sh = u16::from_le_bytes([b[2], b[3]]) as u32;
+            for ib in 0..8usize {
+                let lo = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 15) as u32;
+                let hi = ((sh >> (2 * ib)) & 3) << 4;
+                let dl = d * ((lo | hi) as i32 - 32) as f32;
+                for lane in 0..32usize {
+                    let shift = ((lane * 4) & 64) >> 4;
+                    let q = ((b[8 + ib * 16 + (lane & 15)] >> shift) & 15) as u32;
+                    let got = dl * lut(q) as f32;
+                    assert_eq!(got.to_bits(), want[bi * 256 + ib * 32 + lane].to_bits(), "IQ4_XS b={bi} ib={ib} lane={lane}");
+                }
+            }
+        }
+
+        // Q2_K: 2 super-blocks.
+        let mut raw = vec![0u8; 2 * 84];
+        for b in raw.chunks_exact_mut(84) {
+            for x in b.iter_mut() {
+                *x = next_u8();
+            }
+            b[80..82].copy_from_slice(&(0x3400u16 + (next_u8() as u16) * 2).to_le_bytes());
+            b[82..84].copy_from_slice(&(0x3000u16 + (next_u8() as u16) * 2).to_le_bytes());
+        }
+        dequantize_row(GgmlType::Q2K, &raw, &mut want);
+        for (bi, b) in raw.chunks_exact(84).enumerate() {
+            let d = f16_to_f32(u16::from_le_bytes([b[80], b[81]]));
+            let dmin = f16_to_f32(u16::from_le_bytes([b[82], b[83]]));
+            for n in 0..2usize {
+                for sh in 0..4usize {
+                    for lane in 0..32usize {
+                        let hf = lane >> 4;
+                        let sc = b[(n * 4 + sh) * 2 + hf];
+                        let dl = d * (sc & 15) as f32;
+                        let ml = dmin * (sc >> 4) as f32;
+                        let q = ((b[16 + n * 32 + lane] >> (sh * 2)) & 3) as f32;
+                        let got = dl.mul_add(q, -ml);
+                        assert_eq!(
+                            got.to_bits(),
+                            want[bi * 256 + n * 128 + sh * 32 + lane].to_bits(),
+                            "Q2K b={bi} n={n} sh={sh} lane={lane}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Q3_K: 2 super-blocks.
+        let mut raw = vec![0u8; 2 * 110];
+        for b in raw.chunks_exact_mut(110) {
+            for x in b.iter_mut() {
+                *x = next_u8();
+            }
+            b[108..110].copy_from_slice(&(0x3400u16 + (next_u8() as u16) * 2).to_le_bytes());
+        }
+        dequantize_row(GgmlType::Q3K, &raw, &mut want);
+        for (bi, b) in raw.chunks_exact(110).enumerate() {
+            let d = f16_to_f32(u16::from_le_bytes([b[108], b[109]]));
+            let a0 = u32::from_le_bytes([b[96], b[97], b[98], b[99]]);
+            let a1 = u32::from_le_bytes([b[100], b[101], b[102], b[103]]);
+            let tmp = u32::from_le_bytes([b[104], b[105], b[106], b[107]]);
+            let (k1, k2) = (0x0303_0303u32, 0x0f0f_0f0fu32);
+            let aux = [
+                (a0 & k2) | ((tmp & k1) << 4),
+                (a1 & k2) | (((tmp >> 2) & k1) << 4),
+                ((a0 >> 4) & k2) | (((tmp >> 4) & k1) << 4),
+                ((a1 >> 4) & k2) | (((tmp >> 6) & k1) << 4),
+            ];
+            for n in 0..2usize {
+                for sh in 0..4usize {
+                    let g = n * 4 + sh;
+                    for lane in 0..32usize {
+                        let hf = lane >> 4;
+                        let bit_off = (g % 2) * 16 + hf * 8;
+                        let sv = (((aux[g / 2] >> bit_off) & 255) << 24) as i32 >> 24;
+                        let dl = d * (sv - 32) as f32;
+                        let mut q = ((b[32 + n * 32 + lane] >> (sh * 2)) & 3) as i32;
+                        if (b[lane] & (1u8 << g)) == 0 {
+                            q -= 4;
+                        }
+                        let got = dl * q as f32;
+                        assert_eq!(got.to_bits(), want[bi * 256 + n * 128 + sh * 32 + lane].to_bits(), "Q3K b={bi} g={g} lane={lane}");
+                    }
+                }
             }
         }
     }
