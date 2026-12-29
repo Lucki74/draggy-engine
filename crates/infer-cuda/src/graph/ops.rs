@@ -53,17 +53,29 @@ SUM_LOOP:
     add.u32 %r4, %r4, 32;
     bra SUM_LOOP;
 SUM_DONE:
-    shfl.sync.down.b32 %f3, %f2, 16, 31, -1;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 16, 31, -1;
+    mov.b32 %f3, %r6;
     add.f32 %f2, %f2, %f3;
-    shfl.sync.down.b32 %f3, %f2, 8, 31, -1;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 8, 31, -1;
+    mov.b32 %f3, %r6;
     add.f32 %f2, %f2, %f3;
-    shfl.sync.down.b32 %f3, %f2, 4, 31, -1;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 4, 31, -1;
+    mov.b32 %f3, %r6;
     add.f32 %f2, %f2, %f3;
-    shfl.sync.down.b32 %f3, %f2, 2, 31, -1;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 2, 31, -1;
+    mov.b32 %f3, %r6;
     add.f32 %f2, %f2, %f3;
-    shfl.sync.down.b32 %f3, %f2, 1, 31, -1;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
+    mov.b32 %f3, %r6;
     add.f32 %f2, %f2, %f3;
-    shfl.sync.idx.b32 %f2, %f2, 0, 31, -1;
+    mov.b32 %r5, %f2;
+    shfl.sync.idx.b32 %r6, %r5, 0, 31, -1;
+    mov.b32 %f2, %r6;
 
     cvt.rn.f32.u32 %f4, %r1;
     div.rn.f32 %f4, %f2, %f4;
@@ -196,13 +208,14 @@ pub fn ptx_swiglu() -> String {
 )
 {{
     .reg .pred %p<2>;
-    .reg .b32 %r<4>;
+    .reg .b32 %r<5>;
     .reg .b64 %rd<6>;
     .reg .f32 %f<6>;
 
     mov.u32 %r1, %ctaid.x;
     mov.u32 %r2, %ntid.x;
-    mad.lo.u32 %r1, %r1, %r2, %tid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
     ld.param.u32 %r3, [pcount];
     setp.ge.u32 %p1, %r1, %r3;
     @%p1 bra DONE;
@@ -249,13 +262,14 @@ pub fn ptx_geglu() -> String {
 )
 {{
     .reg .pred %p<2>;
-    .reg .b32 %r<4>;
+    .reg .b32 %r<5>;
     .reg .b64 %rd<6>;
     .reg .f32 %f<8>;
 
     mov.u32 %r1, %ctaid.x;
     mov.u32 %r2, %ntid.x;
-    mad.lo.u32 %r1, %r1, %r2, %tid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
     ld.param.u32 %r3, [pcount];
     setp.ge.u32 %p1, %r1, %r3;
     @%p1 bra DONE;
@@ -301,13 +315,14 @@ pub fn ptx_add() -> String {
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<4>;
+    .reg .b32 %r<5>;
     .reg .b64 %rd<5>;
     .reg .f32 %f<4>;
 
     mov.u32 %r1, %ctaid.x;
     mov.u32 %r2, %ntid.x;
-    mad.lo.u32 %r1, %r1, %r2, %tid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
     ld.param.u32 %r3, [pcount];
     setp.ge.u32 %p1, %r1, %r3;
     @%p1 bra DONE;
@@ -344,13 +359,14 @@ pub fn ptx_scale() -> String {
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<4>;
+    .reg .b32 %r<5>;
     .reg .b64 %rd<4>;
     .reg .f32 %f<4>;
 
     mov.u32 %r1, %ctaid.x;
     mov.u32 %r2, %ntid.x;
-    mad.lo.u32 %r1, %r1, %r2, %tid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
     ld.param.u32 %r3, [pcount];
     setp.ge.u32 %p1, %r1, %r3;
     @%p1 bra DONE;
