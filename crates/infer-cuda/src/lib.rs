@@ -365,11 +365,16 @@ mod tests {
             eprintln!("no CUDA device, skipping");
             return;
         };
-        let cases: [(GgmlType, &[usize]); 7] = [
+        let cases: [(GgmlType, &[usize]); 12] = [
             (GgmlType::F32, &[]),
             (GgmlType::F16, &[0]),
+            (GgmlType::Bf16, &[]),
             (GgmlType::Q8_0, &[0]),
             (GgmlType::Q4_0, &[0]),
+            (GgmlType::Q4_1, &[0, 2]),
+            (GgmlType::Q5_0, &[0]),
+            (GgmlType::Q5_1, &[0, 2]),
+            (GgmlType::Mxfp4, &[]),
             (GgmlType::Q4K, &[0, 2]),
             (GgmlType::Q5K, &[0, 2]),
             (GgmlType::Q6K, &[208]),
@@ -383,6 +388,19 @@ mod tests {
             if ty == GgmlType::F32 {
                 for c in data.chunks_exact_mut(4) {
                     c.copy_from_slice(&((lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).to_le_bytes());
+                }
+            }
+            if ty == GgmlType::Bf16 {
+                for c in data.chunks_exact_mut(2) {
+                    let v = (lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0;
+                    c.copy_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+                }
+            }
+            if ty == GgmlType::Mxfp4 {
+                for r in 0..rows {
+                    for b in 0..cols / k.be {
+                        data[r * rb + b * k.bs] = 120 + (lcg(&mut seed) % 9) as u8;
+                    }
                 }
             }
             for r in 0..rows {

@@ -21,9 +21,13 @@ pub struct Kernel {
 pub fn kernel(ty: GgmlType) -> Option<Kernel> {
     let (bs, be) = match ty {
         GgmlType::F32 => (4, 1),
-        GgmlType::F16 => (2, 1),
+        GgmlType::F16 | GgmlType::Bf16 => (2, 1),
         GgmlType::Q8_0 => (34, 32),
         GgmlType::Q4_0 => (18, 32),
+        GgmlType::Q4_1 => (20, 32),
+        GgmlType::Q5_0 => (22, 32),
+        GgmlType::Q5_1 => (24, 32),
+        GgmlType::Mxfp4 => (17, 32),
         GgmlType::Q4K => (144, 256),
         GgmlType::Q5K => (176, 256),
         GgmlType::Q6K => (210, 256),
@@ -49,8 +53,13 @@ fn body(k: &Kernel, tile: usize) -> String {
     match k.ty {
         GgmlType::F32 => scalar("ld.global.f32 %f2, [%rd10];\n", tile),
         GgmlType::F16 => scalar("ld.global.u16 %h0, [%rd10];\ncvt.f32.f16 %f2, %h0;\n", tile),
+        GgmlType::Bf16 => scalar("ld.global.u16 %r20, [%rd10];\nshl.b32 %r20, %r20, 16;\nmov.b32 %f2, %r20;\n", tile),
         GgmlType::Q8_0 => q8_0(tile),
         GgmlType::Q4_0 => q4_0(tile),
+        GgmlType::Q4_1 => q4_1(tile),
+        GgmlType::Q5_0 => q5_0(tile),
+        GgmlType::Q5_1 => q5_1(tile),
+        GgmlType::Mxfp4 => mxfp4(tile),
         GgmlType::Q4K => q45k(false, tile),
         GgmlType::Q5K => q45k(true, tile),
         _ => q6k(tile),
@@ -81,6 +90,53 @@ fn q4_0(tile: usize) -> String {
     half_at(&mut s, "%f3", 0);
     s.push_str(
         "ld.global.u8 %r20, [%rd15+2];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nsub.s32 %r20, %r20, 8;\ncvt.rn.f32.s32 %f5, %r20;\nmul.f32 %f2, %f3, %f5;\n",
+    );
+    accumulate(&mut s, tile, 0);
+    s
+}
+
+/// Unsigned 4-bit weights with f16 scale `d` and f16 min `m`: `q * d + m`.
+fn q4_1(tile: usize) -> String {
+    let mut s = String::new();
+    half_at(&mut s, "%f3", 0);
+    half_at(&mut s, "%f4", 2);
+    s.push_str(
+        "ld.global.u8 %r20, [%rd15+4];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\ncvt.rn.f32.u32 %f5, %r20;\nfma.rn.f32 %f2, %f5, %f3, %f4;\n",
+    );
+    accumulate(&mut s, tile, 0);
+    s
+}
+
+/// Signed 5-bit weights (`-16..15`) with f16 scale `d`. `qh` is loaded as two u16s because
+/// block size 22 is only 2-byte aligned.
+fn q5_0(tile: usize) -> String {
+    let mut s = String::new();
+    half_at(&mut s, "%f3", 0);
+    s.push_str(
+        "ld.global.u16 %r21, [%rd10+2];\nld.global.u16 %r22, [%rd10+4];\nshl.b32 %r22, %r22, 16;\nor.b32 %r21, %r21, %r22;\nshr.u32 %r21, %r21, %r12;\nand.b32 %r21, %r21, 1;\nshl.b32 %r21, %r21, 4;\nld.global.u8 %r20, [%rd15+6];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nor.b32 %r20, %r20, %r21;\nsub.s32 %r20, %r20, 16;\ncvt.rn.f32.s32 %f5, %r20;\nmul.f32 %f2, %f3, %f5;\n",
+    );
+    accumulate(&mut s, tile, 0);
+    s
+}
+
+/// Unsigned 5-bit weights (`0..31`) with f16 scale `d` and f16 min `m`: `q * d + m`.
+fn q5_1(tile: usize) -> String {
+    let mut s = String::new();
+    half_at(&mut s, "%f3", 0);
+    half_at(&mut s, "%f4", 2);
+    s.push_str(
+        "ld.global.u32 %r21, [%rd10+4];\nshr.u32 %r21, %r21, %r12;\nand.b32 %r21, %r21, 1;\nshl.b32 %r21, %r21, 4;\nld.global.u8 %r20, [%rd15+8];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nor.b32 %r20, %r20, %r21;\ncvt.rn.f32.u32 %f5, %r20;\nfma.rn.f32 %f2, %f5, %f3, %f4;\n",
+    );
+    accumulate(&mut s, tile, 0);
+    s
+}
+
+/// E8M0 halved scale (`2^(e-128)`) with doubled FP4 E2M1 codebook packed into `0xC864_3210`
+/// (magnitudes `[0, 1, 2, 3, 4, 6, 8, 12]`, bit 3 is sign). Byte-only loads for 17-byte blocks.
+fn mxfp4(tile: usize) -> String {
+    let mut s = String::new();
+    s.push_str(
+        "ld.global.u8 %r20, [%rd10];\nsetp.lt.u32 %p2, %r20, 2;\nmov.u32 %r21, 2097152;\nshl.b32 %r21, %r21, %r20;\nsub.u32 %r22, %r20, 1;\nshl.b32 %r22, %r22, 23;\nselp.u32 %r20, %r21, %r22, %p2;\nmov.b32 %f3, %r20;\nld.global.u8 %r20, [%rd15+1];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nand.b32 %r21, %r20, 7;\nshl.b32 %r21, %r21, 2;\nmov.u32 %r22, 3362009616;\nshr.u32 %r22, %r22, %r21;\nand.b32 %r22, %r22, 15;\nneg.s32 %r23, %r22;\nsetp.ge.u32 %p2, %r20, 8;\nselp.s32 %r22, %r23, %r22, %p2;\ncvt.rn.f32.s32 %f5, %r22;\nmul.f32 %f2, %f3, %f5;\n",
     );
     accumulate(&mut s, tile, 0);
     s
@@ -166,7 +222,7 @@ pub fn module(k: &Kernel, tile: usize) -> String {
     let (stride, x_stride) = if scalar { (32 * k.bs, 32 * 4) } else { (k.bs, k.be * 4) };
     let lane_bytes = if scalar { k.bs } else { 1 };
     let extra = match k.ty {
-        GgmlType::Q4_0 => "and.b32 %r14, %r12, 15;\n",
+        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Mxfp4 => "and.b32 %r14, %r12, 15;\n",
         GgmlType::Q6K => "shr.u32 %r14, %r12, 4;\n",
         _ => "mov.u32 %r14, 0;\n",
     };
@@ -265,4 +321,216 @@ REDUCE:
 "#,
         body = body(k, tile)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infer_core::quant::dequantize_row;
+
+    const ALL: [GgmlType; 12] = [
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::Bf16,
+        GgmlType::Q8_0,
+        GgmlType::Q4_0,
+        GgmlType::Q4_1,
+        GgmlType::Q5_0,
+        GgmlType::Q5_1,
+        GgmlType::Mxfp4,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+    ];
+
+    fn check_reg_bounds(src: &str, prefix: &str, limit: usize, ctx: &str) {
+        let mut rest = src;
+        while let Some(pos) = rest.find(prefix) {
+            rest = &rest[pos + prefix.len()..];
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len == 0 {
+                continue;
+            }
+            let num: usize = rest[..digits_len].parse().unwrap();
+            assert!(num < limit, "{ctx}: register {prefix}{num} >= limit {limit}");
+            rest = &rest[digits_len..];
+        }
+    }
+
+    #[test]
+    fn kernel_layouts_match_core() {
+        for ty in ALL {
+            let k = kernel(ty).unwrap_or_else(|| panic!("missing kernel for {ty:?}"));
+            assert_eq!(k.bs, ty.type_size(), "{ty:?} block bytes");
+            assert_eq!(k.be, ty.block_size(), "{ty:?} block elems");
+        }
+    }
+
+    #[test]
+    fn generated_ptx_is_well_formed() {
+        for ty in ALL {
+            let k = kernel(ty).unwrap();
+            for tile in [1usize, TILE] {
+                let src = module(&k, tile);
+                let ctx = format!("{ty:?} tile={tile}");
+                assert!(src.contains(".version 7.0"), "{ctx}: missing version");
+                assert!(src.contains(".target sm_52"), "{ctx}: missing target");
+                assert!(src.contains(".visible .entry mm("), "{ctx}: missing entry");
+                assert!(!src.contains("bf16"), "{ctx}: sm_52 does not support bf16 PTX ops");
+                let opens = src.bytes().filter(|&b| b == b'{').count();
+                let closes = src.bytes().filter(|&b| b == b'}').count();
+                assert_eq!(opens, closes, "{ctx}: unbalanced braces");
+                for line in src.lines() {
+                    let t = line.trim();
+                    if let Some(target) = t.strip_prefix("bra ").or_else(|| t.split_once("bra ").map(|(_, r)| r)) {
+                        let lbl = target.trim_end_matches(';');
+                        assert!(src.contains(&format!("{lbl}:")), "{ctx}: missing label {lbl}");
+                    }
+                }
+                check_reg_bounds(&src, "%r", 48, &ctx);
+                check_reg_bounds(&src, "%rd", 32, &ctx);
+                check_reg_bounds(&src, "%f", 24, &ctx);
+                check_reg_bounds(&src, "%h", 4, &ctx);
+                check_reg_bounds(&src, "%p", 8, &ctx);
+                check_reg_bounds(&src, "%a", tile, &ctx);
+                check_reg_bounds(&src, "%x", tile, &ctx);
+                if k.bs % 4 != 0 {
+                    assert!(!src.contains("ld.global.u32"), "{ctx}: unaligned u32 load for block size {}", k.bs);
+                }
+                if k.bs % 2 != 0 {
+                    assert!(!src.contains("ld.global.u16"), "{ctx}: unaligned u16 load for block size {}", k.bs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_quant_math_matches_dequantize_row() {
+        // Verify the exact bit-level formulas emitted in PTX against infer-core.
+        // 1. BF16: u16 << 16 reinterpreted as f32.
+        for bits in (0u16..=u16::MAX).step_by(257) {
+            let src = bits.to_le_bytes();
+            let mut want = [0f32; 1];
+            dequantize_row(GgmlType::Bf16, &src, &mut want);
+            let got = f32::from_bits((bits as u32) << 16);
+            assert_eq!(got.to_bits(), want[0].to_bits(), "bf16 bits={bits:#x}");
+        }
+
+        // 2. Q4_1, Q5_0, Q5_1 over multiple blocks (odd count = 3 blocks = 96 elems).
+        let blocks = 3usize;
+        let mut s = 42u64;
+        let mut next_u8 = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 56) as u8
+        };
+
+        // Q4_1
+        fn f16_to_f32(bits: u16) -> f32 {
+            let s = ((bits & 0x8000) as u32) << 16;
+            let e = ((bits >> 10) & 0x1F) as u32;
+            let m = (bits & 0x03FF) as u32;
+            f32::from_bits(s | ((e + 112) << 23) | (m << 13))
+        }
+        let mut raw = vec![0u8; blocks * 20];
+        for b in raw.chunks_exact_mut(20) {
+            for x in b.iter_mut() {
+                *x = next_u8();
+            }
+            let d = 0x3400u16 + (next_u8() as u16) * 2;
+            let m = 0x3000u16 + (next_u8() as u16) * 2;
+            b[0..2].copy_from_slice(&d.to_le_bytes());
+            b[2..4].copy_from_slice(&m.to_le_bytes());
+        }
+        let mut want = vec![0f32; blocks * 32];
+        dequantize_row(GgmlType::Q4_1, &raw, &mut want);
+        for (bi, b) in raw.chunks_exact(20).enumerate() {
+            let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+            for lane in 0..32usize {
+                let shift = ((lane * 4) & 64) >> 4;
+                let q = ((b[4 + (lane & 15)] >> shift) & 15) as f32;
+                let got = q.mul_add(d, m);
+                assert_eq!(got.to_bits(), want[bi * 32 + lane].to_bits(), "Q4_1 b={bi} lane={lane}");
+            }
+        }
+
+        // Q5_0
+        let mut raw = vec![0u8; blocks * 22];
+        for b in raw.chunks_exact_mut(22) {
+            for x in b.iter_mut() {
+                *x = next_u8();
+            }
+            let d = 0x3400u16 + (next_u8() as u16) * 2;
+            b[0..2].copy_from_slice(&d.to_le_bytes());
+        }
+        dequantize_row(GgmlType::Q5_0, &raw, &mut want);
+        for (bi, b) in raw.chunks_exact(22).enumerate() {
+            let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            let qh_lo = u16::from_le_bytes([b[2], b[3]]) as u32;
+            let qh_hi = u16::from_le_bytes([b[4], b[5]]) as u32;
+            let qh = qh_lo | (qh_hi << 16);
+            for lane in 0..32usize {
+                let shift = ((lane * 4) & 64) >> 4;
+                let hi = ((qh >> lane) & 1) << 4;
+                let lo = ((b[6 + (lane & 15)] >> shift) & 15) as u32;
+                let q = ((lo | hi) as i32 - 16) as f32;
+                let got = d * q;
+                assert_eq!(got.to_bits(), want[bi * 32 + lane].to_bits(), "Q5_0 b={bi} lane={lane}");
+            }
+        }
+
+        // Q5_1
+        let mut raw = vec![0u8; blocks * 24];
+        for b in raw.chunks_exact_mut(24) {
+            for x in b.iter_mut() {
+                *x = next_u8();
+            }
+            let d = 0x3400u16 + (next_u8() as u16) * 2;
+            let m = 0x3000u16 + (next_u8() as u16) * 2;
+            b[0..2].copy_from_slice(&d.to_le_bytes());
+            b[2..4].copy_from_slice(&m.to_le_bytes());
+        }
+        dequantize_row(GgmlType::Q5_1, &raw, &mut want);
+        for (bi, b) in raw.chunks_exact(24).enumerate() {
+            let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            let m = f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+            let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            for lane in 0..32usize {
+                let shift = ((lane * 4) & 64) >> 4;
+                let hi = ((qh >> lane) & 1) << 4;
+                let lo = ((b[8 + (lane & 15)] >> shift) & 15) as u32;
+                let q = (lo | hi) as f32;
+                let got = q.mul_add(d, m);
+                assert_eq!(got.to_bits(), want[bi * 32 + lane].to_bits(), "Q5_1 b={bi} lane={lane}");
+            }
+        }
+
+        // MXFP4: check every E8M0 byte (0..=255) and every 4-bit nibble (0..=15).
+        let mut raw = vec![0u8; 256 * 17];
+        for e in 0..256usize {
+            let b = &mut raw[e * 17..(e + 1) * 17];
+            b[0] = e as u8;
+            for j in 0..16 {
+                let lo = j as u8;
+                let hi = (15 - j) as u8;
+                b[1 + j] = lo | (hi << 4);
+            }
+        }
+        let mut want = vec![0f32; 256 * 32];
+        dequantize_row(GgmlType::Mxfp4, &raw, &mut want);
+        for e in 0..256usize {
+            let b = &raw[e * 17..(e + 1) * 17];
+            let eb = b[0] as u32;
+            let scale_bits = if eb < 2 { 0x0020_0000u32 << eb } else { (eb - 1) << 23 };
+            let d = f32::from_bits(scale_bits);
+            for lane in 0..32usize {
+                let shift = ((lane * 4) & 64) >> 4;
+                let q = ((b[1 + (lane & 15)] >> shift) & 15) as u32;
+                let mag = ((0xC864_3210u32 >> ((q & 7) << 2)) & 15) as i32;
+                let val = if q >= 8 { -mag } else { mag } as f32;
+                let got = d * val;
+                assert_eq!(got.to_bits(), want[e * 32 + lane].to_bits(), "MXFP4 e={e} lane={lane}");
+            }
+        }
+    }
 }
