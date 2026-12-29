@@ -1250,7 +1250,7 @@ impl Model {
             .and_then(|a| a.memory_budget())
             .filter(|_| x.n_expert == 0 && x.gemma4.is_none() && x.nemochonk.is_none() && n_layer > 0)
             .map(|vram_available| {
-                let layer_bytes = (0..n_layer).map(|i| layer_weight_bytes(&src, i)).collect();
+                let layer_bytes = layer_weight_bytes(&src, n_layer);
                 let tied_output = !src.has("output.weight");
                 let kv_per_token = (n_layer as u64) * 2 * (n_head_kv * head_dim) as u64 * 4;
                 crate::plan::plan_dense_split(&crate::plan::DenseSplitInputs {
@@ -2423,22 +2423,24 @@ fn tensor_bytes(src: &Src, name: &str) -> u64 {
     }
 }
 
-fn layer_weight_bytes(src: &Src, layer: usize) -> u64 {
+/// Bytes of the weights of each layer. One pass over the tensors, because a file can claim far more layers than it has.
+fn layer_weight_bytes(src: &Src, n_layer: usize) -> Vec<u64> {
+    let mut bytes = vec![0u64; n_layer];
+    let mut add = |name: &str, prefix: &str, n: u64| {
+        let Some((i, _)) = name.strip_prefix(prefix).and_then(|rest| rest.split_once('.')) else { return };
+        // Only the plain spelling of a number names a layer, not "01" or "+1".
+        if !i.bytes().all(|b| b.is_ascii_digit()) || (i.len() > 1 && i.starts_with('0')) {
+            return;
+        }
+        if let Some(sum) = i.parse().ok().and_then(|i: usize| bytes.get_mut(i)) {
+            *sum = sum.saturating_add(n);
+        }
+    };
     match src {
-        Src::Gguf(g) => {
-            let prefix = format!("blk.{layer}.");
-            g.tensors.iter().filter(|t| t.name.starts_with(&prefix)).map(|t| t.nbytes).fold(0u64, u64::saturating_add)
-        }
-        Src::St(c) => {
-            let prefix = format!("model.layers.{layer}.");
-            c.shards
-                .iter()
-                .flat_map(|s| s.tensors.iter())
-                .filter(|t| t.name.starts_with(&prefix))
-                .map(|t| (t.end - t.start) as u64)
-                .fold(0u64, u64::saturating_add)
-        }
+        Src::Gguf(g) => g.tensors.iter().for_each(|t| add(&t.name, "blk.", t.nbytes)),
+        Src::St(c) => c.shards.iter().flat_map(|s| s.tensors.iter()).for_each(|t| add(&t.name, "model.layers.", (t.end - t.start) as u64)),
     }
+    bytes
 }
 
 #[cfg(test)]
@@ -2710,6 +2712,39 @@ mod tests {
         };
         let local: Vec<bool> = (0..12).map(|i| hp.layer_is_local(i)).collect();
         assert_eq!(local, [true, true, true, true, true, false, true, true, true, true, true, false]);
+    }
+
+    /// A GGUF file of one-number tensors with these names.
+    fn gguf_of(names: &[String]) -> Src {
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend((names.len() as u64).to_le_bytes());
+        file.extend(0u64.to_le_bytes());
+        for (i, name) in names.iter().enumerate() {
+            file.extend((name.len() as u64).to_le_bytes());
+            file.extend(name.as_bytes());
+            file.extend(1u32.to_le_bytes());
+            file.extend(1u64.to_le_bytes());
+            file.extend(0u32.to_le_bytes());
+            file.extend((i as u64 * 32).to_le_bytes());
+        }
+        file.resize(file.len().next_multiple_of(32) + names.len() * 32, 0);
+        Src::Gguf(Gguf::parse(crate::mmap::Bytes::from_vec(file)).unwrap())
+    }
+
+    #[test]
+    fn layer_weights_are_counted_in_one_pass() {
+        let names = ["blk.0.a", "blk.0.b", "blk.1.a", "blk.01.a", "blk.+1.a", "blk.2.a", "token_embd.weight"];
+        let src = gguf_of(&names.map(String::from));
+        assert_eq!(layer_weight_bytes(&src, 2), [8, 4]);
+        // As many layers as a config.json may claim, and as many tensors as a GGUF file may hold. A scan of all tensors
+        // for each layer would take minutes.
+        let names: Vec<String> = (0..1 << 16).map(|i| format!("blk.{i}.a")).collect();
+        let src = gguf_of(&names);
+        let start = std::time::Instant::now();
+        let bytes = layer_weight_bytes(&src, 1 << 20);
+        assert!(start.elapsed().as_secs() < 20);
+        assert_eq!(bytes.iter().sum::<u64>(), 4 << 16);
     }
 
     struct BudgetAccel(Option<u64>);
