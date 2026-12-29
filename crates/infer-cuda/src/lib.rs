@@ -3,6 +3,7 @@
 //! driver compiles; there is no NVRTC or nvcc involved.
 #![allow(unsafe_code)]
 
+pub mod graph;
 mod ptx;
 
 use infer_core::accel::Accel;
