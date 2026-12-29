@@ -7,6 +7,9 @@ use crate::quant::scale_min_k4;
 use half::f16;
 use std::arch::aarch64::*;
 
+#[path = "neon_q80_extra.rs"]
+pub mod q80_extra;
+
 /// Whether the processor has SDOT.
 pub fn has_dotprod() -> bool {
     std::arch::is_aarch64_feature_detected!("dotprod")
