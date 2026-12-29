@@ -10,6 +10,9 @@ use std::fmt::Write;
 /// Tokens that one warp computes together when there are several.
 pub const TILE: usize = 8;
 
+/// Warps per CTA (each warp computes one row and shares the `x` tile in shared memory).
+pub const WARPS: usize = 4;
+
 pub struct Kernel {
     /// Bytes per block.
     pub bs: usize,
@@ -41,10 +44,17 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
 }
 
 /// Multiplies the weight in `%f2` into the sums of the tile, with the activations `off` bytes
-/// after each of its pointers.
-fn accumulate(s: &mut String, tile: usize, off: usize) {
-    for t in 0..tile {
-        let _ = writeln!(s, "ld.global.f32 %x{t}, [%rd{}+{off}];", 16 + t);
+/// after each of its pointers. When `sx_stride > 0`, reads from the shared-memory `x` tile at
+/// `%rd28` (already offset by `lane * 4`); otherwise reads directly from global `%rd{16+t}`.
+fn accumulate(s: &mut String, tile: usize, off: usize, sx_stride: usize) {
+    if sx_stride > 0 {
+        for t in 0..tile {
+            let _ = writeln!(s, "ld.f32 %x{t}, [%rd28+{}];", t * sx_stride + off);
+        }
+    } else {
+        for t in 0..tile {
+            let _ = writeln!(s, "ld.global.f32 %x{t}, [%rd{}+{off}];", 16 + t);
+        }
     }
     for t in 0..tile {
         let _ = writeln!(s, "fma.rn.f32 %a{t}, %f2, %x{t}, %a{t};");
@@ -54,29 +64,30 @@ fn accumulate(s: &mut String, tile: usize, off: usize) {
 /// One step of the loop over a row. `%rd10` is the block, `%rd14` the block plus the lane
 /// number, `%rd15` the block plus an offset that depends on the type, and `%r12` the lane.
 fn body(k: &Kernel, tile: usize) -> String {
+    let sx = if k.be > 1 { k.be * 4 } else { 0 };
     match k.ty {
         GgmlType::F32 => scalar("ld.global.f32 %f2, [%rd10];\n", tile),
         GgmlType::F16 => scalar("ld.global.u16 %h0, [%rd10];\ncvt.f32.f16 %f2, %h0;\n", tile),
         GgmlType::Bf16 => scalar("ld.global.u16 %r20, [%rd10];\nshl.b32 %r20, %r20, 16;\nmov.b32 %f2, %r20;\n", tile),
-        GgmlType::Q8_0 => q8_0(tile),
-        GgmlType::Q4_0 => q4_0(tile),
-        GgmlType::Q4_1 => q4_1(tile),
-        GgmlType::Q5_0 => q5_0(tile),
-        GgmlType::Q5_1 => q5_1(tile),
-        GgmlType::Mxfp4 => mxfp4(tile),
-        GgmlType::Iq4Nl => iq4_nl(tile),
-        GgmlType::Iq4Xs => iq4_xs(tile),
-        GgmlType::Q2K => q2k(tile),
-        GgmlType::Q3K => q3k(tile),
-        GgmlType::Q4K => q45k(false, tile),
-        GgmlType::Q5K => q45k(true, tile),
-        _ => q6k(tile),
+        GgmlType::Q8_0 => q8_0(tile, sx),
+        GgmlType::Q4_0 => q4_0(tile, sx),
+        GgmlType::Q4_1 => q4_1(tile, sx),
+        GgmlType::Q5_0 => q5_0(tile, sx),
+        GgmlType::Q5_1 => q5_1(tile, sx),
+        GgmlType::Mxfp4 => mxfp4(tile, sx),
+        GgmlType::Iq4Nl => iq4_nl(tile, sx),
+        GgmlType::Iq4Xs => iq4_xs(tile, sx),
+        GgmlType::Q2K => q2k(tile, sx),
+        GgmlType::Q3K => q3k(tile, sx),
+        GgmlType::Q4K => q45k(false, tile, sx),
+        GgmlType::Q5K => q45k(true, tile, sx),
+        _ => q6k(tile, sx),
     }
 }
 
 fn scalar(load: &str, tile: usize) -> String {
     let mut s = String::from(load);
-    accumulate(&mut s, tile, 0);
+    accumulate(&mut s, tile, 0, 0);
     s
 }
 
@@ -84,69 +95,69 @@ fn half_at(s: &mut String, dst: &str, off: usize) {
     let _ = writeln!(s, "ld.global.u16 %h0, [%rd10+{off}];\ncvt.f32.f16 {dst}, %h0;");
 }
 
-fn q8_0(tile: usize) -> String {
+fn q8_0(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 0);
     s.push_str("ld.global.s8 %r20, [%rd14+2];\ncvt.rn.f32.s32 %f5, %r20;\nmul.f32 %f2, %f3, %f5;\n");
-    accumulate(&mut s, tile, 0);
+    accumulate(&mut s, tile, 0, sx);
     s
 }
 
 /// A byte holds element `j` in its low half and element `j + 16` in its high half.
-fn q4_0(tile: usize) -> String {
+fn q4_0(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 0);
     s.push_str(
         "ld.global.u8 %r20, [%rd15+2];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nsub.s32 %r20, %r20, 8;\ncvt.rn.f32.s32 %f5, %r20;\nmul.f32 %f2, %f3, %f5;\n",
     );
-    accumulate(&mut s, tile, 0);
+    accumulate(&mut s, tile, 0, sx);
     s
 }
 
 /// Unsigned 4-bit weights with f16 scale `d` and f16 min `m`: `q * d + m`.
-fn q4_1(tile: usize) -> String {
+fn q4_1(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 0);
     half_at(&mut s, "%f4", 2);
     s.push_str(
         "ld.global.u8 %r20, [%rd15+4];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\ncvt.rn.f32.u32 %f5, %r20;\nfma.rn.f32 %f2, %f5, %f3, %f4;\n",
     );
-    accumulate(&mut s, tile, 0);
+    accumulate(&mut s, tile, 0, sx);
     s
 }
 
 /// Signed 5-bit weights (`-16..15`) with f16 scale `d`. `qh` is loaded as two u16s because
 /// block size 22 is only 2-byte aligned.
-fn q5_0(tile: usize) -> String {
+fn q5_0(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 0);
     s.push_str(
         "ld.global.u16 %r21, [%rd10+2];\nld.global.u16 %r22, [%rd10+4];\nshl.b32 %r22, %r22, 16;\nor.b32 %r21, %r21, %r22;\nshr.u32 %r21, %r21, %r12;\nand.b32 %r21, %r21, 1;\nshl.b32 %r21, %r21, 4;\nld.global.u8 %r20, [%rd15+6];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nor.b32 %r20, %r20, %r21;\nsub.s32 %r20, %r20, 16;\ncvt.rn.f32.s32 %f5, %r20;\nmul.f32 %f2, %f3, %f5;\n",
     );
-    accumulate(&mut s, tile, 0);
+    accumulate(&mut s, tile, 0, sx);
     s
 }
 
 /// Unsigned 5-bit weights (`0..31`) with f16 scale `d` and f16 min `m`: `q * d + m`.
-fn q5_1(tile: usize) -> String {
+fn q5_1(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 0);
     half_at(&mut s, "%f4", 2);
     s.push_str(
         "ld.global.u32 %r21, [%rd10+4];\nshr.u32 %r21, %r21, %r12;\nand.b32 %r21, %r21, 1;\nshl.b32 %r21, %r21, 4;\nld.global.u8 %r20, [%rd15+8];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nor.b32 %r20, %r20, %r21;\ncvt.rn.f32.u32 %f5, %r20;\nfma.rn.f32 %f2, %f5, %f3, %f4;\n",
     );
-    accumulate(&mut s, tile, 0);
+    accumulate(&mut s, tile, 0, sx);
     s
 }
 
 /// E8M0 halved scale (`2^(e-128)`) with doubled FP4 E2M1 codebook packed into `0xC864_3210`
 /// (magnitudes `[0, 1, 2, 3, 4, 6, 8, 12]`, bit 3 is sign). Byte-only loads for 17-byte blocks.
-fn mxfp4(tile: usize) -> String {
+fn mxfp4(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     s.push_str(
         "ld.global.u8 %r20, [%rd10];\nsetp.lt.u32 %p2, %r20, 2;\nmov.u32 %r21, 2097152;\nshl.b32 %r21, %r21, %r20;\nsub.u32 %r22, %r20, 1;\nshl.b32 %r22, %r22, 23;\nselp.u32 %r20, %r21, %r22, %p2;\nmov.b32 %f3, %r20;\nld.global.u8 %r20, [%rd15+1];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\nand.b32 %r21, %r20, 7;\nshl.b32 %r21, %r21, 2;\nmov.u32 %r22, 3362009616;\nshr.u32 %r22, %r22, %r21;\nand.b32 %r22, %r22, 15;\nneg.s32 %r23, %r22;\nsetp.ge.u32 %p2, %r20, 8;\nselp.s32 %r22, %r23, %r22, %p2;\ncvt.rn.f32.s32 %f5, %r22;\nmul.f32 %f2, %f3, %f5;\n",
     );
-    accumulate(&mut s, tile, 0);
+    accumulate(&mut s, tile, 0, sx);
     s
 }
 
@@ -159,18 +170,18 @@ fn iq4_lut(s: &mut String) {
 }
 
 /// 18-byte blocks (f16 scale + 16 nibble bytes). Byte-only loads for qs, u16 for scale.
-fn iq4_nl(tile: usize) -> String {
+fn iq4_nl(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 0);
     s.push_str("ld.global.u8 %r20, [%rd15+2];\nshr.u32 %r20, %r20, %r16;\nand.b32 %r20, %r20, 15;\n");
     iq4_lut(&mut s);
     s.push_str("mul.f32 %f2, %f3, %f5;\n");
-    accumulate(&mut s, tile, 0);
+    accumulate(&mut s, tile, 0, sx);
     s
 }
 
 /// 136-byte super-blocks (f16 `d`, u16 `sh`, 4B `sl`, 128B `qs`).
-fn iq4_xs(tile: usize) -> String {
+fn iq4_xs(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 0);
     s.push_str("ld.global.u16 %r28, [%rd10+2];\n");
@@ -185,14 +196,14 @@ fn iq4_xs(tile: usize) -> String {
         );
         iq4_lut(&mut s);
         s.push_str("mul.f32 %f2, %f4, %f5;\n");
-        accumulate(&mut s, tile, ib * 128);
+        accumulate(&mut s, tile, ib * 128, sx);
     }
     s
 }
 
 /// 84-byte super-blocks (16B `sc`, 64B `qs`, f16 `d`, f16 `dmin`).
 /// `%rd15` holds `block + (lane >> 4)`, `%rd14` holds `block + lane`.
-fn q2k(tile: usize) -> String {
+fn q2k(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 80);
     half_at(&mut s, "%f4", 82);
@@ -205,7 +216,7 @@ fn q2k(tile: usize) -> String {
                 16 + n * 32,
                 sh * 2,
             );
-            accumulate(&mut s, tile, n * 512 + sh * 128);
+            accumulate(&mut s, tile, n * 512 + sh * 128, sx);
         }
     }
     s
@@ -224,7 +235,7 @@ fn load_u32_bytes(s: &mut String, dst: &str, off: usize) {
 
 /// 110-byte super-blocks (32B `hm`, 64B `qs`, 12B packed `scales`, f16 `d_all`).
 /// Uses byte loads for `scales` because 110 is only 2-byte aligned.
-fn q3k(tile: usize) -> String {
+fn q3k(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 108);
     load_u32_bytes(&mut s, "%r24", 96);
@@ -246,7 +257,7 @@ fn q3k(tile: usize) -> String {
                 sh * 2,
                 1u32 << g,
             );
-            accumulate(&mut s, tile, n * 512 + sh * 128);
+            accumulate(&mut s, tile, n * 512 + sh * 128, sx);
         }
     }
     s
@@ -272,7 +283,7 @@ fn scale_min(s: &mut String, sb: usize) {
     }
 }
 
-fn q45k(five: bool, tile: usize) -> String {
+fn q45k(five: bool, tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 0);
     half_at(&mut s, "%f4", 2);
@@ -295,12 +306,12 @@ fn q45k(five: bool, tile: usize) -> String {
         s.push_str(
             "cvt.rn.f32.u32 %f6, %r22;\nmul.f32 %f8, %f3, %f10;\nmul.f32 %f9, %f4, %f11;\nneg.f32 %f9, %f9;\nfma.rn.f32 %f2, %f8, %f6, %f9;\n",
         );
-        accumulate(&mut s, tile, sb * 128);
+        accumulate(&mut s, tile, sb * 128, sx);
     }
     s
 }
 
-fn q6k(tile: usize) -> String {
+fn q6k(tile: usize, sx: usize) -> String {
     let mut s = String::new();
     half_at(&mut s, "%f3", 208);
     for hf in 0..2 {
@@ -315,17 +326,19 @@ fn q6k(tile: usize) -> String {
                 2 * k,
                 192 + 8 * hf + 2 * k,
             );
-            accumulate(&mut s, tile, (128 * hf + 32 * k) * 4);
+            accumulate(&mut s, tile, (128 * hf + 32 * k) * 4, sx);
         }
     }
     s
 }
 
 /// Complete PTX module with entry `mm(w, x, y, rows, cols, row0, n, nblk, rb)`, which takes a
-/// grid of `rows * ceil(n / tile)` warps.
+/// grid of `ceil(rows / WARPS) * ceil(n / tile)` CTAs of `32 * WARPS` threads.
+/// Block-quantized types cooperatively load each block's `x` tile into shared memory so all
+/// `WARPS` rows in a CTA reuse it.
 pub fn module(k: &Kernel, tile: usize) -> String {
-    // F32 and F16 lanes stride over single elements. The other lanes visit every block and
-    // take their own element of each run of 32.
+    // F32, F16 and Bf16 lanes stride over single elements without shared memory/barriers so
+    // odd widths never deadlock. Block-quantized types share one `x` tile across WARPS rows.
     let scalar = k.be == 1;
     let first = if scalar { "%r12" } else { "0" };
     let step = if scalar { 32 } else { 1 };
@@ -339,6 +352,42 @@ pub fn module(k: &Kernel, tile: usize) -> String {
         _ => "mov.u32 %r14, 0;\n",
     };
     let block_start = if scalar { "%rd14" } else { "%rd5" };
+    let sx_decl = if scalar { String::new() } else { format!("    .shared .align 16 .b8 sx[{}];\n", tile * k.be * 4) };
+    let sx_init = if scalar { String::new() } else { "    cvta.shared.u64 %rd26, sx;\n    add.u64 %rd28, %rd26, %rd7;\n".to_string() };
+    let mut coop_load = String::new();
+    let end_barrier = if scalar { "" } else { "    bar.sync 0;\n" };
+    if !scalar {
+        if k.be == 256 {
+            for t in 0..tile {
+                let base_off = t * k.be * 4;
+                let _ = write!(
+                    coop_load,
+                    "    mul.wide.u32 %rd27, %r32, 4;\n    add.u64 %rd24, %rd{p}, %rd27;\n    add.u64 %rd25, %rd26, %rd27;\n    ld.global.f32 %f0, [%rd24];\n    st.f32 [%rd25+{base_off}], %f0;\n    ld.global.f32 %f0, [%rd24+512];\n    st.f32 [%rd25+{}], %f0;\n",
+                    base_off + 512,
+                    p = 16 + t,
+                );
+            }
+        } else if tile == 1 {
+            coop_load.push_str(
+                "    setp.eq.u32 %p6, %r33, 0;\n    @%p6 add.u64 %rd24, %rd16, %rd7;\n    @%p6 ld.global.f32 %f0, [%rd24];\n    @%p6 st.f32 [%rd28], %f0;\n",
+            );
+        } else {
+            for half in 0..tile.div_ceil(WARPS) {
+                for w in 0..WARPS {
+                    let t = half * WARPS + w;
+                    if t < tile {
+                        let _ = write!(
+                            coop_load,
+                            "    setp.eq.u32 %p6, %r33, {w};\n    @%p6 add.u64 %rd24, %rd{p}, %rd7;\n    @%p6 ld.global.f32 %f0, [%rd24];\n    @%p6 st.f32 [%rd28+{}], %f0;\n",
+                            t * k.be * 4,
+                            p = 16 + t,
+                        );
+                    }
+                }
+            }
+        }
+        coop_load.push_str("    bar.sync 0;\n");
+    }
     let mut pointers = String::new();
     let mut advance = String::new();
     let mut sums = String::new();
@@ -347,9 +396,10 @@ pub fn module(k: &Kernel, tile: usize) -> String {
     for t in 0..tile {
         let p = 16 + t;
         // Tokens past the last one read it again and store nothing.
+        let add_lane = if scalar { format!("add.u64 %rd{p}, %rd{p}, %rd7;\n") } else { String::new() };
         let _ = write!(
             pointers,
-            "add.u32 %r17, %r11, {t};\nmin.u32 %r17, %r17, %r19;\nmul.wide.u32 %rd6, %r17, %r2;\nshl.b64 %rd6, %rd6, 2;\nadd.u64 %rd{p}, %rd2, %rd6;\nadd.u64 %rd{p}, %rd{p}, %rd7;\n"
+            "add.u32 %r17, %r11, {t};\nmin.u32 %r17, %r17, %r19;\nmul.wide.u32 %rd6, %r17, %r2;\nshl.b64 %rd6, %rd6, 2;\nadd.u64 %rd{p}, %rd2, %rd6;\n{add_lane}"
         );
         let _ = writeln!(advance, "add.u64 %rd{p}, %rd{p}, {x_stride};");
         let _ = writeln!(sums, "mov.f32 %a{t}, 0f00000000;");
@@ -358,7 +408,7 @@ pub fn module(k: &Kernel, tile: usize) -> String {
         }
         let _ = write!(
             store,
-            "add.u32 %r17, %r11, {t};\nsetp.lt.u32 %p3, %r17, %r4;\nmul.lo.u32 %r18, %r17, %r1;\nadd.u32 %r18, %r18, %r10;\nmul.wide.u32 %rd12, %r18, 4;\nadd.u64 %rd13, %rd3, %rd12;\n@%p3 st.global.f32 [%rd13], %a{t};\n"
+            "add.u32 %r17, %r11, {t};\nsetp.lt.u32 %p3, %r17, %r4;\nand.pred %p3, %p3, %p5;\nmul.lo.u32 %r18, %r17, %r1;\nadd.u32 %r18, %r18, %r10;\nmul.wide.u32 %rd12, %r18, 4;\nadd.u64 %rd13, %rd3, %rd12;\n@%p3 st.global.f32 [%rd13], %a{t};\n"
         );
     }
     format!(
@@ -378,7 +428,7 @@ pub fn module(k: &Kernel, tile: usize) -> String {
     .param .u32 prb
 )
 {{
-    .reg .pred %p<8>;
+{sx_decl}    .reg .pred %p<8>;
     .reg .b16 %h<4>;
     .reg .b32 %r<48>;
     .reg .b64 %rd<32>;
@@ -396,13 +446,23 @@ pub fn module(k: &Kernel, tile: usize) -> String {
     ld.param.u32 %r5, [pnblk];
     ld.param.u32 %r6, [prb];
     mov.u32 %r7, %ctaid.x;
-    mov.u32 %r12, %tid.x;
-    // Row %r10 of this call and the first token %r11 of the tile.
-    div.u32 %r9, %r7, %r1;
-    mul.lo.u32 %r10, %r9, %r1;
+    mov.u32 %r32, %tid.x;
+    shr.u32 %r33, %r32, 5;
+    and.b32 %r12, %r32, 31;
+    // Row %r10 of this call (across WARPS warps/CTA) and the first token %r11 of the tile.
+    add.u32 %r34, %r1, {warps_m1};
+    div.u32 %r34, %r34, {WARPS};
+    div.u32 %r9, %r7, %r34;
+    mul.lo.u32 %r10, %r9, %r34;
     sub.u32 %r10, %r7, %r10;
+    mul.lo.u32 %r10, %r10, {WARPS};
+    add.u32 %r10, %r10, %r33;
+    setp.lt.u32 %p5, %r10, %r1;
     mul.lo.u32 %r11, %r9, {tile};
-    add.u32 %r8, %r3, %r10;
+    // Clamp row index for tail warps so they stay in-bounds and still hit bar.sync 0.
+    sub.u32 %r35, %r1, 1;
+    min.u32 %r8, %r10, %r35;
+    add.u32 %r8, %r3, %r8;
     mul.wide.u32 %rd4, %r8, %r6;
     add.u64 %rd5, %rd1, %rd4;
     mul.wide.u32 %rd14, %r12, {lane_bytes};
@@ -414,16 +474,16 @@ pub fn module(k: &Kernel, tile: usize) -> String {
     shr.u32 %r16, %r16, 4;
     mul.wide.u32 %rd7, %r12, 4;
     sub.u32 %r19, %r4, 1;
-{pointers}{sums}    mov.u64 %rd10, {block_start};
+{pointers}{sx_init}{sums}    mov.u64 %rd10, {block_start};
     mov.u32 %r13, {first};
 LOOP:
     setp.ge.u32 %p1, %r13, %r5;
     @%p1 bra REDUCE;
-{body}    add.u64 %rd10, %rd10, {stride};
+{coop_load}{body}    add.u64 %rd10, %rd10, {stride};
     add.u64 %rd14, %rd14, {stride};
     add.u64 %rd15, %rd15, {stride};
 {advance}    add.u32 %r13, %r13, {step};
-    bra LOOP;
+{end_barrier}    bra LOOP;
 REDUCE:
 {reduce}    setp.ne.u32 %p4, %r12, 0;
     @%p4 bra DONE;
@@ -431,6 +491,7 @@ REDUCE:
     ret;
 }}
 "#,
+        warps_m1 = WARPS - 1,
         body = body(k, tile)
     )
 }
@@ -515,6 +576,10 @@ mod tests {
                 }
                 if k.bs % 2 != 0 {
                     assert!(!src.contains("ld.global.u16"), "{ctx}: unaligned u16 load for block size {}", k.bs);
+                }
+                if k.be > 1 {
+                    assert!(src.contains(".shared .align 16 .b8 sx["), "{ctx}: missing shared x tile");
+                    assert!(src.contains("bar.sync 0;"), "{ctx}: missing CTA barrier");
                 }
             }
         }

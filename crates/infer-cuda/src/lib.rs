@@ -22,6 +22,7 @@ struct Api {
     device_get_count: unsafe extern "C" fn(*mut c_int) -> Res,
     device_get: unsafe extern "C" fn(*mut c_int, c_int) -> Res,
     device_get_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> Res,
+    device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> Res,
     ctx_create: unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> Res,
     ctx_set_current: unsafe extern "C" fn(*mut c_void) -> Res,
     ctx_destroy: unsafe extern "C" fn(*mut c_void) -> Res,
@@ -67,6 +68,7 @@ impl Api {
                 device_get_count: sym!(lib, b"cuDeviceGetCount\0"),
                 device_get: sym!(lib, b"cuDeviceGet\0"),
                 device_get_name: sym!(lib, b"cuDeviceGetName\0"),
+                device_get_attribute: sym!(lib, b"cuDeviceGetAttribute\0"),
                 ctx_create: sym!(lib, b"cuCtxCreate_v2\0"),
                 ctx_set_current: sym!(lib, b"cuCtxSetCurrent\0"),
                 ctx_destroy: sym!(lib, b"cuCtxDestroy_v2\0"),
@@ -111,6 +113,7 @@ pub struct Cuda {
     api: Api,
     ctx: *mut c_void,
     name: String,
+    cc: u32,
     budget: usize,
     state: Mutex<State>,
 }
@@ -177,10 +180,18 @@ pub fn open(sel: &str) -> Result<Arc<dyn Accel>, String> {
         let name = device_name(&api, ord).ok_or("cuDeviceGetName failed")?;
         let mut dev = 0;
         check((api.device_get)(&mut dev, ord)).ok_or("cuDeviceGet failed")?;
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76.
+        let (mut major, mut minor) = (5 as c_int, 2 as c_int);
+        let cc = if (api.device_get_attribute)(&mut major, 75, dev) == 0 && (api.device_get_attribute)(&mut minor, 76, dev) == 0 {
+            (major as u32) * 10 + (minor as u32)
+        } else {
+            52
+        };
         let mut ctx = std::ptr::null_mut();
         check((api.ctx_create)(&mut ctx, 0, dev)).ok_or("cuCtxCreate failed")?;
         // Built before the next call, so that an error from it destroys the context.
-        let mut cuda = Cuda { api, ctx, name, budget: 0, state: Mutex::new(State::default()) };
+        let mut cuda = Cuda { api, ctx, name, cc, budget: 0, state: Mutex::new(State::default()) };
+        log::debug!("cuda: {} cc={}", cuda.name, cuda.cc);
         let (mut free, mut total) = (0usize, 0usize);
         check((cuda.api.mem_get_info)(&mut free, &mut total)).ok_or("cuMemGetInfo failed")?;
         cuda.budget = std::env::var("DRAGGY_VRAM_MB")
@@ -315,8 +326,9 @@ impl Accel for Cuda {
                 (&mut a_nblk as *mut u32).cast(),
                 (&mut a_rb as *mut u32).cast(),
             ];
-            let grid = (rows * n.div_ceil(tile)) as c_uint;
-            let r = (self.api.launch)(f, grid, 1, 1, 32, 1, 1, 0, std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut());
+            let grid = (rows.div_ceil(ptx::WARPS) * n.div_ceil(tile)) as c_uint;
+            let block = (32 * ptx::WARPS) as c_uint;
+            let r = (self.api.launch)(f, grid, 1, 1, block, 1, 1, 0, std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut());
             // The copy back waits for the kernel and reports its errors, so there is no
             // separate synchronize, which would be one more round trip to the driver.
             let r = if r != 0 { r } else { (self.api.dtoh)(out.as_mut_ptr().cast(), yp, n * rows * 4) };
