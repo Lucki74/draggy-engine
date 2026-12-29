@@ -52,6 +52,17 @@ macro_rules! extra_kernels {
                         let q0 = vld1q_u8(w.add(16 + half_block * 32));
                         let q1 = vld1q_u8(w.add(16 + half_block * 32 + 16));
                         macro_rules! group {
+                            ($q:expr, 0) => {{
+                                let q = vreinterpretq_s8_u8(vandq_u8($q, mask));
+                                let x = vld1q_s8(a.add(4 + is * 16) as *const i8);
+                                let sc = *w.add(is);
+                                let dl = (sc & 0xF) as i32;
+                                let ml = (sc >> 4) as i32;
+                                let bsum = (a.add(260 + is * 2) as *const i16).read_unaligned() as i32;
+                                total = vmlaq_n_s32(total, $add(vdupq_n_s32(0), q, x), dl);
+                                offsets += bsum * ml;
+                                is += 1;
+                            }};
                             ($q:expr, $shift:expr) => {{
                                 let q = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<$shift>($q), mask));
                                 let x = vld1q_s8(a.add(4 + is * 16) as *const i8);
@@ -110,6 +121,15 @@ macro_rules! extra_kernels {
                         let q0 = vld1q_u8(w.add(32 + half_block * 32));
                         let q1 = vld1q_u8(w.add(32 + half_block * 32 + 16));
                         macro_rules! group {
+                            ($q:expr, $hm:expr, 0) => {{
+                                let lo = vandq_u8($q, mask);
+                                let sub = vbicq_u8(four, vtstq_u8($hm, vdupq_n_u8(bit)));
+                                let q = vsubq_s8(vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(sub));
+                                let x = vld1q_s8(a.add(4 + is * 16) as *const i8);
+                                let sc = (aux[is / 4] >> (8 * (is % 4))) as u8 as i8 as i32 - 32;
+                                total = vmlaq_n_s32(total, $add(vdupq_n_s32(0), q, x), sc);
+                                is += 1;
+                            }};
                             ($q:expr, $hm:expr, $shift:expr) => {{
                                 let lo = vandq_u8(vshrq_n_u8::<$shift>($q), mask);
                                 let sub = vbicq_u8(four, vtstq_u8($hm, vdupq_n_u8(bit)));
@@ -121,7 +141,7 @@ macro_rules! extra_kernels {
                             }};
                         }
                         macro_rules! pair {
-                            ($shift:expr) => {{
+                            ($shift:tt) => {{
                                 group!(q0, hm0, $shift);
                                 group!(q1, hm1, $shift);
                                 bit <<= 1;
