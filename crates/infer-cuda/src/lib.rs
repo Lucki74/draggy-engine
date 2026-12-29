@@ -22,14 +22,21 @@ struct Api {
     device_get_count: unsafe extern "C" fn(*mut c_int) -> Res,
     device_get: unsafe extern "C" fn(*mut c_int, c_int) -> Res,
     device_get_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> Res,
+    device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> Res,
     ctx_create: unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> Res,
     ctx_set_current: unsafe extern "C" fn(*mut c_void) -> Res,
     ctx_destroy: unsafe extern "C" fn(*mut c_void) -> Res,
+    stream_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> Res,
+    stream_destroy: unsafe extern "C" fn(*mut c_void) -> Res,
+    stream_sync: unsafe extern "C" fn(*mut c_void) -> Res,
     mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> Res,
     mem_alloc: unsafe extern "C" fn(*mut DevPtr, usize) -> Res,
     mem_free: unsafe extern "C" fn(DevPtr) -> Res,
+    mem_alloc_host: unsafe extern "C" fn(*mut *mut c_void, usize) -> Res,
+    mem_free_host: unsafe extern "C" fn(*mut c_void) -> Res,
     htod: unsafe extern "C" fn(DevPtr, *const c_void, usize) -> Res,
-    dtoh: unsafe extern "C" fn(*mut c_void, DevPtr, usize) -> Res,
+    htod_async: unsafe extern "C" fn(DevPtr, *const c_void, usize, *mut c_void) -> Res,
+    dtoh_async: unsafe extern "C" fn(*mut c_void, DevPtr, usize, *mut c_void) -> Res,
     module_load: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> Res,
     module_get_function: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> Res,
     launch: unsafe extern "C" fn(
@@ -67,14 +74,21 @@ impl Api {
                 device_get_count: sym!(lib, b"cuDeviceGetCount\0"),
                 device_get: sym!(lib, b"cuDeviceGet\0"),
                 device_get_name: sym!(lib, b"cuDeviceGetName\0"),
+                device_get_attribute: sym!(lib, b"cuDeviceGetAttribute\0"),
                 ctx_create: sym!(lib, b"cuCtxCreate_v2\0"),
                 ctx_set_current: sym!(lib, b"cuCtxSetCurrent\0"),
                 ctx_destroy: sym!(lib, b"cuCtxDestroy_v2\0"),
+                stream_create: sym!(lib, b"cuStreamCreate\0"),
+                stream_destroy: sym!(lib, b"cuStreamDestroy_v2\0"),
+                stream_sync: sym!(lib, b"cuStreamSynchronize\0"),
                 mem_get_info: sym!(lib, b"cuMemGetInfo_v2\0"),
                 mem_alloc: sym!(lib, b"cuMemAlloc_v2\0"),
                 mem_free: sym!(lib, b"cuMemFree_v2\0"),
+                mem_alloc_host: sym!(lib, b"cuMemAllocHost_v2\0"),
+                mem_free_host: sym!(lib, b"cuMemFreeHost\0"),
                 htod: sym!(lib, b"cuMemcpyHtoD_v2\0"),
-                dtoh: sym!(lib, b"cuMemcpyDtoH_v2\0"),
+                htod_async: sym!(lib, b"cuMemcpyHtoDAsync_v2\0"),
+                dtoh_async: sym!(lib, b"cuMemcpyDtoHAsync_v2\0"),
                 module_load: sym!(lib, b"cuModuleLoadData\0"),
                 module_get_function: sym!(lib, b"cuModuleGetFunction\0"),
                 launch: sym!(lib, b"cuLaunchKernel\0"),
@@ -97,8 +111,12 @@ struct State {
     tensors: Vec<Tensor>,
     /// Compiled kernels by type and tokens per warp.
     funcs: HashMap<(GgmlType, usize), *mut c_void>,
+    /// Grow-only device buffers for activations and outputs.
     x: Option<(DevPtr, usize)>,
     y: Option<(DevPtr, usize)>,
+    /// Grow-only pinned host staging buffers for async copies.
+    hx: Option<(*mut c_void, usize)>,
+    hy: Option<(*mut c_void, usize)>,
     used: usize,
     failed: bool,
 }
@@ -110,7 +128,9 @@ unsafe impl Send for State {}
 pub struct Cuda {
     api: Api,
     ctx: *mut c_void,
+    stream: *mut c_void,
     name: String,
+    cc: u32,
     budget: usize,
     state: Mutex<State>,
 }
@@ -120,11 +140,33 @@ unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
 
 impl Drop for Cuda {
-    /// Destroying the context frees its allocations and modules, so a program that loads
-    /// another model gets the memory back.
+    /// Synchronizes the stream, frees pinned host staging and scratch device buffers,
+    /// destroys the stream, then destroys the context (which frees weights and modules).
     fn drop(&mut self) {
-        // SAFETY: `ctx` came from cuCtxCreate and nothing can use it after this.
+        // SAFETY: `ctx` and `stream` came from CUDA driver creation calls and nothing can
+        // use them after Drop runs.
         unsafe {
+            let _ = (self.api.ctx_set_current)(self.ctx);
+            if !self.stream.is_null() {
+                let _ = (self.api.stream_sync)(self.stream);
+            }
+            if let Ok(mut st) = self.state.lock() {
+                if let Some((p, _)) = st.hx.take() {
+                    let _ = (self.api.mem_free_host)(p);
+                }
+                if let Some((p, _)) = st.hy.take() {
+                    let _ = (self.api.mem_free_host)(p);
+                }
+                if let Some((p, _)) = st.x.take() {
+                    let _ = (self.api.mem_free)(p);
+                }
+                if let Some((p, _)) = st.y.take() {
+                    let _ = (self.api.mem_free)(p);
+                }
+            }
+            if !self.stream.is_null() {
+                let _ = (self.api.stream_destroy)(self.stream);
+            }
             (self.api.ctx_destroy)(self.ctx);
         }
     }
@@ -177,10 +219,20 @@ pub fn open(sel: &str) -> Result<Arc<dyn Accel>, String> {
         let name = device_name(&api, ord).ok_or("cuDeviceGetName failed")?;
         let mut dev = 0;
         check((api.device_get)(&mut dev, ord)).ok_or("cuDeviceGet failed")?;
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76.
+        let (mut major, mut minor) = (5 as c_int, 2 as c_int);
+        let cc = if (api.device_get_attribute)(&mut major, 75, dev) == 0 && (api.device_get_attribute)(&mut minor, 76, dev) == 0 {
+            (major as u32) * 10 + (minor as u32)
+        } else {
+            52
+        };
         let mut ctx = std::ptr::null_mut();
         check((api.ctx_create)(&mut ctx, 0, dev)).ok_or("cuCtxCreate failed")?;
-        // Built before the next call, so that an error from it destroys the context.
-        let mut cuda = Cuda { api, ctx, name, budget: 0, state: Mutex::new(State::default()) };
+        // Built before subsequent fallible calls so Drop always destroys the context.
+        let mut cuda = Cuda { api, ctx, stream: std::ptr::null_mut(), name, cc, budget: 0, state: Mutex::new(State::default()) };
+        let mut stream = std::ptr::null_mut();
+        check((cuda.api.stream_create)(&mut stream, 0)).ok_or("cuStreamCreate failed")?;
+        cuda.stream = stream;
         let (mut free, mut total) = (0usize, 0usize);
         check((cuda.api.mem_get_info)(&mut free, &mut total)).ok_or("cuMemGetInfo failed")?;
         cuda.budget = std::env::var("DRAGGY_VRAM_MB")
@@ -188,6 +240,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn Accel>, String> {
             .and_then(|v| v.parse::<usize>().ok())
             .map(|mb| mb << 20)
             .unwrap_or(free.saturating_sub(256 << 20));
+        log::debug!("cuda: {} cc={}", cuda.name, cuda.cc);
         Ok(Arc::new(cuda))
     }
 }
@@ -224,8 +277,23 @@ impl Cuda {
             (self.api.mem_free)(p);
             *slot = None;
         }
-        let cap = need.max(1 << 16);
+        let cap = need.max(1 << 16).next_power_of_two();
         let p = self.alloc(cap)?;
+        *slot = Some((p, cap));
+        Some(p)
+    }
+
+    unsafe fn grow_host(&self, slot: &mut Option<(*mut c_void, usize)>, need: usize) -> Option<*mut c_void> {
+        if let Some((p, cap)) = *slot {
+            if cap >= need {
+                return Some(p);
+            }
+            (self.api.mem_free_host)(p);
+            *slot = None;
+        }
+        let cap = need.max(1 << 16).next_power_of_two();
+        let mut p = std::ptr::null_mut();
+        check((self.api.mem_alloc_host)(&mut p, cap))?;
         *slot = Some((p, cap));
         Some(p)
     }
@@ -285,14 +353,26 @@ impl Accel for Cuda {
             }
             let tile = if n == 1 { 1 } else { ptx::TILE };
             let Some(f) = self.func(&mut st, ty, tile) else { return false };
+            let x_bytes = n * cols * 4;
+            let y_bytes = n * rows * 4;
             let mut xs = st.x.take();
-            let xp = self.grow(&mut xs, n * cols * 4);
+            let xp = self.grow(&mut xs, x_bytes);
             st.x = xs;
             let mut ys = st.y.take();
-            let yp = self.grow(&mut ys, n * rows * 4);
+            let yp = self.grow(&mut ys, y_bytes);
             st.y = ys;
-            let (Some(xp), Some(yp)) = (xp, yp) else { return false };
-            if (self.api.htod)(xp, x.as_ptr().cast(), n * cols * 4) != 0 {
+            let mut hxs = st.hx.take();
+            let hxp = self.grow_host(&mut hxs, x_bytes);
+            st.hx = hxs;
+            let mut hys = st.hy.take();
+            let hyp = self.grow_host(&mut hys, y_bytes);
+            st.hy = hys;
+            let (Some(xp), Some(yp), Some(hxp), Some(hyp)) = (xp, yp, hxp, hyp) else { return false };
+            std::ptr::copy_nonoverlapping(x.as_ptr(), hxp.cast::<f32>(), n * cols);
+            let r = (self.api.htod_async)(xp, hxp, x_bytes, self.stream);
+            if r != 0 {
+                st.failed = true;
+                log::error!("cuda: HtoDAsync failed ({r})");
                 return false;
             }
             let mut a_w: DevPtr = wptr;
@@ -316,15 +396,15 @@ impl Accel for Cuda {
                 (&mut a_rb as *mut u32).cast(),
             ];
             let grid = (rows * n.div_ceil(tile)) as c_uint;
-            let r = (self.api.launch)(f, grid, 1, 1, 32, 1, 1, 0, std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut());
-            // The copy back waits for the kernel and reports its errors, so there is no
-            // separate synchronize, which would be one more round trip to the driver.
-            let r = if r != 0 { r } else { (self.api.dtoh)(out.as_mut_ptr().cast(), yp, n * rows * 4) };
+            let r = (self.api.launch)(f, grid, 1, 1, 32, 1, 1, 0, self.stream, args.as_mut_ptr(), std::ptr::null_mut());
+            let r = if r != 0 { r } else { (self.api.dtoh_async)(hyp, yp, y_bytes, self.stream) };
+            let r = if r != 0 { r } else { (self.api.stream_sync)(self.stream) };
             if r != 0 {
                 st.failed = true;
                 log::error!("cuda: a matrix product failed ({r})");
                 return false;
             }
+            std::ptr::copy_nonoverlapping(hyp.cast::<f32>(), out.as_mut_ptr(), n * rows);
         }
         true
     }
@@ -421,6 +501,34 @@ mod tests {
             for n in [1, 3, 8, 19] {
                 check_product(&*acc, id, ty, &data, cols, n, &mut seed);
             }
+        }
+    }
+
+    /// Exercises grow-only pinned host and device staging buffers past the 64 KiB initial cap.
+    #[test]
+    fn growing_buffers_match_cpu() {
+        let Ok(acc) = open("auto") else {
+            eprintln!("no CUDA device, skipping");
+            return;
+        };
+        let (rows, cols) = (37usize, 512usize);
+        let mut seed = 99u64;
+        let k = ptx::kernel(GgmlType::Q4K).unwrap();
+        let rb = cols / k.be * k.bs;
+        let mut data: Vec<u8> = (0..rows * rb).map(|_| lcg(&mut seed) as u8).collect();
+        for r in 0..rows {
+            for b in 0..cols / k.be {
+                for o in [0usize, 2] {
+                    let h = 0x3400u16 + (lcg(&mut seed) % 0x0400) as u16;
+                    let at = r * rb + b * k.bs + o;
+                    data[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        let id = acc.upload(GgmlType::Q4K, rows, cols, &data).expect("upload Q4K");
+        // n=1 -> 2 KiB, n=16 -> 32 KiB, n=64 -> 128 KiB (forces grow), n=128 -> 256 KiB (forces grow).
+        for n in [1usize, 16, 64, 128] {
+            check_product(&*acc, id, GgmlType::Q4K, &data, cols, n, &mut seed);
         }
     }
 }
