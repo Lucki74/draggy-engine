@@ -160,7 +160,7 @@ pub fn ptx_causal_gqa() -> String {
     .extern .shared .align 16 .b8 smem[];
     .reg .pred %p<8>;
     .reg .b32 %r<26>;
-    .reg .b64 %rd<16>;
+    .reg .b64 %rd<18>;
     .reg .f32 %f<20>;
 
     ld.param.u64 %rd1, [pq];
@@ -216,15 +216,15 @@ pub fn ptx_causal_gqa() -> String {
     sub.u32 %r19, %r18, %r6;
     selp.u32 %r19, 0, %r19, %p3;
 
-    // Shared memory accumulator base (in bytes).
-    mov.u32 %r20, smem;
+    // Shared memory accumulator base (64-bit under .address_size 64).
+    mov.u64 %rd16, smem;
     mov.u32 %r21, %r9;
 INIT_LOOP:
     setp.ge.u32 %p5, %r21, %r3;
     @%p5 bra INIT_DONE;
-    shl.b32 %r22, %r21, 2;
-    add.u32 %r22, %r20, %r22;
-    st.shared.f32 [%r22], 0f00000000;
+    mul.wide.u32 %rd17, %r21, 4;
+    add.u64 %rd17, %rd16, %rd17;
+    st.shared.f32 [%rd17], 0f00000000;
     add.u32 %r21, %r21, 32;
     bra INIT_LOOP;
 INIT_DONE:
@@ -315,15 +315,14 @@ NO_CAP:
 ACC_LOOP:
     setp.ge.u32 %p5, %r21, %r3;
     @%p5 bra ACC_DONE;
-    shl.b32 %r22, %r21, 2;
-    add.u32 %r22, %r20, %r22;
-    ld.shared.f32 %f16, [%r22];
     mul.wide.u32 %rd12, %r21, 4;
+    add.u64 %rd17, %rd16, %rd12;
+    ld.shared.f32 %f16, [%rd17];
     add.u64 %rd15, %rd11, %rd12;
     ld.global.f32 %f17, [%rd15];
     mul.f32 %f16, %f16, %f14;
     fma.rn.f32 %f16, %f17, %f15, %f16;
-    st.shared.f32 [%r22], %f16;
+    st.shared.f32 [%rd17], %f16;
     add.u32 %r21, %r21, 32;
     bra ACC_LOOP;
 ACC_DONE:
@@ -339,12 +338,11 @@ POS_DONE:
 OUT_LOOP:
     setp.ge.u32 %p5, %r21, %r3;
     @%p5 bra DONE;
-    shl.b32 %r22, %r21, 2;
-    add.u32 %r22, %r20, %r22;
-    ld.shared.f32 %f16, [%r22];
+    mul.wide.u32 %rd12, %r21, 4;
+    add.u64 %rd17, %rd16, %rd12;
+    ld.shared.f32 %f16, [%rd17];
     mul.f32 %f16, %f16, %f18;
     @!%p2 bra NO_GATE;
-    mul.wide.u32 %rd12, %r21, 4;
     add.u64 %rd13, %rd6, %rd12;
     ld.global.f32 %f19, [%rd13];
     mul.f32 %f19, %f19, {neg_log2e};
@@ -353,7 +351,6 @@ OUT_LOOP:
     div.rn.f32 %f19, 0f3F800000, %f19;
     mul.f32 %f16, %f16, %f19;
 NO_GATE:
-    mul.wide.u32 %rd12, %r21, 4;
     add.u64 %rd13, %rd7, %rd12;
     st.global.f32 [%rd13], %f16;
     add.u32 %r21, %r21, 32;
