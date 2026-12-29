@@ -334,12 +334,17 @@ mod tests {
             return;
         };
         // (type, offsets of f16 scale fields inside a block)
-        let cases: [(GgmlType, &[usize]); 8] = [
+        let cases: [(GgmlType, &[usize]); 13] = [
             (GgmlType::F32, &[]),
             (GgmlType::F16, &[0]),
             (GgmlType::Q8_0, &[0]),
             (GgmlType::Q4_0, &[0]),
             (GgmlType::Q5_0, &[0]),
+            (GgmlType::Mxfp4, &[]),
+            (GgmlType::Iq4Nl, &[0]),
+            (GgmlType::Iq4Xs, &[0]),
+            (GgmlType::Q2K, &[80, 82]),
+            (GgmlType::Q3K, &[108]),
             (GgmlType::Q4K, &[0, 2]),
             (GgmlType::Q5K, &[0, 2]),
             (GgmlType::Q6K, &[208]),
@@ -353,6 +358,13 @@ mod tests {
             if ty == GgmlType::F32 {
                 for c in data.chunks_exact_mut(4) {
                     c.copy_from_slice(&((lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).to_le_bytes());
+                }
+            }
+            if ty == GgmlType::Mxfp4 {
+                for r in 0..rows {
+                    for b in 0..cols / k.be {
+                        data[r * rb + b * k.bs] = 120 + (lcg(&mut seed) % 9) as u8;
+                    }
                 }
             }
             for r in 0..rows {

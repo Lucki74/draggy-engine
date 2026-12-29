@@ -133,10 +133,172 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
     }
     return d * s;",
         },
+        GgmlType::Mxfp4 => Kernel {
+            bs: 17,
+            be: 32,
+            body: "
+    let e = b8(base);
+    let d = bitcast<f32>(select((e - 1u) << 23u, 0x00200000u << (e & 1u), e < 2u));
+    var kv = array<f32, 16>(0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+    var s = 0.0;
+    for (var j = 0u; j < 16u; j++) {
+        let q = b8(base + 1u + j);
+        s += kv[q & 15u] * x[xo + j] + kv[q >> 4u] * x[xo + j + 16u];
+    }
+    return d * s;",
+        },
+        GgmlType::Iq4Nl => Kernel {
+            bs: 18,
+            be: 32,
+            body: "
+    var kv = array<f32, 16>(-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+    var s = 0.0;
+    for (var j = 0u; j < 16u; j++) {
+        let q = b8(base + 2u + j);
+        s += kv[q & 15u] * x[xo + j] + kv[q >> 4u] * x[xo + j + 16u];
+    }
+    return h16(base) * s;",
+        },
+        GgmlType::Iq4Xs => Kernel {
+            bs: 136,
+            be: 256,
+            body: "
+    let d = h16(base);
+    let sh = b8(base + 2u) | (b8(base + 3u) << 8u);
+    var kv = array<f32, 16>(-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0);
+    var s = 0.0;
+    for (var ib = 0u; ib < 8u; ib++) {
+        let sl = b8(base + 4u + (ib >> 1u));
+        let ls = ((sl >> ((ib & 1u) * 4u)) & 15u) | (((sh >> (2u * ib)) & 3u) << 4u);
+        let dl = d * (f32(ls) - 32.0);
+        let qb = base + 8u + ib * 16u;
+        let xb = xo + ib * 32u;
+        var bs = 0.0;
+        for (var j = 0u; j < 16u; j++) {
+            let q = b8(qb + j);
+            bs += kv[q & 15u] * x[xb + j] + kv[q >> 4u] * x[xb + j + 16u];
+        }
+        s += dl * bs;
+    }
+    return s;",
+        },
+        GgmlType::Q2K => Kernel {
+            bs: 84,
+            be: 256,
+            body: "
+    let d = h16(base + 80u);
+    let dmin = h16(base + 82u);
+    var is = 0u;
+    var yi = 0u;
+    var sum = 0.0;
+    for (var n = 0u; n < 2u; n++) {
+        let qq = base + 16u + n * 32u;
+        for (var sh = 0u; sh < 4u; sh++) {
+            let shift = sh * 2u;
+            for (var hf = 0u; hf < 2u; hf++) {
+                let sc = b8(base + is);
+                is += 1u;
+                let dl = d * f32(sc & 15u);
+                let ml = dmin * f32(sc >> 4u);
+                var sq = 0.0;
+                var sx = 0.0;
+                for (var l = 0u; l < 16u; l++) {
+                    let xv = x[xo + yi];
+                    yi += 1u;
+                    sq += f32((b8(qq + hf * 16u + l) >> shift) & 3u) * xv;
+                    sx += xv;
+                }
+                sum += dl * sq - ml * sx;
+            }
+        }
+    }
+    return sum;",
+        },
+        GgmlType::Q3K => Kernel {
+            bs: 110,
+            be: 256,
+            body: "
+    let d_all = h16(base + 108u);
+    let a0 = u32le(base + 96u);
+    let a1 = u32le(base + 100u);
+    let tmp = u32le(base + 104u);
+    let k1 = 0x03030303u;
+    let k2 = 0x0f0f0f0fu;
+    var aux = array<u32, 4>(
+        (a0 & k2) | ((tmp & k1) << 4u),
+        (a1 & k2) | (((tmp >> 2u) & k1) << 4u),
+        ((a0 >> 4u) & k2) | (((tmp >> 4u) & k1) << 4u),
+        ((a1 >> 4u) & k2) | (((tmp >> 6u) & k1) << 4u),
+    );
+    var is = 0u;
+    var yi = 0u;
+    var m = 1u;
+    var sum = 0.0;
+    for (var n = 0u; n < 2u; n++) {
+        let qq = base + 32u + n * 32u;
+        for (var sh = 0u; sh < 4u; sh++) {
+            let shift = sh * 2u;
+            for (var hf = 0u; hf < 2u; hf++) {
+                let sv = i32((aux[is >> 2u] >> ((is & 3u) * 8u)) & 255u);
+                is += 1u;
+                let dl = d_all * f32(select(sv, sv - 256, sv > 127) - 32);
+                var bs = 0.0;
+                for (var l = 0u; l < 16u; l++) {
+                    let lo = i32((b8(qq + hf * 16u + l) >> shift) & 3u);
+                    let sub = select(4, 0, (b8(base + hf * 16u + l) & m) != 0u);
+                    bs += f32(lo - sub) * x[xo + yi];
+                    yi += 1u;
+                }
+                sum += dl * bs;
+            }
+            m = m << 1u;
+        }
+    }
+    return sum;",
+        },
         _ => return None,
     })
 }
 
 pub fn source(k: &Kernel) -> String {
     include_str!("shader.wgsl").replace("@BS@", &k.bs.to_string()).replace("@BE@", &k.be.to_string()).replace("@BODY@", k.body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [GgmlType; 14] = [
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::Bf16,
+        GgmlType::Q8_0,
+        GgmlType::Q4_0,
+        GgmlType::Q5_0,
+        GgmlType::Mxfp4,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq4Xs,
+        GgmlType::Q2K,
+        GgmlType::Q3K,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+    ];
+
+    #[test]
+    fn wgsl_kernel_layouts_match_core() {
+        for ty in ALL {
+            let k = kernel(ty).unwrap_or_else(|| panic!("missing WGSL kernel for {ty:?}"));
+            assert_eq!(k.bs, ty.type_size(), "{ty:?} block bytes");
+            assert_eq!(k.be, ty.block_size(), "{ty:?} block elems");
+            let src = source(&k);
+            assert!(!src.contains("@BS@") && !src.contains("@BE@") && !src.contains("@BODY@"), "{ty:?} unreplaced placeholder");
+            let opens = src.bytes().filter(|&b| b == b'{').count();
+            let closes = src.bytes().filter(|&b| b == b'}').count();
+            assert_eq!(opens, closes, "{ty:?} unbalanced braces");
+            let popens = src.bytes().filter(|&b| b == b'(').count();
+            let pcloses = src.bytes().filter(|&b| b == b')').count();
+            assert_eq!(popens, pcloses, "{ty:?} unbalanced parens");
+        }
+    }
 }
