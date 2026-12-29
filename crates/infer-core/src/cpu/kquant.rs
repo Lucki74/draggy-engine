@@ -6,6 +6,9 @@ use super::{Cpu, Level};
 use crate::quant::GgmlType;
 
 #[cfg(target_arch = "aarch64")]
+#[path = "neon_iq23.rs"]
+mod neon_iq23;
+#[cfg(target_arch = "aarch64")]
 #[path = "neon_kquant_extra.rs"]
 mod neon_kquant_extra;
 #[cfg(target_arch = "aarch64")]
@@ -74,8 +77,8 @@ impl Kernel {
     /// None when there is no kernel for the type at this level.
     pub fn new(cpu: Cpu, ty: GgmlType) -> Option<Kernel> {
         use GgmlType::*;
-        let known = matches!(ty, Q2K | Q3K | Q4K | Q5K | Q6K | Iq4Xs) && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
-            || matches!(ty, Iq3Xxs | Iq3S | Iq2Xxs | Iq2Xs | Iq2S) && cfg!(target_arch = "x86_64")
+        let known = matches!(ty, Q2K | Q3K | Q4K | Q5K | Q6K | Iq4Xs | Iq3Xxs | Iq3S | Iq2Xxs | Iq2Xs | Iq2S)
+            && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
             || matches!(ty, Tq1_0 | Tq2_0 | Iq1S | Iq1M) && cfg!(target_arch = "aarch64");
         (known && cpu.level() != Level::Plain).then_some(Kernel {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -252,6 +255,11 @@ impl Kernel {
                 (Level::Dotprod, GgmlType::Tq2_0) => neon_ultra::dotprod::dot_tq2_0(w, a, blocks),
                 (Level::Dotprod, GgmlType::Iq1S) => neon_ultra::dotprod::dot_iq1s(w, a, blocks),
                 (Level::Dotprod, GgmlType::Iq1M) => neon_ultra::dotprod::dot_iq1m(w, a, blocks),
+                (Level::Dotprod, GgmlType::Iq2Xxs) => neon_iq23::dotprod::dot_iq2xxs(w, a, blocks),
+                (Level::Dotprod, GgmlType::Iq2Xs) => neon_iq23::dotprod::dot_iq2xs(w, a, blocks),
+                (Level::Dotprod, GgmlType::Iq2S) => neon_iq23::dotprod::dot_iq2s(w, a, blocks),
+                (Level::Dotprod, GgmlType::Iq3Xxs) => neon_iq23::dotprod::dot_iq3xxs(w, a, blocks),
+                (Level::Dotprod, GgmlType::Iq3S) => neon_iq23::dotprod::dot_iq3s(w, a, blocks),
                 (Level::Dotprod, GgmlType::Q4K) => dotprod::dot_q4k(w, a, blocks),
                 (Level::Dotprod, GgmlType::Q5K) => dotprod::dot_q5k(w, a, blocks),
                 (Level::Dotprod, GgmlType::Q6K) => dotprod::dot_q6k(w, a, blocks),
@@ -262,6 +270,11 @@ impl Kernel {
                 (_, GgmlType::Tq2_0) => neon_ultra::base::dot_tq2_0(w, a, blocks),
                 (_, GgmlType::Iq1S) => neon_ultra::base::dot_iq1s(w, a, blocks),
                 (_, GgmlType::Iq1M) => neon_ultra::base::dot_iq1m(w, a, blocks),
+                (_, GgmlType::Iq2Xxs) => neon_iq23::base::dot_iq2xxs(w, a, blocks),
+                (_, GgmlType::Iq2Xs) => neon_iq23::base::dot_iq2xs(w, a, blocks),
+                (_, GgmlType::Iq2S) => neon_iq23::base::dot_iq2s(w, a, blocks),
+                (_, GgmlType::Iq3Xxs) => neon_iq23::base::dot_iq3xxs(w, a, blocks),
+                (_, GgmlType::Iq3S) => neon_iq23::base::dot_iq3s(w, a, blocks),
                 (_, GgmlType::Q4K) => base::dot_q4k(w, a, blocks),
                 (_, GgmlType::Q5K) => base::dot_q5k(w, a, blocks),
                 (_, GgmlType::Q6K) => base::dot_q6k(w, a, blocks),
