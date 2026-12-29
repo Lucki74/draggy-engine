@@ -6,6 +6,25 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const APP_DIR: &str = "draggy-engine";
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
+fn read_config(p: &Path) -> Result<Config> {
+    use std::io::Read;
+    let file = match std::fs::File::open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut b = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(
+            Error::new(Code::Config, "config file is too large").with_detail(format!("{}: exceeds {MAX_CONFIG_BYTES} bytes", p.display()))
+        );
+    }
+    serde_json::from_slice(&b)
+        .map_err(|e| Error::new(Code::Config, "config file is not valid").with_detail(format!("{}: {e}", p.display())))
+}
 
 /// `DRAGGY_ENGINE_HOME` overrides the platform default.
 pub fn data_dir() -> PathBuf {
@@ -91,13 +110,7 @@ impl Config {
     }
 
     pub fn load() -> Result<Config> {
-        let p = Self::path();
-        match std::fs::read(&p) {
-            Ok(b) => serde_json::from_slice(&b)
-                .map_err(|e| Error::new(Code::Config, "config file is not valid").with_detail(format!("{}: {e}", p.display()))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(e.into()),
-        }
+        read_config(&Self::path())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -216,5 +229,15 @@ mod export_tests {
         assert_eq!(std::fs::read_to_string(data.join("config.json")).unwrap(), "{}");
         assert_eq!(export(&data, &data.join("models"), &out).unwrap(), 1);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn load_rejects_oversized_config_file() {
+        let path = std::env::temp_dir().join(format!("draggy-cfg-limit-{}.json", std::process::id()));
+        std::fs::write(&path, vec![b' '; (MAX_CONFIG_BYTES + 1) as usize]).unwrap();
+        let e = read_config(&path).unwrap_err();
+        assert_eq!(e.code, Code::Config);
+        assert!(e.detail.contains("exceeds"), "{e} {}", e.detail);
+        let _ = std::fs::remove_file(&path);
     }
 }
