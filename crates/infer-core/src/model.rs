@@ -1245,9 +1245,35 @@ impl Model {
         if x.n_expert > 0 && (x.n_expert_used == 0 || x.n_expert_used > x.n_expert) {
             return Err(Error::new(Code::GgufCorrupt, "invalid expert counts"));
         }
-        let embd = off(src.mat("token_embd.weight", n_embd, n_vocab)?);
+        let split = acc
+            .as_ref()
+            .and_then(|a| a.memory_budget())
+            .filter(|_| x.n_expert == 0 && x.gemma4.is_none() && x.nemochonk.is_none() && n_layer > 0)
+            .map(|vram_available| {
+                let layer_bytes = (0..n_layer).map(|i| layer_weight_bytes(&src, i)).collect();
+                let tied_output = !src.has("output.weight");
+                let kv_per_token = (n_layer as u64) * 2 * (n_head_kv * head_dim) as u64 * 4;
+                crate::plan::plan_dense_split(&crate::plan::DenseSplitInputs {
+                    layer_bytes,
+                    embd_bytes: tensor_bytes(&src, "token_embd.weight"),
+                    output_bytes: if tied_output { 0 } else { tensor_bytes(&src, "output.weight") },
+                    tied_output,
+                    projector_bytes: 0,
+                    kv_per_token,
+                    state_bytes: 0,
+                    n_ctx: n_ctx_train.min(4096),
+                    vram_available,
+                    vram_reserve: 0,
+                    ram_available: crate::hardware::ram_available(),
+                    ram_reserve: 0,
+                    scratch_bytes: 64 << 20,
+                })
+            });
+        let embd_acc = split.as_ref().map_or(acc.as_ref(), |s| if s.gpu_embd { acc.as_ref() } else { None });
+        let out_acc = split.as_ref().map_or(acc.as_ref(), |s| if s.gpu_output { acc.as_ref() } else { None });
+        let embd = src.mat("token_embd.weight", n_embd, n_vocab)?.offload(embd_acc);
         let out = if src.has("output.weight") {
-            off(src.mat("output.weight", n_embd, n_vocab)?)
+            src.mat("output.weight", n_embd, n_vocab)?.offload(out_acc)
         } else {
             Mat {
                 bytes: embd.bytes.clone(),
@@ -1281,6 +1307,8 @@ impl Model {
         // Grows with the layers that the file really has.
         let mut layers = Vec::new();
         for i in 0..n_plain {
+            let layer_acc = select_layer_acc(split.as_ref(), i, acc.as_ref());
+            let off = |m: Mat| m.offload(layer_acc);
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
                 Some(plan) if plan.layers[i] => {
@@ -2375,6 +2403,44 @@ impl Turns {
     }
 }
 
+/// Returns the accelerator to use for transformer layer `layer` under an optional split plan.
+/// When `split` is `None`, all layers receive `acc` (preserving greedy fallback behavior).
+fn select_layer_acc<'a>(
+    split: Option<&crate::plan::DenseLayerSplit>,
+    layer: usize,
+    acc: Option<&'a Arc<dyn Accel>>,
+) -> Option<&'a Arc<dyn Accel>> {
+    match split {
+        Some(s) if s.layer_placement(layer) == crate::plan::Placement::Cpu => None,
+        _ => acc,
+    }
+}
+
+fn tensor_bytes(src: &Src, name: &str) -> u64 {
+    match src {
+        Src::Gguf(g) => g.tensor(name).map_or(0, |t| t.nbytes),
+        Src::St(c) => hf_name(name).and_then(|n| c.tensor(&n)).map_or(0, |(_, t)| (t.end - t.start) as u64),
+    }
+}
+
+fn layer_weight_bytes(src: &Src, layer: usize) -> u64 {
+    match src {
+        Src::Gguf(g) => {
+            let prefix = format!("blk.{layer}.");
+            g.tensors.iter().filter(|t| t.name.starts_with(&prefix)).map(|t| t.nbytes).fold(0u64, u64::saturating_add)
+        }
+        Src::St(c) => {
+            let prefix = format!("model.layers.{layer}.");
+            c.shards
+                .iter()
+                .flat_map(|s| s.tensors.iter())
+                .filter(|t| t.name.starts_with(&prefix))
+                .map(|t| (t.end - t.start) as u64)
+                .fold(0u64, u64::saturating_add)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2644,5 +2710,54 @@ mod tests {
         };
         let local: Vec<bool> = (0..12).map(|i| hp.layer_is_local(i)).collect();
         assert_eq!(local, [true, true, true, true, true, false, true, true, true, true, true, false]);
+    }
+
+    struct BudgetAccel(Option<u64>);
+
+    impl Accel for BudgetAccel {
+        fn name(&self) -> String {
+            "fake".into()
+        }
+        fn upload(&self, _: GgmlType, _: usize, _: usize, _: &[u8]) -> Option<u64> {
+            Some(1)
+        }
+        fn matmul(&self, _: u64, _: usize, _: usize, _: &[f32], _: usize, _: &mut [f32]) -> bool {
+            false
+        }
+        fn memory_budget(&self) -> Option<u64> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn select_layer_acc_keeps_layers_contiguous_and_respects_none_budget() {
+        let acc: Arc<dyn Accel> = Arc::new(BudgetAccel(Some(1 << 30)));
+        // When split is None (e.g. backend returned memory_budget() == None), every layer gets acc.
+        for i in 0..8 {
+            assert!(select_layer_acc(None, i, Some(&acc)).is_some());
+        }
+        // Under a split plan, only layers 0..gpu_layers receive acc; no mid-layer split possible.
+        let split = crate::plan::plan_dense_split(&crate::plan::DenseSplitInputs {
+            layer_bytes: vec![200 << 20; 8],
+            embd_bytes: 100 << 20,
+            output_bytes: 100 << 20,
+            tied_output: false,
+            projector_bytes: 0,
+            kv_per_token: 0,
+            state_bytes: 0,
+            n_ctx: 1024,
+            vram_available: 1 << 30,
+            vram_reserve: 0,
+            ram_available: 16 << 30,
+            ram_reserve: 0,
+            scratch_bytes: 64 << 20,
+        });
+        assert!(split.gpu_layers > 0 && split.gpu_layers < 8);
+        for i in 0..split.gpu_layers {
+            assert!(select_layer_acc(Some(&split), i, Some(&acc)).is_some(), "layer {i}");
+        }
+        for i in split.gpu_layers..8 {
+            assert!(select_layer_acc(Some(&split), i, Some(&acc)).is_none(), "layer {i}");
+        }
     }
 }

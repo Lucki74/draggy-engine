@@ -10,21 +10,40 @@ pub struct Counted {
     inner: Arc<dyn Accel>,
     offered: AtomicU64,
     taken: AtomicU64,
+    gpu_layers: AtomicU64,
+    total_layers: AtomicU64,
 }
 
 impl Counted {
     pub fn new(inner: Arc<dyn Accel>) -> Arc<Counted> {
-        Arc::new(Counted { inner, offered: AtomicU64::new(0), taken: AtomicU64::new(0) })
+        Arc::new(Counted {
+            inner,
+            offered: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            gpu_layers: AtomicU64::new(0),
+            total_layers: AtomicU64::new(0),
+        })
+    }
+
+    /// Records how many contiguous transformer layers were placed on the GPU.
+    #[allow(dead_code)]
+    pub fn record_layers(&self, gpu: usize, total: usize) {
+        self.gpu_layers.store(gpu as u64, Relaxed);
+        self.total_layers.store(total as u64, Relaxed);
     }
 
     /// Where the weights of the loaded model ended up.
     pub fn summary(&self) -> String {
         let mib = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
         let (offered, taken) = (self.offered.load(Relaxed), self.taken.load(Relaxed));
+        let layers = match self.total_layers.load(Relaxed) {
+            0 => String::new(),
+            total => format!(" ({}/{total} layers)", self.gpu_layers.load(Relaxed)),
+        };
         match offered - taken {
-            0 => format!("all {} MiB of the matrix weights are on {}", mib(&self.offered), self.name()),
+            0 => format!("all {} MiB of the matrix weights are on {}{layers}", mib(&self.offered), self.name()),
             rest => format!(
-                "{} of {} MiB of the matrix weights are on {}, and {} MiB run on the CPU",
+                "{} of {} MiB of the matrix weights are on {}{layers}, and {} MiB run on the CPU",
                 mib(&self.taken),
                 mib(&self.offered),
                 self.name(),
@@ -50,6 +69,10 @@ impl Accel for Counted {
 
     fn matmul(&self, id: u64, row0: usize, rows: usize, x: &[f32], n: usize, out: &mut [f32]) -> bool {
         self.inner.matmul(id, row0, rows, x, n, out)
+    }
+
+    fn memory_budget(&self) -> Option<u64> {
+        self.inner.memory_budget()
     }
 }
 
@@ -84,5 +107,8 @@ mod tests {
         assert_eq!(acc.summary(), "all 2 MiB of the matrix weights are on small");
         assert!(acc.upload(GgmlType::F32, 1, 1, &data).is_none());
         assert_eq!(acc.summary(), "2 of 4 MiB of the matrix weights are on small, and 2 MiB run on the CPU");
+        acc.record_layers(12, 32);
+        assert_eq!(acc.summary(), "2 of 4 MiB of the matrix weights are on small (12/32 layers), and 2 MiB run on the CPU");
+        assert_eq!(acc.memory_budget(), None);
     }
 }
