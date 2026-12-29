@@ -230,12 +230,12 @@ mod tests {
         assert_eq!(e8m0_half(128), 1.0);
         assert_eq!(e8m0_half(255), 2f32.powi(127));
 
-        let mut act = vec![0x7fu8; 1 + 34];
+        let mut act = [0x7fu8; 1 + 34];
         set_scales(&mut act[1..], 34, &[0]);
 
         // MXFP4 max-magnitude weights across edge exponents.
         for e in [0u8, 1, 2, 127, 128, 255] {
-            let mut w = vec![0x77u8; 1 + 17];
+            let mut w = [0x77u8; 1 + 17];
             w[1] = e;
             let want = vec_dot(GgmlType::Mxfp4, &w[1..], &act[1..], 32);
             for dots in modules() {
