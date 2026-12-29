@@ -1,12 +1,25 @@
-//! CUDA whole-token `GraphDevice` MVP (PR-1: allocator, stream, elementwise ops, validator).
+//! CUDA whole-token `GraphDevice` MVP (dense single-stream Llama/Qwen with zero H2D/D2H
+//! between layers).
 
 pub mod attention;
 pub mod buf;
+pub mod matmul;
 pub mod ops;
 
-use infer_core::graph::{Decoder, DecoderEntry, DecoderFfn, DecoderMixer, GraphDevice, GraphModel, LoadError};
+use crate::ptx;
+use attention::{kv_total_bytes, AttentionOps, AttnParams, KvCache};
+use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, GraphApi, Stream, ALIGN};
+use infer_core::graph::{
+    Decoder, DecoderEntry, DecoderFfn, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, QueryGrowth,
+    StepTime, Timing, Weight,
+};
 use infer_core::quant::GgmlType;
-use std::sync::Arc;
+use matmul::MatmulOps;
+use ops::Ops;
+use std::ffi::{c_int, c_void};
+use std::sync::{Arc, Mutex};
+
+const MAX_BATCH: usize = 64;
 
 /// Returns whether a weight quantization type is supported by the CUDA graph MVP.
 pub fn is_supported_weight(ty: GgmlType) -> bool {
@@ -33,6 +46,9 @@ pub fn validate_decoder(dec: &Decoder) -> Result<(), LoadError> {
         }
         match &layer.mixer {
             DecoderMixer::Attention(a) => {
+                if a.gated {
+                    return Err(LoadError::Unsupported(format!("layer {i}: gated query attention not yet wired in CUDA graph MVP")));
+                }
                 for (name, ty) in [("wq", a.wq.ty), ("wk", a.wk.ty), ("wv", a.wv.ty), ("wo", a.wo.ty)] {
                     if !is_supported_weight(ty) {
                         return Err(LoadError::Unsupported(format!("layer {i} {name}: unsupported type {ty:?}")));
@@ -59,14 +75,548 @@ pub fn validate_decoder(dec: &Decoder) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// CUDA `GraphDevice` skeleton (full forward loop lands in PR-2/PR-3).
-#[derive(Default)]
-pub struct CudaGraphDevice;
+/// Opens the CUDA whole-token `GraphDevice` on device ordinal `sel` (`""` or `"auto"` = 0).
+pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
+    let api = Arc::new(GraphApi::load()?);
+    let ord: c_int = match sel.trim() {
+        "" | "auto" => 0,
+        s => s.parse().map_err(|_| format!("no CUDA device '{s}'"))?,
+    };
+    // SAFETY: documented driver calls; `CudaGraphDevice` destroys `ctx` on drop.
+    unsafe {
+        if (api.init)(0) != 0 {
+            return Err("cuInit failed".into());
+        }
+        let mut n = 0;
+        if (api.device_get_count)(&mut n) != 0 {
+            return Err("cuDeviceGetCount failed".into());
+        }
+        if ord < 0 || ord >= n {
+            return Err(format!("no CUDA device '{sel}' ({n} found)"));
+        }
+        let name = api.device_name(ord).ok_or("cuDeviceGetName failed")?;
+        let mut dev = 0;
+        if (api.device_get)(&mut dev, ord) != 0 {
+            return Err("cuDeviceGet failed".into());
+        }
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76.
+        let (mut major, mut minor) = (5 as c_int, 2 as c_int);
+        let cc = if (api.device_get_attribute)(&mut major, 75, dev) == 0 && (api.device_get_attribute)(&mut minor, 76, dev) == 0 {
+            (major as u32) * 10 + (minor as u32)
+        } else {
+            52
+        };
+        let use_dp4a = cc >= 61 && std::env::var_os("DRAGGY_CUDA_NO_DP4A").is_none();
+        let mut ctx = std::ptr::null_mut();
+        if (api.ctx_create)(&mut ctx, 0, dev) != 0 {
+            return Err("cuCtxCreate failed".into());
+        }
+        let (mut free, mut total) = (0usize, 0usize);
+        if (api.mem_get_info)(&mut free, &mut total) != 0 {
+            let _ = (api.ctx_destroy)(ctx);
+            return Err("cuMemGetInfo failed".into());
+        }
+        let ov = std::env::var("DRAGGY_VRAM_MB").ok();
+        let budget = vram_budget_bytes(ov.as_deref(), free);
+        Ok(Arc::new(CudaGraphDevice { api, ctx, name, use_dp4a, budget, lock: Mutex::new(()) }))
+    }
+}
+
+pub struct CudaGraphDevice {
+    api: Arc<GraphApi>,
+    ctx: *mut c_void,
+    name: String,
+    use_dp4a: bool,
+    budget: usize,
+    lock: Mutex<()>,
+}
+
+// SAFETY: driver context is serialized via `lock` and destroyed on drop.
+unsafe impl Send for CudaGraphDevice {}
+unsafe impl Sync for CudaGraphDevice {}
+
+impl Drop for CudaGraphDevice {
+    fn drop(&mut self) {
+        // SAFETY: `ctx` was created by `open` and nothing references it after drop.
+        unsafe {
+            let _ = (self.api.ctx_destroy)(self.ctx);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DevWeight {
+    ptr: DevPtr,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+}
+
+struct DevView {
+    inv_freq: DevPtr,
+    n_rot: usize,
+    rope_mscale: f32,
+    window: u32,
+}
+
+struct DevLayer {
+    attn_norm: DevPtr,
+    wq: DevWeight,
+    wk: DevWeight,
+    wv: DevWeight,
+    wo: DevWeight,
+    q_norm: Option<DevPtr>,
+    k_norm: Option<DevPtr>,
+    attn_post_norm: Option<DevPtr>,
+    view: usize,
+    ffn_norm: DevPtr,
+    gate: DevWeight,
+    up: DevWeight,
+    down: DevWeight,
+    ffn_post_norm: Option<DevPtr>,
+}
+
+struct LoadedModel {
+    api: Arc<GraphApi>,
+    ctx: *mut c_void,
+    name: String,
+    budget: usize,
+    pool: DevPool,
+    ops: Ops,
+    attn: AttentionOps,
+    matmul: MatmulOps,
+    n_embd: usize,
+    n_ff: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    n_vocab: usize,
+    eps: f32,
+    attn_scale: f32,
+    attn_softcap: f32,
+    halves: bool,
+    gelu: bool,
+    query_growth: Option<QueryGrowth>,
+    views: Vec<DevView>,
+    layers: Vec<DevLayer>,
+    out_norm: DevPtr,
+    out: DevWeight,
+    lock: Mutex<()>,
+}
+
+// SAFETY: all GPU launches serialize through `lock` with `ctx` made current.
+unsafe impl Send for LoadedModel {}
+unsafe impl Sync for LoadedModel {}
+
+fn f32_bytes(s: &[f32]) -> &[u8] {
+    // SAFETY: f32 slice is initialized POD bytes.
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
+}
+
+fn f32_bytes_mut(s: &mut [f32]) -> &mut [u8] {
+    // SAFETY: f32 slice is initialized POD bytes with exclusive access.
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), std::mem::size_of_val(s)) }
+}
+
+fn aligned(bytes: usize) -> Result<usize, LoadError> {
+    align_up(bytes.max(1), ALIGN).ok_or_else(|| LoadError::Unsupported("weight size overflow".into()))
+}
+
+fn weight_bytes(dec: &Decoder) -> Result<usize, LoadError> {
+    let mut total = 0usize;
+    let mut add = |b: usize| -> Result<(), LoadError> {
+        total = total.checked_add(aligned(b)?).ok_or_else(|| LoadError::Unsupported("weight size overflow".into()))?;
+        Ok(())
+    };
+    add(dec.out.data.len())?;
+    if let DecoderEntry::Norm(s) = dec.out_entry {
+        add(std::mem::size_of_val(s))?;
+    }
+    for v in &dec.views {
+        add(std::mem::size_of_val(v.inv_freq))?;
+    }
+    for l in &dec.layers {
+        if let DecoderEntry::Norm(s) = l.mixer_entry {
+            add(std::mem::size_of_val(s))?;
+        }
+        if let DecoderEntry::Norm(s) = l.ffn_entry {
+            add(std::mem::size_of_val(s))?;
+        }
+        if let DecoderMixer::Attention(a) = &l.mixer {
+            for w in [a.wq, a.wk, a.wv, a.wo] {
+                add(w.data.len())?;
+            }
+            if let Some(s) = a.q_norm {
+                add(std::mem::size_of_val(s))?;
+            }
+            if let Some(s) = a.k_norm {
+                add(std::mem::size_of_val(s))?;
+            }
+        }
+        if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
+            for w in [gate, up, down] {
+                add(w.data.len())?;
+            }
+        }
+        if let Some(s) = l.attn_post_norm {
+            add(std::mem::size_of_val(s))?;
+        }
+        if let Some(s) = l.ffn_post_norm {
+            add(std::mem::size_of_val(s))?;
+        }
+    }
+    Ok(total)
+}
 
 impl GraphDevice for CudaGraphDevice {
     fn load(&self, dec: &Decoder) -> Result<Arc<dyn GraphModel>, LoadError> {
         validate_decoder(dec)?;
-        Err(LoadError::Unsupported("CUDA GraphDevice forward graph lands in PR-3".into()))
+        let total = weight_bytes(dec)?;
+        if total > self.budget {
+            return Err(LoadError::Unsupported(format!(
+                "model weights ({} MiB) exceed CUDA VRAM budget ({} MiB)",
+                total >> 20,
+                self.budget >> 20
+            )));
+        }
+        let _guard = self.lock.lock().map_err(|_| LoadError::Lost("CUDA device lock poisoned".into()))?;
+        // SAFETY: `self.ctx` is valid and serialized by `self.lock`.
+        unsafe {
+            if (self.api.ctx_set_current)(self.ctx) != 0 {
+                return Err(LoadError::Lost("cuCtxSetCurrent failed".into()));
+            }
+            let mut pool = DevPool::new(self.api.clone(), self.ctx, total).map_err(LoadError::Unsupported)?;
+            let stream = Stream::new(self.api.clone(), self.ctx).map_err(LoadError::Unsupported)?;
+            let upload_bytes = |pool: &mut DevPool, bytes: &[u8]| -> Result<DevPtr, LoadError> {
+                let ptr = pool.alloc(bytes.len()).ok_or_else(|| LoadError::Unsupported("out of VRAM uploading weights".into()))?;
+                stream.htod_async(ptr, bytes).map_err(LoadError::Unsupported)?;
+                Ok(ptr)
+            };
+            let upload_w = |pool: &mut DevPool, w: &Weight| -> Result<DevWeight, LoadError> {
+                let ptr = upload_bytes(pool, w.data)?;
+                Ok(DevWeight { ptr, ty: w.ty, rows: w.rows, cols: w.cols })
+            };
+            let upload_opt_f32 = |pool: &mut DevPool, s: Option<&[f32]>| -> Result<Option<DevPtr>, LoadError> {
+                match s {
+                    Some(v) => Ok(Some(upload_bytes(pool, f32_bytes(v))?)),
+                    None => Ok(None),
+                }
+            };
+
+            let mut views = Vec::with_capacity(dec.views.len());
+            for v in &dec.views {
+                views.push(DevView {
+                    inv_freq: upload_bytes(&mut pool, f32_bytes(v.inv_freq))?,
+                    n_rot: v.inv_freq.len() * 2,
+                    rope_mscale: v.rope_mscale,
+                    window: v.window.unwrap_or(0) as u32,
+                });
+            }
+            let mut layers = Vec::with_capacity(dec.layers.len());
+            for l in &dec.layers {
+                let DecoderEntry::Norm(an) = l.mixer_entry else { unreachable!() };
+                let DecoderEntry::Norm(fnm) = l.ffn_entry else { unreachable!() };
+                let DecoderMixer::Attention(a) = &l.mixer else { unreachable!() };
+                let DecoderFfn::Dense { gate, up, down } = &l.ffn else { unreachable!() };
+                layers.push(DevLayer {
+                    attn_norm: upload_bytes(&mut pool, f32_bytes(an))?,
+                    wq: upload_w(&mut pool, &a.wq)?,
+                    wk: upload_w(&mut pool, &a.wk)?,
+                    wv: upload_w(&mut pool, &a.wv)?,
+                    wo: upload_w(&mut pool, &a.wo)?,
+                    q_norm: upload_opt_f32(&mut pool, a.q_norm)?,
+                    k_norm: upload_opt_f32(&mut pool, a.k_norm)?,
+                    attn_post_norm: upload_opt_f32(&mut pool, l.attn_post_norm)?,
+                    view: a.view,
+                    ffn_norm: upload_bytes(&mut pool, f32_bytes(fnm))?,
+                    gate: upload_w(&mut pool, gate)?,
+                    up: upload_w(&mut pool, up)?,
+                    down: upload_w(&mut pool, down)?,
+                    ffn_post_norm: upload_opt_f32(&mut pool, l.ffn_post_norm)?,
+                });
+            }
+            let DecoderEntry::Norm(on) = dec.out_entry else { unreachable!() };
+            let out_norm = upload_bytes(&mut pool, f32_bytes(on))?;
+            let out = upload_w(&mut pool, &dec.out)?;
+            stream.sync().map_err(LoadError::Unsupported)?;
+
+            let ops = Ops::new(self.api.clone()).map_err(LoadError::Unsupported)?;
+            let attn = AttentionOps::new(self.api.clone()).map_err(LoadError::Unsupported)?;
+            let matmul = MatmulOps::new(self.api.clone(), self.use_dp4a);
+            let mode = if self.use_dp4a { "dp4a" } else { "sm_52" };
+            Ok(Arc::new(ModelHandle(Arc::new(LoadedModel {
+                api: self.api.clone(),
+                ctx: self.ctx,
+                name: format!("{} graph-{mode}", self.name),
+                budget: self.budget.saturating_sub(total),
+                pool,
+                ops,
+                attn,
+                matmul,
+                n_embd: dec.n_embd,
+                n_ff: dec.n_ff,
+                n_head: dec.n_head,
+                n_head_kv: dec.n_head_kv,
+                head_dim: dec.head_dim,
+                n_vocab: dec.n_vocab,
+                eps: dec.eps,
+                attn_scale: dec.attn_scale,
+                attn_softcap: dec.attn_softcap,
+                halves: dec.halves,
+                gelu: dec.gelu,
+                query_growth: dec.query_growth,
+                views,
+                layers,
+                out_norm,
+                out,
+                lock: Mutex::new(()),
+            }))))
+        }
+    }
+}
+
+struct ModelHandle(Arc<LoadedModel>);
+
+impl GraphModel for ModelHandle {
+    fn name(&self) -> String {
+        self.0.name.clone()
+    }
+
+    fn session(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String> {
+        let m = &self.0;
+        let kv_need = kv_total_bytes(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim).ok_or("KV cache size overflow")?;
+        let qd = m.n_head * m.head_dim;
+        let kvd = m.n_head_kv * m.head_dim;
+        let max_cols = m.n_embd.max(qd).max(m.n_ff);
+        let q8_bytes = MAX_BATCH * (max_cols / 32 + 1) * ptx::Q8_1_BYTES;
+        let scratch = [
+            MAX_BATCH * m.n_embd * 4,  // x
+            MAX_BATCH * m.n_embd * 4,  // norm
+            MAX_BATCH * qd * 4,        // q
+            MAX_BATCH * kvd * 4,       // k
+            MAX_BATCH * kvd * 4,       // v
+            MAX_BATCH * qd * 4,        // attn_out
+            MAX_BATCH * m.n_embd * 4,  // proj
+            MAX_BATCH * m.n_ff * 4,    // gate
+            MAX_BATCH * m.n_ff * 4,    // up
+            MAX_BATCH * m.n_ff * 4,    // ffn_mid
+            MAX_BATCH * m.n_vocab * 4, // logits
+            q8_bytes,                  // q8 scratch
+        ];
+        let scratch_need: usize =
+            scratch.iter().try_fold(0usize, |acc, &b| acc.checked_add(align_up(b.max(1), ALIGN)?)).ok_or("scratch size overflow")?;
+        let need = kv_need.checked_add(scratch_need).ok_or("session memory overflow")?;
+        if need > m.budget {
+            return Err(format!("CUDA session needs {} MiB, budget is {} MiB", need >> 20, m.budget >> 20));
+        }
+        let _guard = m.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
+        // SAFETY: `m.ctx` is valid and serialized by `m.lock`.
+        unsafe {
+            if (m.api.ctx_set_current)(m.ctx) != 0 {
+                return Err("cuCtxSetCurrent failed".into());
+            }
+            let mut pool = DevPool::new(m.api.clone(), m.ctx, need)?;
+            let stream = Stream::new(m.api.clone(), m.ctx)?;
+            let kv = KvCache::new(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)?;
+            let alloc = |p: &mut DevPool, b: usize| p.alloc(b).ok_or_else(|| "out of VRAM allocating scratch".to_string());
+            let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, logits, q8) = (
+                alloc(&mut pool, scratch[0])?,
+                alloc(&mut pool, scratch[1])?,
+                alloc(&mut pool, scratch[2])?,
+                alloc(&mut pool, scratch[3])?,
+                alloc(&mut pool, scratch[4])?,
+                alloc(&mut pool, scratch[5])?,
+                alloc(&mut pool, scratch[6])?,
+                alloc(&mut pool, scratch[7])?,
+                alloc(&mut pool, scratch[8])?,
+                alloc(&mut pool, scratch[9])?,
+                alloc(&mut pool, scratch[10])?,
+                alloc(&mut pool, scratch[11])?,
+            );
+            Ok(Box::new(CudaGraphSession {
+                model: self.0.clone(),
+                pool,
+                stream,
+                kv,
+                x,
+                norm,
+                q,
+                k,
+                v,
+                attn_out,
+                proj,
+                gate,
+                up,
+                ffn_mid,
+                logits,
+                q8,
+                host_in: vec![0f32; MAX_BATCH * m.n_embd],
+                stats: GraphStats::default(),
+                timing: Timing::Off,
+            }))
+        }
+    }
+
+    fn measure_kernels(&self) -> Result<Vec<StepTime>, String> {
+        Ok(Vec::new())
+    }
+}
+
+struct CudaGraphSession {
+    model: Arc<LoadedModel>,
+    #[allow(dead_code)]
+    pool: DevPool,
+    stream: Stream,
+    kv: KvCache,
+    x: DevPtr,
+    norm: DevPtr,
+    q: DevPtr,
+    k: DevPtr,
+    v: DevPtr,
+    attn_out: DevPtr,
+    proj: DevPtr,
+    gate: DevPtr,
+    up: DevPtr,
+    ffn_mid: DevPtr,
+    logits: DevPtr,
+    q8: DevPtr,
+    host_in: Vec<f32>,
+    stats: GraphStats,
+    timing: Timing,
+}
+
+impl GraphSession for CudaGraphSession {
+    fn max_batch(&self, _all: bool) -> usize {
+        MAX_BATCH
+    }
+
+    fn input(&mut self, n: usize) -> &mut [f32] {
+        &mut self.host_in[..n * self.model.n_embd]
+    }
+
+    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, _experts: &mut Experts) -> Result<(), String> {
+        // SAFETY: `self.model` (`Arc<LoadedModel>`) keeps context and weights alive; serialized by `m.lock`.
+        unsafe {
+            let m = &*self.model;
+            if n == 0 {
+                return Ok(());
+            }
+            if n > MAX_BATCH {
+                return Err(format!("batch {n} exceeds max_batch {MAX_BATCH}"));
+            }
+            if pos + n > self.kv.n_ctx() {
+                return Err(format!("position {} exceeds n_ctx {}", pos + n, self.kv.n_ctx()));
+            }
+            let _guard = m.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
+            if (m.api.ctx_set_current)(m.ctx) != 0 {
+                return Err("cuCtxSetCurrent failed".into());
+            }
+            let (d, qd, kvd) = (m.n_embd, m.n_head * m.head_dim, m.n_head_kv * m.head_dim);
+            self.stream.htod_async(self.x, f32_bytes(&self.host_in[..n * d]))?;
+
+            for (li, l) in m.layers.iter().enumerate() {
+                m.ops.launch_rmsnorm(&self.stream, self.x, l.attn_norm, self.norm, d as u32, m.eps, n as u32)?;
+                m.matmul.launch(&self.stream, l.wq.ty, l.wq.ptr, self.norm, self.q, self.q8, l.wq.rows, l.wq.cols, n)?;
+                m.matmul.launch(&self.stream, l.wk.ty, l.wk.ptr, self.norm, self.k, self.q8, l.wk.rows, l.wk.cols, n)?;
+                m.matmul.launch(&self.stream, l.wv.ty, l.wv.ptr, self.norm, self.v, self.q8, l.wv.rows, l.wv.cols, n)?;
+                if let Some(qn) = l.q_norm {
+                    m.ops.launch_rmsnorm(&self.stream, self.q, qn, self.q, m.head_dim as u32, m.eps, (n * m.n_head) as u32)?;
+                }
+                if let Some(kn) = l.k_norm {
+                    m.ops.launch_rmsnorm(&self.stream, self.k, kn, self.k, m.head_dim as u32, m.eps, (n * m.n_head_kv) as u32)?;
+                }
+                let view = &m.views[l.view];
+                m.ops.launch_rope(
+                    &self.stream,
+                    self.q,
+                    view.inv_freq,
+                    m.n_head as u32,
+                    m.head_dim as u32,
+                    view.n_rot as u32,
+                    pos as u32,
+                    view.rope_mscale,
+                    m.halves,
+                    n as u32,
+                )?;
+                m.ops.launch_rope(
+                    &self.stream,
+                    self.k,
+                    view.inv_freq,
+                    m.n_head_kv as u32,
+                    m.head_dim as u32,
+                    view.n_rot as u32,
+                    pos as u32,
+                    view.rope_mscale,
+                    m.halves,
+                    n as u32,
+                )?;
+                if let Some(qg) = m.query_growth {
+                    let f = qg.at(pos);
+                    if (f - 1.0).abs() > f32::EPSILON {
+                        m.ops.launch_scale(&self.stream, self.q, self.q, f, (n * qd) as u32)?;
+                    }
+                }
+                let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
+                m.attn.launch_kv_write(&self.stream, self.k, self.v, kc, vc, kvd as u32, pos as u32, n as u32, self.kv.n_ctx() as u32)?;
+                m.attn.launch_gqa(
+                    &self.stream,
+                    self.q,
+                    kc,
+                    vc,
+                    self.attn_out,
+                    AttnParams {
+                        n_head: m.n_head as u32,
+                        n_head_kv: m.n_head_kv as u32,
+                        head_dim: m.head_dim as u32,
+                        pos0: pos as u32,
+                        n: n as u32,
+                        n_ctx: self.kv.n_ctx() as u32,
+                        attn_scale: m.attn_scale,
+                        attn_softcap: m.attn_softcap,
+                        window: view.window,
+                        gated: false,
+                    },
+                )?;
+                m.matmul.launch(&self.stream, l.wo.ty, l.wo.ptr, self.attn_out, self.proj, self.q8, l.wo.rows, l.wo.cols, n)?;
+                if let Some(pn) = l.attn_post_norm {
+                    m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                }
+                m.ops.launch_add(&self.stream, self.x, self.proj, self.x, (n * d) as u32)?;
+
+                m.ops.launch_rmsnorm(&self.stream, self.x, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)?;
+                m.matmul.launch(&self.stream, l.gate.ty, l.gate.ptr, self.norm, self.gate, self.q8, l.gate.rows, l.gate.cols, n)?;
+                m.matmul.launch(&self.stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, l.up.rows, l.up.cols, n)?;
+                m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)?;
+                m.matmul.launch(&self.stream, l.down.ty, l.down.ptr, self.ffn_mid, self.proj, self.q8, l.down.rows, l.down.cols, n)?;
+                if let Some(pn) = l.ffn_post_norm {
+                    m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                }
+                m.ops.launch_add(&self.stream, self.x, self.proj, self.x, (n * d) as u32)?;
+            }
+
+            m.ops.launch_rmsnorm(&self.stream, self.x, m.out_norm, self.norm, d as u32, m.eps, n as u32)?;
+            let (out_n, norm_ptr) = if all { (n, self.norm) } else { (1, self.norm + ((n - 1) * d * 4) as u64) };
+            m.matmul.launch(&self.stream, m.out.ty, m.out.ptr, norm_ptr, self.logits, self.q8, m.out.rows, m.out.cols, out_n)?;
+            let start = logits.len();
+            logits.resize(start + out_n * m.n_vocab, 0.0);
+            self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
+            self.stream.sync()?;
+            self.stats.submits += 1;
+            let _ = m.pool.capacity();
+            Ok(())
+        }
+    }
+
+    fn stats(&self) -> GraphStats {
+        self.stats
+    }
+
+    fn set_timing(&mut self, timing: Timing) {
+        self.timing = timing;
+    }
+
+    fn take_times(&mut self) -> Vec<StepTime> {
+        Vec::new()
     }
 }
 

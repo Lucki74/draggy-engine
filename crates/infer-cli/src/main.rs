@@ -308,6 +308,15 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
 /// Opens a GPU that runs whole tokens.
 #[cfg(not(target_os = "macos"))]
 fn open_graph(arg: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
+    if let Some(rest) = arg.strip_prefix("cuda") {
+        let sel = rest.strip_prefix(':').unwrap_or(rest);
+        return infer_cuda::graph::open(sel);
+    }
+    if arg == "auto" && std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_none() {
+        if let Ok(dev) = infer_cuda::graph::open("auto") {
+            return Ok(dev);
+        }
+    }
     infer_vulkan::graph::open(arg)
 }
 
