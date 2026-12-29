@@ -1503,3 +1503,45 @@ fn answers_at_the_other_names_of_llama_server() {
     assert_eq!(s.get("/models").0, 200);
     assert_eq!(s.post("/chat/completions", chat_body("hello", json!({}))).0, 200);
 }
+
+#[test]
+fn handles_utf8_stop_boundaries_malformed_schemas_and_http_framing() {
+    let s = Server::start(256);
+
+    // Multi-byte UTF-8 ("€" split across <0xE2>, <0x82>, <0xAC>) with stop strings.
+    assert_eq!(pieces(&s.stream("euro", json!({ "stop": ["€6"] })), "content").concat(), "€5");
+    assert_eq!(pieces(&s.stream("euro", json!({ "stop": ["€"] })), "content").concat(), "");
+    assert_eq!(pieces(&s.stream("euro", json!({ "stop": ["€5"] })), "content").concat(), "");
+    let (_, v) = s.chat("euro", json!({ "stop": ["€6"] }));
+    assert_eq!(content(&v), "€5");
+
+    // Malformed json_schema inputs return 400 and leave the server healthy.
+    for (schema, code) in [
+        (json!(123), "E7002"),
+        (json!("not-a-schema"), "E7002"),
+        (json!({ "type": "bogus" }), "E7002"),
+        (json!({ "$ref": "#/does/not/exist" }), "E7003"),
+        (json!({ "type": "object", "properties": 42 }), "E7002"),
+        (json!({ "enum": [] }), "E7002"),
+    ] {
+        refused(s.chat("hello", json!({ "json_schema": schema })), 400, code);
+    }
+    assert_eq!(s.get("/health").0, 200);
+
+    // Malformed HTTP framing: chunked body, duplicate/invalid Content-Length, oversized headers/body.
+    let host = format!("Host: 127.0.0.1:{}", s.port);
+    let raw = |req: &str| reply(s.send(req.as_bytes()));
+    refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")), 411, "E7002");
+    refused(
+        raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}")),
+        400,
+        "E7002",
+    );
+    refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: -1\r\n\r\n")), 400, "E7002");
+    refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: abc\r\n\r\n")), 400, "E7002");
+    refused(raw(&format!("GET /health HTTP/1.1\r\n{host}\r\nX-Pad: {}\r\n\r\n", "a".repeat(16 << 10))), 431, "E7002");
+    let many_headers: String = (0..65).map(|i| format!("X-{i}: v\r\n")).collect();
+    refused(raw(&format!("GET /health HTTP/1.1\r\n{host}\r\n{many_headers}\r\n")), 431, "E7002");
+    refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", (16 << 20) + 1)), 413, "E7002");
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+}
