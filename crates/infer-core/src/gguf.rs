@@ -17,6 +17,9 @@ const MAX_DIMS: u32 = 8;
 /// Of 78 files of 30 types, none has more than 961 tensors and 130 metadata keys.
 const MAX_TENSORS: u64 = 1 << 16;
 const MAX_KEYS: u64 = 1 << 16;
+/// Metadata keys and tensor names are short identifiers; string values (e.g. chat templates) stay well under 16 MiB.
+const MAX_NAME_LEN: u64 = 4096;
+const MAX_STR_LEN: u64 = 16 << 20;
 /// Items of all metadata arrays together, each of which takes 32 bytes in memory. A vocabulary of 262,144 tokens has
 /// 1.3 million with its merges, and the most in any of those files is 8.2 million.
 const MAX_ITEMS: usize = 1 << 24;
@@ -110,7 +113,7 @@ pub struct TensorInfo {
 
 impl TensorInfo {
     pub fn n_elements(&self) -> u64 {
-        self.dims.iter().product()
+        self.dims.iter().copied().fold(1u64, u64::saturating_mul)
     }
 
     /// Whether the tensor has these dimensions. Some writers, llama-quantize among them, add dimensions of 1 at the end.
@@ -151,8 +154,11 @@ impl<'a> Cur<'a> {
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    fn string(&mut self) -> Result<String> {
+    fn string(&mut self, max: u64) -> Result<String> {
         let n = self.u64()?;
+        if n > max {
+            return Err(gguf_err(format!("string length {n} exceeds limit {max}")));
+        }
         if n > self.remaining() as u64 {
             return Err(gguf_err(format!("string length {n} exceeds file")));
         }
@@ -168,7 +174,7 @@ impl<'a> Cur<'a> {
             5 => Value::I32(self.u32()? as i32),
             6 => Value::F32(f32::from_bits(self.u32()?)),
             7 => Value::Bool(self.u8()? != 0),
-            8 => Value::Str(self.string()?),
+            8 => Value::Str(self.string(MAX_STR_LEN)?),
             9 => {
                 if depth >= MAX_DEPTH {
                     return Err(gguf_err("array nesting too deep"));
@@ -342,6 +348,9 @@ impl Gguf {
 
     /// Adds the tensors of another file. Its metadata says nothing that the first file doesn't.
     fn add(&mut self, other: Gguf) -> Result<()> {
+        if self.tensors.len().saturating_add(other.tensors.len()) > MAX_TENSORS as usize {
+            return Err(gguf_err("too many tensors across split files"));
+        }
         let part = self.parts.len();
         self.parts.extend(other.parts);
         for mut t in other.tensors {
@@ -377,7 +386,7 @@ impl Gguf {
         }
         let mut meta = HashMap::with_capacity(n_kv as usize);
         for _ in 0..n_kv {
-            let k = c.string()?;
+            let k = c.string(MAX_NAME_LEN)?;
             let t = c.u32()?;
             let v = c.value(t, 0)?;
             meta.insert(k, v);
@@ -391,7 +400,7 @@ impl Gguf {
         let mut tensors = Vec::with_capacity(n_tensors as usize);
         let mut index = HashMap::with_capacity(n_tensors as usize);
         for _ in 0..n_tensors {
-            let name = c.string()?;
+            let name = c.string(MAX_NAME_LEN)?;
             let nd = c.u32()?;
             if nd == 0 || nd > MAX_DIMS {
                 return Err(gguf_err(format!("tensor {name}: bad dimension count {nd}")));
@@ -459,7 +468,7 @@ impl Gguf {
     /// more, because they would push each other out.
     pub fn read_ahead(&self, wanted: impl Fn(&TensorInfo) -> bool, room: u64) -> Option<ReadAhead> {
         let mut tensors: Vec<_> = self.tensors.iter().filter(|t| wanted(t)).collect();
-        if tensors.iter().map(|t| t.nbytes).sum::<u64>() >= room {
+        if tensors.iter().map(|t| t.nbytes).fold(0u64, u64::saturating_add) >= room {
             loading::skip();
             return None;
         }
@@ -529,5 +538,45 @@ mod tests {
             stopped.store(true, Ordering::Relaxed);
         });
         assert_eq!(waited, 1);
+    }
+
+    #[test]
+    fn string_cap_rejects_oversized_length_before_alloc() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(MAX_NAME_LEN + 1).to_le_bytes());
+        buf.extend(std::iter::repeat_n(b'a', (MAX_NAME_LEN + 1) as usize));
+        let mut c = Cur { b: &buf, p: 0, items: MAX_ITEMS };
+        let e = c.string(MAX_NAME_LEN).unwrap_err();
+        assert!(e.detail.contains("exceeds limit"), "{e} {}", e.detail);
+        let mut c2 = Cur { b: &buf, p: 0, items: MAX_ITEMS };
+        assert_eq!(c2.string(MAX_STR_LEN).unwrap().len(), (MAX_NAME_LEN + 1) as usize);
+    }
+
+    #[test]
+    fn n_elements_saturates_on_overflow() {
+        let t = TensorInfo { name: "x".into(), dims: vec![u64::MAX, 2], ty: GgmlType::F32, offset: 0, nbytes: 0, part: 0 };
+        assert_eq!(t.n_elements(), u64::MAX);
+    }
+
+    #[test]
+    fn add_rejects_cumulative_tensor_overflow() {
+        let make = |count: usize, prefix: &str| {
+            let tensors: Vec<TensorInfo> = (0..count)
+                .map(|i| TensorInfo { name: format!("{prefix}{i}"), dims: vec![1], ty: GgmlType::F32, offset: 0, nbytes: 4, part: 0 })
+                .collect();
+            let index = tensors.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+            let read = tensors.iter().map(|_| AtomicBool::new(false)).collect();
+            Gguf {
+                parts: vec![Part { bytes: Bytes::from_vec(vec![0; 4]), data_start: 0 }],
+                version: 3,
+                meta: HashMap::new(),
+                tensors,
+                index,
+                read,
+            }
+        };
+        let mut a = make(MAX_TENSORS as usize, "a");
+        let b = make(1, "b");
+        assert!(a.add(b).unwrap_err().detail.contains("too many tensors"));
     }
 }
