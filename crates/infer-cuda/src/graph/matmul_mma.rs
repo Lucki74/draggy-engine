@@ -913,24 +913,15 @@ impl MmaMatmul {
         if cols % k.be != 0 || cols % 32 != 0 {
             return Err(format!("cols {cols} not divisible by block size {}", k.be));
         }
-        let (quant_fn, mma_fn) = {
+        let quant_fn = {
             let mut st = self.cache.lock().map_err(|_| "mma cache poisoned".to_string())?;
-            let qfn = if let Some(f) = st.quant_fn {
+            if let Some(f) = st.quant_fn {
                 f
             } else {
                 let f = load_entry(&self.api, ptx::quant_q8_1_module(), "quant_q8_1")?;
                 st.quant_fn = Some(f);
                 f
-            };
-            let mfn = if let Some(f) = st.funcs.get(&ty) {
-                *f
-            } else {
-                let src = ptx_module(ty).ok_or_else(|| format!("no sm_80 MMA PTX for {ty:?}"))?;
-                let f = load_entry(&self.api, src, "mm_mma")?;
-                st.funcs.insert(ty, f);
-                f
-            };
-            (qfn, mfn)
+            }
         };
 
         let mut x_ptr = x;
@@ -941,8 +932,52 @@ impl MmaMatmul {
         if (self.api.launch)(quant_fn, nblk.max(1), 1, 1, 32, 1, 1, 0, stream.raw(), qparams.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("quant_q8_1 launch failed".into());
         }
+        self.gemm_q8(stream, ty, w, q8_scratch, y, rows, cols, n)
+    }
 
-        let (mut w_ptr, mut y_ptr) = (w, y);
+    /// Launches `mm_mma` against a pre-quantized `Q8_1` activation buffer (`q8_src`).
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `(rows, cols)`, `n * (cols / 32) * ptx::Q8_1_BYTES`,
+    /// and `(n, rows)`. `self.is_available()` must be true (guarded here as well).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_q8(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevPtr,
+        q8_src: DevPtr,
+        y: DevPtr,
+        rows: usize,
+        cols: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        if !self.is_available() {
+            return Err(format!("sm_80 MMA requires compute capability >= 8.0 (got {})", self.cc));
+        }
+        if rows == 0 || n == 0 {
+            return Ok(());
+        }
+        let k = ptx::kernel(ty).ok_or_else(|| format!("unsupported weight type {ty:?}"))?;
+        if !supports(ty) {
+            return Err(format!("no sm_80 MMA kernel for {ty:?}"));
+        }
+        if cols % k.be != 0 || cols % 32 != 0 {
+            return Err(format!("cols {cols} not divisible by block size {}", k.be));
+        }
+        let mma_fn = {
+            let mut st = self.cache.lock().map_err(|_| "mma cache poisoned".to_string())?;
+            if let Some(f) = st.funcs.get(&ty) {
+                *f
+            } else {
+                let src = ptx_module(ty).ok_or_else(|| format!("no sm_80 MMA PTX for {ty:?}"))?;
+                let f = load_entry(&self.api, src, "mm_mma")?;
+                st.funcs.insert(ty, f);
+                f
+            }
+        };
+
+        let (mut w_ptr, mut q8_ptr, mut y_ptr) = (w, q8_src, y);
         let (mut rows_u, mut cols_u, mut n_u) = (rows as u32, cols as u32, n as u32);
         let mut params: [*mut c_void; 6] = [
             std::ptr::from_mut(&mut w_ptr).cast(),
