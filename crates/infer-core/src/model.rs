@@ -1123,9 +1123,11 @@ impl Model {
 
     fn load_hf(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let dir = if path.is_dir() { path.to_path_buf() } else { path.parent().unwrap_or(Path::new(".")).to_path_buf() };
-        let cfg_bytes = std::fs::read(dir.join("config.json")).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::new(Code::NotFound, "config.json not found next to the weights"),
-            _ => e.into(),
+        // A real one is a few kilobytes. Parsed JSON can take 16 times the room of its text.
+        const MAX_CONFIG: u64 = 10 * 1024 * 1024;
+        let cfg_bytes = crate::safetensors::read_limited(&dir.join("config.json"), MAX_CONFIG).map_err(|e| match e.code {
+            Code::NotFound => Error::new(Code::NotFound, "config.json not found next to the weights"),
+            code => Error::new(code, format!("config.json: {}", e.detail)),
         })?;
         let cfg: serde_json::Value =
             serde_json::from_slice(&cfg_bytes).map_err(|e| Error::new(Code::SafetensorsCorrupt, format!("config.json: {e}")))?;
