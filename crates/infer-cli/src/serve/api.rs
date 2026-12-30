@@ -560,6 +560,7 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     if begun.is_some() && messages.last().is_some_and(role) {
         return Err(invalid("two assistant messages at the end of the list"));
     }
+    let popped = begun.is_some();
     let word = |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let begun = match &begun {
         Some(m) if m.contains_key("tool_calls") => return Err(invalid("an assistant message with tool calls cannot be continued")),
@@ -582,7 +583,8 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     if tools(body)?.is_some() {
         vars.insert("tools".into(), listed(&body["tools"]));
     }
-    let ask = continues || flag(body, "add_generation_prompt")?.unwrap_or(true);
+    // An empty one leaves nothing to continue, and llama-server then asks for no reply either.
+    let ask = continues || !popped && flag(body, "add_generation_prompt")?.unwrap_or(true);
     // llama-server leaves it unset when it is off, and a template can take that to mean on.
     vars.remove("add_generation_prompt");
     if ask {

@@ -365,6 +365,7 @@ fn continues_a_reply_that_the_client_began() {
     assert_eq!(prompt(answer), format!("{start}<|x|><think>\n\n</think>\n\nAnswer:\n"));
     let both = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
     assert_eq!(prompt(both), format!("{start}<|x|><think>\nhm\n</think>\n\nSo"));
+    assert_eq!(prompt(json!({ "role": "assistant", "content": "" })), start);
     let (_, v) = s.post("/v1/chat/completions", ask(json!({ "role": "assistant", "content": "Go <|hello|>" })));
     assert_eq!(content(&v), "Go <|hello|>Hel");
 }
