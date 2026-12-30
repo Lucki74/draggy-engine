@@ -793,14 +793,18 @@ mod tests {
 
                     let base_fn = load_entry(&api, &ptx::module(&k, 1), "mm").unwrap();
                     let (mut dw_p, mut dx_p, mut dy_p) = (dw, dx, dy);
-                    let (mut rows_u, mut cols_u, mut n_u) = (rows as u32, cols as u32, 1u32);
-                    let mut bparams: [*mut c_void; 6] = [
+                    let (mut rows_u, mut cols_u, mut row0_u, mut n_u, mut nblk_u, mut rb_u) =
+                        (rows as u32, cols as u32, 0u32, 1u32, (cols / k.be) as u32, rb as u32);
+                    let mut bparams: [*mut c_void; 9] = [
                         std::ptr::from_mut(&mut dw_p).cast(),
                         std::ptr::from_mut(&mut dx_p).cast(),
                         std::ptr::from_mut(&mut dy_p).cast(),
                         std::ptr::from_mut(&mut rows_u).cast(),
                         std::ptr::from_mut(&mut cols_u).cast(),
+                        std::ptr::from_mut(&mut row0_u).cast(),
                         std::ptr::from_mut(&mut n_u).cast(),
+                        std::ptr::from_mut(&mut nblk_u).cast(),
+                        std::ptr::from_mut(&mut rb_u).cast(),
                     ];
 
                     // Warmup + time baseline.
