@@ -266,10 +266,14 @@ pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     Ok(m)
 }
 
+fn try_graph_backend(kind: &str, no_cuda_graph: bool) -> bool {
+    kind == "vulkan-graph" || ((kind == "cuda" || kind == "auto") && !no_cuda_graph)
+}
+
 fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     let spec = BACKEND.get().map(|s| s.as_str()).unwrap_or("cpu");
     let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
-    let try_graph = kind == "vulkan-graph" || kind == "cuda" || (kind == "auto" && std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_none());
+    let try_graph = try_graph_backend(kind, std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_some());
     if try_graph {
         let graph_arg = if kind == "vulkan-graph" { arg } else { spec };
         // Opening the card and reading the file's header and vocabulary don't need each other.
@@ -317,6 +321,9 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
 #[cfg(not(target_os = "macos"))]
 fn open_graph(arg: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
     if let Some(rest) = arg.strip_prefix("cuda") {
+        if std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_some() {
+            return Err("CUDA graph backend disabled by DRAGGY_NO_CUDA_GRAPH".into());
+        }
         let sel = rest.strip_prefix(':').unwrap_or(rest);
         return infer_cuda::graph::open(sel);
     }
@@ -773,5 +780,17 @@ mod tests {
     #[test]
     fn no_thread_count_and_zero_mean_the_default() {
         assert_eq!([None, Some(0), Some(1), Some(12)].map(|n| thread_count(n, || 6)), [6, 6, 1, 12]);
+    }
+
+    #[test]
+    fn no_cuda_graph_disables_auto_and_cuda_only() {
+        assert!(try_graph_backend("auto", false));
+        assert!(!try_graph_backend("auto", true));
+        assert!(try_graph_backend("cuda", false));
+        assert!(!try_graph_backend("cuda", true));
+        assert!(try_graph_backend("vulkan-graph", false));
+        assert!(try_graph_backend("vulkan-graph", true));
+        assert!(!try_graph_backend("vulkan", false));
+        assert!(!try_graph_backend("cpu", false));
     }
 }
