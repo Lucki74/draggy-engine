@@ -576,8 +576,8 @@ impl GraphSession for CudaGraphSession {
                 if self.captured.is_none() {
                     let cap_api = cap_api.clone();
                     match CapturedDecode::capture(cap_api, stream, || {
+                        m.ops.launch_rmsnorm(stream, x, m.layers[0].attn_norm, norm, d as u32, m.eps, 1)?;
                         for (li, l) in m.layers.iter().enumerate() {
-                            m.ops.launch_rmsnorm(stream, x, l.attn_norm, norm, d as u32, m.eps, 1)?;
                             m.matmul.launch(stream, l.wq.ty, l.wq.ptr, norm, q, q8, l.wq.rows, l.wq.cols, 1)?;
                             m.matmul.launch(stream, l.wk.ty, l.wk.ptr, norm, k, q8, l.wk.rows, l.wk.cols, 1)?;
                             m.matmul.launch(stream, l.wv.ty, l.wv.ptr, norm, v, q8, l.wv.rows, l.wv.cols, 1)?;
@@ -600,9 +600,13 @@ impl GraphSession for CudaGraphSession {
                                 m.halves,
                                 1,
                             )?;
-                            m.ops.launch_rope_dpos(
+                            let (kc, vc) = kv.layer(li).ok_or("missing KV cache layer")?;
+                            m.attn.launch_rope_kv_write_dpos(
                                 stream,
                                 k,
+                                v,
+                                kc,
+                                vc,
                                 view.inv_freq,
                                 m.n_head_kv as u32,
                                 m.head_dim as u32,
@@ -612,8 +616,6 @@ impl GraphSession for CudaGraphSession {
                                 m.halves,
                                 1,
                             )?;
-                            let (kc, vc) = kv.layer(li).ok_or("missing KV cache layer")?;
-                            m.attn.launch_kv_write_dpos(stream, k, v, kc, vc, kvd as u32, d_pos_ptr, 1, kv.n_ctx() as u32)?;
                             m.attn.launch_gqa_dpos(
                                 stream,
                                 q,
@@ -638,8 +640,7 @@ impl GraphSession for CudaGraphSession {
                             if let Some(pn) = l.attn_post_norm {
                                 m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
                             }
-                            m.ops.launch_add(stream, x, proj, x, d as u32)?;
-                            m.ops.launch_rmsnorm(stream, x, l.ffn_norm, norm, d as u32, m.eps, 1)?;
+                            m.ops.launch_add_rmsnorm(stream, x, proj, l.ffn_norm, norm, d as u32, m.eps, 1)?;
                             m.matmul.launch(stream, l.gate.ty, l.gate.ptr, norm, gate, q8, l.gate.rows, l.gate.cols, 1)?;
                             m.matmul.launch(stream, l.up.ty, l.up.ptr, norm, up, q8, l.up.rows, l.up.cols, 1)?;
                             m.ops.launch_glu(stream, m.gelu, gate, up, ffn_mid, m.n_ff as u32)?;
@@ -647,9 +648,9 @@ impl GraphSession for CudaGraphSession {
                             if let Some(pn) = l.ffn_post_norm {
                                 m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
                             }
-                            m.ops.launch_add(stream, x, proj, x, d as u32)?;
+                            let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
+                            m.ops.launch_add_rmsnorm(stream, x, proj, next_norm, norm, d as u32, m.eps, 1)?;
                         }
-                        m.ops.launch_rmsnorm(stream, x, m.out_norm, norm, d as u32, m.eps, 1)?;
                         m.matmul.launch(stream, m.out.ty, m.out.ptr, norm, out_buf, q8, m.out.rows, m.out.cols, 1)?;
                         Ok(())
                     }) {
@@ -668,9 +669,10 @@ impl GraphSession for CudaGraphSession {
                 }
             }
             self.stream.htod_async(self.x, f32_bytes(&self.host_in[..n * d]))?;
+            let _ = kvd;
+            m.ops.launch_rmsnorm(&self.stream, self.x, m.layers[0].attn_norm, self.norm, d as u32, m.eps, n as u32)?;
 
             for (li, l) in m.layers.iter().enumerate() {
-                m.ops.launch_rmsnorm(&self.stream, self.x, l.attn_norm, self.norm, d as u32, m.eps, n as u32)?;
                 let qkv_shared_q8 = m.matmul.will_use_q8(l.wq.ty, l.wq.cols, n)
                     && m.matmul.will_use_q8(l.wk.ty, l.wk.cols, n)
                     && m.matmul.will_use_q8(l.wv.ty, l.wv.cols, n);
@@ -703,9 +705,19 @@ impl GraphSession for CudaGraphSession {
                     m.halves,
                     n as u32,
                 )?;
-                m.ops.launch_rope(
+                if let Some(qg) = m.query_growth {
+                    let f = qg.at(pos);
+                    if (f - 1.0).abs() > f32::EPSILON {
+                        m.ops.launch_scale(&self.stream, self.q, self.q, f, (n * qd) as u32)?;
+                    }
+                }
+                let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
+                m.attn.launch_rope_kv_write(
                     &self.stream,
                     self.k,
+                    self.v,
+                    kc,
+                    vc,
                     view.inv_freq,
                     m.n_head_kv as u32,
                     m.head_dim as u32,
@@ -714,15 +726,8 @@ impl GraphSession for CudaGraphSession {
                     view.rope_mscale,
                     m.halves,
                     n as u32,
+                    self.kv.n_ctx() as u32,
                 )?;
-                if let Some(qg) = m.query_growth {
-                    let f = qg.at(pos);
-                    if (f - 1.0).abs() > f32::EPSILON {
-                        m.ops.launch_scale(&self.stream, self.q, self.q, f, (n * qd) as u32)?;
-                    }
-                }
-                let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
-                m.attn.launch_kv_write(&self.stream, self.k, self.v, kc, vc, kvd as u32, pos as u32, n as u32, self.kv.n_ctx() as u32)?;
                 m.attn.launch_gqa(
                     &self.stream,
                     self.q,
@@ -746,9 +751,7 @@ impl GraphSession for CudaGraphSession {
                 if let Some(pn) = l.attn_post_norm {
                     m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
                 }
-                m.ops.launch_add(&self.stream, self.x, self.proj, self.x, (n * d) as u32)?;
-
-                m.ops.launch_rmsnorm(&self.stream, self.x, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)?;
+                m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)?;
                 if m.matmul.will_use_q8(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_q8(l.up.ty, l.up.cols, n) {
                     m.matmul.quantize_q8_1(&self.stream, self.norm, self.q8, d, n)?;
                     m.matmul.launch_q8(&self.stream, l.gate.ty, l.gate.ptr, self.q8, self.gate, l.gate.rows, l.gate.cols, n)?;
@@ -762,10 +765,10 @@ impl GraphSession for CudaGraphSession {
                 if let Some(pn) = l.ffn_post_norm {
                     m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
                 }
-                m.ops.launch_add(&self.stream, self.x, self.proj, self.x, (n * d) as u32)?;
+                let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
+                m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, next_norm, self.norm, d as u32, m.eps, n as u32)?;
             }
 
-            m.ops.launch_rmsnorm(&self.stream, self.x, m.out_norm, self.norm, d as u32, m.eps, n as u32)?;
             let (out_n, norm_ptr) = if all { (n, self.norm) } else { (1, self.norm + ((n - 1) * d * 4) as u64) };
             m.matmul.launch(&self.stream, m.out.ty, m.out.ptr, norm_ptr, self.logits, self.q8, m.out.rows, m.out.cols, out_n)?;
             let start = logits.len();
