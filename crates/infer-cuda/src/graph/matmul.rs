@@ -145,7 +145,8 @@ impl MatmulOps {
         if rows == 0 || cols == 0 || n == 0 {
             return Ok(());
         }
-        if n >= MMA_F16_128_MIN_N {
+        let use_128 = matches!(ty, GgmlType::Q6K) && n >= MMA_F16_128_MIN_N && (rows.div_ceil(128) * n.div_ceil(128) >= 36 || rows >= 2048);
+        if use_128 {
             self.f16_mma.gemm_f16(stream, ty, w, x_f16, y, rows, cols, n)
         } else {
             self.f16_mma.gemm_f16_64(stream, ty, w, x_f16, y, rows, cols, n)
