@@ -294,7 +294,8 @@ fn largest<T>(most: usize, make: impl Fn(usize) -> Result<T>) -> Result<(usize, 
         return Err(first);
     }
     while over - fits > (fits / 8).max(CTX_STEP) {
-        let between = down(fits + (over - fits) / 2);
+        // At least a step up, as half of the way can round down to `fits` again.
+        let between = down(fits + (over - fits) / 2).max(fits + CTX_STEP);
         match make(between) {
             Ok(_) => fits = between,
             Err(_) => over = between,
@@ -983,6 +984,8 @@ mod tests {
         let (n, made) = largest(131_072, room(50_000)).unwrap();
         assert!(n == made && n <= 50_000 && n > 50_000 - 50_000 / 8, "{n}");
         assert_eq!(largest(131_072, room(256)).unwrap().0, 256);
+        // A trained context that is no multiple of the step and less than two steps above what fits.
+        assert_eq!(largest(700, room(300)).unwrap().0, 256);
         // Nothing has room, so the reason is the one for the context that was wanted.
         assert_eq!(largest(1000, room(0)).unwrap_err().message, "1000");
     }
