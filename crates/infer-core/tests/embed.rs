@@ -140,6 +140,22 @@ fn texts_that_do_not_fit_are_an_error() {
     assert_eq!(code(vec![5; m.max_tokens() + 1]), Code::ContextOverflow);
 }
 
+/// The file says how long a text can be, and a failed allocation would end the program.
+#[test]
+fn a_text_too_long_for_the_memory_is_an_error() {
+    let mut g = nomic();
+    g.set("nomic-bert.context_length", Meta::U32(u32::MAX));
+    let m = load(&g).unwrap();
+    assert_eq!(m.embed(&[vec![5; 5000]]).unwrap()[0].len(), m.dim());
+    let free = infer_core::hardware::ram_available();
+    if free == 0 {
+        return println!("skipped: the system doesn't say how much memory is free");
+    }
+    // One of the buffers alone would take a quarter of the memory.
+    let n = free as usize / (16 * m.dim());
+    assert_eq!(m.embed(&[vec![5], vec![5; n]]).unwrap_err().code, Code::OutOfMemory);
+}
+
 #[test]
 fn modern_models_it_would_get_wrong_are_an_error() {
     let refused = |what: &str, code: Code, change: &dyn Fn(&mut Gguf)| {
