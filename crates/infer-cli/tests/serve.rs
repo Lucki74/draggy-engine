@@ -652,6 +652,8 @@ fn a_template_gets_messages_the_way_it_reads_them() {
     assert_eq!(prompt(&s, parts.clone()), "abc");
     let s = start("{% for m in messages %}{{ m.content }}[{{ m.thinking }}|{{ m.reasoning_content }}]{% endfor %}");
     assert_eq!(prompt(&s, parts), "a\nb\nc[|]");
+    let blank = json!([{ "role": "user", "content": [part(""), part("a"), part(""), part("b")] }]);
+    assert_eq!(prompt(&s, blank), "a\n\nb[|]");
     for given in [json!({ "reasoning_content": "hm" }), json!({ "thinking": "hm" }), json!({ "reasoning_content": "hm", "thinking": "hm" })]
     {
         let mut old = json!({ "role": "assistant", "content": "x" });
