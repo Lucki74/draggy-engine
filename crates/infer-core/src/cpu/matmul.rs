@@ -21,7 +21,8 @@ pub struct Product<'a> {
 /// From this many activation rows on it pays to unpack the weights into panels. That adds up in another order, so the last
 /// bits of a result differ between fewer rows and more.
 pub const PACK_FROM: usize = 3;
-/// Rows a task takes with panels, unless they are so long that the panels would not fit the cache of a core.
+/// The most rows a task takes with panels. It takes fewer where the panels would not fit the cache of a core, and where
+/// there are more threads than such tasks can keep busy.
 const PANEL_ROWS: usize = 64;
 const PANEL_BYTES: usize = 384 << 10;
 
@@ -301,7 +302,9 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
     let panels = n >= PACK_FROM && kernel.is_some_and(|k| k.packs());
     let step = if panels {
         let panel = p.cols / 256 * std::mem::size_of::<Panel>();
-        (PANEL_BYTES / panel * PANEL).clamp(PANEL, PANEL_ROWS)
+        // Small enough that a fast core has more to take while a slow one is still at its first task.
+        let share = rows / (threads * 4) / PANEL * PANEL;
+        share.clamp(PANEL, (PANEL_BYTES / panel * PANEL).clamp(PANEL, PANEL_ROWS))
     } else {
         (rows / (threads * 4)).clamp(8, 64)
     };
@@ -535,6 +538,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A prompt's products have few long tasks unless the step follows the number of threads, and then the cores that
+    /// finish early have nothing left to take.
+    #[test]
+    fn tasks_get_smaller_with_more_threads_and_keep_the_bits() {
+        let cpu = *Cpu::all().last().expect("there is always one level");
+        let (ty, rows, cols, n) = (GgmlType::Q4K, 2048, 2048, 4);
+        let (w, x) = data(ty, rows, cols, n);
+        let fmt = act_format(ty);
+        let mut act = vec![0u8; n * fmt.row_bytes(cols)];
+        quantize(Cpu::all()[0], fmt, &x, &mut act);
+        let run = |threads: usize| {
+            let mut out = vec![0f32; n * rows];
+            let mut tasks = 0;
+            let step = cut(cpu, threads, Product { ty, cols, weights: &w, act: &act, out: &mut out }, &mut tasks).step;
+            products(cpu, &Pool::new(threads), vec![Product { ty, cols, weights: &w, act: &act, out: &mut out }]);
+            (step, tasks, out.iter().map(|v| v.to_bits()).collect::<Vec<u32>>())
+        };
+        let (one, few, many) = (run(1), run(6), run(24));
+        if Kernel::new(cpu, ty).is_some_and(|k| k.packs()) {
+            assert_eq!([one.0, few.0, many.0], [PANEL_ROWS, PANEL_ROWS, PANEL]);
+            assert!(many.1 >= 4 * 24, "{} tasks", many.1);
+        }
+        assert!(one.2 == few.2 && one.2 == many.2);
     }
 
     /// The largest products of every type, where a 16-bit sum would overflow first.
