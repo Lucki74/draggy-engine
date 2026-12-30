@@ -4,6 +4,9 @@ use super::buf::{align_up, DevPool, DevPtr, GraphApi, Stream, ALIGN};
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
 
+#[path = "attention_fa2.rs"]
+mod attention_fa2;
+
 /// Returns true when `DRAGGY_KV_F16=1` selects half-precision KV cache storage.
 pub fn use_f16_kv() -> bool {
     std::env::var("DRAGGY_KV_F16").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1532,6 +1535,7 @@ pub struct AttentionOps {
     causal_gqa_prefill_f16_d64: *mut c_void,
     causal_gqa_prefill_f32_d128: *mut c_void,
     causal_gqa_prefill_f16_d128: *mut c_void,
+    fa2: Option<attention_fa2::Fa2Kernels>,
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -1581,6 +1585,7 @@ impl AttentionOps {
             causal_gqa_prefill_f16_d64: compile(&api, &causal_gqa_prefill_ptx(true, 64), "causal_gqa_prefill_f16_d64")?,
             causal_gqa_prefill_f32_d128: compile(&api, &causal_gqa_prefill_ptx(false, 128), "causal_gqa_prefill_f32_d128")?,
             causal_gqa_prefill_f16_d128: compile(&api, &causal_gqa_prefill_ptx(true, 128), "causal_gqa_prefill_f16_d128")?,
+            fa2: attention_fa2::Fa2Kernels::try_new(&api)?,
             api,
         })
     }
@@ -1909,6 +1914,9 @@ impl AttentionOps {
         if p.pos0.saturating_add(p.n) > p.n_ctx {
             return Err("attention position exceeds n_ctx".into());
         }
+        if let Some(fa2) = self.fa2.as_ref().filter(|_| attention_fa2::supports(&p)) {
+            return fa2.launch(&self.api, stream, q, k_cache, v_cache, out, p, f16);
+        }
         if self.use_prefill && uses_prefill_gqa(&p) {
             return self.launch_gqa_prefill(stream, q, k_cache, v_cache, out, p, f16);
         }
@@ -1990,6 +1998,45 @@ impl AttentionOps {
         if (self.api.launch)(func, gx, gy, 1, PREFILL_WARPS * 32, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0
         {
             return Err("causal_gqa_prefill launch failed".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn launch_gqa_scalar_ref(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        p: AttnParams,
+        f16: bool,
+    ) -> Result<(), String> {
+        let (mut q, mut k_cache, mut v_cache, mut out) = (q, k_cache, v_cache, out);
+        let (mut n_head, mut n_head_kv, mut head_dim, mut pos0, mut n_ctx) = (p.n_head, p.n_head_kv, p.head_dim, p.pos0, p.n_ctx);
+        let (mut scale, mut softcap, mut window) = (p.attn_scale, p.attn_softcap, p.window);
+        let mut gated: u32 = if p.gated { 1 } else { 0 };
+        let mut params: [*mut c_void; 13] = [
+            std::ptr::from_mut(&mut q).cast(),
+            std::ptr::from_mut(&mut k_cache).cast(),
+            std::ptr::from_mut(&mut v_cache).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut n_head).cast(),
+            std::ptr::from_mut(&mut n_head_kv).cast(),
+            std::ptr::from_mut(&mut head_dim).cast(),
+            std::ptr::from_mut(&mut pos0).cast(),
+            std::ptr::from_mut(&mut n_ctx).cast(),
+            std::ptr::from_mut(&mut scale).cast(),
+            std::ptr::from_mut(&mut softcap).cast(),
+            std::ptr::from_mut(&mut window).cast(),
+            std::ptr::from_mut(&mut gated).cast(),
+        ];
+        let f = if f16 { self.causal_gqa_f16 } else { self.causal_gqa };
+        let smem = p.head_dim.saturating_mul(4);
+        if (self.api.launch)(f, p.n * p.n_head, 1, 1, 32, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("causal_gqa scalar ref launch failed".into());
         }
         Ok(())
     }
