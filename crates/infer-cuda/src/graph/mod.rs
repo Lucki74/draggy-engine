@@ -367,7 +367,9 @@ impl GraphDevice for CudaGraphDevice {
             } else {
                 None
             };
-            let mut mode = if matmul.use_mma() {
+            let mut mode = if matmul.use_mma_tiled() {
+                "mma-tiled".to_string()
+            } else if matmul.use_mma() {
                 "mma".to_string()
             } else if self.use_dp4a {
                 "dp4a".to_string()
@@ -475,6 +477,7 @@ impl GraphModel for ModelHandle {
             Ok(Box::new(CudaGraphSession {
                 captured: None,
                 decode_warmed: false,
+                capture_disabled: false,
                 stream,
                 pool,
                 model: self.0.clone(),
@@ -509,6 +512,8 @@ struct CudaGraphSession {
     captured: Option<CapturedDecode>,
     /// True after one uncaptured `n == 1` pass warms up lazy `GemvFast` / `tile=1` modules.
     decode_warmed: bool,
+    /// Set if `CapturedDecode::capture` fails so subsequent decode tokens run uncaptured.
+    capture_disabled: bool,
     stream: Stream,
     #[allow(dead_code)]
     pool: DevPool,
@@ -559,7 +564,7 @@ impl GraphSession for CudaGraphSession {
                 return Err("cuCtxSetCurrent failed".into());
             }
             let (d, qd, kvd) = (m.n_embd, m.n_head * m.head_dim, m.n_head_kv * m.head_dim);
-            if let Some(cap_api) = m.capture_api.as_ref().filter(|_| n == 1 && !all && self.decode_warmed) {
+            if let Some(cap_api) = m.capture_api.as_ref().filter(|_| n == 1 && !all && self.decode_warmed && !self.capture_disabled) {
                 self.d_pos.write_async(&self.stream, pos as u32)?;
                 self.stream.htod_async(self.x, f32_bytes(&self.host_in[..d]))?;
                 let out_buf = self.logits;
@@ -570,7 +575,7 @@ impl GraphSession for CudaGraphSession {
                     (self.x, self.norm, self.q, self.k, self.v, self.attn_out, self.proj, self.gate, self.up, self.ffn_mid, self.q8);
                 if self.captured.is_none() {
                     let cap_api = cap_api.clone();
-                    let cap = CapturedDecode::capture(cap_api, stream, || {
+                    match CapturedDecode::capture(cap_api, stream, || {
                         for (li, l) in m.layers.iter().enumerate() {
                             m.ops.launch_rmsnorm(stream, x, l.attn_norm, norm, d as u32, m.eps, 1)?;
                             m.matmul.launch(stream, l.wq.ty, l.wq.ptr, norm, q, q8, l.wq.rows, l.wq.cols, 1)?;
@@ -647,16 +652,20 @@ impl GraphSession for CudaGraphSession {
                         m.ops.launch_rmsnorm(stream, x, m.out_norm, norm, d as u32, m.eps, 1)?;
                         m.matmul.launch(stream, m.out.ty, m.out.ptr, norm, out_buf, q8, m.out.rows, m.out.cols, 1)?;
                         Ok(())
-                    })?;
-                    self.captured = Some(cap);
+                    }) {
+                        Ok(cap) => self.captured = Some(cap),
+                        Err(_) => self.capture_disabled = true,
+                    }
                 }
-                self.captured.as_mut().unwrap().replay(&self.stream)?;
-                let start = logits.len();
-                logits.resize(start + m.n_vocab, 0.0);
-                self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
-                self.stream.sync()?;
-                self.stats.submits += 1;
-                return Ok(());
+                if let Some(cap) = self.captured.as_mut() {
+                    cap.replay(&self.stream)?;
+                    let start = logits.len();
+                    logits.resize(start + m.n_vocab, 0.0);
+                    self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
+                    self.stream.sync()?;
+                    self.stats.submits += 1;
+                    return Ok(());
+                }
             }
             self.stream.htod_async(self.x, f32_bytes(&self.host_in[..n * d]))?;
 
