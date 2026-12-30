@@ -36,6 +36,8 @@ const MAX_SOURCE: usize = 128 << 10;
 /// Names, values and signs in one tag. minijinja looks at everything before an operator again for each operator, so
 /// the time to read a tag grows with the square of its parts. The longest tag of 108 templates has 57 parts.
 const MAX_PARTS: usize = 500;
+/// All of a tag, with the items of its lists. Translategemma lists some 500 languages in one.
+const MAX_TAG: usize = 8192;
 /// Stack for each byte of a template while it is parsed. The parser goes one step deeper with each part of a long
 /// expression, and the most that a byte was seen to take is 411 bytes.
 const STACK_PER_BYTE: usize = 2 << 10;
@@ -238,12 +240,34 @@ fn without_generation_blocks(src: &str) -> String {
 /// reads, and a list times a number has no useful limit there. A filter is no constant, so `* 1 | int *` puts the product off
 /// until the template runs, where time and memory are limited.
 fn prepared(src: &str, syntax: SyntaxConfig) -> Option<String> {
-    let (mut out, mut copied, mut parts) = (String::new(), 0, 0);
+    let (mut out, mut copied, mut parts, mut all) = (String::new(), 0, 0, 0);
+    // For each open bracket, the parts before its items and the most that one of them reached.
+    let mut open: Vec<(usize, usize)> = Vec::new();
     let mut before = Token::Comma;
     // The parser refuses a template at the first text that is not a token.
     for (token, span) in tokenize(src, false, syntax).map_while(std::result::Result::ok) {
-        parts = if matches!(token, Token::VariableStart | Token::BlockStart | Token::TemplateData(_)) { 0 } else { parts + 1 };
-        if parts > MAX_PARTS {
+        all += 1;
+        match token {
+            Token::VariableStart | Token::BlockStart | Token::TemplateData(_) => {
+                (parts, all) = (0, 0);
+                open.clear();
+            }
+            Token::ParenOpen | Token::BracketOpen | Token::BraceOpen => {
+                parts += 1;
+                open.push((parts, parts));
+            }
+            Token::ParenClose | Token::BracketClose | Token::BraceClose => {
+                parts = open.pop().map_or(parts, |(_, most)| most.max(parts)) + 1;
+            }
+            // The items of a list stand side by side, so the parser goes no deeper from one to the next.
+            Token::Comma if !open.is_empty() => {
+                let (start, most) = open.last_mut().expect("a bracket is open");
+                *most = (*most).max(parts);
+                parts = *start;
+            }
+            _ => parts += 1,
+        }
+        if parts > MAX_PARTS || all > MAX_TAG {
             return None;
         }
         // In `f(*list)` the star is no product.
@@ -501,6 +525,12 @@ mod tests {
             assert!(ChatTemplate::new(&fits.repeat(20), "", "").is_ok(), "{part}");
         }
         assert!(ChatTemplate::new(&"{% raw %}{{ a }}{% endraw %}".repeat(MAX_PARTS), "", "").is_ok());
+        // A long list is no long expression, but what follows a bracket still counts what was in it.
+        let list = |items: usize| format!("{{% set a = {{{}}} %}}", "'k': 'v' ~ 'w', ".repeat(items));
+        assert!(ChatTemplate::new(&list(1000), "", "").is_ok());
+        assert!(detail(&list(2000)).contains("more than 500 parts"));
+        let chain = "+1".repeat(MAX_PARTS / 2);
+        assert!(detail(&format!("{{{{ ((1{chain}){chain}){chain} }}}}")).contains("more than 500 parts"));
         assert!(detail(&format!("{{% if a{} %}}{{% endif %}}", "+1".repeat(MAX_PARTS))).contains("more than 500 parts"));
     }
 
