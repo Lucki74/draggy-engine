@@ -5,7 +5,7 @@ use crate::error::{Code, Error, Result};
 use fancy_regex::{Captures, Regex};
 use minijinja::machinery::{tokenize, Token};
 use minijinja::syntax::SyntaxConfig;
-use minijinja::value::{Rest, Serde, Value as JVal, ValueOrKwargs};
+use minijinja::value::{Rest, Serde, Value as JVal, ValueKind, ValueOrKwargs};
 use minijinja::{context, filters, Environment, ErrorKind, State};
 use serde::{Deserialize, Serialize};
 use serde_json::ser::{Formatter, PrettyFormatter, Serializer};
@@ -92,8 +92,8 @@ fn json_text(
 ) -> std::result::Result<String, minijinja::Error> {
     let mut page = Page::until(end);
     let done = match indent {
-        Some(n) => v.serialize(&mut Serializer::with_formatter(&mut page, PrettyFormatter::with_indent(&vec![b' '; n]))),
-        None => v.serialize(&mut Serializer::with_formatter(&mut page, Separated { item, key })),
+        Some(n) => v.serialize(&mut Serializer::with_formatter(&mut page, PythonFloats(PrettyFormatter::with_indent(&vec![b' '; n])))),
+        None => v.serialize(&mut Serializer::with_formatter(&mut page, PythonFloats(Separated { item, key }))),
     };
     done.map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
     Ok(String::from_utf8(page.text).expect("serde writes text"))
@@ -116,6 +116,59 @@ impl Formatter for Separated<'_> {
 
     fn begin_object_value<W: ?Sized + io::Write>(&mut self, to: &mut W) -> io::Result<()> {
         to.write_all(self.key.as_bytes())
+    }
+}
+
+/// Another formatter, with floats as `float_text` writes them.
+struct PythonFloats<F>(F);
+
+macro_rules! pass_on {
+    ($($name:ident($($arg:ident: $type:ty),*))*) => {$(
+        fn $name<W: ?Sized + io::Write>(&mut self, to: &mut W $(, $arg: $type)*) -> io::Result<()> {
+            self.0.$name(to $(, $arg)*)
+        }
+    )*};
+}
+
+impl<F: Formatter> Formatter for PythonFloats<F> {
+    fn write_f64<W: ?Sized + io::Write>(&mut self, to: &mut W, value: f64) -> io::Result<()> {
+        to.write_all(float_text(value).as_bytes())
+    }
+
+    pass_on! {
+        begin_array() end_array() begin_array_value(first: bool) end_array_value()
+        begin_object() end_object() begin_object_key(first: bool) begin_object_value() end_object_value()
+    }
+}
+
+/// A finite float as Python writes it, which is what llama.cpp does: with an exponent below 1e-4 and from 1e16 on.
+fn float_text(value: f64) -> String {
+    let short = format!("{value:e}");
+    let (digits, exponent) = short.split_once('e').expect("it is written with an exponent");
+    let exponent: i32 = exponent.parse().expect("an exponent is a number");
+    if !(-4..16).contains(&exponent) {
+        return format!("{digits}e{exponent:+03}");
+    }
+    let mut text = value.to_string();
+    if !text.contains('.') {
+        text.push_str(".0");
+    }
+    text
+}
+
+/// `float_text` of a value that is a finite float.
+fn float_of(value: &JVal) -> Option<String> {
+    if value.kind() != ValueKind::Number || value.is_integer() {
+        return None;
+    }
+    f64::try_from(value.clone()).ok().filter(|v| v.is_finite()).map(float_text)
+}
+
+/// The `string` filter, with floats as `float_text` writes them.
+fn string(state: &State, value: JVal) -> std::result::Result<JVal, minijinja::Error> {
+    match float_of(&value) {
+        Some(text) => Ok(text.into()),
+        None => filters::string(state, &value),
     }
 }
 
@@ -231,6 +284,10 @@ impl ChatTemplate {
         env.set_syntax(syntax.clone());
         env.set_fuel(Some(self.max_steps));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_formatter(|out, state, value| match float_of(value) {
+            Some(text) => Ok(out.write_str(&text)?),
+            None => minijinja::escape_formatter(out, state, value),
+        });
         env.add_function("raise_exception", |msg: String| -> std::result::Result<JVal, minijinja::Error> {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
         });
@@ -255,7 +312,7 @@ impl ChatTemplate {
             ("selectattr", JVal::from_function(filters::selectattr)),
             ("sort", JVal::from_function(filters::sort)),
             ("split", JVal::from_function(filters::split)),
-            ("string", JVal::from_function(filters::string)),
+            ("string", JVal::from_function(string)),
             ("sum", JVal::from_function(filters::sum)),
             ("tojson", JVal::from_function(tojson)),
             ("trim", JVal::from_function(filters::trim)),
@@ -524,6 +581,16 @@ mod tests {
         assert_eq!(t("separators=(',', ':')").unwrap(), r#"{"é":[1,"🙂"]}"#);
         assert_eq!(t("indent=2").unwrap(), "{\n  \"é\": [\n    1,\n    \"🙂\"\n  ]\n}");
         assert_eq!(t("colour=1").unwrap_err(), Code::Template);
+    }
+
+    #[test]
+    fn floats_are_written_as_python_writes_them() {
+        let source = "{% for x in [0.00001, 0.00000012, 0.0001, 2.0, 1000000000000000.0, 10000000000000000.0] %}\
+                      {{ x }} {{ x | string }} {{ [x] | tojson }}|{% endfor %}{{ (-0.00001) | tojson(indent=1) }} {{ 3 }}";
+        let t = ChatTemplate::new(source, "", "").unwrap();
+        let wanted = ["1e-05", "1.2e-07", "0.0001", "2.0", "1000000000000000.0", "1e+16"];
+        let wanted: String = wanted.iter().map(|x| format!("{x} {x} [{x}]|")).collect();
+        assert_eq!(t.render(&[], false, None).unwrap(), format!("{wanted}-1e-05 3"));
     }
 
     #[test]
