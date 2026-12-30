@@ -776,10 +776,11 @@ fn a_template_with_long_steps_is_stopped() {
         to.write_all(&(text.len() as u64).to_le_bytes()).unwrap();
         to.write_all(text.as_bytes()).unwrap();
     };
-    // Nothing here is a filter or writes, and those are where a template looks at the time itself.
-    let search = "{% for i in range(100000) %}{% for j in range(100000) %}{% if 'y' in long %}{% endif %}{% endfor %}{% endfor %}";
-    send(json!([search, "", ""]));
-    send(json!({ "messages": [], "long": "x".repeat(1_000_000) }));
+    // Nothing here is a filter or writes, and those are where a template looks at the time itself. Comparing two long
+    // texts also costs no steps for their length.
+    let compare = "{% for i in range(100000) %}{% for j in range(100000) %}{% if a == b %}{% endif %}{% endfor %}{% endfor %}";
+    send(json!([compare, "", ""]));
+    send(json!({ "messages": [], "a": "x".repeat(1_000_000), "b": "x".repeat(1_000_000) }));
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(20));

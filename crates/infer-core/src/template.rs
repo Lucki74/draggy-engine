@@ -299,8 +299,9 @@ impl ChatTemplate {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_function("strftime_now", |fmt: String| -> String { strftime(&fmt) });
-        // Those whose work grows with the value they get. The built-in `dictsort`, `groupby`, `indent`, `items`, `replace`
-        // and `reverse` stay as they are: only they count their steps, and the public functions of those names don't.
+        // Those whose work grows with the value they get.
+        // The built-in `dictsort`, `groupby`, `indent`, `items`, `replace` and `reverse` stay as they are: only they count
+        // their steps, and the public functions of those names don't.
         for (name, filter) in [
             ("join", JVal::from_function(filters::join)),
             ("list", JVal::from_function(filters::list)),
