@@ -1662,30 +1662,37 @@ mod tests {
     /// not compiled, as few cards have the matrices for them.
     #[test]
     fn long_tiles_need_the_switch_and_the_room() {
-        let gpu = match Gpu::open(&std::env::var("DRAGGY_TEST_GPU").unwrap_or_default(), Without::default()) {
+        let name = std::env::var("DRAGGY_TEST_GPU").unwrap_or_default();
+        let gpu = match Gpu::open(&name, Without::default()) {
             Err(e) if std::env::var("DRAGGY_TEST_GPU").is_err() => return eprintln!("skipped: {e}"),
             done => done.unwrap(),
         };
         assert!(!gpu.traits.long_tiles);
+        assert!(Gpu::open(&name, Without { tile_limit: true, ..Default::default() }).unwrap().traits.long_tiles);
         // The rows and tokens of each tile, and how many kernels are made for 256 tokens only.
-        let tiles = |ty, long_tiles, shared_bytes| {
-            let t = Traits { nv_matrix: false, int_matrix: true, long_tiles, shared_bytes, invocations: 1024, ..gpu.traits.clone() };
+        let tiles = |ty, long_tiles, shared_bytes, invocations| {
+            let t = Traits { nv_matrix: false, int_matrix: true, long_tiles, shared_bytes, invocations, ..gpu.traits.clone() };
             let list = List::new(&gpu, &t);
             let sizes = Tiles::listed(&list, &[ty])?.by_type[&ty].iter().map(|t| (t.rows, t.tokens)).collect::<Vec<_>>();
             let short = list.kernels.borrow().iter().filter(|(k, _)| k.name.contains("_short")).count();
             Ok::<_, String>((sizes, short))
         };
-        if let Err(e) = tiles(GgmlType::Q4K, false, 65_536) {
+        if let Err(e) = tiles(GgmlType::Q4K, false, 65_536, 1024) {
             assert!(e.contains("SPIR-V capability"), "{e}");
             return eprintln!("skipped: {e}");
         }
         for (ty, rows, short) in [(GgmlType::Q4K, 128, 3), (GgmlType::Q5K, 128, 3), (GgmlType::Q6K, 64, 0), (GgmlType::Q8_0, 128, 3)] {
             let mut sizes = vec![(16, 16), (64, 32), (64, 64), (rows, 128)];
-            assert_eq!(tiles(ty, false, 65_536).unwrap(), (sizes.clone(), 0), "{}", ty.name());
-            assert_eq!(tiles(ty, true, 32_768), tiles(ty, false, 32_768), "{}", ty.name());
+            assert_eq!(tiles(ty, false, 65_536, 1024).unwrap(), (sizes.clone(), 0), "{}", ty.name());
+            // The tile of 128 tokens has one invocation for every 32 products of a row and a token.
+            assert_eq!(tiles(ty, true, 65_536, rows as u32 * 4).unwrap(), (sizes.clone(), 0), "{}", ty.name());
+            assert_eq!(tiles(ty, true, 32_768, 1024).unwrap(), (sizes[..3].to_vec(), 0), "{}", ty.name());
             sizes.push((rows, 256));
-            assert_eq!(tiles(ty, true, 65_536).unwrap(), (sizes, short), "{}", ty.name());
+            assert_eq!(tiles(ty, true, 65_536, 1024).unwrap(), (sizes, short), "{}", ty.name());
         }
+        // Enough room for 128 tokens and too little for 256.
+        let short_of_room = tiles(GgmlType::Q6K, true, 49_152, 1024).unwrap();
+        assert_eq!(short_of_room, (vec![(16, 16), (64, 32), (64, 64), (64, 128)], 0));
     }
 
     #[test]
