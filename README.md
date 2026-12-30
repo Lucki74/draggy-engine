@@ -222,7 +222,7 @@ As in llama-server, `/v1/health`, `/models` and `/chat/completions` work too.
 
 It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
 
-`llama-server` has no `/status`. In the engine's answer, `state` is `loading`, `ready`, `processing_prompt`, `generating` or `error`. The answer also names the model, counts the requests that wait (`queued`) and gives the memory the server holds (`memory`), with `device_bytes` for `cuda` and `vulkan-graph`. While the model loads there is `progress`, from 0 to 1, when the engine can tell. Once it has loaded there are `backend` and `n_ctx`, and `offload` when the GPU only takes over part of the work. A reply that is being written adds `task` with its token counts, and `error` says why the last reply failed or why the server can't go on.
+`llama-server` has no `/status`. In the engine's answer, `state` is `loading`, `ready`, `processing_prompt`, `generating` or `error`. The answer also names the model, counts the requests that wait (`queued`) and gives the memory the server holds (`memory`), with `device_bytes` when a GPU backend runs the model. While the model loads there is `progress`, from 0 to 1, when the engine can tell. Once it has loaded there are `backend` and `n_ctx`, and `offload` when the GPU only takes over part of the work. A reply that is being written adds `task` with its token counts, and `error` says why the last reply failed or why the server can't go on.
 
 For search by meaning, start a server of its own with an embedding model:
 
