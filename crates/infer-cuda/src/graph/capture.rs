@@ -2,7 +2,9 @@
 //! for collapsing per-token WDDM kernel launches into a single graph launch.
 //! Uses a device-resident `d_pos` scalar so captured decode graphs replay with zero recapture.
 
-use super::buf::{DevPool, DevPtr, GraphApi, Stream};
+#[cfg(test)]
+use super::buf::GraphApi;
+use super::buf::{DevPool, DevPtr, Stream};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::Arc;
