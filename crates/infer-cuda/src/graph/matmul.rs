@@ -59,6 +59,7 @@ pub fn module_tiled_dp4a(ty: GgmlType) -> Option<String> {
         _ => return None,
     };
     let stride = step * bs;
+    let x_blk_bytes = x_step_bytes / step;
     let total_words = (TILED_N * x_step_bytes) / 4;
     let words_per_tok = x_step_bytes / 4;
     let (sums, reduce, store) = common_tiled_reduce_store();
@@ -384,7 +385,7 @@ LOAD_LOOP:
     add.u32 %r45, %r11, %r43;
     min.u32 %r45, %r45, %r19;
     mul.wide.u32 %rd6, %r45, %r2;
-    mul.wide.u32 %rd7, %r13, {x_step_bytes};
+    mul.wide.u32 %rd7, %r13, {x_blk_bytes};
     add.u64 %rd6, %rd6, %rd7;
     mul.wide.u32 %rd7, %r44, 4;
     add.u64 %rd6, %rd6, %rd7;
@@ -471,7 +472,7 @@ impl MatmulOps {
 
     /// Returns whether the 4-warp shared-memory tiled `dp4a` kernel is selected for `(ty, cols, n)`.
     pub fn will_use_tiled(&self, ty: GgmlType, cols: usize, n: usize) -> bool {
-        let ok_cols = ptx::kernel(ty).is_some_and(|k| cols % k.be == 0 && cols % 32 == 0);
+        let ok_cols = ptx::kernel(ty).is_some_and(|k| cols % k.be == 0 && cols % 32 == 0) && (ty != GgmlType::Q8_0 || cols % 128 == 0);
         self.use_dp4a && n >= TILED_MIN_N && ok_cols && supports_tiled(ty)
     }
 
