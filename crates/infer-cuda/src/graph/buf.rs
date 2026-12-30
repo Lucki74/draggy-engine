@@ -140,6 +140,7 @@ impl DevPool {
         if (api.mem_alloc)(&mut base, cap) != 0 {
             return Err(format!("cuMemAlloc_v2({cap}) failed"));
         }
+        infer_core::hardware::device_took(cap as u64);
         Ok(DevPool { api, ctx, base, capacity: cap, used: 0 })
     }
 
@@ -181,6 +182,7 @@ impl Drop for DevPool {
                 let _ = (self.api.ctx_set_current)(self.ctx);
                 let _ = (self.api.mem_free)(self.base);
             }
+            infer_core::hardware::device_gave(self.capacity as u64);
         }
     }
 }

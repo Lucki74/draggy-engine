@@ -246,6 +246,13 @@ pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>
     }
 }
 
+static RUNS_ON: std::sync::OnceLock<(String, Option<String>)> = std::sync::OnceLock::new();
+
+/// The backend that runs the loaded model, and for one that only takes over work, how much of the model it has.
+pub fn runs_on() -> Option<&'static (String, Option<String>)> {
+    RUNS_ON.get()
+}
+
 /// Set when `--backend auto` found no GPU, so that the model and its cache are in this computer's memory.
 static NO_GPU: AtomicBool = AtomicBool::new(false);
 
@@ -285,6 +292,7 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
             Ok(name) => {
                 let tag = if kind == "vulkan-graph" { " (vulkan-graph)" } else { "" };
                 STDERR.say(format_args!("backend: {name}{tag}"));
+                let _ = RUNS_ON.set((format!("{name}{tag}"), None));
                 return Ok(Arc::new(m));
             }
             Err(LoadError::Unsupported(e)) if kind == "vulkan-graph" => {
@@ -306,15 +314,21 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     }
     let model = match acc {
         Some(a) => {
-            STDERR.say(format_args!("backend: {}", a.name()));
+            let name = a.name();
+            STDERR.say(format_args!("backend: {name}"));
             let counted = offload::Counted::new(a);
             let model = Model::load_with(p, Some(counted.clone()));
             if model.is_ok() {
-                STDERR.say(format_args!("backend: {}", counted.summary()));
+                let summary = counted.summary();
+                STDERR.say(format_args!("backend: {summary}"));
+                let _ = RUNS_ON.set((name, Some(summary)));
             }
             model
         }
-        None => Model::load_for_cpu(p),
+        None => {
+            let _ = RUNS_ON.set(("cpu".into(), None));
+            Model::load_for_cpu(p)
+        }
     };
     Ok(Arc::new(model?))
 }

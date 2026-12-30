@@ -211,6 +211,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 | Address | What it returns |
 | --- | --- |
 | `GET /health` | 200 when the model is loaded, 503 before that |
+| `GET /status` | What the server is doing now: loading, ready, reading a prompt, writing or failed |
 | `GET /props`, `GET /v1/models` | The model, its context length and the default settings |
 | `GET /models/sse` | How far the model has loaded, then `loaded`, or `unloaded` with the error if it could not be loaded |
 | `POST /v1/chat/completions` | A chat reply, whole or as a stream |
@@ -220,6 +221,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 As in llama-server, `/v1/health`, `/models` and `/chat/completions` work too.
 
 It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
+
+`llama-server` has no `/status`. In the engine's answer, `state` is `loading`, `ready`, `processing_prompt`, `generating` or `error`. The answer also names the model, counts the requests that wait (`queued`) and gives the memory the server holds (`memory`), with `device_bytes` for `cuda` and `vulkan-graph`. While the model loads there is `progress`, from 0 to 1, when the engine can tell. Once it has loaded there are `backend` and `n_ctx`, and `offload` when the GPU only takes over part of the work. A reply that is being written adds `task` with its token counts, and `error` says why the last reply failed or why the server can't go on.
 
 For search by meaning, start a server of its own with an embedding model:
 
