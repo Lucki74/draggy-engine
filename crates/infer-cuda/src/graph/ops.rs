@@ -105,6 +105,109 @@ DONE:
     .to_string()
 }
 
+/// PTX for fused in-place residual add + RMSNorm: `x[i] += delta[i]; out[i] = rmsnorm(x, w, eps)`.
+/// Grid is `n` warps (1 warp per row of length `dim`).
+pub fn ptx_add_rmsnorm() -> String {
+    r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry add_rmsnorm(
+    .param .u64 px,
+    .param .u64 pdelta,
+    .param .u64 pw,
+    .param .u64 pout,
+    .param .u32 pdim,
+    .param .f32 peps
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<10>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<10>;
+
+    ld.param.u64 %rd1, [px];
+    ld.param.u64 %rd10, [pdelta];
+    ld.param.u64 %rd2, [pw];
+    ld.param.u64 %rd3, [pout];
+    ld.param.u32 %r1, [pdim];
+    ld.param.f32 %f1, [peps];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    mul.wide.u32 %rd4, %r2, %r1;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd11, %rd10, %rd4;
+    add.u64 %rd6, %rd3, %rd4;
+
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r4, %r3;
+SUM_LOOP:
+    setp.ge.u32 %p1, %r4, %r1;
+    @%p1 bra SUM_DONE;
+    mul.wide.u32 %rd7, %r4, 4;
+    add.u64 %rd8, %rd5, %rd7;
+    add.u64 %rd9, %rd11, %rd7;
+    ld.global.f32 %f3, [%rd8];
+    ld.global.f32 %f8, [%rd9];
+    add.f32 %f3, %f3, %f8;
+    st.global.f32 [%rd8], %f3;
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+    add.u32 %r4, %r4, 32;
+    bra SUM_LOOP;
+SUM_DONE:
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 16, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 8, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 4, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 2, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.idx.b32 %r6, %r5, 0, 31, -1;
+    mov.b32 %f2, %r6;
+
+    cvt.rn.f32.u32 %f4, %r1;
+    div.rn.f32 %f4, %f2, %f4;
+    add.f32 %f4, %f4, %f1;
+    sqrt.rn.f32 %f4, %f4;
+    div.rn.f32 %f5, 0f3F800000, %f4;
+
+    mov.u32 %r4, %r3;
+OUT_LOOP:
+    setp.ge.u32 %p2, %r4, %r1;
+    @%p2 bra DONE;
+    mul.wide.u32 %rd7, %r4, 4;
+    add.u64 %rd8, %rd5, %rd7;
+    ld.global.f32 %f6, [%rd8];
+    add.u64 %rd9, %rd2, %rd7;
+    ld.global.f32 %f7, [%rd9];
+    mul.f32 %f6, %f6, %f5;
+    mul.f32 %f6, %f6, %f7;
+    add.u64 %rd8, %rd6, %rd7;
+    st.global.f32 [%rd8], %f6;
+    add.u32 %r4, %r4, 32;
+    bra OUT_LOOP;
+DONE:
+    ret;
+}
+"#
+    .to_string()
+}
+
 /// PTX for in-place `rope(x, inv_freq, n_heads, head_dim, n_rot, pos0, mscale, halves)`.
 /// Grid is `n * n_heads` warps; `halves != 0` rotates `(i, i + n_rot/2)`, else `(2*i, 2*i+1)`.
 /// Reduces `pos * inv_freq` modulo `2*pi` in `f64` before `cos.approx.f32`/`sin.approx.f32`
@@ -415,6 +518,7 @@ DONE:
 pub struct Ops {
     api: Arc<GraphApi>,
     rmsnorm: *mut c_void,
+    add_rmsnorm: *mut c_void,
     rope: *mut c_void,
     rope_dpos: *mut c_void,
     swiglu: *mut c_void,
@@ -449,6 +553,7 @@ impl Ops {
     pub unsafe fn new(api: Arc<GraphApi>) -> Result<Ops, String> {
         Ok(Ops {
             rmsnorm: compile(&api, &ptx_rmsnorm(), "rmsnorm")?,
+            add_rmsnorm: compile(&api, &ptx_add_rmsnorm(), "add_rmsnorm")?,
             rope: compile(&api, &ptx_rope(), "rope")?,
             rope_dpos: compile(&api, &ptx_rope_dpos(), "rope_dpos")?,
             swiglu: compile(&api, &ptx_swiglu(), "swiglu")?,
@@ -484,6 +589,37 @@ impl Ops {
         ];
         if (self.api.launch)(self.rmsnorm, n, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("rmsnorm launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches fused `x += delta; out = rmsnorm(x, w, eps)` over `n` rows of length `dim`.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `n * dim` (`x`, `delta`, `out`) and `dim` (`w`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_add_rmsnorm(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        delta: DevPtr,
+        w: DevPtr,
+        out: DevPtr,
+        dim: u32,
+        eps: f32,
+        n: u32,
+    ) -> Result<(), String> {
+        let (mut x, mut delta, mut w, mut out, mut dim, mut eps) = (x, delta, w, out, dim, eps);
+        let mut params: [*mut c_void; 6] = [
+            std::ptr::from_mut(&mut x).cast(),
+            std::ptr::from_mut(&mut delta).cast(),
+            std::ptr::from_mut(&mut w).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut dim).cast(),
+            std::ptr::from_mut(&mut eps).cast(),
+        ];
+        if (self.api.launch)(self.add_rmsnorm, n, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("add_rmsnorm launch failed".into());
         }
         Ok(())
     }
@@ -835,6 +971,82 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn add_rmsnorm_ptx_is_well_formed() {
+        let src = ptx_add_rmsnorm();
+        assert!(src.contains(".version 7.0"));
+        assert!(src.contains(".target sm_52"));
+        assert!(src.contains(".entry add_rmsnorm("));
+        assert!(!src.contains("{{"));
+        assert!(!src.contains("}}"));
+        assert!(!src.contains("shfl.sync.down.b32 %f"));
+        assert!(!src.contains("shfl.sync.idx.b32 %f"));
+        assert_eq!(src.bytes().filter(|&b| b == b'{').count(), src.bytes().filter(|&b| b == b'}').count());
+    }
+
+    #[test]
+    fn cuda_gpu_add_rmsnorm_matches_unfused() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 1 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = Ops::new(api.clone()).unwrap();
+                let mut seed = 77u64;
+                for (n, dim) in [(1usize, 37usize), (8, 128), (19, 256)] {
+                    let x: Vec<f32> = (0..n * dim).map(|_| lcg(&mut seed)).collect();
+                    let delta: Vec<f32> = (0..n * dim).map(|_| lcg(&mut seed)).collect();
+                    let w: Vec<f32> = (0..dim).map(|_| lcg(&mut seed)).collect();
+                    let eps = 1e-5f32;
+
+                    let dx_ref = pool.alloc(x.len() * 4).unwrap();
+                    let dx_fus = pool.alloc(x.len() * 4).unwrap();
+                    let dd = pool.alloc(delta.len() * 4).unwrap();
+                    let dw = pool.alloc(w.len() * 4).unwrap();
+                    let do_ref = pool.alloc(x.len() * 4).unwrap();
+                    let do_fus = pool.alloc(x.len() * 4).unwrap();
+                    stream.htod_async(dx_ref, bytemuck_cast(&x)).unwrap();
+                    stream.htod_async(dx_fus, bytemuck_cast(&x)).unwrap();
+                    stream.htod_async(dd, bytemuck_cast(&delta)).unwrap();
+                    stream.htod_async(dw, bytemuck_cast(&w)).unwrap();
+
+                    ops.launch_add(&stream, dx_ref, dd, dx_ref, (n * dim) as u32).unwrap();
+                    ops.launch_rmsnorm(&stream, dx_ref, dw, do_ref, dim as u32, eps, n as u32).unwrap();
+                    ops.launch_add_rmsnorm(&stream, dx_fus, dd, dw, do_fus, dim as u32, eps, n as u32).unwrap();
+
+                    let (mut xref, mut xfus, mut oref, mut ofus) =
+                        (vec![0f32; x.len()], vec![0f32; x.len()], vec![0f32; x.len()], vec![0f32; x.len()]);
+                    stream.dtoh_async(bytemuck_cast_mut(&mut xref), dx_ref).unwrap();
+                    stream.dtoh_async(bytemuck_cast_mut(&mut xfus), dx_fus).unwrap();
+                    stream.dtoh_async(bytemuck_cast_mut(&mut oref), do_ref).unwrap();
+                    stream.dtoh_async(bytemuck_cast_mut(&mut ofus), do_fus).unwrap();
+                    stream.sync().unwrap();
+
+                    for i in 0..x.len() {
+                        assert!((xref[i] - xfus[i]).abs() < 1e-5, "x n={n} dim={dim} i={i}: {} vs {}", xfus[i], xref[i]);
+                        assert!((oref[i] - ofus[i]).abs() < 1e-5, "out n={n} dim={dim} i={i}: {} vs {}", ofus[i], oref[i]);
+                    }
+                    pool.reset();
                 }
             }
             let _ = (api.ctx_destroy)(ctx);
