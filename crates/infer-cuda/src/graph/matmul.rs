@@ -159,18 +159,17 @@ pub fn module_tiled_dp4a(ty: GgmlType) -> Option<String> {
                  @%p5 ld.global.u8 %r31, [%rd6+4];\n\
                  and.b32 %r36, %r30, 63;\n\
                  and.b32 %r37, %r31, 63;\n\
-                 add.u32 %r29, %r20, 8;\n\
-                 cvt.u64.u32 %rd6, %r29;\n\
+                 cvt.u64.u32 %rd6, %r20;\n\
                  add.u64 %rd6, %rd10, %rd6;\n\
-                 @%p5 ld.global.u8 %r38, [%rd6];\n\
-                 and.b32 %r39, %r38, 15;\n\
-                 shr.u32 %r38, %r38, 4;\n\
+                 @%p5 ld.global.u8 %r39, [%rd6];\n\
+                 and.b32 %r38, %r31, 15;\n\
+                 shr.u32 %r39, %r39, 6;\n\
+                 shl.b32 %r39, %r39, 4;\n\
+                 or.b32 %r39, %r38, %r39;\n\
+                 shr.u32 %r38, %r31, 4;\n\
                  shr.u32 %r30, %r30, 6;\n\
                  shl.b32 %r30, %r30, 4;\n\
-                 or.b32 %r39, %r39, %r30;\n\
-                 shr.u32 %r31, %r31, 6;\n\
-                 shl.b32 %r31, %r31, 4;\n\
-                 or.b32 %r38, %r38, %r31;\n\
+                 or.b32 %r38, %r38, %r30;\n\
                  selp.u32 %r36, %r36, %r39, %p7;\n\
                  selp.u32 %r37, %r37, %r38, %p7;\n\
                  cvt.rn.f32.u32 %f7, %r36;\n\
