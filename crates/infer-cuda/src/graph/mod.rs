@@ -120,7 +120,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
         let ov = std::env::var("DRAGGY_VRAM_MB").ok();
         let budget = vram_budget_bytes(ov.as_deref(), free);
         let ctx = Arc::new(CudaCtx { api: api.clone(), raw: ctx });
-        Ok(Arc::new(CudaGraphDevice { api, ctx, name, use_dp4a, budget, lock: Mutex::new(()) }))
+        Ok(Arc::new(CudaGraphDevice { api, ctx, name, cc, use_dp4a, budget, lock: Mutex::new(()) }))
     }
 }
 
@@ -147,6 +147,7 @@ pub struct CudaGraphDevice {
     api: Arc<GraphApi>,
     ctx: Arc<CudaCtx>,
     name: String,
+    cc: u32,
     use_dp4a: bool,
     budget: usize,
     lock: Mutex<()>,
@@ -354,8 +355,14 @@ impl GraphDevice for CudaGraphDevice {
 
             let ops = Ops::new(self.api.clone()).map_err(LoadError::Unsupported)?;
             let attn = AttentionOps::new(self.api.clone()).map_err(LoadError::Unsupported)?;
-            let matmul = MatmulOps::new(self.api.clone(), self.use_dp4a);
-            let mode = if self.use_dp4a { "dp4a" } else { "sm_52" };
+            let matmul = MatmulOps::with_mma(self.api.clone(), self.cc, self.use_dp4a);
+            let mode = if matmul.use_mma() {
+                "mma"
+            } else if self.use_dp4a {
+                "dp4a"
+            } else {
+                "sm_52"
+            };
             Ok(Arc::new(ModelHandle(Arc::new(LoadedModel {
                 api: self.api.clone(),
                 ctx: self.ctx.clone(),
@@ -528,9 +535,19 @@ impl GraphSession for CudaGraphSession {
 
             for (li, l) in m.layers.iter().enumerate() {
                 m.ops.launch_rmsnorm(&self.stream, self.x, l.attn_norm, self.norm, d as u32, m.eps, n as u32)?;
-                m.matmul.launch(&self.stream, l.wq.ty, l.wq.ptr, self.norm, self.q, self.q8, l.wq.rows, l.wq.cols, n)?;
-                m.matmul.launch(&self.stream, l.wk.ty, l.wk.ptr, self.norm, self.k, self.q8, l.wk.rows, l.wk.cols, n)?;
-                m.matmul.launch(&self.stream, l.wv.ty, l.wv.ptr, self.norm, self.v, self.q8, l.wv.rows, l.wv.cols, n)?;
+                let qkv_shared_q8 = m.matmul.will_use_q8(l.wq.ty, l.wq.cols, n)
+                    && m.matmul.will_use_q8(l.wk.ty, l.wk.cols, n)
+                    && m.matmul.will_use_q8(l.wv.ty, l.wv.cols, n);
+                if qkv_shared_q8 {
+                    m.matmul.quantize_q8_1(&self.stream, self.norm, self.q8, d, n)?;
+                    m.matmul.launch_q8(&self.stream, l.wq.ty, l.wq.ptr, self.q8, self.q, l.wq.rows, l.wq.cols, n)?;
+                    m.matmul.launch_q8(&self.stream, l.wk.ty, l.wk.ptr, self.q8, self.k, l.wk.rows, l.wk.cols, n)?;
+                    m.matmul.launch_q8(&self.stream, l.wv.ty, l.wv.ptr, self.q8, self.v, l.wv.rows, l.wv.cols, n)?;
+                } else {
+                    m.matmul.launch(&self.stream, l.wq.ty, l.wq.ptr, self.norm, self.q, self.q8, l.wq.rows, l.wq.cols, n)?;
+                    m.matmul.launch(&self.stream, l.wk.ty, l.wk.ptr, self.norm, self.k, self.q8, l.wk.rows, l.wk.cols, n)?;
+                    m.matmul.launch(&self.stream, l.wv.ty, l.wv.ptr, self.norm, self.v, self.q8, l.wv.rows, l.wv.cols, n)?;
+                }
                 if let Some(qn) = l.q_norm {
                     m.ops.launch_rmsnorm(&self.stream, self.q, qn, self.q, m.head_dim as u32, m.eps, (n * m.n_head) as u32)?;
                 }
@@ -596,8 +613,14 @@ impl GraphSession for CudaGraphSession {
                 m.ops.launch_add(&self.stream, self.x, self.proj, self.x, (n * d) as u32)?;
 
                 m.ops.launch_rmsnorm(&self.stream, self.x, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)?;
-                m.matmul.launch(&self.stream, l.gate.ty, l.gate.ptr, self.norm, self.gate, self.q8, l.gate.rows, l.gate.cols, n)?;
-                m.matmul.launch(&self.stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, l.up.rows, l.up.cols, n)?;
+                if m.matmul.will_use_q8(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_q8(l.up.ty, l.up.cols, n) {
+                    m.matmul.quantize_q8_1(&self.stream, self.norm, self.q8, d, n)?;
+                    m.matmul.launch_q8(&self.stream, l.gate.ty, l.gate.ptr, self.q8, self.gate, l.gate.rows, l.gate.cols, n)?;
+                    m.matmul.launch_q8(&self.stream, l.up.ty, l.up.ptr, self.q8, self.up, l.up.rows, l.up.cols, n)?;
+                } else {
+                    m.matmul.launch(&self.stream, l.gate.ty, l.gate.ptr, self.norm, self.gate, self.q8, l.gate.rows, l.gate.cols, n)?;
+                    m.matmul.launch(&self.stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, l.up.rows, l.up.cols, n)?;
+                }
                 m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)?;
                 m.matmul.launch(&self.stream, l.down.ty, l.down.ptr, self.ffn_mid, self.proj, self.q8, l.down.rows, l.down.cols, n)?;
                 if let Some(pn) = l.ffn_post_norm {
