@@ -19,6 +19,7 @@ mod measure;
 mod ngrams;
 mod spirv;
 mod vk;
+mod widen;
 
 use attention::{attention_bytes, Attention, Heads, View};
 use check::Wrong;
@@ -41,6 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 pub use vk::Without;
 use vk::{Buffer, Gpu, Input, Kernel, Pipeline, Place, Recording, Slice, Step, Traits, Uploader, Use};
+use widen::{stored, stored_bytes};
 
 /// Tokens per submit, the micro-batch size llama.cpp uses by default.
 const BATCH: usize = 512;
@@ -637,9 +639,9 @@ impl<'a> Packer<'a> {
     }
 
     fn mat(&mut self, w: &Weight<'a>) -> Result<Mat, String> {
-        let at = self.place(w.data.len())?;
+        let (at, ty) = (self.place(stored_bytes(w))?, stored(w.ty));
         self.weights.push((at.clone(), *w));
-        Ok(Mat { ty: w.ty, rows: w.rows, cols: w.cols, kind: vector_kind(&self.gpu.traits, w.ty, w.rows, w.cols), at })
+        Ok(Mat { ty, rows: w.rows, cols: w.cols, kind: vector_kind(&self.gpu.traits, ty, w.rows, w.cols), at })
     }
 }
 
@@ -686,16 +688,16 @@ fn copy_beside_check(
 /// Copies weights from the model file to the card, until `stop` is set.
 fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)], stop: &AtomicBool) -> Result<(), String> {
     let start = Instant::now();
-    let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..w.data.len()).step_by(PIECE).map(move |at| (to, w, at))).collect();
+    let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..stored_bytes(w)).step_by(PIECE).map(move |at| (to, w, at))).collect();
     let (copied, reading) = (AtomicUsize::new(0), AtomicU64::new(0));
-    loading::expect(weights.iter().map(|(_, w)| w.data.len() as u64).sum());
+    loading::expect(weights.iter().map(|(_, w)| stored_bytes(w) as u64).sum());
     let copy = |(up, handles): &mut (Uploader, Handles), i: usize| {
         let (to, w, at) = &pieces[i];
-        let len = PIECE.min(w.data.len() - at);
+        let len = PIECE.min(stored_bytes(w) - at);
         let own = if gpu.traits.own_handles { handles.of(w) } else { None };
         up.copy(to, *at as u64, len, |off, out| {
             let start = Instant::now();
-            let read = w.read(own, at + off, out).map_err(|e| format!("cannot read the model: {e}"));
+            let read = widen::read(w, own, at + off, out).map_err(|e| format!("cannot read the model: {e}"));
             reading.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             read
         })?;
@@ -747,8 +749,14 @@ impl Net {
         if d.layers.iter().any(one) {
             return Err("the whole-token graph does not support an n-gram convolution over one token".into());
         }
-        let mut mats: Vec<_> =
-            d.layers.iter().flat_map(weights).chain(hyper::weights(&d.out_entry)).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
+        let mut mats: Vec<_> = d
+            .layers
+            .iter()
+            .flat_map(weights)
+            .chain(hyper::weights(&d.out_entry))
+            .chain([d.out])
+            .map(|w| (stored(w.ty), w.rows, w.cols))
+            .collect();
         mats.sort_by_key(|(ty, rows, cols)| (ty.name(), *rows, *cols));
         mats.dedup();
         // The smallest kernels compute 16 rows per workgroup, and Vulkan promises 65535 workgroups.
@@ -783,9 +791,9 @@ impl Net {
             };
             let post = [l.attn_post_norm, l.ffn_post_norm].into_iter().flatten().map(|v| v.len());
             let floats = more.into_iter().chain([d.streams * d.n_embd; 2]).chain(post).map(|n| n * 4);
-            weights(l).into_iter().map(|w| w.data.len()).chain(floats)
+            weights(l).into_iter().map(|w| stored_bytes(&w)).chain(floats)
         });
-        let at_the_end = hyper::weights(&d.out_entry).into_iter().chain([d.out]).map(|w| w.data.len());
+        let at_the_end = hyper::weights(&d.out_entry).into_iter().chain([d.out]).map(|w| stored_bytes(&w));
         let views = d.views.iter().map(|v| v.inv_freq.len() * 4);
         p.left = sizes.chain(at_the_end).chain([d.streams * d.n_embd * 4]).chain(views).map(|n| p.padded(n)).sum();
         let mut layers = Vec::with_capacity(d.layers.len());
