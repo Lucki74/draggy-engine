@@ -40,7 +40,7 @@ pub const SMEM_BYTES: u32 = ((TILE_M + TILE_N) * SMEM_STRIDE_B) as u32;
 
 /// Returns `true` when `ty` has an `sm_80` FP16 Tensor Core GEMM kernel.
 pub fn supports(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K)
+    matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
 }
 
 /// Returns `true` when `cc` (`major * 10 + minor`) supports `sm_80` FP16 `mma.sync.m16n8k16`.
@@ -89,18 +89,20 @@ DONE:
     .to_string()
 }
 
-/// Generates PTX 7.0 (`sm_80`) `128x128x32` FP16 Tensor Core GEMM for `Q4_K`.
+/// Generates PTX 7.0 (`sm_80`) `128x128x32` FP16 Tensor Core GEMM for `Q4_K` or `Q6_K`.
 pub fn ptx_module(ty: GgmlType) -> Option<String> {
     match ty {
         GgmlType::Q4K => Some(build_ptx_q4k_f16(true)),
+        GgmlType::Q6K => Some(build_ptx_q6k_f16(true)),
         _ => None,
     }
 }
 
-/// Generates PTX 7.0 (`sm_80`) `128x64x32` FP16 Tensor Core GEMM for `Q4_K`.
+/// Generates PTX 7.0 (`sm_80`) `128x64x32` FP16 Tensor Core GEMM for `Q4_K` or `Q6_K`.
 pub fn ptx_module_64(ty: GgmlType) -> Option<String> {
     match ty {
         GgmlType::Q4K => Some(build_ptx_q4k_f16(false)),
+        GgmlType::Q6K => Some(build_ptx_q6k_f16(false)),
         _ => None,
     }
 }
@@ -478,6 +480,362 @@ K_DONE:\n\
     s
 }
 
+fn emit_sub_step_q6k(s: &mut String, sub: usize, bn128: bool) {
+    let n_tiles = if bn128 { 8 } else { 4 };
+    let b_src_off = sub * 64;
+    let hf = sub / 4;
+    let g = sub % 4;
+    let ql_off = hf * 64 + (g & 1) * 32;
+    let qh_off = 128 + hf * 32;
+    let qh_shift = g * 2;
+    let high_nib = g >= 2;
+    let sc_off = 192 + hf * 8 + g * 2;
+
+    let _ = writeln!(s, "    // --- Q6_K sub {sub} ---");
+    // 1) Issue Stage B global loads early.
+    if bn128 {
+        let _ = writeln!(
+            s,
+            "    ld.global.v4.b32 {{%r50, %r51, %r52, %r53}}, [%rd5+{b_src_off}];\n\
+    ld.global.v4.b32 {{%r54, %r55, %r56, %r57}}, [%rd5+{}];",
+            b_src_off + 16
+        );
+    } else {
+        let _ = writeln!(s, "    ld.global.v4.b32 {{%r50, %r51, %r52, %r53}}, [%rd5+{b_src_off}];");
+    }
+
+    // 2) Per-thread 16-elem Q6_K scale (ahalf=0 -> sc_lo, ahalf=1 -> sc_hi). Strictly byte-safe.
+    let _ = writeln!(
+        s,
+        "    ld.global.s8 %r35, [%rd10+{sc_off}];\n\
+    cvt.rn.f32.s32 %f67, %r35;\n\
+    mul.f32 %f67, %f65, %f67;\n\
+    cvt.rn.f16x2.f32 %r61, %f67, %f67;"
+    );
+
+    // 3) Strictly 2B-safe byte loads for ql/qh + exact f16x2 (q_raw|0x6400) - 0x6420 dequant + 16B st.v4.b32!
+    for g8 in 0..2usize {
+        let sm_off = g8 * 16;
+        let out_regs = [43, 44, 45, 46];
+        for (pair_i, &out_r) in out_regs.iter().enumerate() {
+            let b0 = g8 * 8 + pair_i * 2;
+            let b1 = b0 + 1;
+            let ql_s0 = if high_nib { "    shr.u32 %r30, %r30, 4;\n" } else { "" };
+            let ql_s1 = if high_nib { "    shr.u32 %r31, %r31, 4;\n" } else { "" };
+            let qh_s0 = if qh_shift > 0 { format!("    shr.u32 %r32, %r32, {qh_shift};\n") } else { String::new() };
+            let qh_s1 = if qh_shift > 0 { format!("    shr.u32 %r33, %r33, {qh_shift};\n") } else { String::new() };
+            let _ = writeln!(
+                s,
+                "    ld.global.u8 %r30, [%rd9+{}];\n\
+    ld.global.u8 %r31, [%rd9+{}];\n\
+    ld.global.u8 %r32, [%rd9+{}];\n\
+    ld.global.u8 %r33, [%rd9+{}];\n\
+{ql_s0}\
+{ql_s1}\
+    and.b32 %r30, %r30, 15;\n\
+    and.b32 %r31, %r31, 15;\n\
+{qh_s0}\
+{qh_s1}\
+    and.b32 %r32, %r32, 3;\n\
+    and.b32 %r33, %r33, 3;\n\
+    shl.b32 %r32, %r32, 4;\n\
+    shl.b32 %r33, %r33, 4;\n\
+    or.b32 %r30, %r30, %r32;\n\
+    or.b32 %r31, %r31, %r33;\n\
+    bfi.b32 %r30, %r31, %r30, 16, 16;\n\
+    or.b32 %r30, %r30, %r60;\n\
+    sub.rn.f16x2 %r30, %r30, %r62;\n\
+    mul.rn.f16x2 %r{out_r}, %r30, %r61;",
+                ql_off + b0,
+                ql_off + b1,
+                qh_off + b0,
+                qh_off + b1,
+            );
+        }
+        let _ = writeln!(s, "    st.v4.b32 [%rd26+{sm_off}], {{%r43, %r44, %r45, %r46}};");
+    }
+
+    if bn128 {
+        s.push_str(
+            "    st.v4.b32 [%rd27+10240], {%r50, %r51, %r52, %r53};\n\
+    st.v4.b32 [%rd27+10256], {%r54, %r55, %r56, %r57};\n",
+        );
+    } else {
+        s.push_str("    st.v4.b32 [%rd27+10240], {%r50, %r51, %r52, %r53};\n");
+    }
+
+    s.push_str("    bar.sync 0;\n");
+
+    // 4) Compute with ldmatrix.sync.m8n8.x4 (A) + x2 (B) reused across both M-tiles.
+    for kk in 0..2usize {
+        let k_b = kk * 32;
+        let _ = writeln!(
+            s,
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r44, %r45, %r46, %r47}}, [%rd21+{k_b}];\n\
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r50, %r51, %r52, %r53}}, [%rd21+{}];",
+            1280 + k_b
+        );
+        for nt in 0..n_tiles {
+            let b_off = SMEM_B_OFF + nt * 640 + k_b;
+            let acc0 = nt * 4 + 1;
+            let acc1 = (n_tiles + nt) * 4 + 1;
+            let _ = writeln!(
+                s,
+                "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%r48, %r49}}, [%rd22+{b_off}];\n\
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n\
+        {{%f{acc0}, %f{}, %f{}, %f{}}},\n\
+        {{%r44, %r45, %r46, %r47}},\n\
+        {{%r48, %r49}},\n\
+        {{%f{acc0}, %f{}, %f{}, %f{}}};\n\
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n\
+        {{%f{acc1}, %f{}, %f{}, %f{}}},\n\
+        {{%r50, %r51, %r52, %r53}},\n\
+        {{%r48, %r49}},\n\
+        {{%f{acc1}, %f{}, %f{}, %f{}}};",
+                acc0 + 1,
+                acc0 + 2,
+                acc0 + 3,
+                acc0 + 1,
+                acc0 + 2,
+                acc0 + 3,
+                acc1 + 1,
+                acc1 + 2,
+                acc1 + 3,
+                acc1 + 1,
+                acc1 + 2,
+                acc1 + 3,
+            );
+        }
+    }
+
+    s.push_str("    bar.sync 0;\n");
+}
+
+fn build_ptx_q6k_f16(bn128: bool) -> String {
+    let tile_n = if bn128 { 128 } else { 64 };
+    let n_shift = if bn128 { 7 } else { 6 };
+    let w_n_shift = if bn128 { 6 } else { 5 };
+    let n_tiles = if bn128 { 8 } else { 4 };
+    let n_acc = 2 * n_tiles * 4;
+    let entry = if bn128 { "mm_f16_mma" } else { "mm_f16_mma_64" };
+
+    let mut s = String::with_capacity(65_536);
+    let _ = writeln!(
+        s,
+        r#".version 7.0
+.target sm_80
+.address_size 64
+
+.extern .shared .align 16 .b8 smem[];
+
+.visible .entry {entry}(
+    .param .u64 pw,
+    .param .u64 px16,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols,
+    .param .u32 pn
+)
+{{
+    .reg .pred %p<6>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<64>;
+    .reg .b64 %rd<32>;
+    .reg .f32 %f<72>;
+
+    cvta.shared.u64 %rd20, smem;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [px16];
+    ld.param.u64 %rd3, [py];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+    ld.param.u32 %r3, [pn];
+
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ctaid.y;
+    mov.u32 %r6, %tid.x;          // 0..255
+    shr.u32 %r7, %r6, 5;          // warp_id (0..7)
+    and.b32 %r8, %r6, 31;         // lane (0..31)
+    shr.u32 %r9, %r8, 2;          // groupID (0..7)
+    and.b32 %r10, %r8, 3;         // tid_g (0..3)
+
+    shl.b32 %r11, %r4, 7;         // cta_r0 = cta_x * 128
+    shl.b32 %r12, %r5, {n_shift}; // cta_t0 = cta_y * {tile_n}
+    sub.u32 %r13, %r1, 1;
+    sub.u32 %r14, %r3, 1;
+
+    shr.u32 %r16, %r2, 8;         // super-blocks = cols / 256
+    mul.lo.u32 %r17, %r16, 210;   // w_stride (Q6_K bytes/row)
+    shl.b32 %r18, %r2, 1;         // x16_stride (f16 bytes/token)
+
+    // Stage A: 2 threads/row -> ar = tid >> 1 (0..127), ahalf = tid & 1.
+    shr.u32 %r19, %r6, 1;
+    and.b32 %r20, %r6, 1;
+    add.u32 %r21, %r11, %r19;
+    min.u32 %r21, %r21, %r13;
+    mul.wide.u32 %rd4, %r21, %r17;
+    add.u64 %rd4, %rd1, %rd4;     // w_stage_row
+
+    shl.b32 %r29, %r20, 4;        // ahalf * 16 bytes into ql/qh
+    cvt.u64.u32 %rd6, %r29;
+    add.u64 %rd9, %rd4, %rd6;     // w_stage_q_ptr (+210 per super-block)
+    cvt.u64.u32 %rd6, %r20;       // ahalf (0 or 1) for sc_lo/sc_hi
+    add.u64 %rd10, %rd4, %rd6;    // w_stage_sc_ptr (+210 per super-block)
+
+    mul.lo.u32 %r29, %r19, 80;
+    shl.b32 %r28, %r20, 5;
+    add.u32 %r29, %r29, %r28;
+    cvt.u64.u32 %rd26, %r29;
+    add.u64 %rd26, %rd20, %rd26;  // dst_a"#
+    );
+
+    if bn128 {
+        s.push_str(
+            r#"    // Stage B (BN=128): 2 threads/token -> 32 B = 16 f16 per thread.
+    add.u32 %r24, %r12, %r19;
+    min.u32 %r24, %r24, %r14;
+    mul.wide.u32 %rd5, %r24, %r18;
+    shl.b32 %r29, %r20, 5;
+    cvt.u64.u32 %rd6, %r29;
+    add.u64 %rd5, %rd5, %rd6;
+    add.u64 %rd5, %rd2, %rd5;
+    mov.u64 %rd27, %rd26;
+"#,
+        );
+    } else {
+        s.push_str(
+            r#"    // Stage B (BN=64): 4 threads/token -> 16 B = 8 f16 per thread.
+    shr.u32 %r22, %r6, 2;
+    and.b32 %r23, %r6, 3;
+    add.u32 %r24, %r12, %r22;
+    min.u32 %r24, %r24, %r14;
+    mul.wide.u32 %rd5, %r24, %r18;
+    shl.b32 %r29, %r23, 4;
+    cvt.u64.u32 %rd6, %r29;
+    add.u64 %rd5, %rd5, %rd6;
+    add.u64 %rd5, %rd2, %rd5;
+    mul.lo.u32 %r29, %r22, 80;
+    shl.b32 %r28, %r23, 4;
+    add.u32 %r29, %r29, %r28;
+    cvt.u64.u32 %rd27, %r29;
+    add.u64 %rd27, %rd20, %rd27;
+"#,
+        );
+    }
+
+    let _ = writeln!(
+        s,
+        r#"    // 4x2 warp grid.
+    shr.u32 %r25, %r7, 1;
+    and.b32 %r26, %r7, 1;
+    shl.b32 %r25, %r25, 5;
+    shl.b32 %r26, %r26, {w_n_shift};
+
+    add.u32 %r27, %r25, %r9;
+    // ldmatrix shared-space pointers.
+    and.b32 %r28, %r8, 15;
+    add.u32 %r29, %r25, %r28;
+    mul.lo.u32 %r29, %r29, 80;
+    shr.u32 %r28, %r8, 4;
+    shl.b32 %r28, %r28, 4;
+    add.u32 %r29, %r29, %r28;
+    cvt.u64.u32 %rd21, %r29;
+    add.u64 %rd21, %rd20, %rd21;
+    cvta.to.shared.u64 %rd21, %rd21;
+
+    and.b32 %r28, %r8, 7;
+    add.u32 %r29, %r26, %r28;
+    mul.lo.u32 %r29, %r29, 80;
+    shr.u32 %r28, %r8, 3;
+    and.b32 %r28, %r28, 1;
+    shl.b32 %r28, %r28, 4;
+    add.u32 %r29, %r29, %r28;
+    cvt.u64.u32 %rd22, %r29;
+    add.u64 %rd22, %rd20, %rd22;
+    cvta.to.shared.u64 %rd22, %rd22;
+
+    mov.b32 %r60, 0x64006400;     // f16x2(1024.0, 1024.0)
+    mov.b32 %r62, 0x64206420;     // f16x2(1056.0, 1056.0) -> (q|0x6400) - 0x6420 == q - 32"#
+    );
+
+    for i in 1..=n_acc {
+        let _ = writeln!(s, "    mov.f32 %f{i}, 0f00000000;");
+    }
+
+    s.push_str(
+        "    mov.u32 %r58, 0;\n\
+SUPER_LOOP:\n\
+    setp.ge.u32 %p1, %r58, %r16;\n\
+    @%p1 bra K_DONE;\n\
+    ld.global.u16 %h1, [%rd4+208];\n\
+    cvt.f32.f16 %f65, %h1;\n",
+    );
+
+    for sub in 0..8usize {
+        emit_sub_step_q6k(&mut s, sub, bn128);
+    }
+
+    s.push_str(
+        "    add.u64 %rd4, %rd4, 210;\n\
+    add.u64 %rd9, %rd9, 210;\n\
+    add.u64 %rd10, %rd10, 210;\n\
+    add.u64 %rd5, %rd5, 512;\n\
+    add.u32 %r58, %r58, 1;\n\
+    bra SUPER_LOOP;\n\
+K_DONE:\n\
+    shl.b32 %r42, %r10, 1;\n\
+    add.u32 %r42, %r42, %r26;\n\
+    add.u32 %r42, %r12, %r42;\n",
+    );
+
+    for mt in 0..2usize {
+        let mr = mt * 16;
+        let _ = writeln!(
+            s,
+            "    add.u32 %r40, %r11, %r27;\n\
+    add.u32 %r40, %r40, {mr};\n\
+    add.u32 %r41, %r40, 8;\n\
+    setp.lt.u32 %p2, %r40, %r1;\n\
+    setp.lt.u32 %p3, %r41, %r1;\n\
+    cvt.u64.u32 %rd12, %r40;"
+        );
+        for nt in 0..n_tiles {
+            let off_t = nt * 8;
+            let a0 = (mt * n_tiles + nt) * 4 + 1;
+            let a1 = a0 + 1;
+            let a2 = a0 + 2;
+            let a3 = a0 + 3;
+            let _ = writeln!(
+                s,
+                "    add.u32 %r43, %r42, {off_t};\n\
+    add.u32 %r44, %r43, 1;\n\
+    setp.lt.u32 %p4, %r43, %r3;\n\
+    setp.lt.u32 %p5, %r44, %r3;\n\
+    mul.wide.u32 %rd13, %r43, %r1;\n\
+    add.u64 %rd14, %rd13, %rd12;\n\
+    shl.b64 %rd14, %rd14, 2;\n\
+    add.u64 %rd14, %rd3, %rd14;\n\
+    and.pred %p1, %p2, %p4;\n\
+    @%p1 st.global.f32 [%rd14], %f{a0};\n\
+    and.pred %p1, %p3, %p4;\n\
+    @%p1 st.global.f32 [%rd14+32], %f{a2};\n\
+    mul.wide.u32 %rd15, %r44, %r1;\n\
+    add.u64 %rd16, %rd15, %rd12;\n\
+    shl.b64 %rd16, %rd16, 2;\n\
+    add.u64 %rd16, %rd3, %rd16;\n\
+    and.pred %p1, %p2, %p5;\n\
+    @%p1 st.global.f32 [%rd16], %f{a1};\n\
+    and.pred %p1, %p3, %p5;\n\
+    @%p1 st.global.f32 [%rd16+32], %f{a3};"
+            );
+        }
+    }
+
+    s.push_str("    ret;\n}\n");
+    s
+}
+
 /// Lazily compiles and launches `sm_80`+ FP16 Tensor Core `Q4_K` GEMM.
 pub struct F16MmaMatmul {
     api: Arc<GraphApi>,
@@ -688,8 +1046,15 @@ mod tests {
         assert!(!is_available(75));
         assert!(is_available(80) || std::env::var_os("DRAGGY_CUDA_NO_F16_MMA").is_some());
         assert!(supports(GgmlType::Q4K));
+        assert!(supports(GgmlType::Q6K));
         assert!(!supports(GgmlType::F32));
-        for src in [ptx_cast_f32_to_f16(), ptx_module(GgmlType::Q4K).unwrap(), ptx_module_64(GgmlType::Q4K).unwrap()] {
+        for src in [
+            ptx_cast_f32_to_f16(),
+            ptx_module(GgmlType::Q4K).unwrap(),
+            ptx_module_64(GgmlType::Q4K).unwrap(),
+            ptx_module(GgmlType::Q6K).unwrap(),
+            ptx_module_64(GgmlType::Q6K).unwrap(),
+        ] {
             assert!(src.contains(".version 7.0"));
             assert!(src.contains(".target sm_80"));
             assert!(!src.contains("{{"));
@@ -907,6 +1272,189 @@ mod tests {
                         i8_ms / d64_ms,
                         flops / (d128_ms * 1e9),
                         i8_ms / d128_ms,
+                        flops / (cast128_ms * 1e9),
+                        i8_ms / cast128_ms,
+                    );
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_f16_mma_q6k_matches_cpu_and_benches() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let (mut major, mut minor) = (0, 0);
+            if (api.device_get_attribute)(&mut major, 75, dev) != 0 || (api.device_get_attribute)(&mut minor, 76, dev) != 0 {
+                return;
+            }
+            let cc = (major as u32) * 10 + (minor as u32);
+            if !is_available(cc) {
+                eprintln!("compute capability {cc} < 80, skipping f16 mma Q6K test");
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 1024 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let f16m = F16MmaMatmul::new(api.clone(), cc);
+                let i8m = Mma64Matmul::new(api.clone(), cc);
+                let k = ptx::kernel(GgmlType::Q6K).unwrap();
+                let mut seed = 709u64;
+
+                let f16_round = |v: f32| -> f32 {
+                    let bits = v.to_bits();
+                    let s = (bits >> 31) as u16;
+                    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+                    let mant = bits & 0x7FFFFF;
+                    let h: u16 = if exp <= 0 {
+                        s << 15
+                    } else if exp >= 31 {
+                        (s << 15) | 0x7C00
+                    } else {
+                        let shift = 13;
+                        let round_bit = 1u32 << (shift - 1);
+                        let sticky = mant & (round_bit - 1);
+                        let mut hm = mant >> shift;
+                        if (mant & round_bit) != 0 && (sticky != 0 || (hm & 1) != 0) {
+                            hm += 1;
+                        }
+                        let (e, m) = if hm == 1024 { (exp + 1, 0) } else { (exp, hm) };
+                        if e >= 31 {
+                            (s << 15) | 0x7C00
+                        } else {
+                            (s << 15) | ((e as u16) << 10) | (m as u16)
+                        }
+                    };
+                    let hs = ((h >> 15) as u32) << 31;
+                    let he = ((h >> 10) & 0x1F) as i32;
+                    let hm = (h & 0x3FF) as u32;
+                    if he == 0 {
+                        f32::from_bits(hs)
+                    } else if he == 31 {
+                        f32::from_bits(hs | 0x7F80_0000 | (hm << 13))
+                    } else {
+                        f32::from_bits(hs | (((he + 112) as u32) << 23) | (hm << 13))
+                    }
+                };
+
+                // 1) Parity for BOTH u64 (128x64) and u128 (128x128) Q6_K variants.
+                for (rows, cols, n) in [(100usize, 256usize, 65usize), (100, 512, 65), (2048, 2048, 512)] {
+                    let rb = cols / k.be * k.bs;
+                    let mut w: Vec<u8> = (0..rows * rb).map(|_| lcg(&mut seed) as u8).collect();
+                    for r in 0..rows {
+                        for b in 0..cols / k.be {
+                            let h = 0x2800u16 + (lcg(&mut seed) % 0x0600) as u16;
+                            let at = r * rb + b * k.bs + 208;
+                            w[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    let x: Vec<f32> = (0..n * cols).map(|_| (lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).collect();
+                    let dw = pool.alloc(w.len()).unwrap();
+                    let dx = pool.alloc(x.len() * 4).unwrap();
+                    let dx16 = pool.alloc(x.len() * 2).unwrap();
+                    let dy = pool.alloc(n * rows * 4).unwrap();
+                    stream.htod_async(dw, &w).unwrap();
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                    f16m.cast_f32_to_f16(&stream, dx, dx16, n * cols).unwrap();
+
+                    for bn128 in [false, true] {
+                        if bn128 {
+                            f16m.gemm_f16(&stream, GgmlType::Q6K, dw, dx16, dy, rows, cols, n).unwrap();
+                        } else {
+                            f16m.gemm_f16_64(&stream, GgmlType::Q6K, dw, dx16, dy, rows, cols, n).unwrap();
+                        }
+                        let mut got = vec![0f32; n * rows];
+                        stream.dtoh_async(f32_bytes_mut(&mut got), dy).unwrap();
+                        stream.sync().unwrap();
+
+                        let mut wf = vec![0f32; cols];
+                        let row_picks = if rows > 128 { [0usize, 31, 63, 127, 128, rows - 1] } else { [0, 15, 31, 63, 64, rows - 1] };
+                        for t in [0usize, n / 2, n - 1] {
+                            for r in row_picks {
+                                dequantize_row(GgmlType::Q6K, &w[r * rb..(r + 1) * rb], &mut wf);
+                                let want_f16: f64 =
+                                    wf.iter().zip(&x[t * cols..]).map(|(a, b)| f16_round(*a) as f64 * f16_round(*b) as f64).sum();
+                                let abs_sum: f64 = wf.iter().zip(&x[t * cols..]).map(|(a, b)| a.abs() as f64 * b.abs() as f64).sum();
+                                let g = got[t * rows + r] as f64;
+                                assert!(
+                                    (g - want_f16).abs() < 2e-3 * (1.0 + abs_sum),
+                                    "Q6K bn128={bn128} rows={rows} cols={cols} n={n} t={t} r={r}: gpu {g} f16_ref {want_f16} abs_sum {abs_sum}"
+                                );
+                            }
+                        }
+                    }
+                    pool.reset();
+                }
+
+                // 2) Micro-bench Q6K vs #229 i8_64x64 on 2048x2048, 2048x8192 (down), 128256x2048 (lm_head).
+                for (rows, cols, n, iters) in [
+                    (2048usize, 2048usize, 512usize, 60usize),
+                    (2048, 8192, 512, 20),
+                    (128_256, 2048, 512, 5),
+                    (2048, 2048, 1024, 30),
+                    (2048, 8192, 1024, 10),
+                    (128_256, 2048, 1024, 3),
+                ] {
+                    let rb = cols / k.be * k.bs;
+                    let dw = pool.alloc(rows * rb).unwrap();
+                    let dx = pool.alloc(n * cols * 4).unwrap();
+                    let dx16 = pool.alloc(n * cols * 2).unwrap();
+                    let dy = pool.alloc(n * rows * 4).unwrap();
+                    let dq = pool.alloc(n * (cols / 32) * ptx::Q8_1_BYTES).unwrap();
+                    let x = vec![0.1f32; n * cols];
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                    f16m.cast_f32_to_f16(&stream, dx, dx16, n * cols).unwrap();
+                    let flops = 2.0 * rows as f64 * cols as f64 * n as f64;
+
+                    let bench = |mut f: Box<dyn FnMut()>| -> f64 {
+                        for _ in 0..3 {
+                            f();
+                        }
+                        stream.sync().unwrap();
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            f();
+                        }
+                        stream.sync().unwrap();
+                        t0.elapsed().as_secs_f64() * 1000.0 / iters as f64
+                    };
+
+                    let i8_ms = bench(Box::new(|| {
+                        i8m.gemm(&stream, GgmlType::Q6K, dw, dx, dy, dq, rows, cols, n).unwrap();
+                    }));
+                    let u64_ms = bench(Box::new(|| {
+                        f16m.gemm_f16_64(&stream, GgmlType::Q6K, dw, dx16, dy, rows, cols, n).unwrap();
+                    }));
+                    let u128_ms = bench(Box::new(|| {
+                        f16m.gemm_f16(&stream, GgmlType::Q6K, dw, dx16, dy, rows, cols, n).unwrap();
+                    }));
+                    let cast128_ms = bench(Box::new(|| {
+                        f16m.gemm(&stream, GgmlType::Q6K, dw, dx, dy, dx16, rows, cols, n).unwrap();
+                    }));
+
+                    eprintln!(
+                        "bench Q6K {rows}x{cols} n={n}: i8={:.2}TF | u64={:.2}TF ({:.2}x) | u128={:.2}TF ({:.2}x) | cast+128={:.2}TF ({:.2}x) [{u128_ms:.3}ms]",
+                        flops / (i8_ms * 1e9),
+                        flops / (u64_ms * 1e9),
+                        i8_ms / u64_ms,
+                        flops / (u128_ms * 1e9),
+                        i8_ms / u128_ms,
                         flops / (cast128_ms * 1e9),
                         i8_ms / cast128_ms,
                     );
