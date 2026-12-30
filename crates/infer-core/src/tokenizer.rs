@@ -303,8 +303,11 @@ fn find_specials(specials: &[(String, u32)], text: &str, wanted: impl Fn(u32) ->
 fn occurrences(words: &[(String, u32)], text: &str) -> Vec<(usize, usize)> {
     /// Searching for this many one by one is faster, as most do not occur.
     const FEW: usize = 8;
+    /// Longer ones are not searched one by one, because each place where one starts costs its length again. A word of
+    /// 100,000 bytes and a text that repeats it took 7 minutes per megabyte.
+    const SHORT: usize = 64;
     let len = words[0].0.len();
-    if words.len() <= FEW {
+    if words.len() <= FEW && len <= SHORT {
         let each = words.iter().enumerate().filter(|(_, (word, _))| text.contains(word.as_str()));
         return each.flat_map(|(i, (word, _))| starts(word, text).map(move |start| (i, start))).collect();
     }
@@ -1203,6 +1206,18 @@ mod tests {
             assert_eq!(tk.encode(&"<7>".repeat(1_000_000), false, true), vec![7; 1_000_000]);
             tk.model = Model::Spm;
             assert!(tk.encode(&"é".repeat(1_000_000), false, false).is_empty());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it ends soon");
+    }
+
+    #[test]
+    fn a_long_special_token_in_a_text_that_repeats_it_takes_little_time() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let word = "a".repeat(100_000);
+            let found = find_specials(&[(word.clone(), 0)], &"a".repeat(1 << 20), |_| true);
+            assert_eq!(found, (0..10).map(|i| (i * word.len(), (i + 1) * word.len(), 0)).collect::<Vec<_>>());
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it ends soon");
