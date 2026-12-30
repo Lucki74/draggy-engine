@@ -240,7 +240,7 @@ impl Vulkan {
             return Some(p.clone());
         }
         let k = kernels::kernel(ty)?;
-        let src = kernels::source(&k);
+        let src = kernels::source(ty, &k);
         let scope = self.dev.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
             self.dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
@@ -494,9 +494,10 @@ mod tests {
             return;
         };
         // (type, offsets of f16 scale fields inside a block)
-        let cases: [(GgmlType, &[usize]); 22] = [
+        let cases: [(GgmlType, &[usize]); 23] = [
             (GgmlType::F32, &[]),
             (GgmlType::F16, &[0]),
+            (GgmlType::Bf16, &[]),
             (GgmlType::Q8_0, &[0]),
             (GgmlType::Q4_0, &[0]),
             (GgmlType::Q5_0, &[0]),
@@ -527,6 +528,11 @@ mod tests {
             if ty == GgmlType::F32 {
                 for c in data.chunks_exact_mut(4) {
                     c.copy_from_slice(&((lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).to_le_bytes());
+                }
+            }
+            if ty == GgmlType::Bf16 {
+                for c in data.chunks_exact_mut(2) {
+                    c[1] = c[1] & 0x80 | 0x3f;
                 }
             }
             if ty == GgmlType::Mxfp4 {
@@ -585,7 +591,7 @@ mod tests {
             eprintln!("no Vulkan adapter, skipping");
             return;
         };
-        let (rows, cols, n) = (48usize, 64usize, 3usize);
+        let (rows, cols, n) = (48usize, 67usize, 3usize);
         let mut seed = 11u64;
         let mut floats = |n: usize| -> Vec<f32> { (0..n).map(|_| (lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).collect() };
         let tensors: Vec<(u64, Vec<f32>)> = (0..DISPATCHES + 3)

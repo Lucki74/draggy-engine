@@ -16,6 +16,7 @@ struct P {
 
 const BS: u32 = @BS@u;
 const BE: u32 = @BE@u;
+const FOURS: bool = @FOURS@;
 
 fn b8(o: u32) -> u32 {
     return (w[o >> 2u] >> ((o & 3u) * 8u)) & 255u;
@@ -71,6 +72,11 @@ fn blockdot(base: u32, xo: u32) -> f32 {
     @BODY@
 }
 
+// Four blocks at a time. Only for the formats with FOURS, whose blocks are single numbers.
+fn fourdot(base: u32, xo: u32) -> f32 {
+    @FOUR@
+}
+
 // Every invocation computes one element of the result, so that all 64 have work however few blocks a row has.
 @compute @workgroup_size(64)
 fn main(
@@ -85,7 +91,13 @@ fn main(
     let base0 = (p.row0 + idx % p.rows) * p.rb;
     let x0 = p.x0 + idx / p.rows * p.cols;
     var acc = 0.0;
-    for (var b = 0u; b < p.nblk; b++) {
+    var b = 0u;
+    if (FOURS) {
+        for (; b + 4u <= p.nblk; b += 4u) {
+            acc += fourdot(base0 + b * BS, x0 + b * BE);
+        }
+    }
+    for (; b < p.nblk; b++) {
         acc += blockdot(base0 + b * BS, x0 + b * BE);
     }
     y[p.y0 + idx] = acc;

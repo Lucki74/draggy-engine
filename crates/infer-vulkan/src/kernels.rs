@@ -612,8 +612,31 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
     })
 }
 
-pub fn source(k: &Kernel) -> String {
-    let base = include_str!("shader.wgsl").replace("@BS@", &k.bs.to_string()).replace("@BE@", &k.be.to_string()).replace("@BODY@", k.body);
+/// The product of four numbers of a format whose blocks are single numbers.
+fn four(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::F32 => {
+            "let i = base >> 2u;\n    return dot(bitcast<vec4<f32>>(vec4<u32>(w[i], w[i + 1u], w[i + 2u], w[i + 3u])), x4(xo));"
+        }
+        GgmlType::F16 => "return dot(vec4<f32>(unpack2x16float(u32le(base)), unpack2x16float(u32le(base + 4u))), x4(xo));",
+        GgmlType::Bf16 => {
+            "
+    let a = u32le(base);
+    let b = u32le(base + 4u);
+    return dot(bitcast<vec4<f32>>(vec4<u32>(a << 16u, a & 0xffff0000u, b << 16u, b & 0xffff0000u)), x4(xo));"
+        }
+        _ => return None,
+    })
+}
+
+pub fn source(ty: GgmlType, k: &Kernel) -> String {
+    let four = four(ty);
+    let base = include_str!("shader.wgsl")
+        .replace("@FOURS@", if four.is_some() { "true" } else { "false" })
+        .replace("@FOUR@", four.unwrap_or("return 0.0;"))
+        .replace("@BS@", &k.bs.to_string())
+        .replace("@BE@", &k.be.to_string())
+        .replace("@BODY@", k.body);
     if k.uses_lut {
         base.replace("fn blockdot(", &format!("{LUT_WGSL}\nfn blockdot("))
     } else {
@@ -657,8 +680,8 @@ mod tests {
             let k = kernel(ty).unwrap_or_else(|| panic!("missing WGSL kernel for {ty:?}"));
             assert_eq!(k.bs, ty.type_size(), "{ty:?} block bytes");
             assert_eq!(k.be, ty.block_size(), "{ty:?} block elems");
-            let src = source(&k);
-            assert!(!src.contains("@BS@") && !src.contains("@BE@") && !src.contains("@BODY@"), "{ty:?} unreplaced placeholder");
+            let src = source(ty, &k);
+            assert!(!src.contains("@B") && !src.contains("@FOUR"), "{ty:?} unreplaced placeholder");
             let opens = src.bytes().filter(|&b| b == b'{').count();
             let closes = src.bytes().filter(|&b| b == b'}').count();
             assert_eq!(opens, closes, "{ty:?} unbalanced braces");
