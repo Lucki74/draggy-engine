@@ -473,10 +473,11 @@ impl GraphModel for ModelHandle {
             );
             let d_pos = DeviceScalarU32::new(&mut pool).ok_or_else(|| "out of VRAM allocating d_pos".to_string())?;
             Ok(Box::new(CudaGraphSession {
-                model: self.0.clone(),
                 captured: None,
-                pool,
+                decode_warmed: false,
                 stream,
+                pool,
+                model: self.0.clone(),
                 kv,
                 d_pos,
                 x,
@@ -504,12 +505,14 @@ impl GraphModel for ModelHandle {
 }
 
 struct CudaGraphSession {
-    model: Arc<LoadedModel>,
-    /// Dropped BEFORE `pool` and `model` (`CudaCtx`) so `cuGraphExecDestroy` runs while valid.
+    /// Dropped BEFORE `stream`, `pool`, and `model` (`CudaCtx`) so teardown runs while context is valid.
     captured: Option<CapturedDecode>,
+    /// True after one uncaptured `n == 1` pass warms up lazy `GemvFast` / `tile=1` modules.
+    decode_warmed: bool,
+    stream: Stream,
     #[allow(dead_code)]
     pool: DevPool,
-    stream: Stream,
+    model: Arc<LoadedModel>,
     kv: KvCache,
     d_pos: DeviceScalarU32,
     x: DevPtr,
@@ -556,7 +559,7 @@ impl GraphSession for CudaGraphSession {
                 return Err("cuCtxSetCurrent failed".into());
             }
             let (d, qd, kvd) = (m.n_embd, m.n_head * m.head_dim, m.n_head_kv * m.head_dim);
-            if n == 1 && !all && m.capture_api.is_some() {
+            if n == 1 && !all && m.capture_api.is_some() && self.decode_warmed {
                 self.d_pos.write_async(&self.stream, pos as u32)?;
                 self.stream.htod_async(self.x, f32_bytes(&self.host_in[..d]))?;
                 let out_buf = self.logits;
@@ -760,6 +763,9 @@ impl GraphSession for CudaGraphSession {
             logits.resize(start + out_n * m.n_vocab, 0.0);
             self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
             self.stream.sync()?;
+            if n == 1 && !all {
+                self.decode_warmed = true;
+            }
             self.stats.submits += 1;
             let _ = m.pool.capacity();
             Ok(())
