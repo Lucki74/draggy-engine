@@ -634,14 +634,15 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
         let mut reply = text.split_off(shared);
         let (reasoning, content) = (&begun.0, &begun.1);
         if let Some(marks) = marks {
-            // llama-server writes the block with the space that the template writes around it in an earlier reply.
+            // llama-server writes the block with the space that the template writes around it in an earlier reply, and
+            // with none if the template leaves earlier reasoning out.
             let mut sample = vars.clone();
             sample.insert(
                 "messages".into(),
                 json!([{ "role": "user", "content": "q" }, { "role": "assistant", "content": SAID, "reasoning_content": THOUGHT }]),
             );
             let sample = draw(&sample).ok();
-            let [opened, ending, closed] = sample.as_deref().and_then(|s| spacing(s, marks)).unwrap_or(marks.space);
+            let [opened, ending, closed] = sample.as_deref().and_then(|s| spacing(s, marks)).unwrap_or([""; 3]);
             reply.truncate(reply.find(marks.open).unwrap_or(reply.len()));
             reply.extend([marks.open, opened, reasoning]);
             if !content.is_empty() {

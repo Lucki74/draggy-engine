@@ -362,9 +362,9 @@ fn continues_a_reply_that_the_client_began() {
     let start = "user: x\n";
     // As in llama-server the reply starts with a reasoning block, also an empty one.
     let answer = json!({ "role": "assistant", "content": "Answer:\n" });
-    assert_eq!(prompt(answer), format!("{start}<|x|><think>\n\n</think>\n\nAnswer:\n"));
+    assert_eq!(prompt(answer), format!("{start}<|x|><think></think>Answer:\n"));
     let both = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
-    assert_eq!(prompt(both), format!("{start}<|x|><think>\nhm\n</think>\n\nSo"));
+    assert_eq!(prompt(both), format!("{start}<|x|><think>hm</think>So"));
     assert_eq!(prompt(json!({ "role": "assistant", "content": "" })), start);
     let (_, v) = s.post("/v1/chat/completions", ask(json!({ "role": "assistant", "content": "Go <|hello|>" })));
     assert_eq!(content(&v), "Go <|hello|>Hel");
@@ -1145,8 +1145,8 @@ fn a_reply_continues_in_the_block_the_template_opened() {
         ("{% if add_generation_prompt is not defined %}{% set add_generation_prompt = true %}{% endif %}{% for m in messages %}{{ m.content }};{% endfor %}{% if add_generation_prompt %}>{% endif %}{% if false %}</think>{% endif %}", "x;>"),
     ] {
         let s = start(template);
-        assert_eq!(begun(&s, both.clone()), format!("{start_of}<think>\nhm\n</think>\n\nSo"));
-        assert_eq!(begun(&s, json!({ "content": "", "reasoning_content": "hm" })), format!("{start_of}<think>\nhm"));
+        assert_eq!(begun(&s, both.clone()), format!("{start_of}<think>hm</think>So"));
+        assert_eq!(begun(&s, json!({ "content": "", "reasoning_content": "hm" })), format!("{start_of}<think>hm"));
     }
 }
 
@@ -1203,7 +1203,7 @@ fn reads_the_reasoning_and_the_calls_of_gemma() {
     }
     let begun = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
     let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] }));
-    assert_eq!(v["prompt"], "user: x\n<|x|><|channel>thought\nhm\n<channel|>So");
+    assert_eq!(v["prompt"], "user: x\n<|x|><|channel>thoughthm<channel|>So");
 }
 
 /// Gemma 4's template leaves the start of the reply out after the result of a tool.
