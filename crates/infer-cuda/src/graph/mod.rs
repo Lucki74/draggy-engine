@@ -6,6 +6,7 @@ pub mod buf;
 pub mod gemv;
 pub mod matmul;
 pub mod matmul_mma;
+pub mod matmul_mma_tiled;
 pub mod ops;
 
 use crate::ptx;
