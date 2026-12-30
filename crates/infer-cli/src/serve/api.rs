@@ -369,10 +369,7 @@ impl Loaded {
         if flag(body, "with_pieces")? == Some(true) {
             return Err(unsupported("field 'with_pieces' is not supported"));
         }
-        let tokens = match text(body, "content")?.unwrap_or_default() {
-            "" => Vec::new(),
-            text => self.model.tok.encode(text, add, special),
-        };
+        let tokens = text(body, "content")?.map(|text| self.model.tok.encode(text, add, special)).unwrap_or_default();
         Ok(json!({ "tokens": tokens }))
     }
 
@@ -423,7 +420,10 @@ impl Loaded {
     }
 
     fn prompt(&self, body: &Map<String, Value>) -> Answer<Prompt> {
-        let renderer = self.renderer.as_ref().ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
+        // As in llama-server, also when the request forbids calls. The chat can have earlier ones.
+        let tools = typed(body, "tools", "a list", Value::as_array)?.is_some_and(|t| !t.is_empty());
+        let renderer = self.tool_renderer.as_ref().filter(|_| tools).or(self.renderer.as_ref());
+        let renderer = renderer.ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let template = renderer.template();
         let mut prompt = render(renderer, body)?;
         // The tokenizer adds the first token itself.
@@ -595,7 +595,9 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     if continues {
         let marks = marks.unwrap_or(&MARKS[0]);
         split = Split::answer(marks);
-        if !begun.0.is_empty() {
+        if begun.0.is_empty() {
+            text.push_str(&marks.header.map_or(String::new(), |h| h.user()));
+        } else {
             let [opened, ending, closed] = marks.space;
             if !end.ends_with(marks.open) {
                 text.push_str(&[marks.open, opened].concat());
@@ -632,8 +634,8 @@ fn message(m: &Value, between: &str) -> Answer<Map<String, Value>> {
     let mut out = Map::new();
     out.insert("role".into(), json!(role));
     out.insert("content".into(), json!(content));
-    // Templates know the reasoning by one of these names.
-    for name in ["reasoning_content", "thinking"] {
+    // Templates know the reasoning by one of these names, the last one if it comes before a call.
+    for name in ["reasoning_content", "thinking", "tool_plan"] {
         if let Some(reasoning) = reasoning {
             out.insert(name.into(), json!(reasoning));
         }
@@ -760,7 +762,7 @@ pub fn timings(s: &GenStats) -> Value {
 pub fn props(served: &Loaded, path: &str) -> Value {
     let p = &served.defaults;
     let template = served.model.template.as_ref();
-    json!({
+    let mut props = json!({
         "default_generation_settings": {
             "n_ctx": served.n_ctx,
             "params": {
@@ -786,7 +788,11 @@ pub fn props(served: &Loaded, path: &str) -> Value {
         "bos_token": template.map_or("", |t| &t.bos_token),
         "eos_token": template.map_or("", |t| &t.eos_token),
         "build_info": fingerprint(),
-    })
+    });
+    if let Some(t) = &served.model.tool_template {
+        props["chat_template_tool_use"] = json!(t.source());
+    }
+    props
 }
 
 pub fn models(served: &Loaded, path: &str, created: u64) -> Value {
@@ -819,5 +825,12 @@ pub fn load_event(path: &str, loaded: Option<f64>) -> Value {
         }),
         None => json!({ "status": "loaded" }),
     };
+    json!({ "model": path, "event": "status_change", "data": data })
+}
+
+/// The last line of the feed when the model could not be loaded. llama-server sends `unloaded` before it exits.
+pub fn load_failed(path: &str, e: &Error) -> Value {
+    let error = json!({ "engine_code": e.code.as_str(), "message": e.message });
+    let data = json!({ "status": "unloaded", "exit_code": 1, "error": error });
     json!({ "model": path, "event": "status_change", "data": data })
 }

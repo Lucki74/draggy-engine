@@ -6,7 +6,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::kquant::{Block, Panel, PANEL};
-use crate::iq_tables::KVALUES_IQ4NL;
+use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_FP4, KVALUES_IQ4NL};
 use std::arch::x86_64::*;
 
 /// A row of Q8_0 weights, or of four bits that stand for the values in `table` when `FOUR_BIT`, times four Q8_0
@@ -75,6 +75,68 @@ pub unsafe fn dot_4bit(table: &[i8; 16], w: *const u8, a: *const u8, nb: usize) 
     let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
     let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)))
+}
+
+/// 2^(e-128) as an f32, the E8M0 scale halved (matches `quant::e8m0_half`).
+#[inline(always)]
+fn e8m0_half(e: u8) -> f32 {
+    let bits: u32 = if e < 2 { 0x0020_0000u32 << e } else { ((e as u32) - 1) << 23 };
+    f32::from_bits(bits)
+}
+
+/// Dot product of an MXFP4 row with a Q8_0 row. Each 17-byte block holds an E8M0 scale byte followed by 16 bytes of
+/// packed E2M1 nibbles picking from `KVALUES_FP4`.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `nb` blocks of 17 bytes and `a` holds `nb` of 34.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_mxfp4(w: *const u8, a: *const u8, nb: usize) -> f32 {
+    let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(KVALUES_FP4.as_ptr().cast()));
+    let (low, ones) = (_mm_set1_epi8(15), _mm256_set1_epi16(1));
+    let scale = |p: *const u8| _mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned())));
+    let mut acc = _mm256_setzero_ps();
+    for b in 0..nb {
+        let (wb, ab) = (w.add(b * 17), a.add(b * 34));
+        // The low halves of 16 bytes are the first 16 weights, the high halves the rest.
+        let packed = _mm_loadu_si128(wb.add(1).cast());
+        let places = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(packed), low), _mm_and_si128(packed, low));
+        let x = _mm256_shuffle_epi8(table, places);
+        let y = _mm256_loadu_si256(ab.add(2).cast());
+        // Weights are in [-12, 12], so two products fit 16 bits with room to spare.
+        let pairs = _mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(y, x));
+        let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
+        let d = _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(e8m0_half(*wb)), scale(ab)));
+        acc = _mm256_fmadd_ps(sums, _mm256_set1_ps(d), acc);
+    }
+    sum(acc)
+}
+
+/// A row of MXFP4 weights times four Q8_0 activation rows. Each result is added up as in `dot_mxfp4`.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `nb` blocks of 17 bytes and each of `a` holds `nb` of 34.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_mxfp4_rows(w: *const u8, a: [*const u8; 4], nb: usize) -> [f32; 4] {
+    let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(KVALUES_FP4.as_ptr().cast()));
+    let (low, ones) = (_mm_set1_epi8(15), _mm256_set1_epi16(1));
+    let scale = |p: *const u8| _mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned())));
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for b in 0..nb {
+        let wb = w.add(b * 17);
+        let packed = _mm_loadu_si128(wb.add(1).cast());
+        let places = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(packed), low), _mm_and_si128(packed, low));
+        let x = _mm256_shuffle_epi8(table, places);
+        let (ax, dw) = (_mm256_sign_epi8(x, x), _mm_set_ss(e8m0_half(*wb)));
+        for (acc, a) in acc.iter_mut().zip(a) {
+            let ab = a.add(b * 34);
+            let y = _mm256_loadu_si256(ab.add(2).cast());
+            let pairs = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(y, x));
+            let sums = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
+            let d = _mm_cvtss_f32(_mm_mul_ss(dw, scale(ab)));
+            *acc = _mm256_fmadd_ps(sums, _mm256_set1_ps(d), *acc);
+        }
+    }
+    acc.map(|acc| sum(acc))
 }
 
 /// Encodes 32 activations as `quantize_act` does in Q8_0.
@@ -217,6 +279,37 @@ pub unsafe fn unpack_q5k(w: *const u8, b: &mut Block) {
 }
 
 /// # Safety
+/// Needs AVX2 and F16C. `w` holds a Q3_K block of 110 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_q3k(w: *const u8, b: &mut Block) {
+    // A weight is its two bits, plus 4 where its bit in the first 32 bytes is set, less 4.
+    let low = _mm256_set1_epi8(3);
+    let four = _mm256_set1_epi8(4);
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let mut high = _mm256_loadu_si256(w as *const __m256i);
+    for half in 0..2 {
+        let mut v = _mm256_loadu_si256(w.add(32 + half * 32) as *const __m256i);
+        for i in 0..4 {
+            let h = _mm256_and_si256(_mm256_slli_epi16::<2>(high), four);
+            _mm256_store_si256(q.add(half * 4 + i), _mm256_or_si256(_mm256_and_si256(v, low), h));
+            v = _mm256_srli_epi16::<2>(v);
+            high = _mm256_srli_epi16::<1>(high);
+        }
+    }
+    // 16 scales of 6 bits: four low bits in the first 8 bytes and the two others in the last 4.
+    let at = |i: usize| (w.add(96 + i * 4) as *const u32).read_unaligned();
+    let (a, c, top) = (at(0), at(1), at(2));
+    let part = |v: u32, shift: u32| (v & 0x0f0f_0f0f) | ((top >> shift & 0x0303_0303) << 4);
+    let s = _mm_set_epi32(part(c >> 4, 6) as i32, part(a >> 4, 4) as i32, part(c, 2) as i32, part(a, 0) as i32);
+    let s = _mm256_sub_epi16(_mm256_cvtepu8_epi16(s), _mm256_set1_epi16(32));
+    _mm256_store_si256(b.scales.0.as_mut_ptr() as *mut __m256i, s);
+    _mm256_store_si256(b.offsets.0.as_mut_ptr() as *mut __m256i, _mm256_slli_epi16::<2>(s));
+    b.d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((w.add(108) as *const u16).read_unaligned() as i32)));
+    b.d_offset = b.d;
+}
+
+/// # Safety
 /// Needs AVX2 and F16C. `w` holds a Q6_K block of 210 bytes.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -241,6 +334,152 @@ pub unsafe fn unpack_q6k(w: *const u8, b: &mut Block) {
     _mm256_store_si256(b.offsets.0.as_mut_ptr() as *mut __m256i, _mm256_slli_epi16::<5>(s));
     b.d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((w.add(208) as *const u16).read_unaligned() as i32)));
     b.d_offset = b.d;
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds a Q2_K block of 84 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_q2k(w: *const u8, b: &mut Block) {
+    let low = _mm256_set1_epi8(3);
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    for half in 0..2 {
+        let mut v = _mm256_loadu_si256(w.add(16 + half * 32) as *const __m256i);
+        for i in 0..4 {
+            _mm256_store_si256(q.add(half * 4 + i), _mm256_and_si256(v, low));
+            v = _mm256_srli_epi16::<2>(v);
+        }
+    }
+    // 16 bytes with a scale in the low four bits and a minimum in the high four.
+    let sc = _mm256_cvtepu8_epi16(_mm_loadu_si128(w as *const __m128i));
+    _mm256_store_si256(b.scales.0.as_mut_ptr() as *mut __m256i, _mm256_and_si256(sc, _mm256_set1_epi16(15)));
+    _mm256_store_si256(b.offsets.0.as_mut_ptr() as *mut __m256i, _mm256_srli_epi16::<4>(sc));
+    b.d = half_at(w.add(80));
+    b.d_offset = half_at(w.add(82));
+}
+
+#[inline]
+#[target_feature(enable = "f16c")]
+unsafe fn half_at(w: *const u8) -> f32 {
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from((w as *const u16).read_unaligned()))))
+}
+
+/// Stores 32 weights of an IQ block. `v` holds their sizes, 63 at most, and bit i of `signs` makes weight i negative.
+/// 64 is added so that they fit unsigned bytes, and `iq_scales` takes it off again with the offsets.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store_signed(q: *mut __m256i, v: __m256i, signs: u32) {
+    // Byte i of a register takes byte i / 8 of the signs and keeps bit i % 8 of it.
+    let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let signs = _mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), spread);
+    let minus = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bits), bits);
+    let v = _mm256_sub_epi8(_mm256_xor_si256(v, minus), minus);
+    _mm256_store_si256(q, _mm256_add_epi8(v, _mm256_set1_epi8(64)));
+}
+
+/// The scales of an IQ block, one per 16 weights, and its float scale.
+#[inline(always)]
+fn iq_scales(b: &mut Block, scales: [i16; 16], d: f32) {
+    b.scales.0 = scales;
+    b.offsets.0 = scales.map(|s| s * 64);
+    b.d = d;
+    b.d_offset = d;
+}
+
+/// The signs of 32 weights from four 7-bit numbers.
+#[inline(always)]
+fn signs_of(aux: u32) -> u32 {
+    u32::from_le_bytes(std::array::from_fn(|l| KSIGNS_IQ2XS[(aux >> (7 * l) & 127) as usize]))
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds an IQ3_XXS block of 98 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_iq3xxs(w: *const u8, b: &mut Block) {
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let mut scales = [0; 16];
+    for i in 0..8 {
+        let aux = (w.add(66 + i * 4) as *const u32).read_unaligned();
+        let at = |k: usize| IQ3XXS_GRID[*w.add(2 + i * 8 + k) as usize] as i32;
+        let v = _mm256_setr_epi32(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7));
+        store_signed(q.add(i), v, signs_of(aux));
+        scales[i * 2..i * 2 + 2].fill(1 + 2 * (aux >> 28) as i16);
+    }
+    iq_scales(b, scales, half_at(w) * 0.25);
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds an IQ3_S block of 110 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_iq3s(w: *const u8, b: &mut Block) {
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let mut scales = [0; 16];
+    for i in 0..8 {
+        // The ninth bits of the eight places in the table.
+        let high = u32::from(*w.add(66 + i));
+        let at = |k: usize| IQ3S_GRID[*w.add(2 + i * 8 + k) as usize | (high << (8 - k) & 256) as usize] as i32;
+        let v = _mm256_setr_epi32(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7));
+        store_signed(q.add(i), v, (w.add(74 + i * 4) as *const u32).read_unaligned());
+        scales[i * 2..i * 2 + 2].fill(1 + 2 * i16::from(*w.add(106 + i / 2) >> (i % 2 * 4) & 15));
+    }
+    iq_scales(b, scales, half_at(w));
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds an IQ2_XXS block of 66 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_iq2xxs(w: *const u8, b: &mut Block) {
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let mut scales = [0; 16];
+    for i in 0..8 {
+        let aux = (w.add(6 + i * 8) as *const u32).read_unaligned();
+        let at = |l: usize| IQ2XXS_GRID[*w.add(2 + i * 8 + l) as usize] as i64;
+        let v = _mm256_setr_epi64x(at(0), at(1), at(2), at(3));
+        store_signed(q.add(i), v, signs_of(aux));
+        scales[i * 2..i * 2 + 2].fill(1 + 2 * (aux >> 28) as i16);
+    }
+    iq_scales(b, scales, half_at(w) * 0.125);
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds an IQ2_XS block of 74 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_iq2xs(w: *const u8, b: &mut Block) {
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let mut scales = [0; 16];
+    for i in 0..8 {
+        let v: [u16; 4] = (w.add(2 + i * 8) as *const [u16; 4]).read_unaligned();
+        let at = |l: usize| IQ2XS_GRID[(v[l] & 511) as usize] as i64;
+        let signs = u32::from_le_bytes(v.map(|v| KSIGNS_IQ2XS[(v >> 9) as usize]));
+        store_signed(q.add(i), _mm256_setr_epi64x(at(0), at(1), at(2), at(3)), signs);
+        let s = i16::from(*w.add(66 + i));
+        (scales[i * 2], scales[i * 2 + 1]) = (1 + 2 * (s & 15), 1 + 2 * (s >> 4));
+    }
+    iq_scales(b, scales, half_at(w) * 0.125);
+}
+
+/// # Safety
+/// Needs AVX2 and F16C. `w` holds an IQ2_S block of 82 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn unpack_iq2s(w: *const u8, b: &mut Block) {
+    let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let mut scales = [0; 16];
+    for i in 0..8 {
+        // The two high bits of the four places in the table.
+        let high = u32::from(*w.add(66 + i));
+        let at = |l: usize| IQ2S_GRID[*w.add(2 + i * 4 + l) as usize | (high << (8 - 2 * l) & 0x300) as usize] as i64;
+        let v = _mm256_setr_epi64x(at(0), at(1), at(2), at(3));
+        store_signed(q.add(i), v, (w.add(34 + i * 4) as *const u32).read_unaligned());
+        let s = i16::from(*w.add(74 + i));
+        (scales[i * 2], scales[i * 2 + 1]) = (1 + 2 * (s & 15), 1 + 2 * (s >> 4));
+    }
+    iq_scales(b, scales, half_at(w) * 0.125);
 }
 
 /// The scale of 32 weights in an IQ4_XS block: four bits after the float scale and the two above them before those.
@@ -367,7 +606,14 @@ macro_rules! dot {
 }
 dot!(dot_q4k, unpack_q4k, 144);
 dot!(dot_q5k, unpack_q5k, 176);
+dot!(dot_q3k, unpack_q3k, 110);
 dot!(dot_q6k, unpack_q6k, 210);
+dot!(dot_q2k, unpack_q2k, 84);
+dot!(dot_iq3xxs, unpack_iq3xxs, 98);
+dot!(dot_iq3s, unpack_iq3s, 110);
+dot!(dot_iq2xxs, unpack_iq2xxs, 66);
+dot!(dot_iq2xs, unpack_iq2xs, 74);
+dot!(dot_iq2s, unpack_iq2s, 82);
 
 /// The same with 512-bit registers.
 macro_rules! dot_512 {
@@ -409,7 +655,14 @@ macro_rules! dot_512 {
 const PICK: i64 = 0x0001_0001_0001_0001;
 dot_512!(dot_q4k_512, unpack_q4k, 144);
 dot_512!(dot_q5k_512, unpack_q5k, 176);
+dot_512!(dot_q3k_512, unpack_q3k, 110);
 dot_512!(dot_q6k_512, unpack_q6k, 210);
+dot_512!(dot_q2k_512, unpack_q2k, 84);
+dot_512!(dot_iq3xxs_512, unpack_iq3xxs, 98);
+dot_512!(dot_iq3s_512, unpack_iq3s, 110);
+dot_512!(dot_iq2xxs_512, unpack_iq2xxs, 66);
+dot_512!(dot_iq2xs_512, unpack_iq2xs, 74);
+dot_512!(dot_iq2s_512, unpack_iq2s, 82);
 
 /// Moves 16 unpacked rows into a panel, four neighbouring weights of a row at a time.
 ///
@@ -725,4 +978,107 @@ pub unsafe fn dot_split<const SIZE: usize, const FIRST: usize, const FIVE: bool,
         acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(activations), _mm256_set1_ps(min * da), acc);
     }
     sum(acc)
+}
+
+/// Four-row version of `dot_split` for Q4_1, Q5_0 and Q5_1. Unpacks each weight block once and reuses it across
+/// four Q8_0 activation rows; each result matches `dot_split` to the bit.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `nb` blocks of `SIZE` bytes and each of `a` holds `nb` of 34.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_split_rows<const SIZE: usize, const FIRST: usize, const FIVE: bool, const MIN: bool>(
+    w: *const u8,
+    a: [*const u8; 4],
+    nb: usize,
+) -> [f32; 4] {
+    let (low, ones, one_u8) = (_mm_set1_epi8(15), _mm256_set1_epi16(1), _mm256_set1_epi8(1));
+    let scale = |p: *const u8| _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned()))));
+    let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for i in 0..nb {
+        let wb = w.add(i * SIZE);
+        let packed = _mm_loadu_si128(wb.add(FIRST).cast());
+        let mut x = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16::<4>(packed), low), _mm_and_si128(packed, low));
+        if FIVE {
+            let high = _mm256_set1_epi32(wb.add(FIRST - 4).cast::<i32>().read_unaligned());
+            let set = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(high, spread), bits), bits);
+            x = _mm256_or_si256(x, _mm256_and_si256(set, _mm256_set1_epi8(16)));
+        }
+        let d = scale(wb);
+        let min = if MIN { scale(wb.add(2)) } else { -16.0 * d };
+        for (acc, a) in acc.iter_mut().zip(a) {
+            let ab = a.add(i * 34);
+            let y = _mm256_loadu_si256(ab.add(2).cast());
+            let products = _mm256_madd_epi16(_mm256_maddubs_epi16(x, y), ones);
+            let activations = _mm256_madd_epi16(_mm256_maddubs_epi16(one_u8, y), ones);
+            let da = scale(ab);
+            *acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(products), _mm256_set1_ps(d * da), *acc);
+            *acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(activations), _mm256_set1_ps(min * da), *acc);
+        }
+    }
+    acc.map(|acc| sum(acc))
+}
+
+/// A row of `n` little-endian f16 weights times four f32 activation rows, unpacking each weight once.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` holds `2 * n` bytes and each of `a` holds `4 * n`.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_f16_rows(w: *const u8, a: [*const u8; 4], n: usize) -> [f32; 4] {
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let whole = n / 8 * 8;
+    for i in (0..whole).step_by(8) {
+        let wv = _mm256_cvtph_ps(_mm_loadu_si128(w.add(i * 2).cast()));
+        for (acc, a) in acc.iter_mut().zip(a) {
+            *acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(a.add(i * 4).cast()), *acc);
+        }
+    }
+    let mut out = acc.map(|acc| sum(acc));
+    for i in whole..n {
+        let wv = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(w.add(i * 2).cast::<u16>().read_unaligned()))));
+        for (o, a) in out.iter_mut().zip(a) {
+            *o += wv * a.add(i * 4).cast::<f32>().read_unaligned();
+        }
+    }
+    out
+}
+
+/// A row of `n` little-endian bf16 weights times four f32 activation rows, unpacking each weight once.
+///
+/// # Safety
+/// Needs AVX2 and FMA. `w` holds `2 * n` bytes and each of `a` holds `4 * n`.
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_bf16_rows(w: *const u8, a: [*const u8; 4], n: usize) -> [f32; 4] {
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let whole = n / 8 * 8;
+    for i in (0..whole).step_by(8) {
+        let raw = _mm256_cvtepu16_epi32(_mm_loadu_si128(w.add(i * 2).cast()));
+        let wv = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(raw));
+        for (acc, a) in acc.iter_mut().zip(a) {
+            *acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(a.add(i * 4).cast()), *acc);
+        }
+    }
+    let mut out = acc.map(|acc| sum(acc));
+    for i in whole..n {
+        let wv = f32::from_bits(u32::from(w.add(i * 2).cast::<u16>().read_unaligned()) << 16);
+        for (o, a) in out.iter_mut().zip(a) {
+            *o += wv * a.add(i * 4).cast::<f32>().read_unaligned();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::iq_tables::*;
+
+    /// `store_signed` adds 64 to these, and `panel_256` adds two products with such a byte in 16 bits.
+    #[test]
+    fn iq_table_values_are_small() {
+        let wide = [&IQ2XXS_GRID[..], &IQ2XS_GRID, &IQ2S_GRID].concat();
+        assert!(wide.iter().flat_map(|v| v.to_le_bytes()).all(|v| v <= 63));
+        let narrow = [&IQ3XXS_GRID[..], &IQ3S_GRID].concat();
+        assert!(narrow.iter().flat_map(|v| v.to_le_bytes()).all(|v| v <= 63));
+    }
 }

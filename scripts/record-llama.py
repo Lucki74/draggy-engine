@@ -4,12 +4,12 @@
     DRAGGY_WRITE_MODELS=$PWD/models cargo test --release -p infer-core --test qwen35 -- --ignored
     python3 scripts/record-llama.py <llama.cpp folder> models crates/infer-core/tests/data/qwen35.json split joined experts joined_experts sparse joined_sparse
 
-For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 gemma2_bare granite mistral3 numbers`.
+For the models in tests/common/decoder.rs it is `--test options` and `options.json gemma3 gemma2 gemma2_bare granite minicpm minicpm_long mistral3 numbers pieces cohere2 cohere2_list`.
 For those in tests/common/gated.rs it is `--test gated` and `gated.json minicpm5 minicpm5_q8 minicpm5_plain lfm3 lfm3_q8 lfm3_plain muse muse_q8 muse_plain`.
 For those in tests/common/gemma4.rs it is `--test gemma4` and `gemma4.json gemma4 gemma4_plain`.
 For those in tests/common/nemochonk.rs it is `--test nemochonk` and `nemochonk.json nemochonk nemochonk_index nemochonk_plain`.
 
-For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first`. The answers of the HTTP
+For the models in tests/common/encoder.rs it is `--test embed` and `embed.json nomic nomic_first modern modern_first`. The answers of the HTTP
 server for one of them go to `crates/infer-cli/tests/embeddings/llama.json` with `replies:nomic_first`.
 
 Uses llama.cpp's CPU code with unquantized caches. Needs only the Python standard library.
@@ -32,6 +32,8 @@ SPLITS = ["cafe\u0301 the e\u0301\u0301n", "a  the\n\n  hen 1234 it's IT'S", "<|
 SPLITS += ["it\n the\n\n\nhen\n\n\n\n the \n ", "<|turn>user\nthe <|tool_call>on<turn|>\n \u2581</s>"]
 # Numbers of many lengths, which NemoChonk cuts into groups of three digits from their end.
 SPLITS += ["1 12 123 1234 12345678 x1234567.8901 \u0663\u0664\u0665\u0666 45\u0301678"]
+# Special tokens of each kind next to words and spaces.
+MORE_SPLITS = {"pieces": ["the <unk> cat<s>the  hen</s> a   the\n<s><s>a", " the", "<s>", "  "]}
 # One token, a few, and more than the 64 that llama.cpp takes at once in a gated delta net.
 LENGTHS = [1, 2, 5, 40, 80]
 # Around the 40 tokens that the index of this model picks.
@@ -99,8 +101,10 @@ def record(folder, model):
         vocab = json.load(urllib.request.urlopen(f"{url}/v1/models"))["data"][0]["meta"]["n_vocab"]
         ids = tokens(url, TEXT)
         *_, letter = tokens(url, "a")
-        lengths = sorted(LENGTHS + MORE_LENGTHS.get(pathlib.Path(model).stem, []))
-        return {"texts": [[t, tokens(url, t)] for t in SPLITS], "prompt": ids, "scores": [[n, scores(url, ids[:n], vocab, letter)] for n in lengths]}
+        name = pathlib.Path(model).stem
+        lengths = sorted(LENGTHS + MORE_LENGTHS.get(name, []))
+        splits = SPLITS + MORE_SPLITS.get(name, [])
+        return {"texts": [[t, tokens(url, t)] for t in splits], "prompt": ids, "scores": [[n, scores(url, ids[:n], vocab, letter)] for n in lengths]}
 
 
 def vector(url, text):
@@ -139,7 +143,7 @@ def record_replies(folder, model):
 def record_one(folder, models, name):
     if name.startswith("replies:"):
         return record_replies(folder, f"{models}/{name.removeprefix('replies:')}.gguf")
-    return (record_vectors if name.startswith("nomic") else record)(folder, f"{models}/{name}.gguf")
+    return (record_vectors if name.startswith(("nomic", "modern")) else record)(folder, f"{models}/{name}.gguf")
 
 
 llama, models, out, *names = sys.argv[1:]

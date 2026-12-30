@@ -1,0 +1,35 @@
+// Adds the gated n-gram values to the streams of each token, once as they are and once through a convolution over the
+// tokens before and a SiLU. The arithmetic is that of `build_ple` in llama.cpp's src/models/qwen4exp.cpp at commit
+// 4ad6576f7e67ee72ca812e6619a0333302aafc8f.
+// MIT License, Copyright (c) 2023-2026 The ggml authors. Full text in LICENSE in this folder.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint kernel;
+    // Tokens from one that the convolution reads to the next.
+    uint apart;
+    uint channels;
+};
+
+// The last `(kernel - 1) * apart` rows before this batch, then the rows of the batch.
+layout(binding = 0) readonly buffer MemoryBuf { float data_memory[]; };
+layout(binding = 1) readonly buffer RowsBuf   { float data_rows[];   };
+layout(binding = 2) readonly buffer ConvBuf   { float data_conv[];   };
+layout(binding = 3) readonly buffer GatedBuf  { float data_gated[];  };
+layout(binding = 4) buffer TextBuf            { float data_x[];      };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= channels) {
+        return;
+    }
+    const uint t = gl_WorkGroupID.y, before = (kernel - 1) * apart;
+    float sum = 0.0;
+    for (uint k = 0; k < kernel; k++) {
+        const uint r = t + k * apart;
+        sum += data_conv[c * kernel + k] * (r < before ? data_memory[r * channels + c] : data_rows[(r - before) * channels + c]);
+    }
+    data_x[t * channels + c] += data_gated[t * channels + c] + sum / (1.0 + exp(-sum));
+}

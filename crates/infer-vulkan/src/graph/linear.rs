@@ -1,8 +1,9 @@
 //! Linear attention: the matrices of a layer, its kernels, and what a session remembers of its tokens.
 
+use super::ngrams::{self, Ngrams};
 use super::vk::{Buffer, Gpu, Pipeline, Place, Slice, Use};
 use super::{Acts, Builder, Make, Mat, Net, Out, Packer};
-use infer_core::graph::{Checkpoints, DecoderLinear, LinearShape};
+use infer_core::graph::{Checkpoints, DecoderLinear, LinearShape, Weight};
 use std::sync::Arc;
 
 /// A layer on the card.
@@ -14,6 +15,8 @@ pub struct Linear {
     pub alpha: Mat,
     pub out: Mat,
     pub rest: Rest,
+    /// Comes before the layer. It remembers something too, so it is here.
+    pub ngrams: Option<Box<Ngrams>>,
 }
 
 /// What lies between the matrices.
@@ -41,21 +44,31 @@ impl Linear {
                 norm: p.floats(l.norm)?,
                 sigmoid_gate: l.sigmoid_gate,
             },
+            ngrams: l.ngrams.as_ref().map(|n| Ngrams::load(p, n).map(Box::new)).transpose()?,
         })
     }
 
-    pub fn mats(&self) -> [&Mat; 5] {
-        [&self.qkv, &self.gate, &self.beta, &self.alpha, &self.out]
+    pub fn mats(&self) -> Vec<&Mat> {
+        let all = [&self.qkv, &self.gate, &self.beta, &self.alpha, &self.out].into_iter();
+        all.chain(self.ngrams.iter().flat_map(|n| [&n.key, &n.value])).collect()
     }
 
-    pub fn mats_mut(&mut self) -> [&mut Mat; 5] {
-        [&mut self.qkv, &mut self.gate, &mut self.beta, &mut self.alpha, &mut self.out]
+    pub fn mats_mut(&mut self) -> Vec<&mut Mat> {
+        let all = [&mut self.qkv, &mut self.gate, &mut self.beta, &mut self.alpha, &mut self.out].into_iter();
+        all.chain(self.ngrams.iter_mut().flat_map(|n| [&mut n.key, &mut n.value])).collect()
     }
 }
 
 /// Lengths in floats of what goes to the card beside the matrices.
-pub fn vectors(l: &DecoderLinear) -> [usize; 3] {
-    [l.decay_bias.len() + l.decay.len(), l.conv.len(), l.norm.len()]
+pub fn vectors(l: &DecoderLinear) -> Vec<usize> {
+    let all = [l.decay_bias.len() + l.decay.len(), l.conv.len(), l.norm.len()].into_iter();
+    all.chain(l.ngrams.iter().flat_map(|n| ngrams::vectors(n))).collect()
+}
+
+/// The matrices that go to the card.
+pub fn weights<'a>(l: &DecoderLinear<'a>) -> Vec<Weight<'a>> {
+    let all = [l.qkv, l.gate, l.beta, l.alpha, l.out].into_iter();
+    all.chain(l.ngrams.iter().flat_map(|n| [n.key, n.value])).collect()
 }
 
 pub struct Kernels {
@@ -120,6 +133,8 @@ pub struct Memory {
     /// The memory after the last successful run, and room for that of the next. A run that fails or is cancelled leaves
     /// some layers ahead of others there.
     both: [Arc<Buffer>; 2],
+    /// Where the inputs of the convolution over n-grams begin, behind all layers, if there is one.
+    ngrams: Option<u64>,
     /// Which of the two holds the last run.
     now: usize,
     /// How many tokens it holds.
@@ -131,11 +146,13 @@ pub struct Memory {
 impl Memory {
     pub fn new(net: &Net, shape: LinearShape) -> Result<Memory, String> {
         let gpu = &net.gpu;
-        let layers = net.layers.iter().filter(|l| matches!(l.mixer, super::Mixer::Linear(_))).count();
-        let size = Memory::places(gpu, shape).2 * layers as u64;
+        let layers = || net.layers.iter().filter_map(|l| if let super::Mixer::Linear(l) = &l.mixer { Some(l) } else { None });
+        let layers_end = Memory::places(gpu, shape).2 * layers().count() as u64;
+        let ngrams = layers().find_map(|l| l.ngrams.as_ref()).map(|n| n.memory(net.extras.streams * net.n_embd) as u64 * 4);
+        let size = layers_end + ngrams.unwrap_or(0);
         let both = [gpu.buffer(size, Place::Device)?, gpu.buffer(size, Place::Device)?];
         gpu.clear(&[&both[0]])?;
-        Ok(Memory { gpu: gpu.clone(), both, now: 0, tokens: 0, checkpoints: Checkpoints::default() })
+        Ok(Memory { gpu: gpu.clone(), both, ngrams: ngrams.map(|_| layers_end), now: 0, tokens: 0, checkpoints: Checkpoints::default() })
     }
 
     /// Bytes of the two parts of a layer, and from one layer to the next.
@@ -165,6 +182,12 @@ impl Memory {
         let (conv, heads, each) = Memory::places(&self.gpu, shape);
         let at = i as u64 * each;
         Past { conv: self.both[which].at(at, conv), heads: self.both[which].at(at + each - heads, heads) }
+    }
+
+    /// The part of memory `which` for the n-grams.
+    pub fn ngrams(&self, which: usize) -> Slice {
+        let (all, at) = (&self.both[which], self.ngrams.expect("made for models with an n-gram table"));
+        all.at(at, all.size - at)
     }
 
     pub fn commit(&mut self, n: usize) {

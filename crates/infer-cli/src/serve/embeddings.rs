@@ -104,43 +104,46 @@ impl Embeddings {
         }
     }
 
-    pub fn route(&self, server: &Server, sock: &mut TcpStream, r: http::Request) -> io::Result<Answer<()>> {
+    pub fn route(&self, server: &Server, sock: &mut TcpStream, mut r: http::Head) -> io::Result<Answer<()>> {
         // The feed is for the time before the model is there, so it comes before the check for that.
-        if r.method == "GET" && r.path == "/models/sse" {
-            return server.while_there(sock, |sock, gone| server.follow_load(sock, r.chunked, gone).map(Ok));
+        if r.is("GET", "/models/sse") {
+            return server.while_there(sock, false, |sock, client| server.follow_load(sock, r.http11, client.cancel).map(Ok));
         }
         match (r.method.as_str(), r.path.as_str()) {
-            ("GET", "/health" | "/v1/models") | ("POST", PATH) => {}
+            ("GET", "/v1/models") | ("POST", PATH) => {}
             ("POST", "/v1/chat/completions" | "/v1/completions") => {
                 return Ok(Err(not_here("this server was started with --embedding and writes no text")))
             }
             _ => return Ok(Err(Refusal::not_found())),
         }
         let Some(loaded) = self.loaded.get() else { return Ok(Err(Refusal::loading())) };
+        let body = match server.body(sock, &mut r)? {
+            Ok(body) => body,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         if r.path == "/v1/models" {
             let model = &loaded.model;
             let meta = json!({ "n_vocab": model.tok.tokens.len(), "n_ctx": loaded.longest, "n_embd": model.dim() });
             return http::reply(sock, 200, &api::model_list(&server.path, super::now(), meta, "embedding").to_string()).map(Ok);
         }
-        if r.path != PATH {
-            return http::reply(sock, 200, &json!({ "status": "ok" }).to_string()).map(Ok);
-        }
-        server.while_there(sock, |sock, cancel| {
-            // What a body turns into can take many times its size.
-            let room = server.room.take(r.body.len());
-            let wanted = api::parse_body(&r.body).and_then(|b| loaded.read(&b, &server.path));
-            drop((room, r.body));
+        server.while_there(sock, r.http11, |sock, client| {
+            let wanted = api::parse_body(&body.bytes).and_then(|b| loaded.read(&b, &server.path));
+            drop(body);
             let (texts, form) = match wanted {
                 Ok(wanted) => wanted,
                 Err(refusal) => return Ok(Err(refusal)),
             };
             let tokens = count(&texts);
             let (reply, events) = channel();
-            if let Err(e) = self.queue.push(Job { texts, reply, cancel: cancel.clone() }) {
+            if let Err(e) = self.queue.push(Job { texts, reply, cancel: client.cancel.clone() }) {
                 return Ok(Err(e.into()));
             }
-            match (Incoming { events, cancel }).next()? {
-                Ok(vectors) => http::reply(sock, 200, &form.write(&vectors, tokens)?).map(Ok),
+            match (Incoming { events, client }).next()? {
+                Ok(vectors) => {
+                    let reply = form.write(&vectors, tokens)?;
+                    client.talk.begin();
+                    http::reply(sock, 200, &reply).map(Ok)
+                }
                 Err(e) => Ok(Err(e.into())),
             }
         })

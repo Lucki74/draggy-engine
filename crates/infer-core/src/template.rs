@@ -3,6 +3,7 @@
 
 use crate::error::{Code, Error, Result};
 use fancy_regex::{Captures, Regex};
+use minijinja::machinery::{tokenize, Token};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Rest, Serde, Value as JVal, ValueOrKwargs};
 use minijinja::{context, filters, Environment, ErrorKind, State};
@@ -32,9 +33,16 @@ const MAX_TIME: Duration = Duration::from_secs(20);
 const MAX_TEXT: usize = 64 << 20;
 /// Bytes of a template. The longest of 19 model files has 18,569.
 const MAX_SOURCE: usize = 128 << 10;
+/// Names, values and signs in one tag. minijinja looks at everything before an operator again for each operator, so
+/// the time to read a tag grows with the square of its parts. The longest tag of 108 templates has 57 parts.
+const MAX_PARTS: usize = 500;
 /// Stack for each byte of a template while it is parsed. The parser goes one step deeper with each part of a long
 /// expression, and the most that a byte was seen to take is 411 bytes.
 const STACK_PER_BYTE: usize = 2 << 10;
+/// Cap the parser thread stack so a MAX_SOURCE template cannot reserve hundreds of MiB per render.
+const MAX_PARSE_STACK: usize = 64 << 20;
+const MAX_JSON_DEPTH: usize = 64;
+const MAX_JSON_INDENT: usize = 64;
 const TOO_MUCH: &str = "the chat template writes too much text";
 const TOO_LONG: &str = "the chat template takes too long, or the chat has too many messages for it";
 
@@ -61,19 +69,28 @@ fn tojson(v: JVal, kwargs: minijinja::value::Kwargs) -> std::result::Result<JVal
         Some(_) => return Err(invalid("tojson cannot use these separators".into())),
     };
     // The text counts as it is written, since a short list can ask for a long one.
-    if indent.is_some_and(|n| n > MAX_TEXT) {
+    if indent.is_some_and(|n| n > MAX_JSON_INDENT) {
         return Err(invalid(TOO_MUCH.into()));
     }
-    let mut json = json_text(&v, indent, item, key)?;
+    let end = Instant::now() + MAX_TIME;
+    let mut json = json_text(&v, indent, item, key, end)?;
     if sort.unwrap_or(false) {
         let value = serde_json::to_value(&v).map_err(|e| invalid(e.to_string()))?;
-        json = json_text(&sorted(value), indent, item, key)?;
+        let sorted_val = sorted(value, 0)?;
+        json = json_text(&sorted_val, indent, item, key, end)?;
     }
-    Ok(JVal::from_safe_string(if ascii.unwrap_or(false) { escaped(&json) } else { json }))
+    let out = if ascii.unwrap_or(false) { escaped(&json, MAX_TEXT, end)? } else { json };
+    Ok(JVal::from_safe_string(out))
 }
 
-fn json_text(v: &impl Serialize, indent: Option<usize>, item: &str, key: &str) -> std::result::Result<String, minijinja::Error> {
-    let mut page = Page::until(Instant::now() + MAX_TIME);
+fn json_text(
+    v: &impl Serialize,
+    indent: Option<usize>,
+    item: &str,
+    key: &str,
+    end: Instant,
+) -> std::result::Result<String, minijinja::Error> {
+    let mut page = Page::until(end);
     let done = match indent {
         Some(n) => v.serialize(&mut Serializer::with_formatter(&mut page, PrettyFormatter::with_indent(&vec![b' '; n]))),
         None => v.serialize(&mut Serializer::with_formatter(&mut page, Separated { item, key })),
@@ -103,26 +120,53 @@ impl Formatter for Separated<'_> {
 }
 
 /// Only the texts in JSON can hold such characters.
-fn escaped(json: &str) -> String {
+fn escaped(json: &str, max_len: usize, end: Instant) -> std::result::Result<String, minijinja::Error> {
     let mut out = String::new();
-    for c in json.chars() {
-        match c.is_ascii() {
-            true => out.push(c),
-            false => c.encode_utf16(&mut [0; 2]).iter().for_each(|unit| out.push_str(&format!("\\u{unit:04x}"))),
+    for (i, c) in json.chars().enumerate() {
+        if i % 1024 == 0 && Instant::now() > end {
+            return Err(minijinja::Error::new(ErrorKind::InvalidOperation, TOO_LONG));
+        }
+        if c.is_ascii() {
+            if out.len() + 1 > max_len {
+                return Err(minijinja::Error::new(ErrorKind::InvalidOperation, TOO_MUCH));
+            }
+            out.push(c);
+        } else {
+            let mut buf = [0u16; 2];
+            let units = c.encode_utf16(&mut buf);
+            if out.len() + units.len() * 6 > max_len {
+                return Err(minijinja::Error::new(ErrorKind::InvalidOperation, TOO_MUCH));
+            }
+            for unit in units {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
         }
     }
-    out
+    Ok(out)
 }
 
-fn sorted(v: serde_json::Value) -> serde_json::Value {
+fn sorted(v: serde_json::Value, depth: usize) -> std::result::Result<serde_json::Value, minijinja::Error> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(minijinja::Error::new(ErrorKind::InvalidOperation, "tojson value is nested too deeply"));
+    }
     match v {
         serde_json::Value::Object(m) => {
             let mut keys: Vec<_> = m.into_iter().collect();
             keys.sort_by(|a, b| a.0.cmp(&b.0));
-            serde_json::Value::Object(keys.into_iter().map(|(k, v)| (k, sorted(v))).collect())
+            let mut out = serde_json::Map::with_capacity(keys.len());
+            for (k, v) in keys {
+                out.insert(k, sorted(v, depth + 1)?);
+            }
+            Ok(serde_json::Value::Object(out))
         }
-        serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(sorted).collect()),
-        o => o,
+        serde_json::Value::Array(a) => {
+            let mut out = Vec::with_capacity(a.len());
+            for v in a {
+                out.push(sorted(v, depth + 1)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        o => Ok(o),
     }
 }
 
@@ -135,6 +179,31 @@ fn without_generation_blocks(src: &str) -> String {
         format!("{{%{} {inside} {}%}}", &c[1], &c[3])
     });
     replaced.into_owned()
+}
+
+/// The template as minijinja gets it, or nothing if a tag has too many parts. minijinja already works out constants while it
+/// reads, and a list times a number has no useful limit there. A filter is no constant, so `* 1 | int *` puts the product off
+/// until the template runs, where time and memory are limited.
+fn prepared(src: &str, syntax: SyntaxConfig) -> Option<String> {
+    let (mut out, mut copied, mut parts) = (String::new(), 0, 0);
+    let mut before = Token::Comma;
+    // The parser refuses a template at the first text that is not a token.
+    for (token, span) in tokenize(src, false, syntax).map_while(std::result::Result::ok) {
+        parts = if matches!(token, Token::VariableStart | Token::BlockStart | Token::TemplateData(_)) { 0 } else { parts + 1 };
+        if parts > MAX_PARTS {
+            return None;
+        }
+        // In `f(*list)` the star is no product.
+        if matches!(token, Token::Mul) && !matches!(before, Token::ParenOpen | Token::Comma) {
+            let end = span.end_offset as usize;
+            out.push_str(&src[copied..end]);
+            out.push_str("1|int*");
+            copied = end;
+        }
+        before = token;
+    }
+    out.push_str(&src[copied..]);
+    Some(out)
 }
 
 impl ChatTemplate {
@@ -158,7 +227,8 @@ impl ChatTemplate {
     fn env(&self, end: Instant) -> Result<Environment<'static>> {
         let mut env = Environment::new();
         let syntax = SyntaxConfig::builder().trim_blocks(true).lstrip_blocks(true).build();
-        env.set_syntax(syntax.expect("the delimiters are those of Jinja"));
+        let syntax = syntax.expect("the delimiters are those of Jinja");
+        env.set_syntax(syntax.clone());
         env.set_fuel(Some(self.max_steps));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function("raise_exception", |msg: String| -> std::result::Result<JVal, minijinja::Error> {
@@ -203,9 +273,11 @@ impl ChatTemplate {
         if self.src.len() > MAX_SOURCE {
             return Err(fail(format!("it has {} bytes", self.src.len())));
         }
+        let src = prepared(&self.src, syntax).ok_or_else(|| fail(format!("one of its tags has more than {MAX_PARTS} parts")))?;
         let parsed = std::thread::scope(|s| {
-            let thread = std::thread::Builder::new().stack_size((1 << 20) + self.src.len() * STACK_PER_BYTE);
-            let parser = thread.spawn_scoped(s, || env.add_template_owned("chat".to_string(), self.src.clone()))?;
+            let stack = ((1 << 20) + src.len() * STACK_PER_BYTE).min(MAX_PARSE_STACK);
+            let thread = std::thread::Builder::new().stack_size(stack);
+            let parser = thread.spawn_scoped(s, || env.add_template_owned("chat".to_string(), src))?;
             parser.join().map_err(|_| std::io::Error::other("the parser failed"))
         });
         parsed.map_err(|e| fail(e.to_string()))?.map_err(|e| fail(e.to_string()))?;
@@ -362,6 +434,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_has_only_so_many_parts() {
+        let detail = |src: &str| ChatTemplate::new(src, "", "").map(drop).unwrap_err().detail;
+        // The text in a tag, a comment or a raw block is no tag, whatever it looks like.
+        for part in ["~1", " or a", "|e", ".a", "~'}}'", "~\"{% if a %}\"", "~'\\'{{'"] {
+            let tag = |parts: usize| format!("{{# {{{{ ' #}}{{% raw %}}{{{{ \" {{% endraw %}}{{{{ a{} }}}}", part.repeat(parts));
+            assert!(detail(&tag(MAX_PARTS)).contains("more than 500 parts"), "{part}");
+            let fits = tag(MAX_PARTS / 2 - 1);
+            assert!(ChatTemplate::new(&fits.repeat(20), "", "").is_ok(), "{part}");
+        }
+        assert!(ChatTemplate::new(&"{% raw %}{{ a }}{% endraw %}".repeat(MAX_PARTS), "", "").is_ok());
+        assert!(detail(&format!("{{% if a{} %}}{{% endif %}}", "+1".repeat(MAX_PARTS))).contains("more than 500 parts"));
+    }
+
+    #[test]
+    fn products_wait_until_the_template_runs() {
+        let syntax = || SyntaxConfig::builder().build().unwrap();
+        assert_eq!(prepared("* {{ [1] * 9 }}", syntax()).unwrap(), "* {{ [1] *1|int* 9 }}");
+        let same = "{{ 2 ** 3 }}{{ f(*a, *b, **c) }}{{ ' * ' }}{# a * b #}{% raw %}{{ a * b }}{% endraw %}";
+        assert_eq!(prepared(same, syntax()).unwrap(), same);
+        let src = "{{ 7 * 3 / 2*4 ** 2 }} {{ 'ab'*2 }} {{ '-' * -1 }}{{ 2 * [1, 'é'] }} {{ 1.5*3 * -2 }} {{ dict(a=2)['a'] * 2 }}";
+        let text = ChatTemplate::new(src, "", "").unwrap().render(&[], false, None).unwrap();
+        assert_eq!(text, "168.0 abab [1, 'é', 1, 'é'] -9.0 4");
+    }
+
+    #[test]
     fn renders_chatml() {
         let t = ChatTemplate::new(CHATML, "", "").unwrap();
         let s = t.render(&[Message::new("user", "hi")], true, None).unwrap();
@@ -466,5 +563,33 @@ mod tests {
     fn civil_date() {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(19723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn tojson_rejects_excessive_indent() {
+        for n in [MAX_JSON_INDENT + 1, MAX_TEXT] {
+            let src = format!("{{{{ [1, 2] | tojson(indent={n}) }}}}");
+            let e = ChatTemplate::new(&src, "", "").unwrap().render(&[], false, None).unwrap_err();
+            assert!(e.code == Code::Template && e.detail.contains("too much text"), "{n}: {e} {}", e.detail);
+        }
+    }
+
+    #[test]
+    fn tojson_rejects_deeply_nested_sort_keys() {
+        let depth = MAX_JSON_DEPTH + 10;
+        let nested = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let src = format!("{{{{ {nested} | tojson(sort_keys=true) }}}}");
+        let e = ChatTemplate::new(&src, "", "").unwrap().render(&[], false, None).unwrap_err();
+        assert!(e.code == Code::Template && e.detail.contains("nested too deeply"), "{e} {}", e.detail);
+    }
+
+    #[test]
+    fn tojson_escaped_respects_size_and_deadline() {
+        let future = Instant::now() + Duration::from_secs(10);
+        let e = escaped("🙂", 8, future).unwrap_err();
+        assert!(e.to_string().contains(TOO_MUCH), "{e}");
+        let past = Instant::now() - Duration::from_secs(1);
+        let e = escaped("a", 64, past).unwrap_err();
+        assert!(e.to_string().contains(TOO_LONG), "{e}");
     }
 }

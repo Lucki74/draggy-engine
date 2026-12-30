@@ -63,13 +63,56 @@ pub struct DecoderLinear<'a> {
     pub out: Weight<'a>,
     /// The gate becomes a factor through a sigmoid. Otherwise it is SiLU.
     pub sigmoid_gate: bool,
+    /// What the layer adds to the text before it reads it.
+    pub ngrams: Option<Box<DecoderNgrams<'a>>>,
+}
+
+/// The weights that turn rows of an n-gram table into a part of the text, for models with hyper-connections. The table
+/// itself stays in the file: `GraphSession::rows` gets the rows of each token, `n_embd` values in all. The names are those
+/// of `ngram`.
+pub struct DecoderNgrams<'a> {
+    pub key: Weight<'a>,
+    pub value: Weight<'a>,
+    /// Scales of the norms, one stream after the other.
+    pub norm_key: &'a [f32],
+    pub norm_query: &'a [f32],
+    pub norm_conv: &'a [f32],
+    /// `kernel` weights for each value of each stream, the oldest token first.
+    pub conv: &'a [f32],
+    pub kernel: usize,
+    /// Tokens from one that the convolution reads to the next.
+    pub apart: usize,
 }
 
 pub struct DecoderLayer<'a> {
-    pub attn_norm: &'a [f32],
+    pub mixer_entry: DecoderEntry<'a>,
     pub mixer: DecoderMixer<'a>,
-    pub ffn_norm: &'a [f32],
+    /// Scales of an RMS norm over what the mixer returns, before it is added to the text.
+    pub attn_post_norm: Option<&'a [f32]>,
+    pub ffn_entry: DecoderEntry<'a>,
     pub ffn: DecoderFfn<'a>,
+    /// The same for the feed-forward network or the experts.
+    pub ffn_post_norm: Option<&'a [f32]>,
+}
+
+/// How a block of a layer reads the text and adds its output to it.
+pub enum DecoderEntry<'a> {
+    /// Scales of an RMS norm. The output is added to the text.
+    Norm(&'a [f32]),
+    Hyper(DecoderHyper<'a>),
+}
+
+/// The weights of a hyper-connection. A token has `Decoder::streams` vectors, which it mixes for the block: it norms each,
+/// multiplies them by the sigmoid of the gates that `up` gives, and takes the mean.
+pub struct DecoderHyper<'a> {
+    /// Scales of the norms, one stream after the other.
+    pub norm: &'a [f32],
+    /// From all normed streams to a few values. `up` gets the SiLU of them, divided by the number of streams.
+    pub down: Weight<'a>,
+    pub up: Weight<'a>,
+    /// From all normed streams to a weight for each: twice the sigmoid of it, divided by their number, multiplies the
+    /// output of the block that the stream gets. The entry before the output matrix has none.
+    pub inject: Option<Weight<'a>>,
 }
 
 /// The weights of a layer with full attention.
@@ -81,19 +124,31 @@ pub struct DecoderAttention<'a> {
     /// `wq` has twice the rows: for each head its query, then a gate for each value that the head gives. The sigmoid of
     /// the gate multiplies the value before `wo`.
     pub gated: bool,
+    /// Which of `Decoder::views` the heads have.
+    pub view: usize,
     /// Scales of an RMS norm over each query, before it is rotated.
     pub q_norm: Option<&'a [f32]>,
     /// The same for the keys.
     pub k_norm: Option<&'a [f32]>,
 }
 
-/// What follows the first norm of a layer.
+/// How the heads of some layers see the text.
+#[derive(Clone, Copy)]
+pub struct DecoderView<'a> {
+    /// How many tokens each token sees, with itself as the last of them. Without a number it sees all before it.
+    pub window: Option<usize>,
+    /// One for each pair of values that is rotated. The values of a head after these pairs stay as they are.
+    pub inv_freq: &'a [f32],
+    pub rope_mscale: f32,
+}
+
+/// What follows the first entry of a layer.
 pub enum DecoderMixer<'a> {
     Attention(DecoderAttention<'a>),
     Linear(DecoderLinear<'a>),
 }
 
-/// What follows the second norm of a layer.
+/// What follows the second entry of a layer.
 pub enum DecoderFfn<'a> {
     Dense {
         gate: Weight<'a>,
@@ -129,8 +184,8 @@ impl QueryGrowth {
     }
 }
 
-/// A decoder like that of Llama: pre-norm, rotary positions, grouped-query attention over the whole context or linear
-/// attention, and a SiLU-gated feed-forward network or a mixture of them, without biases.
+/// A decoder like that of Llama: pre-norm, rotary positions, grouped-query attention over the whole context or a window
+/// of it, or linear attention, and a gated feed-forward network or a mixture of them, without biases.
 pub struct Decoder<'a> {
     pub n_embd: usize,
     pub n_ff: usize,
@@ -140,14 +195,20 @@ pub struct Decoder<'a> {
     pub n_vocab: usize,
     pub eps: f32,
     pub attn_scale: f32,
-    /// One for each pair of values that is rotated. The values of a head after these pairs stay as they are.
-    pub inv_freq: &'a [f32],
+    /// Bends the scores inside the attention towards plus and minus this with a tanh, unless it is 0.
+    pub attn_softcap: f32,
+    /// Never empty.
+    pub views: Vec<DecoderView<'a>>,
     /// Pair `i` of `n` is made of the values `i` and `i + n`. Otherwise it is made of neighbours.
     pub halves: bool,
-    pub rope_mscale: f32,
     pub query_growth: Option<QueryGrowth>,
+    /// Vectors that a token has between the layers. More than one take hyper-connections in all layers and at the output,
+    /// and all of them begin as the token's embedding.
+    pub streams: usize,
+    /// The gate of the feed-forward networks is GELU in its tanh form. Otherwise it is SiLU.
+    pub gelu: bool,
     pub layers: Vec<DecoderLayer<'a>>,
-    pub out_norm: &'a [f32],
+    pub out_entry: DecoderEntry<'a>,
     pub out: Weight<'a>,
 }
 
@@ -176,7 +237,8 @@ pub trait GraphModel: Send + Sync {
     fn name(&self) -> String;
     /// Allocates a cache for `n_ctx` positions.
     fn session(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String>;
-    /// Runs each matrix kernel the card could use on the model's matrices, and returns the median time of each.
+    /// Runs each matrix kernel the card could use on the model's matrices and copies memory to the card, and returns the
+    /// median time of each.
     fn measure_kernels(&self) -> Result<Vec<StepTime>, String>;
 }
 
@@ -201,6 +263,8 @@ pub enum Timing {
 /// Where the time of one `Session::forward` goes with `Timing::Whole`, by the names in its `StepTime`s.
 pub mod part {
     pub const EMBED: &str = "embeddings";
+    /// Reading the rows of the n-gram table.
+    pub const ROWS: &str = "n-gram rows";
     pub const INPUTS: &str = "positions";
     /// Until the first submit. The rest of a prompt is recorded while the GPU works.
     pub const RECORD: &str = "recording";
@@ -270,6 +334,10 @@ pub trait GraphSession: Send {
     fn max_batch(&self, all: bool) -> usize;
     /// Where the embeddings of the next `n` tokens go, `n_embd` values each. It holds what was there before.
     fn input(&mut self, n: usize) -> &mut [f32];
+    /// Where the rows of the n-gram table for the same tokens go, `n_embd` values each, if the model has a table.
+    fn rows(&mut self, _n: usize) -> &mut [f32] {
+        &mut []
+    }
     /// Runs the `n` tokens in `input` at the positions from `pos` and appends the logits of the last
     /// token, or of every token with `all`, to `logits`. Cache rows from `pos` on are overwritten, so
     /// cutting a conversation short needs no call. The queries of all the tokens have the same factor by

@@ -28,16 +28,20 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   src/models/minicpm5-moe.cpp at the same commit, LFM3 (lfm3.rs and
   short_conv.rs) follows src/models/lfm3.cpp and src/models/lfm-base.cpp
   there, Muse Glimmer (muse_glimmer.rs) follows src/models/muse-glimmer.cpp,
-  and the scores in
-  crates/infer-core/tests/data/gated.json were computed with llama.cpp.
+  MiniCPM (minicpm.rs) follows src/models/minicpm.cpp and granite.cpp, Command
+  R7B and Command A (cohere2.rs) follow src/models/cohere2.cpp, and the
+  scores in gated.json and options.json in crates/infer-core/tests/data were
+  computed with llama.cpp.
   How the server finds out the format of tool calls from a chat template
   (crates/infer-cli/src/serve/format.rs) follows the idea of
   common/chat-diff-analyzer.cpp at the same commit. How it reads the calls and
-  the reasoning of Gemma 4 and NemoChonk (format.rs, gemma.rs and text.rs
-  there) follows common/parsers/gemma4.cpp and ministral3.cpp.
-  The embedding models (crates/infer-core/src/embed.rs) follow
-  src/models/bert.cpp and nomic-bert.cpp, and wordpiece.rs there follows
-  llama-vocab.cpp, at the same commit. word_chars.rs is generated from
+  the reasoning of Gemma 4, NemoChonk and Muse Glimmer (format.rs, gemma.rs
+  and text.rs there) follows common/parsers/gemma4.cpp, ministral3.cpp and
+  muse.cpp.
+  The embedding models (embed.rs and modern_bert.rs in crates/infer-core/src)
+  follow src/models/bert.cpp, nomic-bert.cpp and modern-bert.cpp, and
+  wordpiece.rs there follows llama-vocab.cpp, at the same commit.
+  word_chars.rs is generated from
   src/unicode-data.cpp. The vectors in crates/infer-core/tests/data/embed.json
   were computed with llama.cpp.
   The layers of NemoChonk (nemochonk.rs, delta_product.rs and token_index.rs)
@@ -53,9 +57,10 @@ ggml and llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors)
   The Vulkan shaders in crates/infer-vulkan/shaders/ggml, and the compiled
   copies in shaders/spv, come from ggml/src/ggml-vulkan/vulkan-shaders at
   commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f. Changes are marked
-  "draggy-engine". How crates/infer-vulkan/src/graph sizes its tiles and
-  splits attention follows ggml-vulkan.cpp from the same commit. The license
-  is in crates/infer-vulkan/shaders/ggml/LICENSE.
+  "draggy-engine". How crates/infer-vulkan/src/graph sizes its tiles,
+  splits attention and sets the modes of 16-bit floats in a kernel follows
+  ggml-vulkan.cpp from the same commit. The license is in
+  crates/infer-vulkan/shaders/ggml/LICENSE.
 
 Rust crates (see Cargo.lock for exact versions), each under its own license,
 mostly MIT or Apache 2.0: ash, wgpu, memmap2, serde, serde_json, half,

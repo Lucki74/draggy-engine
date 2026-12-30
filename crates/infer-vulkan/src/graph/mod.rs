@@ -8,19 +8,23 @@ macro_rules! spv {
     };
 }
 
+mod attention;
 mod check;
 mod emulate;
 mod few;
+mod hyper;
 mod late;
 mod linear;
 mod measure;
+mod ngrams;
 mod spirv;
 mod vk;
 
+use attention::{attention_bytes, Attention, Heads, View};
 use check::Wrong;
 use few::Few;
 use infer_core::graph::{
-    part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats,
+    part, Decoder, DecoderFfn, DecoderLayer, DecoderMixer, DecoderView, Experts, GraphDevice, GraphModel, GraphSession, GraphStats,
     Handles, LinearShape, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use infer_core::loading;
@@ -44,11 +48,6 @@ const BATCH: usize = 512;
 const BATCH_ALL: usize = 32;
 /// Attention looks at the cache in steps of this many rows, so a recording serves that many tokens.
 const KV_STEP: usize = 256;
-/// Shared memory of attention for one token with float matrices: queries, two halves of the scores, staged keys
-/// or values, results, and small change.
-fn attention_bytes(head_dim: u32, staged: bool) -> u32 {
-    16 * (head_dim / 4 + 2) * 8 + 64 * 6 * 8 + 64 * 6 * 16 + 64 * (if staged { head_dim } else { 16 } / 4 + 2) * 8 + 16 * 16 * 16 + 256
-}
 
 /// Most weight bytes in one buffer.
 const WEIGHT_BUFFER: u64 = 1 << 30;
@@ -73,6 +72,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "nv-matrix" => without.nv_matrix = true,
             "decode-vector" => without.decode_vector = true,
             "half-sums" => without.half_sums = true,
+            "half-modes" => without.half_modes = true,
             "nv-hardware" => without.nv_hardware = true,
             "background" => without.background = true,
             "driver-cache" => without.driver_cache = true,
@@ -86,6 +86,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "few-tokens" => without.few_tokens = true,
             "host-inputs" => without.host_inputs = true,
             "host-logits" => without.host_logits = true,
+            "polling" => without.polling = true,
             _ => return Err(format!("DRAGGY_VULKAN_WITHOUT has no feature '{f}'")),
         }
     }
@@ -212,6 +213,7 @@ impl<'a> List<'a> {
                 bindings += 1;
             }
         }
+        code = spirv::with_half_modes(&code, t.half_modes);
         if let Some(mark) = t.mark {
             code = spirv::marked(&code, mark);
         }
@@ -303,25 +305,37 @@ struct Extras {
     gated: bool,
     /// Sizes of linear attention, when a layer has it.
     linear: Option<LinearShape>,
+    /// Vectors that a token has between the layers.
+    streams: usize,
+    /// Some layers norm what they add to the text.
+    post_norms: bool,
+    gelu: bool,
+    /// There is a soft cap on the scores inside the attention.
+    capped: bool,
+    /// A layer reads rows of an n-gram table.
+    ngrams: bool,
 }
 
 struct Kernels {
     norm: Arc<Pipeline>,
+    /// The same, with something added to the result.
+    norm_add: Option<Arc<Pipeline>>,
     quantize: Arc<Pipeline>,
     /// Rounds floats to 16 bits.
     halve: Arc<Pipeline>,
     rope: Arc<Pipeline>,
     rope_kv: Arc<Pipeline>,
-    attention_one: Arc<Pipeline>,
-    attention: Arc<Pipeline>,
-    /// Tokens per workgroup of `attention`.
-    attention_rows: usize,
+    /// One for each of `Net::views`.
+    attention: Vec<attention::Kernels>,
     attention_reduce: Arc<Pipeline>,
     /// The norm of a head.
     head_norm: Option<Arc<Pipeline>>,
     attention_gate: Option<Arc<Pipeline>>,
     linear: Option<linear::Kernels>,
-    swiglu: Arc<Pipeline>,
+    hyper: Option<hyper::Kernels>,
+    /// Multiplies by the SiLU or the GELU of the gate.
+    glu: Arc<Pipeline>,
+    ngrams: Option<ngrams::Kernels>,
     add: Arc<Pipeline>,
     tiles: Tiles,
     vectors: HashMap<VectorKind, Vector>,
@@ -336,28 +350,12 @@ impl Kernels {
         head_dim: u32,
         share: u32,
         extras: Extras,
+        views: &[DecoderView],
         mats: &[(GgmlType, usize, usize)],
     ) -> Result<Kernels, String> {
         let list = List::new(gpu, t);
         let make: &Make = &|spv, bindings, push, subgroup, consts| list.add(spv, bindings, push, subgroup, consts);
-        // Row block, column block, head sizes, subgroup layout and flags of ggml's flash attention.
-        // Flag 2 is the mask, 64 the row-owning variant and 1024 interleaved splits.
-        let (sub, staged) = (t.subgroup, !t.direct_reads as u32);
-        let heads = |size, rows, cols, split, flags| {
-            [size, rows, cols, head_dim, head_dim, 0, 8, split, sub, staged, flags, 0, 1, 1, 2, 2, 0, 1, 16]
-        };
-        let (attention_one, attention, attention_rows) = if t.float_matrix {
-            let one = make(spv!("attention_one"), 10, 32, sub, &heads(sub * 4, 16, 64, 4, 2 | 1024))?;
-            let (spv, rows, consts) = if t.wide_attention {
-                (spv!("attention"), 64, heads(sub * 4, 64, 32, 4, 2 | 64 | 1024))
-            } else {
-                (spv!("attention_one"), 16, heads(sub * 4, 16, 64, 4, 2))
-            };
-            (one, make(spv, 10, 32, sub, &consts)?, rows)
-        } else {
-            let one = make(spv!("attention_plain"), 10, 32, sub, &heads(128, share.next_multiple_of(4), 32, 1, 2))?;
-            (one, make(spv!("attention_plain"), 10, 32, sub, &heads(128, 8, 32, 1, 2))?, 8)
-        };
+        let sub = t.subgroup;
         let mut vectors = HashMap::new();
         for &(ty, rows, cols) in mats {
             let kind = vector_kind(t, ty, rows, cols);
@@ -369,13 +367,18 @@ impl Kernels {
         }
         let made = Kernels {
             norm: make(spv!("rms_norm"), 3, 29, sub, &[0, 1, 0, 512, 1])?,
+            norm_add: match extras.post_norms {
+                true => Some(make(spv!("rms_norm_add"), 5, 29, sub, &[0, 1, 0, 512, 1])?),
+                false => None,
+            },
             quantize: make(spv!("quantize"), 2, 2, sub, &[sub])?,
             halve: make(spv!("halve"), 2, 30, 0, &[])?,
             rope: make(if extras.halves { spv!("rope_halves") } else { spv!("rope") }, 5, 32, 0, &[])?,
             rope_kv: make(if extras.halves { spv!("rope_halves_kv") } else { spv!("rope_kv") }, 5, 32, 0, &[])?,
-            attention_one,
-            attention,
-            attention_rows,
+            attention: views
+                .iter()
+                .map(|v| attention::Kernels::new(t, head_dim, share, extras.capped, v, make))
+                .collect::<Result<_, _>>()?,
             attention_reduce: make(spv!("attention_reduce"), 3, 6, 0, &[64, 8])?,
             head_norm: match extras.head_norms {
                 true => Some(make(spv!("rms_norm"), 3, 29, sub, &[0, 1, 0, head_dim.next_multiple_of(sub), 1])?),
@@ -383,7 +386,9 @@ impl Kernels {
             },
             attention_gate: if extras.gated { Some(make(spv!("attention_gate"), 2, 1, 0, &[head_dim])?) } else { None },
             linear: extras.linear.map(|s| linear::Kernels::new(s, sub, make)).transpose()?,
-            swiglu: make(spv!("swiglu"), 3, 27, 0, &[])?,
+            hyper: if extras.streams > 1 { Some(hyper::Kernels::new(extras.streams, make)?) } else { None },
+            glu: make(if extras.gelu { spv!("geglu") } else { spv!("swiglu") }, 3, 27, 0, &[])?,
+            ngrams: if extras.ngrams { Some(ngrams::Kernels::new(make)?) } else { None },
             add: make(spv!("add"), 3, 29, 0, &[1])?,
             tiles: Tiles::listed(&list, &types(mats))?,
             vectors,
@@ -517,21 +522,12 @@ struct Mat {
 }
 
 struct Layer {
-    attn_norm: Slice,
+    mixer_entry: hyper::Entry,
     mixer: Mixer,
-    ffn_norm: Slice,
+    attn_post_norm: Option<Slice>,
+    ffn_entry: hyper::Entry,
     ffn: Ffn,
-}
-
-/// See `DecoderAttention`.
-struct Attention {
-    wq: Mat,
-    wk: Mat,
-    wv: Mat,
-    wo: Mat,
-    gated: bool,
-    q_norm: Option<Slice>,
-    k_norm: Option<Slice>,
+    ffn_post_norm: Option<Slice>,
 }
 
 enum Mixer {
@@ -553,39 +549,25 @@ impl Layer {
     fn mats(&self) -> impl Iterator<Item = &Mat> {
         let mixer = match &self.mixer {
             Mixer::Attention(a) => vec![&a.wq, &a.wk, &a.wv, &a.wo],
-            Mixer::Linear(l) => l.mats().into(),
+            Mixer::Linear(l) => l.mats(),
         };
         let ffn = match &self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
             Ffn::Experts => vec![],
         };
-        mixer.into_iter().chain(ffn)
+        self.mixer_entry.mats().chain(self.ffn_entry.mats()).chain(mixer).chain(ffn)
     }
 
     fn mats_mut(&mut self) -> impl Iterator<Item = &mut Mat> {
         let mixer = match &mut self.mixer {
             Mixer::Attention(a) => vec![&mut a.wq, &mut a.wk, &mut a.wv, &mut a.wo],
-            Mixer::Linear(l) => l.mats_mut().into(),
+            Mixer::Linear(l) => l.mats_mut(),
         };
         let ffn = match &mut self.ffn {
             Ffn::Dense { gate, up, down } => vec![gate, up, down],
             Ffn::Experts => vec![],
         };
-        mixer.into_iter().chain(ffn)
-    }
-}
-
-impl Attention {
-    fn load<'a>(p: &mut Packer<'a>, a: &DecoderAttention<'a>) -> Result<Attention, String> {
-        Ok(Attention {
-            wq: p.mat(&a.wq)?,
-            wk: p.mat(&a.wk)?,
-            wv: p.mat(&a.wv)?,
-            wo: p.mat(&a.wo)?,
-            gated: a.gated,
-            q_norm: a.q_norm.map(|v| p.floats(v)).transpose()?,
-            k_norm: a.k_norm.map(|v| p.floats(v)).transpose()?,
-        })
+        self.mixer_entry.mats_mut().chain(self.ffn_entry.mats_mut()).chain(mixer).chain(ffn)
     }
 }
 
@@ -593,11 +575,12 @@ impl Attention {
 fn weights<'a>(l: &DecoderLayer<'a>) -> Vec<Weight<'a>> {
     let mut all = match &l.mixer {
         DecoderMixer::Attention(a) => vec![a.wq, a.wk, a.wv, a.wo],
-        DecoderMixer::Linear(l) => vec![l.qkv, l.gate, l.beta, l.alpha, l.out],
+        DecoderMixer::Linear(l) => linear::weights(l),
     };
     if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
         all.extend([*gate, *up, *down]);
     }
+    all.extend([&l.mixer_entry, &l.ffn_entry].into_iter().flat_map(hyper::weights));
     all
 }
 
@@ -611,14 +594,9 @@ struct Net {
     late: Option<late::Slot>,
     extras: Extras,
     layers: Vec<Layer>,
-    out_norm: Slice,
+    out_entry: hyper::Entry,
     out: Mat,
-    /// Inverse of the rotary frequencies, the form the rope kernel divides by. A pair that stays as it is has the largest
-    /// number, as kernels need not know infinity.
-    rope_factors: Slice,
-    /// How many values of a head are rotated.
-    n_rot: usize,
-    rope_mscale: f32,
+    views: Vec<View>,
     query_growth: Option<QueryGrowth>,
     n_embd: usize,
     /// 0 if every layer has experts.
@@ -629,6 +607,7 @@ struct Net {
     n_vocab: usize,
     eps: f32,
     attn_scale: f32,
+    attn_softcap: f32,
     /// Memory of the matrices in kernels with `Traits::emulate`, as large as any of them needed so far.
     scratch: Mutex<Option<Slice>>,
 }
@@ -776,7 +755,13 @@ impl Net {
                 s.value_heads, s.head_dim, s.kernel
             ));
         }
-        let mut mats: Vec<_> = d.layers.iter().flat_map(weights).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
+        // It keeps nothing for the next batch, and Vulkan has no empty buffers.
+        let one = |l: &DecoderLayer| matches!(&l.mixer, DecoderMixer::Linear(l) if l.ngrams.as_ref().is_some_and(|n| n.kernel < 2));
+        if d.layers.iter().any(one) {
+            return Err("the whole-token graph does not support an n-gram convolution over one token".into());
+        }
+        let mut mats: Vec<_> =
+            d.layers.iter().flat_map(weights).chain(hyper::weights(&d.out_entry)).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
         mats.sort_by_key(|(ty, rows, cols)| (ty.name(), *rows, *cols));
         mats.dedup();
         // The smallest kernels compute 16 rows per workgroup, and Vulkan promises 65535 workgroups.
@@ -790,33 +775,43 @@ impl Net {
             head_norms: full().any(|a| a.q_norm.is_some() || a.k_norm.is_some()),
             gated: full().any(|a| a.gated),
             linear,
+            streams: d.streams,
+            post_norms: d.layers.iter().any(|l| l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()),
+            gelu: d.gelu,
+            capped: d.attn_softcap != 0.0,
+            ngrams: d.layers.iter().any(|l| matches!(&l.mixer, DecoderMixer::Linear(l) if l.ngrams.is_some())),
         };
         let start = Instant::now();
         let special =
             (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| has_nv_tiles(m.0))).then(|| Traits { nv_matrix: true, ..t.clone() });
-        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, extras, &mats)?;
+        let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, extras, &d.views, &mats)?;
         log::debug!("kernels: {} ms to compile with {}", start.elapsed().as_millis(), t.matrices());
         let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
 
         let mut p = Packer { gpu, left: 0, buf: None, weights: Vec::new() };
         let sizes = d.layers.iter().flat_map(|l| {
             let more = match &l.mixer {
-                DecoderMixer::Linear(l) => linear::vectors(l).to_vec(),
+                DecoderMixer::Linear(l) => linear::vectors(l),
                 DecoderMixer::Attention(a) => [a.q_norm, a.k_norm].into_iter().flatten().map(|v| v.len()).collect(),
             };
-            let floats = more.into_iter().chain([d.n_embd; 2]).map(|n| n * 4);
+            let post = [l.attn_post_norm, l.ffn_post_norm].into_iter().flatten().map(|v| v.len());
+            let floats = more.into_iter().chain([d.streams * d.n_embd; 2]).chain(post).map(|n| n * 4);
             weights(l).into_iter().map(|w| w.data.len()).chain(floats)
         });
-        p.left = sizes.chain([d.out.data.len(), d.n_embd * 4, d.inv_freq.len() * 4]).map(|n| p.padded(n)).sum();
+        let at_the_end = hyper::weights(&d.out_entry).into_iter().chain([d.out]).map(|w| w.data.len());
+        let views = d.views.iter().map(|v| v.inv_freq.len() * 4);
+        p.left = sizes.chain(at_the_end).chain([d.streams * d.n_embd * 4]).chain(views).map(|n| p.padded(n)).sum();
         let mut layers = Vec::with_capacity(d.layers.len());
         for l in &d.layers {
             layers.push(Layer {
-                attn_norm: p.floats(l.attn_norm)?,
+                mixer_entry: hyper::Entry::load(&mut p, &l.mixer_entry)?,
                 mixer: match &l.mixer {
                     DecoderMixer::Attention(a) => Mixer::Attention(Attention::load(&mut p, a)?),
                     DecoderMixer::Linear(l) => Mixer::Linear(Linear::load(&mut p, l)?),
                 },
-                ffn_norm: p.floats(l.ffn_norm)?,
+                attn_post_norm: l.attn_post_norm.map(|v| p.floats(v)).transpose()?,
+                ffn_entry: hyper::Entry::load(&mut p, &l.ffn_entry)?,
+                ffn_post_norm: l.ffn_post_norm.map(|v| p.floats(v)).transpose()?,
                 ffn: match &l.ffn {
                     DecoderFfn::Dense { gate, up, down } => Ffn::Dense { gate: p.mat(gate)?, up: p.mat(up)?, down: p.mat(down)? },
                     DecoderFfn::Experts => Ffn::Experts,
@@ -825,17 +820,15 @@ impl Net {
         }
         let mut net = Arc::new(Net {
             traits: t,
-            out_norm: p.floats(d.out_norm)?,
+            out_entry: hyper::Entry::load(&mut p, &d.out_entry)?,
             out: p.mat(&d.out)?,
-            rope_factors: p.floats(&d.inv_freq.iter().map(|f| (1.0 / f).min(f32::MAX)).collect::<Vec<_>>())?,
-            n_rot: 2 * d.inv_freq.len(),
+            views: d.views.iter().map(|v| View::load(&mut p, v)).collect::<Result<_, _>>()?,
             gpu: gpu.clone(),
             kernels,
             extras,
             late: late.as_ref().map(Late::slot),
             n_ff: if layers.iter().any(|l| matches!(l.ffn, Ffn::Dense { .. })) { d.n_ff } else { 0 },
             layers,
-            rope_mscale: d.rope_mscale,
             query_growth: d.query_growth,
             n_embd: d.n_embd,
             n_head: d.n_head,
@@ -844,19 +837,26 @@ impl Net {
             n_vocab: d.n_vocab,
             eps: d.eps,
             attn_scale: d.attn_scale,
+            attn_softcap: d.attn_softcap,
             scratch: Mutex::new(None),
         });
         // The check brings its own numbers, so it need not wait for the weights.
-        copy_beside_check(|stop| copy_weights(gpu, &p.weights, stop), || net.check(late.as_ref(), share, &mats))?;
+        copy_beside_check(|stop| copy_weights(gpu, &p.weights, stop), || net.check(late.as_ref(), share, &d.views, &mats))?;
         Ok(Loaded { net, late: late.map(Arc::new), few: Arc::default() })
     }
 
     /// Checks the kernels and replaces those that compute something wrongly.
-    fn check(self: &mut Arc<Self>, late: Option<&Late>, share: u32, mats: &[(GgmlType, usize, usize)]) -> Result<(), String> {
+    fn check(
+        self: &mut Arc<Self>,
+        late: Option<&Late>,
+        share: u32,
+        views: &[DecoderView],
+        mats: &[(GgmlType, usize, usize)],
+    ) -> Result<(), String> {
         let (gpu, start) = (self.gpu.clone(), Instant::now());
         let net = self;
         while let Some(wrong) = check::usual(net, late.is_none())? {
-            net.leave_out(wrong, share, mats)?;
+            net.leave_out(wrong, share, views, mats)?;
         }
         if let Some(l) = late {
             l.settle(net, !gpu.traits.background);
@@ -865,7 +865,7 @@ impl Net {
             }
             if net.late_tiles().is_none() {
                 while let Some(wrong) = check::batches(net, &net.kernels.tiles)? {
-                    net.leave_out(wrong, share, mats)?;
+                    net.leave_out(wrong, share, views, mats)?;
                 }
                 l.give(net);
             }
@@ -875,7 +875,13 @@ impl Net {
     }
 
     /// Replaces the kernels that computed something wrongly.
-    fn leave_out(self: &mut Arc<Self>, wrong: Wrong, share: u32, mats: &[(GgmlType, usize, usize)]) -> Result<(), String> {
+    fn leave_out(
+        self: &mut Arc<Self>,
+        wrong: Wrong,
+        share: u32,
+        views: &[DecoderView],
+        mats: &[(GgmlType, usize, usize)],
+    ) -> Result<(), String> {
         let n = Arc::get_mut(self).expect("the check keeps nothing");
         let (t, what) = (&mut n.traits, wrong.what());
         if !wrong.leave_out(t) {
@@ -885,13 +891,15 @@ impl Net {
         if !t.float_matrix && n.head_dim % 32 != 0 {
             return Err(format!("{} has no working attention kernel for heads of size {}", t.name, n.head_dim));
         }
-        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, n.extras, mats)?;
+        n.kernels = Kernels::new(&n.gpu, t, n.head_dim as u32, share, n.extras, views, mats)?;
         for l in &mut n.layers {
             for m in l.mats_mut() {
                 m.kind = vector_kind(t, m.ty, m.rows, m.cols);
             }
         }
-        n.out.kind = vector_kind(t, n.out.ty, n.out.rows, n.out.cols);
+        for m in n.out_entry.mats_mut().chain([&mut n.out]) {
+            m.kind = vector_kind(t, m.ty, m.rows, m.cols);
+        }
         Ok(())
     }
 
@@ -914,7 +922,7 @@ impl Net {
     }
 
     fn mats(&self) -> impl Iterator<Item = &Mat> {
-        self.layers.iter().flat_map(Layer::mats).chain([&self.out])
+        self.layers.iter().flat_map(Layer::mats).chain(self.out_entry.mats()).chain([&self.out])
     }
 
     /// How many of `n` tokens leave a layer. With `all` every token gets logits, otherwise the last layer drops the
@@ -925,14 +933,6 @@ impl Net {
         } else {
             n
         }
-    }
-
-    /// Splits of the cache one query token is spread over, and the rows in each. Two workgroups
-    /// per compute unit is what llama.cpp aims for.
-    fn split(&self, n_kv: usize) -> (usize, usize) {
-        let splits = (self.gpu.traits.cores as usize * 2 / self.n_head_kv).max(1);
-        let rows = (n_kv / splits).max(1).next_multiple_of(64);
-        (n_kv.div_ceil(rows), rows)
     }
 }
 
@@ -978,7 +978,9 @@ impl GraphModel for Loaded {
     }
 
     fn measure_kernels(&self) -> Result<Vec<StepTime>, String> {
-        measure::kernels(&self.net)
+        let mut times = measure::kernels(&self.net)?;
+        times.extend(measure::copies(&self.net.gpu)?);
+        Ok(times)
     }
 }
 
@@ -1030,6 +1032,10 @@ struct State {
     cache: Vec<(Arc<Buffer>, Arc<Buffer>)>,
     /// Room for linear attention, and what it remembers.
     linear: Option<(linear::Rooms, linear::Memory)>,
+    /// Room for hyper-connections.
+    hyper: Option<hyper::Rooms>,
+    /// Room for the n-gram input.
+    ngrams: Option<ngrams::Rooms>,
     experts: Option<Exchange>,
     /// Of single tokens. There is one recording for each leg.
     recordings: HashMap<Reach, Vec<Recording>>,
@@ -1057,7 +1063,8 @@ impl State {
         let n_kv = n_ctx.next_multiple_of(KV_STEP);
         let rows = |n: usize| g.buffer((BATCH * n * 4) as u64, Place::Device);
         let (qd, kvd) = (net.n_head * net.head_dim, net.n_head_kv * net.head_dim);
-        let widest = net.n_embd.max(qd).max(net.n_ff).max(net.extras.linear.map_or(0, |s| s.value_dim()));
+        let wide = net.extras.streams * net.n_embd;
+        let widest = wide.max(qd).max(net.n_ff).max(net.extras.linear.map_or(0, |s| s.value_dim()));
         let kv_bytes = (n_kv * kvd * 2) as u64;
         if kv_bytes > g.max_range() {
             return Err(format!("a context of {n_ctx} tokens is more than {} can bind", g.name()));
@@ -1077,7 +1084,7 @@ impl State {
             n_kv,
             pos: g.buffer(POSITIONS + BATCH as u64 * 4, Place::Input)?,
             input: Input::new(g, BATCH * net.n_embd)?,
-            x: rows(net.n_embd)?,
+            x: rows(wide)?,
             xn: rows(net.n_embd)?,
             // 144 bytes for every 128 values.
             xq: g.buffer(((BATCH * widest).div_ceil(128) * 144) as u64, Place::Device)?,
@@ -1096,6 +1103,17 @@ impl State {
             },
             cache,
             linear: net.extras.linear.map(|s| Ok::<_, String>((linear::Rooms::new(s, rows)?, linear::Memory::new(net, s)?))).transpose()?,
+            hyper: match net.extras.streams {
+                1 => None,
+                streams => {
+                    let entries = net.layers.iter().flat_map(|l| [&l.mixer_entry, &l.ffn_entry]).chain([&net.out_entry]);
+                    Some(hyper::Rooms::new(net.n_embd, streams, hyper::rank(entries), rows)?)
+                }
+            },
+            ngrams: match net.extras.ngrams {
+                true => Some(ngrams::Rooms::new(Input::new(g, BATCH * net.n_embd)?, net.n_embd, net.extras.streams, rows)?),
+                false => None,
+            },
             recordings: HashMap::new(),
             batch: (None, (0..=layers.len()).map(|_| Recording::new(g)).collect::<Result<_, _>>()?),
             experts: match layers.is_empty() {
@@ -1122,7 +1140,15 @@ impl State {
         let mut b = Builder { net, tiles, few, steps: Vec::new(), tile: None };
         let acts = |f: Slice, n: usize| Acts { f, q: self.xq.all(), h: self.xh.all(), n };
         let row = (net.n_embd * 4) as u64;
+        // Of the text between the layers.
+        let wide = net.extras.streams as u64 * row;
+        let rooms = self.hyper.as_ref();
         let mut x = self.input.all().part(0, n as u64 * row);
+        if rooms.is_some() {
+            let to = self.x.at(0, n as u64 * wide);
+            b.repeat(&x, &to, n);
+            x = to;
+        }
         let last_pos = self.pos.at(0, 4);
         let every_pos = self.pos.at(POSITIONS, n as u64 * 4);
         let heads = Heads { q: self.q.all(), out: self.attn.all(), splits: self.splits.all() };
@@ -1133,11 +1159,21 @@ impl State {
             m = net.leaving(i, n, all);
             let pos = if m == 1 { &last_pos } else { &every_pos };
 
+            if let Mixer::Linear(Linear { ngrams: Some(g), .. }) = &l.mixer {
+                let (_, memory) = self.linear.as_ref().expect("made for models with linear attention");
+                let r = self.ngrams.as_ref().expect("made for models with an n-gram table");
+                b.ngrams(g, &x, r, &[before, after].map(|which| memory.ngrams(which)), n, acts);
+            }
             let xn = self.xn.at(0, n as u64 * row);
-            b.norm(&x, &l.attn_norm, &xn, n);
+            b.enter(&l.mixer_entry, &x, &xn, (n, m), rooms, acts);
             let xq = acts(xn, n);
             let left = self.row_of(&x, n - m, m);
-            let to = self.x.at(0, m as u64 * row);
+            let to = self.x.at(0, m as u64 * wide);
+            // A norm on what a layer adds needs room first, and so do the weights of hyper-connections. Nothing reads the
+            // normalized inputs of the layer any more by then.
+            let branch = rooms.map_or(&self.xn, |r| &r.block).at(0, m as u64 * row);
+            let waits = |norm: &Option<Slice>| norm.is_some() || rooms.is_some();
+            let out = if waits(&l.attn_post_norm) { Out::Plain(&branch) } else { Out::Add(&to, &left) };
             match &l.mixer {
                 Mixer::Attention(a) => {
                     let (kc, vc) = cache.next().expect("one for each layer with full attention");
@@ -1148,48 +1184,64 @@ impl State {
                     b.mat(&a.wk, &xq, n, Out::Plain(&k));
                     let stored = if n == 1 { &last_pos } else { &every_pos };
                     b.mat(&a.wv, &xq, n, Out::Cache(&vc.all(), stored));
-                    b.turned(asked.as_ref(), a.q_norm.as_ref(), &q, &q, pos, net.n_head, m, false);
-                    b.turned(None, a.k_norm.as_ref(), &k, &kc.all(), stored, net.n_head_kv, n, true);
-                    b.attention(&heads, (&kc.all(), &vc.all()), pos, m, n_kv, f32::from_bits(scale));
+                    let view = &net.views[a.view];
+                    b.turned(asked.as_ref(), a.q_norm.as_ref(), view, &q, &q, pos, net.n_head, m, false);
+                    b.turned(None, a.k_norm.as_ref(), view, &k, &kc.all(), stored, net.n_head_kv, n, true);
+                    b.attention(a.view, view.window, &heads, (&kc.all(), &vc.all()), pos, m, n_kv, f32::from_bits(scale));
                     if let Some(asked) = &asked {
                         b.attention_gate(asked, &heads.out, m);
                     }
 
-                    let out = acts(self.attn.all(), m);
-                    b.convert(&out, &[(&a.wo, m)]);
-                    b.mat(&a.wo, &out, m, Out::Add(&to, &left));
+                    let seen = acts(self.attn.all(), m);
+                    b.convert(&seen, &[(&a.wo, m)]);
+                    b.mat(&a.wo, &seen, m, out);
                 }
                 Mixer::Linear(l) => {
                     let (rooms, memory) = self.linear.as_ref().expect("made for models with linear attention");
                     let past = memories.next().map(|i| [before, after].map(|which| memory.layer(which, i, l.rest.shape))).expect("endless");
-                    b.linear(l, &xq, rooms, &past, m, acts, Out::Add(&to, &left));
+                    b.linear(l, &xq, rooms, &past, m, acts, out);
                 }
+            }
+            match &l.attn_post_norm {
+                Some(w) => b.norm_add(&branch, w, &left, &to, m),
+                None if rooms.is_some() => b.share(&left, &branch, rooms, &to, m),
+                None => {}
             }
 
             let xn = self.xn.at(0, m as u64 * row);
-            b.norm(&to, &l.ffn_norm, &xn, m);
+            b.enter(&l.ffn_entry, &to, &xn, (m, m), rooms, acts);
             match &l.ffn {
                 Ffn::Dense { gate, up, down } => {
                     let xq = acts(xn, m);
                     b.convert(&xq, &[(gate, m), (up, m)]);
                     b.mat(gate, &xq, m, Out::Plain(&self.gate.all()));
                     b.mat(up, &xq, m, Out::Plain(&self.up.all()));
-                    b.swiglu(&self.gate.all(), &self.up.all(), m * net.n_ff);
+                    b.glu(&self.gate.all(), &self.up.all(), m * net.n_ff);
                     let g = acts(self.gate.all(), m);
                     b.convert(&g, &[(down, m)]);
-                    b.mat(down, &g, m, Out::Add(&to, &to));
+                    b.mat(down, &g, m, if waits(&l.ffn_post_norm) { Out::Plain(&branch) } else { Out::Add(&to, &to) });
+                    match &l.ffn_post_norm {
+                        Some(w) => b.norm_add(&branch, w, &to, &to, m),
+                        None if rooms.is_some() => b.share(&to, &branch, rooms, &to, m),
+                        None => {}
+                    }
                 }
                 Ffn::Experts => {
                     let e = self.experts.as_ref().expect("made for models with experts");
                     let copy = Some((xn, e.down.at(0, m as u64 * row)));
                     legs.push(Leg { steps: std::mem::take(&mut b.steps), copy });
-                    b.add(&to, &e.up.all().part(0, m as u64 * row), m * net.n_embd);
+                    let sums = e.up.all().part(0, m as u64 * row);
+                    match &l.ffn_post_norm {
+                        Some(w) => b.norm_add(&sums, w, &to, &to, m),
+                        None if rooms.is_some() => b.share(&to, &sums, rooms, &to, m),
+                        None => b.add(&to, &sums, m * net.n_embd),
+                    }
                 }
             }
             x = to;
         }
         let xn = self.xn.at(0, m as u64 * row);
-        b.norm(&x, &net.out_norm, &xn, m);
+        b.enter(&net.out_entry, &x, &xn, (m, m), rooms, acts);
         let xq = acts(xn, m);
         b.convert(&xq, &[(&net.out, m)]);
         b.mat(&net.out, &xq, m, Out::Plain(&self.card_logits.as_ref().unwrap_or(&self.logits).all()));
@@ -1201,7 +1253,7 @@ impl State {
 
     /// Rows `first` to `first + m` of the residual stream `x`.
     fn row_of(&self, x: &Slice, first: usize, m: usize) -> Slice {
-        let row = (self.net.n_embd * 4) as u64;
+        let row = (self.net.extras.streams * self.net.n_embd * 4) as u64;
         x.part(first as u64 * row, m as u64 * row)
     }
 }
@@ -1217,6 +1269,10 @@ impl GraphSession for State {
 
     fn input(&mut self, n: usize) -> &mut [f32] {
         self.input.floats(n * self.net.n_embd)
+    }
+
+    fn rows(&mut self, n: usize) -> &mut [f32] {
+        self.ngrams.as_mut().map_or(&mut [], |r| r.found.floats(n * self.net.n_embd))
     }
 
     fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String> {
@@ -1336,14 +1392,6 @@ impl Acts {
     }
 }
 
-/// The queries of attention, its result, and room for the parts of one token.
-#[derive(Clone)]
-struct Heads {
-    q: Slice,
-    out: Slice,
-    splits: Slice,
-}
-
 /// Where a matrix product goes.
 enum Out<'a> {
     Plain(&'a Slice),
@@ -1382,16 +1430,33 @@ impl Builder<'_> {
     }
 
     fn norm(&mut self, x: &Slice, w: &Slice, out: &Slice, n: usize) {
-        let (d, t) = (self.net.n_embd as u32, n as u32);
-        let full = [d, t, 1, 1, 1, d, d * t, d * t];
-        let mut p = vec![d * t];
+        self.norm_rows((x, 1), w, out, n);
+    }
+
+    /// Norms the `parts` vectors that each of `n` tokens has in `x`. `w` holds scales for each of the parts.
+    fn norm_rows(&mut self, (x, parts): (&Slice, usize), w: &Slice, out: &Slice, n: usize) {
+        let bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write)];
+        self.push("norm", &self.net.kernels.norm, bind, self.norm_push(parts, n), [parts as u32, n as u32, 1]);
+    }
+
+    /// Norms `n` rows of `x` and adds `residual`.
+    fn norm_add(&mut self, x: &Slice, w: &Slice, residual: &Slice, out: &Slice, n: usize) {
+        let mut bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write), (residual.clone(), Use::Read)];
+        // The kernel can also scale the sum, which nothing here asks for.
+        bind.push((w.clone(), Use::Read));
+        let pipe = self.net.kernels.norm_add.as_ref().expect("made for models that norm what they add");
+        self.push("norm plus residual", pipe, bind, self.norm_push(1, n), [1, n as u32, 1]);
+    }
+
+    fn norm_push(&self, parts: usize, n: usize) -> Vec<u32> {
+        let (d, s, t) = (self.net.n_embd as u32, parts as u32, n as u32);
+        let full = [d, s, t, 1, 1, d, d * s, d * s * t];
+        let mut p = vec![d * s * t];
         p.extend(full); // src0: ne00 to ne03, nb00 to nb03
-        p.extend([d, 1, 1, 1, 1, d, d, d]); // src1, one row for all tokens
+        p.extend([d, s, 1, 1, 1, d, d * s, d * s]); // src1, the same for all tokens
         p.extend(full); // dst
         p.extend([0, self.net.eps.to_bits(), 0, 0]); // misalign_offsets, param1 to param3
-        let bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write)];
-        let pipe = &self.net.kernels.norm;
-        self.push("norm", pipe, bind, p, [t, 1, 1]);
+        p
     }
 
     /// Whether products with `m` tokens use the kernels for vectors.
@@ -1500,118 +1565,6 @@ impl Builder<'_> {
         self.steps.last_mut().expect("just pushed").work = (w.rows * w.cols * m) as u64;
     }
 
-    /// Norms the `heads` queries or keys of `n` tokens in `x`, if there are scales for that, and rotates them. With gates
-    /// they come from `asked`, where a gate follows each of them, and only pass through `x`.
-    #[allow(clippy::too_many_arguments)]
-    fn turned(
-        &mut self,
-        asked: Option<&Slice>,
-        norm: Option<&Slice>,
-        x: &Slice,
-        out: &Slice,
-        pos: &Slice,
-        heads: usize,
-        n: usize,
-        cache: bool,
-    ) {
-        let hd = self.net.head_dim;
-        let (mut from, mut apart) = asked.map_or((x, hd), |asked| (asked, 2 * hd));
-        if let Some(w) = norm {
-            self.head_norm((from, apart), w, x, heads, n);
-            (from, apart) = (x, hd);
-        }
-        self.rope((from, apart), out, pos, heads, n, cache);
-    }
-
-    /// Norms each of the `heads` heads of `n` tokens, which start `apart` values after each other.
-    fn head_norm(&mut self, (x, apart): (&Slice, usize), w: &Slice, out: &Slice, heads: usize, n: usize) {
-        let (hd, s, h, t) = (self.net.head_dim as u32, apart as u32, heads as u32, n as u32);
-        let mut p = vec![hd * h * t];
-        p.extend([hd, h, t, 1, 1, s, s * h, s * h * t]); // src0: ne00 to ne03, nb00 to nb03
-        p.extend([hd, 1, 1, 1, 1, hd, hd, hd]); // src1, one row for all heads
-        p.extend([hd, h, t, 1, 1, hd, hd * h, hd * h * t]); // dst
-        p.extend([0, self.net.eps.to_bits(), 0, 0]); // misalign_offsets, param1 to param3
-        let bind = vec![(x.clone(), Use::Read), (w.clone(), Use::Read), (out.clone(), Use::Write)];
-        let pipe = self.net.kernels.head_norm.as_ref().expect("made for models with normed heads");
-        self.push("norm of heads", pipe, bind, p, [h, t, 1]);
-    }
-
-    /// Multiplies what attention gives for `n` tokens by the gates in `asked`.
-    fn attention_gate(&mut self, asked: &Slice, heads: &Slice, n: usize) {
-        let count = n * self.net.n_head * self.net.head_dim;
-        let bind = vec![(asked.clone(), Use::Read), (heads.clone(), Use::Write)];
-        let pipe = self.net.kernels.attention_gate.as_ref().expect("made for models with gated heads");
-        self.push("attention gate", pipe, bind, vec![count as u32], spread(count.div_ceil(256)));
-    }
-
-    /// Rotates the `heads` heads of `n` tokens, which start `apart` values after each other. With `cache` they go to the
-    /// cache rows given by `pos`.
-    fn rope(&mut self, (x, apart): (&Slice, usize), out: &Slice, pos: &Slice, heads: usize, n: usize, cache: bool) {
-        let (hd, s, h, t) = (self.net.head_dim as u32, apart as u32, heads as u32, n as u32);
-        let one = 1f32.to_bits();
-        let mut p = vec![0, h * t, self.net.n_rot as u32, 0]; // rope_mode nrows n_dims n_offs
-        p.extend([one, one, 0, self.net.rope_mscale.to_bits()]); // freq_scale freq_base ext_factor attn_factor
-        p.extend([0, 0, one, 1]); // corr_dims, theta_scale (unused at 1), has_ff
-        p.extend([0; 6]); // sections, is_imrope is_back
-        p.push(if cache { h * hd } else { 0 }); // set_rows_stride
-        p.extend([hd, h, t]); // ne00 ne01 ne02
-        p.extend([s, s * h, s * h * t, hd, hd * h, hd * h * t]); // nb01 to nb03, nb11 to nb13
-        p.extend([0; 4]); // offsets
-        let bind = vec![
-            (x.clone(), Use::Read),
-            (pos.clone(), Use::Read),
-            (self.net.rope_factors.clone(), Use::Read),
-            (out.clone(), Use::Write),
-            (pos.clone(), Use::Read),
-        ];
-        let k = &self.net.kernels;
-        let rows = heads * n;
-        let groups = [rows.min(32768) as u32, 1, rows.div_ceil(32768) as u32];
-        self.push("rope", if cache { &k.rope_kv } else { &k.rope }, bind, p, groups);
-    }
-
-    /// Attention of the queries of `n` tokens over `n_kv` cache rows. The kernels multiply the queries by `scale`.
-    fn attention(&mut self, heads: &Heads, (kc, vc): (&Slice, &Slice), pos: &Slice, n: usize, n_kv: usize, scale: f32) {
-        let net = self.net;
-        let (hd, h, kvh, t, kv) = (net.head_dim as u32, net.n_head as u32, net.n_head_kv as u32, n as u32, n_kv as u32);
-        let Heads { q, out: attn, splits } = heads.clone();
-        let (one, share) = (1f32.to_bits(), h / kvh);
-        // One token computes the heads that share keys together, split over the cache rows. More
-        // tokens go head by head in tiles of `attention_rows`.
-        let (rows, per_wg, k_num, split_kv) = match n {
-            1 => {
-                let (k, rows) = net.split(n_kv);
-                (share, share, k as u32, rows as u32)
-            }
-            _ => (t, 1, 1, kv),
-        };
-        let mut p = vec![rows, kv, h, t, 1]; // N KV ne1 ne2 ne3
-        p.extend([h, kv, kvh, 1, kvh, 1, t, 1, 1]); // neq2 n_kv_cache nek2 nek3 nev2 nev3 nem1 nem2 nem3
-        p.extend([h * hd, hd * 4, h * hd * t * 4]); // nb01 nb02 nb03
-        p.extend([kvh * hd, hd * 2, kvh * hd * 2]); // nb11 nb12 nb13
-        p.extend([kvh * hd, hd * 2, kvh * hd * 2]); // nb21 nb22 nb23
-        p.extend([scale.to_bits(), 0, 0, h, one, one]); // scale max_bias logit_softcap, ALiBi
-        p.extend([per_wg, split_kv, k_num]); // gqa_ratio split_kv k_num
-        let out = if k_num > 1 { &splits } else { &attn };
-        let mut bind = vec![(q.clone(), Use::Read), (kc.clone(), Use::Read), (vc.clone(), Use::Read), (pos.clone(), Use::Read)];
-        bind.extend([(q.clone(), Use::Read), (out.clone(), Use::Write)]);
-        bind.extend((6..10).map(|_| (q.clone(), Use::Read)));
-        let k = &net.kernels;
-        // Each query meets every key and every value.
-        let work = 2 * n as u64 * n_kv as u64 * (net.n_head * net.head_dim) as u64;
-        if n > 1 {
-            self.push("attention", &k.attention, bind, p, [t.div_ceil(k.attention_rows as u32), h, 1]);
-            self.steps.last_mut().expect("just pushed").work = work;
-            return;
-        }
-        self.push("attention", &k.attention_one, bind, p, [k_num, kvh, 1]);
-        self.steps.last_mut().expect("just pushed").work = work;
-        if k_num > 1 {
-            let bind = vec![(splits, Use::Read), (q, Use::Read), (attn, Use::Write)];
-            self.push("attention sum", &k.attention_reduce, bind, vec![hd, h, 1, 1, k_num, 0], [h, hd.div_ceil(64), 1]);
-        }
-    }
-
     /// `x += y` over `n` values.
     fn add(&mut self, x: &Slice, y: &Slice, n: usize) {
         let t = n as u32;
@@ -1622,8 +1575,8 @@ impl Builder<'_> {
         self.push("add", &self.net.kernels.add, bind, p, by_512(n));
     }
 
-    /// `gate = silu(gate) * up` over `n` values.
-    fn swiglu(&mut self, gate: &Slice, up: &Slice, n: usize) {
+    /// `gate = act(gate) * up` over `n` values, with SiLU or GELU.
+    fn glu(&mut self, gate: &Slice, up: &Slice, n: usize) {
         let t = n as u32;
         let mut p = vec![t, t, t, 2, 0, 0]; // N ne00 ne20, mode 2 is separate inputs, alpha limit
         p.extend([1, t, t, t].repeat(3)); // strides of both inputs and the output
@@ -1631,13 +1584,13 @@ impl Builder<'_> {
         p.extend([0, 31].repeat(3)); // division by shifting out every bit: one row holds everything
         let bind = vec![(gate.clone(), Use::Read), (up.clone(), Use::Read), (gate.clone(), Use::Write)];
         let groups = by_512(n);
-        let pipe = &self.net.kernels.swiglu;
-        self.push("swiglu", pipe, bind, p, groups);
+        self.push(if self.net.extras.gelu { "geglu" } else { "swiglu" }, &self.net.kernels.glu, bind, p, groups);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::spirv::HalfModes;
     use super::*;
     use std::sync::Barrier;
     use std::time::Duration;
@@ -1646,6 +1599,61 @@ mod tests {
     fn rows_must_start_where_the_card_can_bind() {
         assert!(rows_bind(576, 256) && rows_bind(100, 16));
         assert!(!rows_bind(100, 64) && !rows_bind(258, 16));
+    }
+
+    /// `values` as the kernel `halve` turns them into 16-bit floats, and the modes it was loaded with.
+    fn halved(without: Without, values: &[f32]) -> Result<(HalfModes, Vec<half::f16>), String> {
+        let gpu = Gpu::open(&std::env::var("DRAGGY_TEST_GPU").unwrap_or_default(), without)?;
+        let list = List::new(&gpu, &gpu.traits);
+        let pipe = list.add(spv!("halve"), 2, 30, 0, &[])?;
+        // Where a driver rounds to even anyway, only the code shows that the kernel asks for it.
+        let asks = |c| spirv::capabilities(&list.kernels.borrow()[0].0.code).any(|have| have == c);
+        let modes = gpu.traits.half_modes;
+        assert_eq!((asks(spirv::ROUND_EVEN), asks(spirv::KEEP_SMALL)), (modes.round_even, modes.keep_small));
+        list.compile(1, &AtomicBool::new(false))?;
+        let n = values.len().next_multiple_of(2);
+        let (from, to) = (gpu.buffer(n as u64 * 4, Place::Host)?, gpu.buffer(n as u64 * 2, Place::Host)?);
+        from.write_f32(0, values);
+        let mut push = vec![0; 30];
+        push[0] = values.len() as u32;
+        let bind = vec![(from.all(), Use::Read), (to.all(), Use::Write)];
+        let step = Step { pipe, bind, push, groups: by_512(n), work: 0, label: "halve".into() };
+        gpu.record(vec![step], None, Timing::Off)?.run()?;
+        let mut pairs = Vec::new();
+        to.read_f32(n / 2, &mut pairs);
+        let bits = pairs.iter().flat_map(|p| [p.to_bits() as u16, (p.to_bits() >> 16) as u16]);
+        Ok((modes, bits.take(values.len()).map(half::f16::from_bits).collect()))
+    }
+
+    /// `half` rounds to the nearest value, and to the even one of two that are equally near.
+    #[test]
+    fn halves_round_to_even_where_the_driver_can() {
+        let mut values = Vec::new();
+        // From the smallest value above 0 to one below the largest: exactly between two neighbours, and a little beside.
+        for bits in [1u16, 2, 3, 511, 512, 1022, 1023, 1024, 1025, 5000, 5001, 0x3bff, 0x3c00, 0x3c01, 0x3c02, 0x7bfd, 0x7bfe] {
+            let [low, high] = [bits, bits + 1].map(|b| half::f16::from_bits(b).to_f32());
+            let middle = (low + high) / 2.0;
+            for v in [low, middle.next_down(), middle, middle.next_up()] {
+                values.extend([v, -v]);
+            }
+        }
+        for without in [Without::default(), Without { half_modes: true, ..Without::default() }] {
+            let (modes, got) = match halved(without, &values) {
+                Err(e) if std::env::var("DRAGGY_TEST_GPU").is_err() => return eprintln!("skipped: {e}"),
+                done => done.unwrap(),
+            };
+            assert!(!without.half_modes || modes == HalfModes::default());
+            let small = |v: f32| v.abs() < half::f16::MIN_POSITIVE.to_f32();
+            let other: Vec<_> = values.iter().zip(&got).filter(|(v, g)| half::f16::from_f32(**v).to_bits() != g.to_bits()).collect();
+            println!(
+                "{modes:?}: {} of {} values differ from round to even, {} of them small",
+                other.len(),
+                got.len(),
+                other.iter().filter(|(v, _)| small(**v)).count()
+            );
+            let bad: Vec<_> = other.iter().filter(|(v, _)| modes.round_even && (modes.keep_small || !small(**v))).collect();
+            assert!(bad.is_empty(), "{modes:?}: {bad:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,64 @@
+// The steps of a hyper-connection between the matrices. A token has STREAMS vectors of `embd` values, one after the other.
+// HYPER_STEP picks the step. The arithmetic is that of `build_hc_mix` and `build_hc_combine` in llama.cpp's
+// src/models/qwen4exp.cpp at commit 4ad6576f7e67ee72ca812e6619a0333302aafc8f.
+// MIT License, Copyright (c) 2023-2026 The ggml authors. Full text in LICENSE in this folder.
+#version 450
+
+#define REPEAT 0
+#define LOW 1
+#define MIX 2
+#define SHARE 3
+
+layout(constant_id = 0) const uint STREAMS = 4;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    // Values to write.
+    uint count;
+    uint embd;
+};
+
+#if HYPER_STEP == REPEAT
+layout(binding = 0) readonly buffer InBuf   { float data_in[]; };
+layout(binding = 1) writeonly buffer OutBuf { float data_out[]; };
+#elif HYPER_STEP == LOW
+layout(binding = 0) buffer OutBuf           { float data_out[]; };
+#elif HYPER_STEP == MIX
+layout(binding = 0) readonly buffer NormBuf { float data_normed[]; };
+layout(binding = 1) readonly buffer GateBuf { float data_gates[]; };
+layout(binding = 2) writeonly buffer OutBuf { float data_out[]; };
+#else
+layout(binding = 0) readonly buffer TextBuf   { float data_x[]; };
+layout(binding = 1) readonly buffer BlockBuf  { float data_block[]; };
+layout(binding = 2) readonly buffer WeightBuf { float data_weights[]; };
+layout(binding = 3) writeonly buffer OutBuf   { float data_out[]; };
+#endif
+
+float sigmoid(float v) {
+    return 1.0 / (1.0 + exp(-v));
+}
+
+void main() {
+    const uint group = gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint i = group * 256 + gl_LocalInvocationID.x;
+    if (i >= count) {
+        return;
+    }
+#if HYPER_STEP == REPEAT
+    // Every stream begins as the token's embedding.
+    data_out[i] = data_in[i / (STREAMS * embd) * embd + i % embd];
+#elif HYPER_STEP == LOW
+    const float v = data_out[i] / STREAMS;
+    data_out[i] = v * sigmoid(v);
+#elif HYPER_STEP == MIX
+    const uint first = i / embd * STREAMS * embd + i % embd;
+    float sum = 0.0;
+    for (uint s = 0; s < STREAMS; s++) {
+        sum += data_normed[first + s * embd] * sigmoid(data_gates[first + s * embd]);
+    }
+    data_out[i] = sum / STREAMS;
+#else
+    const uint stream = i / embd;
+    data_out[i] = data_x[i] + data_block[stream / STREAMS * embd + i % embd] * 2.0 * sigmoid(data_weights[stream] / STREAMS);
+#endif
+}

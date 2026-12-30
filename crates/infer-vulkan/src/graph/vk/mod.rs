@@ -64,6 +64,8 @@ mod capability {
         (65, vk::SubgroupFeatureFlags::SHUFFLE),
         (67, vk::SubgroupFeatureFlags::CLUSTERED),
     ];
+    /// Those of the modes in `HalfModes`, which need no feature but a property of the driver.
+    pub use crate::graph::spirv::{KEEP_SMALL, ROUND_EVEN};
     /// `CooperativeMatrixKHR`.
     pub const MATRICES: u32 = 6022;
     /// `TensorAddressingNV`, and those of VK_NV_cooperative_matrix2 for its operations per element, tensor addressing

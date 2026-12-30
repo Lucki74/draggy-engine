@@ -1,0 +1,853 @@
+//! `sm_52`-safe PTX emitters and launchers for dense transformer elementwise ops:
+//! `rmsnorm`, `rope`, `swiglu`, `geglu` (via `ex2.approx.f32`, no `tanh.approx.f32`),
+//! residual `add`, and `scale`.
+
+use super::buf::{DevPtr, GraphApi, Stream};
+use std::ffi::{c_uint, c_void, CString};
+use std::sync::Arc;
+
+fn f32_hex(v: f32) -> String {
+    format!("0f{:08X}", v.to_bits())
+}
+
+/// PTX for `rmsnorm(x, w, out, dim, eps)` over `n` rows (1 warp per row).
+pub fn ptx_rmsnorm() -> String {
+    r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry rmsnorm(
+    .param .u64 px,
+    .param .u64 pw,
+    .param .u64 pout,
+    .param .u32 pdim,
+    .param .f32 peps
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<10>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<10>;
+
+    ld.param.u64 %rd1, [px];
+    ld.param.u64 %rd2, [pw];
+    ld.param.u64 %rd3, [pout];
+    ld.param.u32 %r1, [pdim];
+    ld.param.f32 %f1, [peps];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    mul.wide.u32 %rd4, %r2, %r1;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd6, %rd3, %rd4;
+
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r4, %r3;
+SUM_LOOP:
+    setp.ge.u32 %p1, %r4, %r1;
+    @%p1 bra SUM_DONE;
+    mul.wide.u32 %rd7, %r4, 4;
+    add.u64 %rd8, %rd5, %rd7;
+    ld.global.f32 %f3, [%rd8];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+    add.u32 %r4, %r4, 32;
+    bra SUM_LOOP;
+SUM_DONE:
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 16, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 8, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 4, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 2, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.idx.b32 %r6, %r5, 0, 31, -1;
+    mov.b32 %f2, %r6;
+
+    cvt.rn.f32.u32 %f4, %r1;
+    div.rn.f32 %f4, %f2, %f4;
+    add.f32 %f4, %f4, %f1;
+    sqrt.rn.f32 %f4, %f4;
+    div.rn.f32 %f5, 0f3F800000, %f4;
+
+    mov.u32 %r4, %r3;
+OUT_LOOP:
+    setp.ge.u32 %p2, %r4, %r1;
+    @%p2 bra DONE;
+    mul.wide.u32 %rd7, %r4, 4;
+    add.u64 %rd8, %rd5, %rd7;
+    ld.global.f32 %f6, [%rd8];
+    add.u64 %rd9, %rd2, %rd7;
+    ld.global.f32 %f7, [%rd9];
+    mul.f32 %f6, %f6, %f5;
+    mul.f32 %f6, %f6, %f7;
+    add.u64 %rd8, %rd6, %rd7;
+    st.global.f32 [%rd8], %f6;
+    add.u32 %r4, %r4, 32;
+    bra OUT_LOOP;
+DONE:
+    ret;
+}
+"#
+    .to_string()
+}
+
+/// PTX for in-place `rope(x, inv_freq, n_heads, head_dim, n_rot, pos0, mscale, halves)`.
+/// Grid is `n * n_heads` warps; `halves != 0` rotates `(i, i + n_rot/2)`, else `(2*i, 2*i+1)`.
+/// Reduces `pos * inv_freq` modulo `2*pi` in `f64` before `cos.approx.f32`/`sin.approx.f32`
+/// so large context positions stay accurate.
+pub fn ptx_rope() -> String {
+    rope_ptx(false)
+}
+
+/// PTX for in-place `rope` reading `pos0` from a 4-byte device scalar (`*pdpos`),
+/// safe to capture once and replay with changing token positions.
+pub fn ptx_rope_dpos() -> String {
+    rope_ptx(true)
+}
+
+fn rope_ptx(dpos: bool) -> String {
+    let inv_2pi = format!("0d{:016X}", (1.0f64 / std::f64::consts::TAU).to_bits());
+    let neg_2pi = format!("0d{:016X}", (-std::f64::consts::TAU).to_bits());
+    let entry = if dpos { "rope_dpos" } else { "rope" };
+    let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
+    let pos_load = if dpos { "ld.param.u64 %rd8, [pdpos];\n    ld.global.u32 %r4, [%rd8];" } else { "ld.param.u32 %r4, [ppos0];" };
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry {entry}(
+    .param .u64 px,
+    .param .u64 pinv,
+    .param .u32 pn_heads,
+    .param .u32 phead_dim,
+    .param .u32 pn_rot,
+    {pos_param},
+    .param .f32 pmscale,
+    .param .u32 phalves
+)
+{{
+    .reg .pred %p<4>;
+    .reg .b32 %r<14>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<14>;
+    .reg .f64 %fd<4>;
+
+    ld.param.u64 %rd1, [px];
+    ld.param.u64 %rd2, [pinv];
+    ld.param.u32 %r1, [pn_heads];
+    ld.param.u32 %r2, [phead_dim];
+    ld.param.u32 %r3, [pn_rot];
+    {pos_load}
+    ld.param.f32 %f1, [pmscale];
+    ld.param.u32 %r5, [phalves];
+
+    mov.u32 %r6, %ctaid.x;
+    mov.u32 %r7, %tid.x;
+    div.u32 %r8, %r6, %r1;
+    add.u32 %r8, %r8, %r4;
+    cvt.rn.f64.u32 %fd1, %r8;
+    shr.u32 %r9, %r3, 1;
+    setp.ne.u32 %p2, %r5, 0;
+
+    mul.wide.u32 %rd3, %r6, %r2;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd3, %rd1, %rd3;
+
+    mov.u32 %r10, %r7;
+LOOP:
+    setp.ge.u32 %p1, %r10, %r9;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd4, %r10, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f3, [%rd5];
+    cvt.f64.f32 %fd2, %f3;
+    mul.f64 %fd2, %fd1, %fd2;
+    mul.f64 %fd3, %fd2, {inv_2pi};
+    cvt.rni.f64.f64 %fd3, %fd3;
+    fma.rn.f64 %fd2, %fd3, {neg_2pi}, %fd2;
+    cvt.rn.f32.f64 %f4, %fd2;
+    cos.approx.f32 %f5, %f4;
+    sin.approx.f32 %f6, %f4;
+    mul.f32 %f5, %f5, %f1;
+    mul.f32 %f6, %f6, %f1;
+
+    shl.b32 %r11, %r10, 1;
+    add.u32 %r12, %r11, 1;
+    add.u32 %r13, %r10, %r9;
+    selp.u32 %r11, %r10, %r11, %p2;
+    selp.u32 %r12, %r13, %r12, %p2;
+
+    mul.wide.u32 %rd6, %r11, 4;
+    add.u64 %rd6, %rd3, %rd6;
+    mul.wide.u32 %rd7, %r12, 4;
+    add.u64 %rd7, %rd3, %rd7;
+    ld.global.f32 %f7, [%rd6];
+    ld.global.f32 %f8, [%rd7];
+    mul.f32 %f9, %f7, %f5;
+    mul.f32 %f10, %f8, %f6;
+    sub.f32 %f11, %f9, %f10;
+    mul.f32 %f9, %f7, %f6;
+    mul.f32 %f10, %f8, %f5;
+    add.f32 %f12, %f9, %f10;
+    st.global.f32 [%rd6], %f11;
+    st.global.f32 [%rd7], %f12;
+
+    add.u32 %r10, %r10, 32;
+    bra LOOP;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+/// PTX for `swiglu(gate, up, out, count)`: `silu(gate[i]) * up[i]` using `ex2.approx.f32`.
+pub fn ptx_swiglu() -> String {
+    let neg_log2e = f32_hex(-std::f32::consts::LOG2_E);
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry swiglu(
+    .param .u64 pg,
+    .param .u64 pu,
+    .param .u64 pout,
+    .param .u32 pcount
+)
+{{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
+    ld.param.u32 %r3, [pcount];
+    setp.ge.u32 %p1, %r1, %r3;
+    @%p1 bra DONE;
+
+    mul.wide.u32 %rd4, %r1, 4;
+    ld.param.u64 %rd1, [pg];
+    add.u64 %rd1, %rd1, %rd4;
+    ld.global.f32 %f1, [%rd1];
+    ld.param.u64 %rd2, [pu];
+    add.u64 %rd2, %rd2, %rd4;
+    ld.global.f32 %f2, [%rd2];
+
+    mul.f32 %f3, %f1, {neg_log2e};
+    ex2.approx.f32 %f3, %f3;
+    add.f32 %f3, %f3, 0f3F800000;
+    div.rn.f32 %f4, %f1, %f3;
+    mul.f32 %f5, %f4, %f2;
+
+    ld.param.u64 %rd3, [pout];
+    add.u64 %rd3, %rd3, %rd4;
+    st.global.f32 [%rd3], %f5;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+/// PTX for `geglu(gate, up, out, count)`: tanh-form GeLU via `x * sigmoid(2*sqrt(2/pi)*(x+0.044715*x^3))`.
+/// Uses `ex2.approx.f32` only (no `tanh.approx.f32`), so it runs on `sm_52`.
+pub fn ptx_geglu() -> String {
+    let c3 = f32_hex(0.044_715_f32);
+    let neg_k = f32_hex(-2.0_f32 * (2.0_f32 / std::f32::consts::PI).sqrt() * std::f32::consts::LOG2_E);
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry geglu(
+    .param .u64 pg,
+    .param .u64 pu,
+    .param .u64 pout,
+    .param .u32 pcount
+)
+{{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<8>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
+    ld.param.u32 %r3, [pcount];
+    setp.ge.u32 %p1, %r1, %r3;
+    @%p1 bra DONE;
+
+    mul.wide.u32 %rd4, %r1, 4;
+    ld.param.u64 %rd1, [pg];
+    add.u64 %rd1, %rd1, %rd4;
+    ld.global.f32 %f1, [%rd1];
+    ld.param.u64 %rd2, [pu];
+    add.u64 %rd2, %rd2, %rd4;
+    ld.global.f32 %f2, [%rd2];
+
+    mul.f32 %f3, %f1, %f1;
+    mul.f32 %f3, %f3, %f1;
+    fma.rn.f32 %f4, %f3, {c3}, %f1;
+    mul.f32 %f4, %f4, {neg_k};
+    ex2.approx.f32 %f5, %f4;
+    add.f32 %f5, %f5, 0f3F800000;
+    div.rn.f32 %f6, %f1, %f5;
+    mul.f32 %f7, %f6, %f2;
+
+    ld.param.u64 %rd3, [pout];
+    add.u64 %rd3, %rd3, %rd4;
+    st.global.f32 [%rd3], %f7;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+/// PTX for elementwise residual `add(a, b, out, count)`.
+pub fn ptx_add() -> String {
+    r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry add(
+    .param .u64 pa,
+    .param .u64 pb,
+    .param .u64 pout,
+    .param .u32 pcount
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<5>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
+    ld.param.u32 %r3, [pcount];
+    setp.ge.u32 %p1, %r1, %r3;
+    @%p1 bra DONE;
+
+    mul.wide.u32 %rd4, %r1, 4;
+    ld.param.u64 %rd1, [pa];
+    add.u64 %rd1, %rd1, %rd4;
+    ld.global.f32 %f1, [%rd1];
+    ld.param.u64 %rd2, [pb];
+    add.u64 %rd2, %rd2, %rd4;
+    ld.global.f32 %f2, [%rd2];
+    add.f32 %f3, %f1, %f2;
+    ld.param.u64 %rd3, [pout];
+    add.u64 %rd3, %rd3, %rd4;
+    st.global.f32 [%rd3], %f3;
+DONE:
+    ret;
+}
+"#
+    .to_string()
+}
+
+/// PTX for elementwise `scale(x, out, factor, count)`.
+pub fn ptx_scale() -> String {
+    r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry scale(
+    .param .u64 px,
+    .param .u64 pout,
+    .param .f32 pfactor,
+    .param .u32 pcount
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<4>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
+    ld.param.u32 %r3, [pcount];
+    setp.ge.u32 %p1, %r1, %r3;
+    @%p1 bra DONE;
+
+    mul.wide.u32 %rd3, %r1, 4;
+    ld.param.u64 %rd1, [px];
+    add.u64 %rd1, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd1];
+    ld.param.f32 %f2, [pfactor];
+    mul.f32 %f3, %f1, %f2;
+    ld.param.u64 %rd2, [pout];
+    add.u64 %rd2, %rd2, %rd3;
+    st.global.f32 [%rd2], %f3;
+DONE:
+    ret;
+}
+"#
+    .to_string()
+}
+
+/// Compiled elementwise kernels bound to a CUDA context.
+pub struct Ops {
+    api: Arc<GraphApi>,
+    rmsnorm: *mut c_void,
+    rope: *mut c_void,
+    rope_dpos: *mut c_void,
+    swiglu: *mut c_void,
+    geglu: *mut c_void,
+    add: *mut c_void,
+    scale: *mut c_void,
+}
+
+// SAFETY: driver function handles are immutable once loaded on the context.
+unsafe impl Send for Ops {}
+unsafe impl Sync for Ops {}
+
+unsafe fn compile(api: &GraphApi, ptx: &str, entry: &str) -> Result<*mut c_void, String> {
+    let src = CString::new(ptx).map_err(|e| e.to_string())?;
+    let name = CString::new(entry).map_err(|e| e.to_string())?;
+    let mut module = std::ptr::null_mut();
+    if (api.module_load)(&mut module, src.as_ptr().cast()) != 0 {
+        return Err(format!("cuModuleLoadData failed for {entry}"));
+    }
+    let mut func = std::ptr::null_mut();
+    if (api.module_get_function)(&mut func, module, name.as_ptr()) != 0 {
+        return Err(format!("cuModuleGetFunction failed for {entry}"));
+    }
+    Ok(func)
+}
+
+impl Ops {
+    /// Compiles all elementwise kernels on the current context.
+    ///
+    /// # Safety
+    /// A valid CUDA context must be current on the calling thread.
+    pub unsafe fn new(api: Arc<GraphApi>) -> Result<Ops, String> {
+        Ok(Ops {
+            rmsnorm: compile(&api, &ptx_rmsnorm(), "rmsnorm")?,
+            rope: compile(&api, &ptx_rope(), "rope")?,
+            rope_dpos: compile(&api, &ptx_rope_dpos(), "rope_dpos")?,
+            swiglu: compile(&api, &ptx_swiglu(), "swiglu")?,
+            geglu: compile(&api, &ptx_geglu(), "geglu")?,
+            add: compile(&api, &ptx_add(), "add")?,
+            scale: compile(&api, &ptx_scale(), "scale")?,
+            api,
+        })
+    }
+
+    /// Launches `rmsnorm` over `n` rows of length `dim`.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `n * dim` (`x`, `out`) and `dim` (`w`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rmsnorm(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        w: DevPtr,
+        out: DevPtr,
+        dim: u32,
+        eps: f32,
+        n: u32,
+    ) -> Result<(), String> {
+        let (mut x, mut w, mut out, mut dim, mut eps) = (x, w, out, dim, eps);
+        let mut params: [*mut c_void; 5] = [
+            std::ptr::from_mut(&mut x).cast(),
+            std::ptr::from_mut(&mut w).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut dim).cast(),
+            std::ptr::from_mut(&mut eps).cast(),
+        ];
+        if (self.api.launch)(self.rmsnorm, n, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("rmsnorm launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches in-place `rope` over `n` tokens and `n_heads` heads.
+    ///
+    /// # Safety
+    /// `x` must hold `n * n_heads * head_dim` floats; `inv_freq` must hold `n_rot / 2` floats.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rope(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        inv_freq: DevPtr,
+        n_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        pos0: u32,
+        mscale: f32,
+        halves: bool,
+        n: u32,
+    ) -> Result<(), String> {
+        let (mut x, mut inv_freq, mut n_heads, mut head_dim, mut n_rot, mut pos0, mut mscale) =
+            (x, inv_freq, n_heads, head_dim, n_rot, pos0, mscale);
+        let mut halves: u32 = if halves { 1 } else { 0 };
+        let grid = n.saturating_mul(n_heads);
+        let mut params: [*mut c_void; 8] = [
+            std::ptr::from_mut(&mut x).cast(),
+            std::ptr::from_mut(&mut inv_freq).cast(),
+            std::ptr::from_mut(&mut n_heads).cast(),
+            std::ptr::from_mut(&mut head_dim).cast(),
+            std::ptr::from_mut(&mut n_rot).cast(),
+            std::ptr::from_mut(&mut pos0).cast(),
+            std::ptr::from_mut(&mut mscale).cast(),
+            std::ptr::from_mut(&mut halves).cast(),
+        ];
+        if (self.api.launch)(self.rope, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("rope launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches in-place `rope_dpos` reading `pos0` from device pointer `d_pos`.
+    ///
+    /// # Safety
+    /// `d_pos` must point to a valid 4-byte `u32` in device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rope_dpos(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        inv_freq: DevPtr,
+        n_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        d_pos: DevPtr,
+        mscale: f32,
+        halves: bool,
+        n: u32,
+    ) -> Result<(), String> {
+        let (mut x, mut inv_freq, mut n_heads, mut head_dim, mut n_rot, mut d_pos, mut mscale) =
+            (x, inv_freq, n_heads, head_dim, n_rot, d_pos, mscale);
+        let mut halves: u32 = if halves { 1 } else { 0 };
+        let grid = n.saturating_mul(n_heads);
+        let mut params: [*mut c_void; 8] = [
+            std::ptr::from_mut(&mut x).cast(),
+            std::ptr::from_mut(&mut inv_freq).cast(),
+            std::ptr::from_mut(&mut n_heads).cast(),
+            std::ptr::from_mut(&mut head_dim).cast(),
+            std::ptr::from_mut(&mut n_rot).cast(),
+            std::ptr::from_mut(&mut d_pos).cast(),
+            std::ptr::from_mut(&mut mscale).cast(),
+            std::ptr::from_mut(&mut halves).cast(),
+        ];
+        if (self.api.launch)(self.rope_dpos, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("rope_dpos launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches `swiglu` or `geglu` over `count` floats.
+    ///
+    /// # Safety
+    /// Device pointers must hold at least `count` floats.
+    pub unsafe fn launch_glu(&self, stream: &Stream, gelu: bool, gate: DevPtr, up: DevPtr, out: DevPtr, count: u32) -> Result<(), String> {
+        let func = if gelu { self.geglu } else { self.swiglu };
+        let (mut gate, mut up, mut out, mut count) = (gate, up, out, count);
+        let mut params: [*mut c_void; 4] = [
+            std::ptr::from_mut(&mut gate).cast(),
+            std::ptr::from_mut(&mut up).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut count).cast(),
+        ];
+        let grid: c_uint = count.div_ceil(256).max(1);
+        if (self.api.launch)(func, grid, 1, 1, 256, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("glu launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches residual `add` over `count` floats.
+    ///
+    /// # Safety
+    /// Device pointers must hold at least `count` floats.
+    pub unsafe fn launch_add(&self, stream: &Stream, a: DevPtr, b: DevPtr, out: DevPtr, count: u32) -> Result<(), String> {
+        let (mut a, mut b, mut out, mut count) = (a, b, out, count);
+        let mut params: [*mut c_void; 4] = [
+            std::ptr::from_mut(&mut a).cast(),
+            std::ptr::from_mut(&mut b).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut count).cast(),
+        ];
+        let grid: c_uint = count.div_ceil(256).max(1);
+        if (self.api.launch)(self.add, grid, 1, 1, 256, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("add launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches `scale` over `count` floats.
+    ///
+    /// # Safety
+    /// Device pointers must hold at least `count` floats.
+    pub unsafe fn launch_scale(&self, stream: &Stream, x: DevPtr, out: DevPtr, factor: f32, count: u32) -> Result<(), String> {
+        let (mut x, mut out, mut factor, mut count) = (x, out, factor, count);
+        let mut params: [*mut c_void; 4] = [
+            std::ptr::from_mut(&mut x).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut factor).cast(),
+            std::ptr::from_mut(&mut count).cast(),
+        ];
+        let grid: c_uint = count.div_ceil(256).max(1);
+        if (self.api.launch)(self.scale, grid, 1, 1, 256, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("scale launch failed".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::buf::DevPool;
+    use super::*;
+
+    fn check_ptx_common(name: &str, src: &str) {
+        assert!(src.contains(".version 7.0"), "{name}: missing .version 7.0");
+        assert!(src.contains(".target sm_52"), "{name}: missing .target sm_52");
+        assert!(src.contains(&format!(".visible .entry {name}(")), "{name}: missing entry");
+        assert!(!src.contains("tanh.approx"), "{name}: tanh.approx is not sm_52-safe");
+        assert!(!src.contains("bf16"), "{name}: bf16 is not sm_52-safe");
+        let opens = src.bytes().filter(|&b| b == b'{').count();
+        let closes = src.bytes().filter(|&b| b == b'}').count();
+        assert_eq!(opens, closes, "{name}: unbalanced braces");
+    }
+
+    #[test]
+    fn emitted_ptx_is_sm52_well_formed() {
+        check_ptx_common("rmsnorm", &ptx_rmsnorm());
+        check_ptx_common("rope", &ptx_rope());
+        check_ptx_common("swiglu", &ptx_swiglu());
+        check_ptx_common("geglu", &ptx_geglu());
+        check_ptx_common("add", &ptx_add());
+        check_ptx_common("scale", &ptx_scale());
+    }
+
+    fn lcg(seed: &mut u64) -> f32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    #[test]
+    fn cuda_gpu_ops_match_cpu_reference() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                eprintln!("cuInit failed, skipping");
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                eprintln!("no CUDA device, skipping");
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 16 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = Ops::new(api.clone()).unwrap();
+                let mut seed = 17u64;
+                for n in [1usize, 3, 8, 19] {
+                    // RMSNorm with odd width 37.
+                    let dim = 37usize;
+                    let x: Vec<f32> = (0..n * dim).map(|_| lcg(&mut seed)).collect();
+                    let w: Vec<f32> = (0..dim).map(|_| lcg(&mut seed)).collect();
+                    let eps = 1e-5f32;
+                    let dx = pool.alloc(x.len() * 4).unwrap();
+                    let dw = pool.alloc(w.len() * 4).unwrap();
+                    let dout = pool.alloc(x.len() * 4).unwrap();
+                    stream.htod_async(dx, bytemuck_cast(&x)).unwrap();
+                    stream.htod_async(dw, bytemuck_cast(&w)).unwrap();
+                    ops.launch_rmsnorm(&stream, dx, dw, dout, dim as u32, eps, n as u32).unwrap();
+                    let mut got = vec![0f32; x.len()];
+                    stream.dtoh_async(bytemuck_cast_mut(&mut got), dout).unwrap();
+                    stream.sync().unwrap();
+                    for r in 0..n {
+                        let row = &x[r * dim..(r + 1) * dim];
+                        let ms: f32 = row.iter().map(|v| v * v).sum::<f32>() / dim as f32;
+                        let inv = 1.0 / (ms + eps).sqrt();
+                        for i in 0..dim {
+                            let want = row[i] * inv * w[i];
+                            assert!((got[r * dim + i] - want).abs() < 1e-4, "rmsnorm n={n} r={r} i={i}");
+                        }
+                    }
+
+                    // SwiGLU and GeGLU.
+                    let cnt = n * dim;
+                    let g: Vec<f32> = (0..cnt).map(|_| lcg(&mut seed)).collect();
+                    let u: Vec<f32> = (0..cnt).map(|_| lcg(&mut seed)).collect();
+                    let dg = pool.alloc(cnt * 4).unwrap();
+                    let du = pool.alloc(cnt * 4).unwrap();
+                    stream.htod_async(dg, bytemuck_cast(&g)).unwrap();
+                    stream.htod_async(du, bytemuck_cast(&u)).unwrap();
+                    for gelu in [false, true] {
+                        ops.launch_glu(&stream, gelu, dg, du, dout, cnt as u32).unwrap();
+                        stream.dtoh_async(bytemuck_cast_mut(&mut got), dout).unwrap();
+                        stream.sync().unwrap();
+                        for i in 0..cnt {
+                            let gv = g[i];
+                            let act = if gelu {
+                                let k = (2.0f32 / std::f32::consts::PI).sqrt() * (gv + 0.044_715 * gv * gv * gv);
+                                0.5 * gv * (1.0 + k.tanh())
+                            } else {
+                                gv / (1.0 + (-gv).exp())
+                            };
+                            let want = act * u[i];
+                            assert!((got[i] - want).abs() < 1e-4, "glu({gelu}) n={n} i={i}");
+                        }
+                    }
+
+                    // RoPE (interleaved and halves).
+                    let (n_heads, head_dim, n_rot, pos0, mscale) = (3usize, 12usize, 8usize, 5u32, 1.1f32);
+                    let rx: Vec<f32> = (0..n * n_heads * head_dim).map(|_| lcg(&mut seed)).collect();
+                    let inv: Vec<f32> = (0..n_rot / 2).map(|i| 10_000f32.powf(-((2 * i) as f32) / n_rot as f32)).collect();
+                    let drx = pool.alloc(rx.len() * 4).unwrap();
+                    let dinv = pool.alloc(inv.len() * 4).unwrap();
+                    stream.htod_async(dinv, bytemuck_cast(&inv)).unwrap();
+                    for halves in [false, true] {
+                        stream.htod_async(drx, bytemuck_cast(&rx)).unwrap();
+                        ops.launch_rope(&stream, drx, dinv, n_heads as u32, head_dim as u32, n_rot as u32, pos0, mscale, halves, n as u32)
+                            .unwrap();
+                        let mut rgot = vec![0f32; rx.len()];
+                        stream.dtoh_async(bytemuck_cast_mut(&mut rgot), drx).unwrap();
+                        stream.sync().unwrap();
+                        for t in 0..n {
+                            let pos = (pos0 as usize + t) as f32;
+                            for h in 0..n_heads {
+                                let base = (t * n_heads + h) * head_dim;
+                                for (i, &freq) in inv.iter().enumerate().take(n_rot / 2) {
+                                    let (i0, i1) = if halves { (i, i + n_rot / 2) } else { (2 * i, 2 * i + 1) };
+                                    let (a, b) = (rx[base + i0], rx[base + i1]);
+                                    let ang = pos * freq;
+                                    let (c, s) = (ang.cos() * mscale, ang.sin() * mscale);
+                                    assert!((rgot[base + i0] - (a * c - b * s)).abs() < 1e-4);
+                                    assert!((rgot[base + i1] - (a * s + b * c)).abs() < 1e-4);
+                                }
+                                for i in n_rot..head_dim {
+                                    assert_eq!(rgot[base + i].to_bits(), rx[base + i].to_bits());
+                                }
+                            }
+                        }
+                    }
+
+                    // Add and scale.
+                    ops.launch_add(&stream, dg, du, dout, cnt as u32).unwrap();
+                    stream.dtoh_async(bytemuck_cast_mut(&mut got), dout).unwrap();
+                    stream.sync().unwrap();
+                    for i in 0..cnt {
+                        assert!((got[i] - (g[i] + u[i])).abs() < 1e-6);
+                    }
+                    ops.launch_scale(&stream, dg, dout, 0.375, cnt as u32).unwrap();
+                    stream.dtoh_async(bytemuck_cast_mut(&mut got), dout).unwrap();
+                    stream.sync().unwrap();
+                    for i in 0..cnt {
+                        assert!((got[i] - g[i] * 0.375).abs() < 1e-6);
+                    }
+
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn rope_large_pos_matches_cpu() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                eprintln!("cuInit failed, skipping");
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                eprintln!("no CUDA device, skipping");
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 1 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = Ops::new(api.clone()).unwrap();
+                let mut seed = 100_000u64;
+                let (n, n_heads, head_dim, n_rot, pos0, mscale) = (4usize, 2usize, 16usize, 16usize, 100_000u32, 1.0f32);
+                let rx: Vec<f32> = (0..n * n_heads * head_dim).map(|_| lcg(&mut seed)).collect();
+                let inv: Vec<f32> = (0..n_rot / 2).map(|i| 10_000f32.powf(-((2 * i) as f32) / n_rot as f32)).collect();
+                let drx = pool.alloc(rx.len() * 4).unwrap();
+                let dinv = pool.alloc(inv.len() * 4).unwrap();
+                stream.htod_async(dinv, bytemuck_cast(&inv)).unwrap();
+                for halves in [false, true] {
+                    stream.htod_async(drx, bytemuck_cast(&rx)).unwrap();
+                    ops.launch_rope(&stream, drx, dinv, n_heads as u32, head_dim as u32, n_rot as u32, pos0, mscale, halves, n as u32)
+                        .unwrap();
+                    let mut rgot = vec![0f32; rx.len()];
+                    stream.dtoh_async(bytemuck_cast_mut(&mut rgot), drx).unwrap();
+                    stream.sync().unwrap();
+                    for t in 0..n {
+                        let pos = (pos0 as usize + t) as f64;
+                        for h in 0..n_heads {
+                            let base = (t * n_heads + h) * head_dim;
+                            for (i, &freq) in inv.iter().enumerate().take(n_rot / 2) {
+                                let (i0, i1) = if halves { (i, i + n_rot / 2) } else { (2 * i, 2 * i + 1) };
+                                let (a, b) = (rx[base + i0], rx[base + i1]);
+                                let ang = pos * freq as f64;
+                                let (c, s) = (ang.cos() as f32 * mscale, ang.sin() as f32 * mscale);
+                                assert!((rgot[base + i0] - (a * c - b * s)).abs() < 1e-4, "halves={halves} t={t} h={h} i={i} c");
+                                assert!((rgot[base + i1] - (a * s + b * c)).abs() < 1e-4, "halves={halves} t={t} h={h} i={i} s");
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    fn bytemuck_cast(s: &[f32]) -> &[u8] {
+        // SAFETY: f32 slice is initialized POD bytes.
+        unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
+    }
+
+    fn bytemuck_cast_mut(s: &mut [f32]) -> &mut [u8] {
+        // SAFETY: f32 slice is initialized POD bytes with exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), std::mem::size_of_val(s)) }
+    }
+}

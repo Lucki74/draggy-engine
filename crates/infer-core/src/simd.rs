@@ -65,10 +65,17 @@ pub fn dot_bf16_f32(w: &[u8], act: &[u8], n: usize) -> f32 {
             return unsafe { x86::dot_bf16_f32(w.as_ptr(), act.as_ptr(), n) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if is_aarch64_feature_detected!("neon") {
+            // SAFETY: feature checked above; bounds asserted above.
+            return unsafe { neon::dot_bf16_f32(w.as_ptr(), act.as_ptr(), n) };
+        }
+    }
     plain_bf16(w, act, n)
 }
 
-fn plain_bf16(w: &[u8], act: &[u8], n: usize) -> f32 {
+pub(crate) fn plain_bf16(w: &[u8], act: &[u8], n: usize) -> f32 {
     let mut s = 0f32;
     for i in 0..n {
         s += bf16::from_bits(u16::from_le_bytes([w[i * 2], w[i * 2 + 1]])).to_f32()
@@ -157,6 +164,34 @@ pub(crate) fn plain_q8_0(w: &[u8], act: &[u8], nb: usize) -> f32 {
     }
     s
 }
+
+macro_rules! dispatch_q80_extra {
+    ($fn_name:ident, $neon_fn:ident, $stride:expr, $ty:expr) => {
+        pub fn $fn_name(w: &[u8], act: &[u8], n: usize) -> f32 {
+            let nb = (n / 32).min(w.len() / $stride).min(act.len() / 34);
+            #[cfg(target_arch = "aarch64")]
+            {
+                if is_aarch64_feature_detected!("neon") {
+                    let (w, a) = (w.as_ptr(), act.as_ptr());
+                    // SAFETY: features checked here; both slices hold `nb` blocks.
+                    return unsafe {
+                        if neon::has_dotprod() {
+                            neon::q80_extra::dotprod::$neon_fn(w, a, nb)
+                        } else {
+                            neon::q80_extra::base::$neon_fn(w, a, nb)
+                        }
+                    };
+                }
+            }
+            crate::quant::vec_dot($ty, w, act, nb * 32)
+        }
+    };
+}
+dispatch_q80_extra!(dot_iq4nl_q8_0, dot_iq4nl, 18, crate::quant::GgmlType::Iq4Nl);
+dispatch_q80_extra!(dot_mxfp4_q8_0, dot_mxfp4, 17, crate::quant::GgmlType::Mxfp4);
+dispatch_q80_extra!(dot_q4_1_q8_0, dot_q4_1, 20, crate::quant::GgmlType::Q4_1);
+dispatch_q80_extra!(dot_q5_0_q8_0, dot_q5_0, 22, crate::quant::GgmlType::Q5_0);
+dispatch_q80_extra!(dot_q5_1_q8_0, dot_q5_1, 24, crate::quant::GgmlType::Q5_1);
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {

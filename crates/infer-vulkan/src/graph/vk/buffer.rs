@@ -80,7 +80,7 @@ impl Gpu {
     }
 
     /// Lets the card copy the first `len` bytes of `from` to `off` bytes into `to`.
-    fn fetch(self: &Arc<Self>, from: &Buffer, to: &Slice, off: u64, len: u64) -> Result<(), String> {
+    pub fn fetch(self: &Arc<Self>, from: &Buffer, to: &Slice, off: u64, len: u64) -> Result<(), String> {
         assert!(len <= from.size && off + len <= to.len, "copy outside a buffer");
         let region = [vk::BufferCopy { src_offset: 0, dst_offset: to.off + off, size: len }];
         // SAFETY: both buffers belong to this device, hold the region, have transfer usage like every buffer

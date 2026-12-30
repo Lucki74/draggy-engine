@@ -119,6 +119,53 @@ fn mutated_safetensors_never_panics() {
 }
 
 #[test]
+fn mutated_grammar_never_panics() {
+    let base = b"root ::= ws value\nvalue ::= \"a\" | [b-z]{0,3} (\"x\" | \"y\")?\nws ::= [ \\t\\n]*\n";
+    let mut rng = Rng(0x0123_4567_89AB_CDEF);
+    for _ in 0..2000 {
+        let m = mutate(base, &mut rng);
+        if let Ok(src) = std::str::from_utf8(&m) {
+            let meter = infer_core::grammar::Meter::default();
+            if let Ok(g) = infer_core::grammar::Grammar::parse_within(src, &meter) {
+                if let Ok(mut matcher) = infer_core::grammar::Matcher::within(g, meter) {
+                    let _ = matcher.allows(b"ax");
+                    let _ = matcher.may_end();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_json_schema_never_panics() {
+    let schemas = [
+        serde_json::json!(null),
+        serde_json::json!(42),
+        serde_json::json!("string"),
+        serde_json::json!([]),
+        serde_json::json!({ "type": "unknown" }),
+        serde_json::json!({ "type": [1, 2, null] }),
+        serde_json::json!({ "$ref": "#" }),
+        serde_json::json!({ "$ref": "#/missing/path" }),
+        serde_json::json!({ "type": "object", "properties": "not-an-object" }),
+        serde_json::json!({ "type": "object", "required": [123, "a"] }),
+        serde_json::json!({ "enum": [] }),
+        serde_json::json!({ "type": "string", "pattern": "[unclosed" }),
+        serde_json::json!({ "type": "string", "minLength": -1, "maxLength": 1 }),
+        serde_json::json!({ "type": "integer", "minimum": "bad" }),
+        serde_json::json!({ "allOf": [{ "type": "string" }, { "type": "number" }] }),
+    ];
+    for schema in schemas {
+        let mut left = infer_core::schema::Allowance::default();
+        let mut rules = infer_core::schema::Rules::new(&schema, false, String::new(), &mut left);
+        if let Ok(root) = rules.value(&schema) {
+            let gbnf = format!("root ::= {root}\n{}\n{}", rules.finish(), infer_core::schema::Notation::Json.base());
+            let _ = infer_core::grammar::Grammar::parse_within(&gbnf, &infer_core::grammar::Meter::default());
+        }
+    }
+}
+
+#[test]
 fn rejects_non_gguf() {
     assert!(Gguf::parse(Bytes::from_vec(b"not a model at all".to_vec())).is_err());
     assert!(Gguf::parse(Bytes::from_vec(Vec::new())).is_err());

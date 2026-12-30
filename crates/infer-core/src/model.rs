@@ -1,27 +1,30 @@
-//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, minicpm5_moe, lfm3,
+//! Llama-family transformer (llama, qwen2, qwen3, qwen35, qwen35moe, qwen4exp, gemma4, cohere2, minicpm, minicpm5_moe, lfm3,
 //! muse-glimmer, nemochonk, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
 use crate::accel::Accel;
 use crate::block_index::{self, Index, Keys};
+use crate::cohere2;
 pub use crate::cpu::attention::KvType;
 use crate::cpu::attention::{Attention, Cache, BLOCK};
+use crate::cpu::math::{self, Act};
 use crate::cpu::matmul::{products, Product};
-use crate::cpu::{math, Cpu, Pool};
+use crate::cpu::{Cpu, Pool};
 use crate::delta_net::{self, DeltaNet};
 use crate::error::{Code, Error, Result};
 use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
-use crate::gguf::{Gguf, ReadAhead};
+use crate::gguf::{Gguf, ReadAhead, Value};
 use crate::graph::{
-    part, Decoder, DecoderAttention, DecoderFfn, DecoderLayer, DecoderMixer, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
-    QueryGrowth, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderAttention, DecoderEntry, DecoderFfn, DecoderLayer, DecoderMixer, DecoderView, GraphDevice, GraphModel,
+    GraphSession, GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known::{self, all_but_each};
 use crate::lfm3;
 use crate::loading;
 use crate::memory::{Memory, Sizes};
+use crate::minicpm;
 use crate::minicpm5;
 use crate::mmap::Bytes;
 use crate::muse_glimmer;
@@ -33,6 +36,7 @@ use crate::short_conv::ShortConv;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
 use crate::windows::Windows;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -91,6 +95,23 @@ impl Hparams {
     /// True when layer `i` only attends within the sliding window.
     pub fn layer_is_local(&self, i: usize) -> bool {
         self.sliding_window > 0 && self.windowed.get(i) == Some(&true)
+    }
+
+    fn act(&self) -> Act {
+        if self.gelu {
+            Act::Gelu
+        } else {
+            Act::Silu
+        }
+    }
+
+    /// Bends the scores of the tokens towards plus and minus the soft cap, if the model has one.
+    fn cap(&self, logits: &mut [f32]) {
+        let cap = self.final_softcap;
+        if cap > 0.0 {
+            // A vocabulary of 262,144 tokens takes milliseconds on one thread.
+            crate::cpu::pool().chunks(logits, 8192, |_, part| part.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh()));
+        }
     }
 }
 
@@ -261,7 +282,16 @@ struct FullAttention {
 enum Entry {
     /// Scales of a norm.
     Norm(Vec<f32>),
+    /// The norm also takes the mean away.
+    Centred(Centred),
     Hyper(HyperConnection),
+}
+
+struct Centred {
+    scales: Vec<f32>,
+    /// All 0.
+    offsets: Vec<f32>,
+    eps: f32,
 }
 
 impl Entry {
@@ -276,6 +306,13 @@ impl Entry {
                 });
                 Vec::new()
             }
+            Entry::Centred(norm) => {
+                w.tokens(out, d, |cpu, t, o| {
+                    o.copy_from_slice(&x[t * d..(t + 1) * d]);
+                    math::layernorm(cpu, o, &norm.scales, &norm.offsets, norm.eps);
+                });
+                Vec::new()
+            }
             Entry::Hyper(h) => h.read(w, x, hp.eps, out),
         }
     }
@@ -283,23 +320,24 @@ impl Entry {
     /// Adds the output of the block to `x`. `norm` belongs to that output.
     fn add(&self, w: &mut Worker, x: &mut [f32], block: &mut [f32], norm: Option<&[f32]>, weights: &[f32], hp: &Hparams) {
         match self {
-            Entry::Norm(_) => w.add_branch(x, block, norm, hp),
+            Entry::Norm(_) | Entry::Centred(_) => w.add_branch(x, block, norm, hp),
             Entry::Hyper(h) => h.add(w, x, block, weights),
         }
     }
 
-    /// The scales of a plain norm.
-    fn scales(&self) -> Option<&[f32]> {
+    /// What the graph needs of it. None for a norm that the graph can't compute.
+    fn weights(&self) -> Option<DecoderEntry<'_>> {
         match self {
-            Entry::Norm(w) => Some(w),
-            Entry::Hyper(_) => None,
+            Entry::Norm(w) => Some(DecoderEntry::Norm(w)),
+            Entry::Centred(_) => None,
+            Entry::Hyper(h) => Some(DecoderEntry::Hyper(h.weights())),
         }
     }
 
     /// Vectors that the text has per token.
     fn streams(&self) -> usize {
         match self {
-            Entry::Norm(_) => 1,
+            Entry::Norm(_) | Entry::Centred(_) => 1,
             Entry::Hyper(h) => h.streams(),
         }
     }
@@ -308,7 +346,8 @@ impl Entry {
 struct Layer {
     attn_norm: Entry,
     mixer: Mixer,
-    ffn_norm: Entry,
+    /// Without it the feed-forward block works on the same input as the attention.
+    ffn_norm: Option<Entry>,
     attn_post_norm: Option<Vec<f32>>,
     ffn_post_norm: Option<Vec<f32>>,
     ffn: Ffn,
@@ -318,8 +357,12 @@ pub struct Model {
     pub hp: Hparams,
     pub tok: Tokenizer,
     pub template: Option<ChatTemplate>,
+    /// Some models have a second one, which is only for requests with tools.
+    pub tool_template: Option<ChatTemplate>,
     pub name: String,
     pub file_bytes: u64,
+    /// What a GGUF file recommends for sampling, by its keys without `general.sampling.`.
+    pub recommended: HashMap<String, Value>,
     embd: Mat,
     out_norm: Entry,
     out: Mat,
@@ -425,6 +468,16 @@ fn hf_name(name: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("model.layers.{i}.{t}"))
+}
+
+/// The usual chat template and the one for requests with tools, from the `chat_template` of a `tokenizer_config.json`.
+fn templates(v: &serde_json::Value) -> [Option<String>; 2] {
+    let Some(list) = v.as_array() else { return [v.as_str().map(String::from), None] };
+    let source = |e: &serde_json::Value| Some(e["template"].as_str()?.to_string());
+    let named = |name: &str| list.iter().find(|e| e["name"] == name).and_then(source);
+    let tools = named("tool_use");
+    let usual = named("default").or_else(|| if tools.is_some() { None } else { list.first().and_then(source) });
+    [usual, tools]
 }
 
 fn missing(name: &str) -> Error {
@@ -594,6 +647,10 @@ struct Extra {
     embd_norm: bool,
     /// Epsilon of the norms on the outputs of the blocks, if it isn't that of the other norms.
     output_eps: Option<f32>,
+    /// Epsilon of the norms if they also take the mean away.
+    centred: Option<f32>,
+    /// The feed-forward block works on the same input as the attention.
+    beside: bool,
     gelu: bool,
     sliding_window: usize,
     windowed: Vec<bool>,
@@ -636,6 +693,8 @@ impl Default for Extra {
             embd_scale: 1.0,
             embd_norm: false,
             output_eps: None,
+            centred: None,
+            beside: false,
             gelu: false,
             sliding_window: 0,
             windowed: Vec::new(),
@@ -704,7 +763,7 @@ fn still_pairs(g: &Gguf, key: &str, n_rot: usize, head_dim: usize) -> Result<Opt
 impl Meta {
     fn from_gguf(g: &Gguf, arch: &str) -> Result<Meta> {
         let style = match arch {
-            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "muse-glimmer" => RopeStyle::Norm,
+            "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "cohere2" | "minicpm" | "muse-glimmer" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
             | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
             other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
@@ -845,11 +904,23 @@ impl Meta {
                     x.query_growth = Some(QueryGrowth { length, by });
                 }
             }
+            "minicpm" => {
+                let plan = minicpm::Plan::from_gguf(g, arch, n_layer)?;
+                (x.embd_scale, x.residual_scale, x.logit_scale) = (plan.embd_scale, plan.residual_scale, plan.logit_scale);
+            }
             "minicpm5_moe" => {
                 let plan = minicpm5::Plan::from_gguf(g, arch, n_layer)?;
                 x.own_gate = Some(n_head * head_dim);
                 x.moe_sigmoid = plan.sigmoid;
                 (x.dense_first, x.dense_ff) = (plan.dense_first, plan.dense_ff);
+            }
+            "cohere2" => {
+                let plan = cohere2::Plan::from_gguf(g, arch, n_layer)?;
+                (x.centred, x.beside) = (Some(plan.eps), true);
+                (x.windowed, x.sliding_window) = (plan.windowed, plan.window);
+                // The position turns nothing in the layers that see the whole text.
+                freq_factors = Some(vec![f32::INFINITY; n_rot / 2]);
+                x.logit_scale = plan.logit_scale;
             }
             "lfm3" => {
                 let plan = lfm3::Plan::from_gguf(g, arch, n_layer)?;
@@ -1036,12 +1107,14 @@ impl Model {
         let start = Instant::now();
         let tok = Tokenizer::from_gguf(&g)?;
         log::debug!("load: {} ms for the tokenizer", start.elapsed().as_millis());
-        let tmpl = g.get_str("tokenizer.chat_template").map(String::from);
+        let tmpl = ["tokenizer.chat_template", "tokenizer.chat_template.tool_use"].map(|key| g.get_str(key).map(String::from));
         let name = g
             .get_str("general.name")
             .map(String::from)
             .unwrap_or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        let model = Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)?;
+        let sampling = |(k, v): (&String, &Value)| Some((k.strip_prefix("general.sampling.")?.to_string(), v.clone()));
+        let recommended = g.meta.iter().filter_map(sampling).collect();
+        let model = Model { recommended, ..Self::build(Src::Gguf(g), meta, tok, tmpl, name, file_bytes, acc)? };
         if let Some(reading) = reading {
             reading.finish();
         }
@@ -1074,6 +1147,9 @@ impl Model {
         // A file that does not fit would push itself out.
         let reading = (read_ahead && file_bytes < crate::hardware::ram_available())
             .then(|| ReadAhead::start(ck.shards.iter().map(|s| (s.bytes().clone(), 0..s.bytes().len())).collect()));
+        if read_ahead && reading.is_none() {
+            loading::skip();
+        }
         let emb_rows = {
             let (_, t) = ck.tensor("model.embed_tokens.weight").ok_or_else(|| missing("token_embd.weight"))?;
             match t.shape[..] {
@@ -1085,15 +1161,7 @@ impl Model {
         let tmpl = std::fs::read(dir.join("tokenizer_config.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|c| match c.get("chat_template")? {
-                serde_json::Value::String(s) => Some(s.clone()),
-                serde_json::Value::Array(a) => a
-                    .iter()
-                    .find(|e| e.get("name").and_then(|n| n.as_str()) == Some("default"))
-                    .or_else(|| a.first())
-                    .and_then(|e| e.get("template")?.as_str().map(String::from)),
-                _ => None,
-            });
+            .map_or([None, None], |c| templates(&c["chat_template"]));
         let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let model = Self::build(Src::St(ck), meta, tok, tmpl, name, file_bytes, acc)?;
         if let Some(reading) = reading {
@@ -1106,7 +1174,7 @@ impl Model {
         src: Src,
         m: Meta,
         tok: Tokenizer,
-        template: Option<String>,
+        templates: [Option<String>; 2],
         name: String,
         file_bytes: u64,
         acc: Option<Arc<dyn Accel>>,
@@ -1177,9 +1245,35 @@ impl Model {
         if x.n_expert > 0 && (x.n_expert_used == 0 || x.n_expert_used > x.n_expert) {
             return Err(Error::new(Code::GgufCorrupt, "invalid expert counts"));
         }
-        let embd = off(src.mat("token_embd.weight", n_embd, n_vocab)?);
+        let split = acc
+            .as_ref()
+            .and_then(|a| a.memory_budget())
+            .filter(|_| x.n_expert == 0 && x.gemma4.is_none() && x.nemochonk.is_none() && n_layer > 0)
+            .map(|vram_available| {
+                let layer_bytes = layer_weight_bytes(&src, n_layer);
+                let tied_output = !src.has("output.weight");
+                let kv_per_token = (n_layer as u64) * 2 * (n_head_kv * head_dim) as u64 * 4;
+                crate::plan::plan_dense_split(&crate::plan::DenseSplitInputs {
+                    layer_bytes,
+                    embd_bytes: tensor_bytes(&src, "token_embd.weight"),
+                    output_bytes: if tied_output { 0 } else { tensor_bytes(&src, "output.weight") },
+                    tied_output,
+                    projector_bytes: 0,
+                    kv_per_token,
+                    state_bytes: 0,
+                    n_ctx: n_ctx_train.min(4096),
+                    vram_available,
+                    vram_reserve: 0,
+                    ram_available: crate::hardware::ram_available(),
+                    ram_reserve: 0,
+                    scratch_bytes: 64 << 20,
+                })
+            });
+        let embd_acc = split.as_ref().map_or(acc.as_ref(), |s| if s.gpu_embd { acc.as_ref() } else { None });
+        let out_acc = split.as_ref().map_or(acc.as_ref(), |s| if s.gpu_output { acc.as_ref() } else { None });
+        let embd = src.mat("token_embd.weight", n_embd, n_vocab)?.offload(embd_acc);
         let out = if src.has("output.weight") {
-            off(src.mat("output.weight", n_embd, n_vocab)?)
+            src.mat("output.weight", n_embd, n_vocab)?.offload(out_acc)
         } else {
             Mat {
                 bytes: embd.bytes.clone(),
@@ -1193,7 +1287,13 @@ impl Model {
         };
         let entry = |norm: &str, hyper: &str, returns: bool| match x.hyper {
             Some(shape) => HyperConnection::load(&src, hyper, shape, n_embd, returns, off).map(Entry::Hyper),
-            None => src.f32_tensor(norm, n_embd).map(Entry::Norm),
+            None => {
+                let scales = src.f32_tensor(norm, n_embd)?;
+                Ok(match x.centred {
+                    Some(eps) => Entry::Centred(Centred { offsets: vec![0.0; scales.len()], scales, eps }),
+                    None => Entry::Norm(scales),
+                })
+            }
         };
         let out_norm = entry("output_norm.weight", "output_hc", false)?;
         let (qd, kvd) = (n_head * head_dim, n_head_kv * head_dim);
@@ -1207,6 +1307,8 @@ impl Model {
         // Grows with the layers that the file really has.
         let mut layers = Vec::new();
         for i in 0..n_plain {
+            let layer_acc = select_layer_acc(split.as_ref(), i, acc.as_ref());
+            let off = |m: Mat| m.offload(layer_acc);
             let b = |s: &str| format!("blk.{i}.{s}");
             let mixer = match &x.linear {
                 Some(plan) if plan.layers[i] => {
@@ -1324,7 +1426,7 @@ impl Model {
             layers.push(Layer {
                 attn_norm: entry(&b("attn_norm.weight"), &b("hc_attn"), true)?,
                 mixer,
-                ffn_norm: entry(&b(ffn_norm), &b("hc_ffn"), true)?,
+                ffn_norm: if x.beside { None } else { Some(entry(&b(ffn_norm), &b("hc_ffn"), true)?) },
                 attn_post_norm,
                 ffn_post_norm: src.opt_f32(&b("post_ffw_norm.weight"), n_embd)?,
                 ffn,
@@ -1350,18 +1452,21 @@ impl Model {
         known::weights(&src, n_layer)?;
         let local_base = x.local_base.unwrap_or(rope_base);
         let inv_freq_local = rope_frequencies(local_base, n_rot, None, RopeScaling::None).0;
-        let template = match template {
-            Some(t) => {
-                let tk = |id: Option<u32>| id.map(|i| tok.tokens[i as usize].clone()).unwrap_or_default();
-                Some(ChatTemplate::new(&t, &tk(tok.bos), &tk(tok.eos))?)
-            }
-            None => None,
-        };
+        let tk = |id: Option<u32>| id.map(|i| tok.tokens[i as usize].clone()).unwrap_or_default();
+        let compile = |t: &String| ChatTemplate::new(t, &tk(tok.bos), &tk(tok.eos));
+        let [template, tool_template] = templates.map(|t| t.filter(|t| !t.is_empty()));
+        let template = template.or_else(|| tool_template.clone()).as_ref().map(compile).transpose()?;
+        // Without it the model can still chat, as in llama.cpp.
+        let tool_template = tool_template.as_ref().and_then(|t| {
+            compile(t).inspect_err(|e| log::warn!("the chat template for tools is left out: {}: {}", e.message, e.detail)).ok()
+        });
         Ok(Model {
             hp,
             tok,
             template,
+            tool_template,
             name,
+            recommended: HashMap::new(),
             file_bytes,
             embd,
             out_norm,
@@ -1410,20 +1515,24 @@ impl Model {
 
     /// The model as a plain Llama decoder, or what it has that such a decoder lacks.
     fn decoder(&self) -> std::result::Result<Decoder<'_>, String> {
+        const CENTRED: &str = "norms that take the mean away";
+        const SHARED: &str = "one norm for both blocks of a layer";
         let hp = &self.hp;
         let extras = [
             (self.gemma4.is_some(), "layers that share keys and values"),
             (self.nemochonk.is_some(), "the layers of NemoChonk"),
             (self.long_rope.is_some(), "LongRoPE"),
             (hp.embd_norm, "a norm after the embeddings"),
-            (hp.gelu, "a GELU gate"),
-            (hp.sliding_window > 0, "a sliding attention window"),
-            (hp.attn_softcap > 0.0 || hp.final_softcap > 0.0, "soft caps"),
+            (hp.output_eps != hp.eps, "output norms with an epsilon of their own"),
             (hp.residual_scale != 1.0 || hp.logit_scale != 1.0, "residual or logit scales"),
+            (matches!(self.out_norm, Entry::Centred(_)), CENTRED),
+            (self.layers.iter().any(|l| l.ffn_norm.is_none()), SHARED),
         ];
         let unsupported = |what: &str| format!("the model uses {what}, which the whole-token graph does not support");
-        if let Some((_, what)) = extras.iter().find(|(has, _)| *has) {
-            return Err(unsupported(what));
+        // All of them, so that one never hides another.
+        let lacks: Vec<&str> = extras.iter().filter(|(has, _)| *has).map(|(_, what)| *what).collect();
+        if !lacks.is_empty() {
+            return Err(unsupported(&lacks.join(" and ")));
         }
         let attention = |a: &'_ FullAttention| -> std::result::Result<(), String> {
             let extras = [
@@ -1434,26 +1543,26 @@ impl Model {
             ];
             extras.iter().find(|(has, _)| *has).map_or(Ok(()), |(_, what)| Err(unsupported(what)))
         };
-        let hyper = || unsupported("hyper-connections");
+        let centred = || unsupported(CENTRED);
         let mut layers = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
-            if l.attn_post_norm.is_some() || l.ffn_post_norm.is_some() {
-                return Err(unsupported("extra norms"));
-            }
+        for (i, l) in self.layers.iter().enumerate() {
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     attention(a)?;
+                    if l.attn_norm.streams() > 1 {
+                        return Err(unsupported("full attention with hyper-connections"));
+                    }
                     DecoderMixer::Attention(DecoderAttention {
                         wq: a.wq.weight(),
                         wk: a.wk.weight(),
                         wv: a.wv.weight(),
                         wo: a.wo.weight(),
                         gated: a.gate.is_some(),
+                        view: hp.layer_is_local(i) as usize,
                         q_norm: a.q_norm.as_deref(),
                         k_norm: a.k_norm.as_deref(),
                     })
                 }
-                Mixer::Linear(net) if net.ngrams.is_some() => return Err(unsupported("an n-gram table")),
                 Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
                 Mixer::Convolution(_) => return Err(unsupported("short convolutions")),
             };
@@ -1462,12 +1571,21 @@ impl Model {
                 Ffn::Moe(moe) if moe.shared.is_some() => return Err(unsupported("shared experts")),
                 Ffn::Moe(_) => DecoderFfn::Experts,
             };
+            if l.attn_norm.streams() > 1 && (l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()) {
+                return Err(unsupported("output norms with hyper-connections"));
+            }
             layers.push(DecoderLayer {
-                attn_norm: l.attn_norm.scales().ok_or_else(hyper)?,
+                mixer_entry: l.attn_norm.weights().ok_or_else(centred)?,
                 mixer,
-                ffn_norm: l.ffn_norm.scales().ok_or_else(hyper)?,
+                attn_post_norm: l.attn_post_norm.as_deref(),
+                ffn_entry: l.ffn_norm.as_ref().ok_or_else(|| unsupported(SHARED))?.weights().ok_or_else(centred)?,
                 ffn,
+                ffn_post_norm: l.ffn_post_norm.as_deref(),
             });
+        }
+        let mut views = vec![DecoderView { window: None, inv_freq: &self.inv_freq, rope_mscale: self.rope_mscale }];
+        if (0..self.layers.len()).any(|i| hp.layer_is_local(i)) {
+            views.push(DecoderView { window: Some(hp.sliding_window), inv_freq: &self.inv_freq_local, rope_mscale: 1.0 });
         }
         Ok(Decoder {
             n_embd: hp.n_embd,
@@ -1478,12 +1596,14 @@ impl Model {
             n_vocab: hp.n_vocab,
             eps: hp.eps,
             attn_scale: hp.attn_scale,
-            inv_freq: &self.inv_freq,
+            attn_softcap: hp.attn_softcap,
+            views,
             halves: hp.rope_style == RopeStyle::Neox,
-            rope_mscale: self.rope_mscale,
             query_growth: self.query_growth,
+            streams: self.out_norm.streams(),
+            gelu: hp.gelu,
             layers,
-            out_norm: self.out_norm.scales().ok_or_else(hyper)?,
+            out_entry: self.out_norm.weights().ok_or_else(centred)?,
             out: self.out.weight(),
         })
     }
@@ -1549,14 +1669,18 @@ impl Model {
         self.file_bytes - self.bytes_read_as_needed()
     }
 
+    /// The n-gram inputs of the layers that have one.
+    fn ngrams(&self) -> impl Iterator<Item = &Ngrams> {
+        self.layers.iter().filter_map(|l| match &l.mixer {
+            Mixer::Linear(net) => net.ngrams.as_ref(),
+            _ => None,
+        })
+    }
+
     /// Bytes of weights that don't have to stay in memory, as a token only needs a few rows of them: the
     /// n-gram table and the per-layer embeddings.
     pub fn bytes_read_as_needed(&self) -> u64 {
-        let ngrams = self.layers.iter().filter_map(|l| match &l.mixer {
-            Mixer::Linear(net) => net.ngrams.as_ref(),
-            _ => None,
-        });
-        ngrams.map(|n| n.table_bytes()).sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
+        self.ngrams().map(|n| n.table_bytes()).sum::<u64>() + self.gemma4.as_ref().map_or(0, |g| g.table_bytes())
     }
 
     /// Bytes that a session needs whatever the length of its text: what linear attention remembers, and the caches of
@@ -1654,7 +1778,7 @@ impl Worker {
     }
 
     /// `out = down(act(gate(x)) * up(x))` for each set of matrices and its input.
-    pub fn feed_forward(&mut self, gelu: bool, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
+    pub fn feed_forward(&mut self, act: Act, parts: Vec<([&Mat; 3], &[f32], &mut [f32])>) {
         let hidden = |(m, x, _): &([&Mat; 3], &[f32], &mut [f32])| x.len() / m[0].cols * m[0].rows;
         let total: usize = parts.iter().map(hidden).sum();
         let (mut g, mut u) = (vec![0f32; total], vec![0f32; total]);
@@ -1667,7 +1791,7 @@ impl Worker {
         }
         self.mul(jobs);
         const STEP: usize = 16 << 10;
-        self.pool.chunks(&mut g, STEP, |i, g| math::gated_act(self.cpu, g, &u[i * STEP..], gelu));
+        self.pool.chunks(&mut g, STEP, |i, g| math::gated_act(self.cpu, g, &u[i * STEP..], act));
         let mut at = 0;
         let mut jobs = Vec::with_capacity(parts.len());
         for p in parts {
@@ -1689,6 +1813,13 @@ fn finite(logits: &[f32]) -> Result<()> {
             .with_detail(format!("{n} of {} logits are infinite or NaN", logits.len())));
     }
     Ok(())
+}
+
+/// The file in `DRAGGY_EXPERT_LOG`, which gets the experts that every session uses, or `None` when it isn't set.
+pub fn expert_log() -> Result<Option<File>> {
+    let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") else { return Ok(None) };
+    let file = File::options().create(true).append(true).open(&path);
+    file.map(Some).map_err(|e| Error::new(Code::Io, format!("cannot write to the file in DRAGGY_EXPERT_LOG: {e}")))
 }
 
 /// Tokens at the end of a prompt that the next prompt of the same chat may have in another form. A template opens the
@@ -1722,14 +1853,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(model: Arc<Model>, n_ctx: usize) -> Session {
-        let mut session = Session::with_kv(model, n_ctx, KvType::from_env());
-        if let Some(path) = std::env::var_os("DRAGGY_EXPERT_LOG") {
-            match File::options().create(true).append(true).open(&path) {
-                Ok(f) => session.log_experts(f),
-                Err(e) => log::warn!("cannot write to DRAGGY_EXPERT_LOG: {e}"),
-            }
-        }
-        session
+        Session::with_kv(model, n_ctx, KvType::from_env())
     }
 
     /// Writes the experts that every token uses to `to` from now on.
@@ -1776,7 +1900,10 @@ impl Session {
             memory: if on_card { None } else { Memory::new(&model.keeps()) },
             windows,
             times: Times::default(),
-            expert_log: None,
+            expert_log: expert_log().unwrap_or_else(|e| {
+                e.logged();
+                None
+            }),
             tokens: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             model,
@@ -1962,6 +2089,12 @@ impl Session {
                 self.times.lap(None);
                 m.embed(some, g.input(some.len()));
                 self.times.lap(Some(part::EMBED));
+                if let Some(table) = m.ngrams().next() {
+                    let before = pos0.saturating_sub(ngram::MAX_SIZE);
+                    let read = [&self.tokens[before..], &toks[..pos - pos0]].concat();
+                    table.look_up(&w, &read, some, g.rows(some.len()));
+                    self.times.lap(Some(part::ROWS));
+                }
                 let mut experts = |layer: usize, xn: &[f32], out: &mut [f32]| {
                     let Ffn::Moe(moe) = &m.layers[layer].ffn else { unreachable!("the device was told which layers have experts") };
                     if self.cancel.load(Ordering::Relaxed) {
@@ -1979,6 +2112,9 @@ impl Session {
                 done.map_err(|e| failed(&e))?;
             }
             self.write_experts(&lines);
+            self.times.lap(None);
+            hp.cap(logits);
+            self.times.lap(Some(part::LOGITS));
             return Ok(());
         }
         let mut w = Worker::new();
@@ -2115,23 +2251,22 @@ impl Session {
         if hp.logit_scale != 1.0 {
             logits.iter_mut().for_each(|v| *v *= hp.logit_scale);
         }
-        if hp.final_softcap > 0.0 {
-            logits.iter_mut().for_each(|v| *v = hp.final_softcap * (*v / hp.final_softcap).tanh());
-        }
+        hp.cap(logits);
         Ok(())
     }
 }
 
-/// Adds the output of the attention in `proj` to `x`, then that of the feed-forward network. `xn` and `proj` end
+/// Adds the output of the attention in `proj` to `x`, then that of the feed-forward network. `xn` still holds what the
+/// attention read, which some models use for both. `xn` and `proj` end
 /// up with values of no use. `weights` came with what the attention read.
 fn finish_layer(w: &mut Worker, l: &Layer, hp: &Hparams, x: &mut [f32], xn: &mut [f32], proj: &mut [f32], weights: &[f32]) {
     l.attn_norm.add(w, x, proj, l.attn_post_norm.as_deref(), weights, hp);
-    let weights = l.ffn_norm.read(w, x, hp, xn);
+    let weights = l.ffn_norm.as_ref().map(|norm| norm.read(w, x, hp, xn)).unwrap_or_default();
     match &l.ffn {
-        Ffn::Dense { gate, up, down } => w.feed_forward(hp.gelu, vec![([gate, up, down], &*xn, &mut *proj)]),
+        Ffn::Dense { gate, up, down } => w.feed_forward(hp.act(), vec![([gate, up, down], &*xn, &mut *proj)]),
         Ffn::Moe(moe) => moe_ffn(w, moe, hp, xn, proj),
     }
-    l.ffn_norm.add(w, x, proj, l.ffn_post_norm.as_deref(), &weights, hp);
+    l.ffn_norm.as_ref().unwrap_or(&l.attn_norm).add(w, x, proj, l.ffn_post_norm.as_deref(), &weights, hp);
 }
 
 /// Picks the `k` experts for one token and their weights from the router logits.
@@ -2202,7 +2337,7 @@ fn moe_ffn(w: &mut Worker, moe: &Moe, hp: &Hparams, xn: &[f32], out: &mut [f32])
     add_experts(w, moe, hp, &routed, xn, out);
     if let Some(sh) = &moe.shared {
         let mut y = vec![0f32; xn.len()];
-        w.feed_forward(hp.gelu, vec![([&sh.gate, &sh.up, &sh.down], xn, &mut y)]);
+        w.feed_forward(hp.act(), vec![([&sh.gate, &sh.up, &sh.down], xn, &mut y)]);
         for ((o, y), x) in out.chunks_exact_mut(d).zip(y.chunks_exact(d)).zip(xn.chunks_exact(d)) {
             let weight = sh.gate_inp.as_ref().map_or(1.0, |gi| {
                 let z: f32 = gi.iter().zip(x).map(|(a, b)| a * b).sum();
@@ -2240,7 +2375,7 @@ fn add_experts(w: &mut Worker, moe: &Moe, hp: &Hparams, chosen: &[Routed], xn: &
         (x_left, y_left) = (more_x, more_y);
         parts.push(([gate, up, down], x, y));
     }
-    w.feed_forward(hp.gelu, parts);
+    w.feed_forward(hp.act(), parts);
     for ((t, weight), y) in tokens().zip(y.chunks_exact(d)) {
         math::add_scaled(w.cpu, &mut out[t * d..(t + 1) * d], y, *weight);
     }
@@ -2268,9 +2403,63 @@ impl Turns {
     }
 }
 
+/// Returns the accelerator to use for transformer layer `layer` under an optional split plan.
+/// When `split` is `None`, all layers receive `acc` (preserving greedy fallback behavior).
+fn select_layer_acc<'a>(
+    split: Option<&crate::plan::DenseLayerSplit>,
+    layer: usize,
+    acc: Option<&'a Arc<dyn Accel>>,
+) -> Option<&'a Arc<dyn Accel>> {
+    match split {
+        Some(s) if s.layer_placement(layer) == crate::plan::Placement::Cpu => None,
+        _ => acc,
+    }
+}
+
+fn tensor_bytes(src: &Src, name: &str) -> u64 {
+    match src {
+        Src::Gguf(g) => g.tensor(name).map_or(0, |t| t.nbytes),
+        Src::St(c) => hf_name(name).and_then(|n| c.tensor(&n)).map_or(0, |(_, t)| (t.end - t.start) as u64),
+    }
+}
+
+/// Bytes of the weights of each layer. One pass over the tensors, because a file can claim far more layers than it has.
+fn layer_weight_bytes(src: &Src, n_layer: usize) -> Vec<u64> {
+    let mut bytes = vec![0u64; n_layer];
+    let mut add = |name: &str, prefix: &str, n: u64| {
+        let Some((i, _)) = name.strip_prefix(prefix).and_then(|rest| rest.split_once('.')) else { return };
+        // Only the plain spelling of a number names a layer, not "01" or "+1".
+        if !i.bytes().all(|b| b.is_ascii_digit()) || (i.len() > 1 && i.starts_with('0')) {
+            return;
+        }
+        if let Some(sum) = i.parse().ok().and_then(|i: usize| bytes.get_mut(i)) {
+            *sum = sum.saturating_add(n);
+        }
+    };
+    match src {
+        Src::Gguf(g) => g.tensors.iter().for_each(|t| add(&t.name, "blk.", t.nbytes)),
+        Src::St(c) => c.shards.iter().flat_map(|s| s.tensors.iter()).for_each(|t| add(&t.name, "model.layers.", (t.end - t.start) as u64)),
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checkpoint_can_have_a_template_for_tools() {
+        let list = |names: &[&str]| -> serde_json::Value {
+            names.iter().map(|n| serde_json::json!({ "name": n, "template": format!("the {n} one") })).collect()
+        };
+        let read = |v: serde_json::Value| templates(&v).map(|t| t.unwrap_or_default());
+        assert_eq!(read("one".into()), ["one", ""]);
+        assert_eq!(read(list(&["rag", "tool_use", "default"])), ["the default one", "the tool_use one"]);
+        assert_eq!(read(list(&["rag", "tool_use"])), ["", "the tool_use one"]);
+        assert_eq!(read(list(&["rag", "other"])), ["the rag one", ""]);
+        assert_eq!(read(list(&[])), ["", ""]);
+        assert_eq!(read(serde_json::Value::Null), ["", ""]);
+    }
 
     #[test]
     fn logits_that_are_not_numbers_are_an_error() {
@@ -2523,5 +2712,87 @@ mod tests {
         };
         let local: Vec<bool> = (0..12).map(|i| hp.layer_is_local(i)).collect();
         assert_eq!(local, [true, true, true, true, true, false, true, true, true, true, true, false]);
+    }
+
+    /// A GGUF file of one-number tensors with these names.
+    fn gguf_of(names: &[String]) -> Src {
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend((names.len() as u64).to_le_bytes());
+        file.extend(0u64.to_le_bytes());
+        for (i, name) in names.iter().enumerate() {
+            file.extend((name.len() as u64).to_le_bytes());
+            file.extend(name.as_bytes());
+            file.extend(1u32.to_le_bytes());
+            file.extend(1u64.to_le_bytes());
+            file.extend(0u32.to_le_bytes());
+            file.extend((i as u64 * 32).to_le_bytes());
+        }
+        file.resize(file.len().next_multiple_of(32) + names.len() * 32, 0);
+        Src::Gguf(Gguf::parse(crate::mmap::Bytes::from_vec(file)).unwrap())
+    }
+
+    #[test]
+    fn layer_weights_are_counted_in_one_pass() {
+        let names = ["blk.0.a", "blk.0.b", "blk.1.a", "blk.01.a", "blk.+1.a", "blk.2.a", "token_embd.weight"];
+        let src = gguf_of(&names.map(String::from));
+        assert_eq!(layer_weight_bytes(&src, 2), [8, 4]);
+        // As many layers as a config.json may claim, and as many tensors as a GGUF file may hold. A scan of all tensors
+        // for each layer would take minutes.
+        let names: Vec<String> = (0..1 << 16).map(|i| format!("blk.{i}.a")).collect();
+        let src = gguf_of(&names);
+        let start = std::time::Instant::now();
+        let bytes = layer_weight_bytes(&src, 1 << 20);
+        assert!(start.elapsed().as_secs() < 20);
+        assert_eq!(bytes.iter().sum::<u64>(), 4 << 16);
+    }
+
+    struct BudgetAccel(Option<u64>);
+
+    impl Accel for BudgetAccel {
+        fn name(&self) -> String {
+            "fake".into()
+        }
+        fn upload(&self, _: GgmlType, _: usize, _: usize, _: &[u8]) -> Option<u64> {
+            Some(1)
+        }
+        fn matmul(&self, _: u64, _: usize, _: usize, _: &[f32], _: usize, _: &mut [f32]) -> bool {
+            false
+        }
+        fn memory_budget(&self) -> Option<u64> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn select_layer_acc_keeps_layers_contiguous_and_respects_none_budget() {
+        let acc: Arc<dyn Accel> = Arc::new(BudgetAccel(Some(1 << 30)));
+        // When split is None (e.g. backend returned memory_budget() == None), every layer gets acc.
+        for i in 0..8 {
+            assert!(select_layer_acc(None, i, Some(&acc)).is_some());
+        }
+        // Under a split plan, only layers 0..gpu_layers receive acc; no mid-layer split possible.
+        let split = crate::plan::plan_dense_split(&crate::plan::DenseSplitInputs {
+            layer_bytes: vec![200 << 20; 8],
+            embd_bytes: 100 << 20,
+            output_bytes: 100 << 20,
+            tied_output: false,
+            projector_bytes: 0,
+            kv_per_token: 0,
+            state_bytes: 0,
+            n_ctx: 1024,
+            vram_available: 1 << 30,
+            vram_reserve: 0,
+            ram_available: 16 << 30,
+            ram_reserve: 0,
+            scratch_bytes: 64 << 20,
+        });
+        assert!(split.gpu_layers > 0 && split.gpu_layers < 8);
+        for i in 0..split.gpu_layers {
+            assert!(select_layer_acc(Some(&split), i, Some(&acc)).is_some(), "layer {i}");
+        }
+        for i in split.gpu_layers..8 {
+            assert!(select_layer_acc(Some(&split), i, Some(&acc)).is_none(), "layer {i}");
+        }
     }
 }

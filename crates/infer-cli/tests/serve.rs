@@ -4,6 +4,7 @@ mod embeddings;
 mod tiny;
 
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tiny::{model_and_numbers, model_file, model_with, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
+use tiny::{model_and_numbers, model_file, model_with, model_with_all, ASKS, CALLS, COIN, LONG, TEMPLATE, WIDE};
 
 /// A folder of its own for the model and the program's data, removed at the end.
 struct Dir(PathBuf);
@@ -149,10 +150,16 @@ fn chat_body(word: &str, more: Value) -> Value {
     body
 }
 
+/// An interim reply.
+const GO_ON: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
 /// Status, head and body of a reply whose connection the server closes.
 fn read_all(mut s: TcpStream) -> (u16, String, Vec<u8>) {
     let mut all = Vec::new();
     let _ = s.read_to_end(&mut all);
+    while let Some(rest) = all.strip_prefix(GO_ON) {
+        all = rest.to_vec();
+    }
     let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("no reply: {:?}", String::from_utf8_lossy(&all)));
     let head = String::from_utf8(all[..at].to_vec()).unwrap();
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
@@ -232,6 +239,8 @@ fn describes_the_model_and_counts_tokens() {
     assert_eq!(count(json!({ "model": "x", "content": "abc" })), 3);
     assert_eq!(count(json!({ "content": "" })), 0);
     assert_eq!(count(json!({ "content": "abc", "add_special": true })), 4);
+    assert_eq!(count(json!({ "content": "", "add_special": true })), 1, "the start token");
+    assert_eq!(count(json!({ "add_special": true })), 0);
     let (_, prompt) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "say hello" }] }));
     assert_eq!(prompt, json!({ "prompt": "user: say hello\n<|hello|>" }));
     // Draggy follows the load over HTTP/1.0, where the end of the connection ends the feed.
@@ -279,6 +288,34 @@ fn streams_a_reply() {
     assert_eq!(whole["usage"]["completion_tokens"], 5);
     let (_, raw) = s.post("/v1/completions", json!({ "prompt": "<|hello|>", "temperature": 0 }));
     assert_eq!((raw["object"].as_str(), raw["choices"][0]["text"].as_str()), (Some("text_completion"), Some("Hello world")));
+}
+
+#[test]
+fn guessing_ahead_changes_no_reply() {
+    let replies = |draft: &str| {
+        let s = Server::start_with(256, "127.0.0.1", |mut c| {
+            c.args(["--draft", draft]);
+            c
+        });
+        // The second request reads what the first one left in the cache.
+        ["the hen in the tin the hen in the tin", "the hen in the tin"].map(|word| {
+            let (status, v) = s.chat(word, json!({"temperature": 0, "max_tokens": 40}));
+            assert_eq!(status, 200, "{v}");
+            (v["choices"][0].clone(), v["usage"]["completion_tokens"].clone())
+        })
+    };
+    assert_eq!(replies("0"), replies("8"));
+}
+
+#[test]
+fn a_draft_setting_that_is_no_number_is_ignored() {
+    for setting in ["", "many", "-1", "8"] {
+        let s = Server::start_with(256, "127.0.0.1", |mut c| {
+            c.env("DRAGGY_DRAFT", setting);
+            c
+        });
+        assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world", "{setting}");
+    }
 }
 
 #[test]
@@ -432,6 +469,42 @@ fn requests_wait_their_turn_and_too_many_are_refused() {
     for a in waiting {
         assert_eq!(pieces(&events(blocking(a)), "content").concat(), "Hello world");
     }
+}
+
+#[test]
+fn a_waiting_client_hears_how_many_are_ahead() {
+    let s = Server::start(LONG);
+    let mut first = s.open_chat("loop", json!({ "stream": true }));
+    wait_for_text(&mut first);
+    let ask = json!({ "stream": true, "return_progress": true, "stream_options": { "include_usage": true } });
+    let hear = |client: &mut TcpStream, got: &mut Vec<u8>, waiting: &str| {
+        while !got.ends_with(waiting.as_bytes()) {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            got.push(byte[0]);
+        }
+    };
+    let mut second = s.open_chat("hello", ask.clone());
+    hear(&mut second, &mut Vec::new(), "\"waiting\":1");
+    let (mut third, mut got) = (s.open_chat("hello", ask), Vec::new());
+    hear(&mut third, &mut got, "\"waiting\":2");
+    let silent = s.open_chat("hello", json!({ "stream": true }));
+    // One that leaves makes room.
+    drop(second);
+    hear(&mut third, &mut got, "\"waiting\":1");
+    silent.set_nonblocking(true).unwrap();
+    assert!(silent.peek(&mut [0]).is_err(), "a client that did not ask hears nothing");
+    drop((silent, first));
+    third.read_to_end(&mut got).unwrap();
+    let got = String::from_utf8(got).unwrap();
+    let events: Vec<Value> = got.lines().filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok()).collect();
+    assert_eq!(pieces(&events, "content").concat(), "Hello world");
+    let total = events.last().unwrap()["usage"]["prompt_tokens"].as_u64().unwrap();
+    let told: Vec<_> = events.iter().filter_map(|e| e.get("prompt_progress")).collect();
+    assert!(told.iter().all(|p| p["total"] == total), "{got}");
+    let waits: Vec<_> = told.iter().filter_map(|p| p["waiting"].as_u64()).collect();
+    assert!(waits.starts_with(&[2, 1]) && waits.is_sorted_by(|a, b| a > b), "{got}");
+    assert!(told.last().unwrap().get("waiting").is_none(), "{got}");
 }
 
 #[test]
@@ -812,16 +885,6 @@ fn a_grammar_that_fails_leaves_the_cache_alone() {
 }
 
 #[test]
-fn work_ends_for_a_client_that_left_before_its_reply() {
-    let s = Server::start(4096);
-    let arguments: serde_json::Map<_, _> = (0..1000).map(|i| (format!("a{i}"), json!({ "type": "integer" }))).collect();
-    let tool = |i| json!({ "type": "function", "function": { "name": format!("t{i}"), "parameters": { "type": "object", "properties": arguments } } });
-    let tools: Vec<Value> = (0..40).map(tool).collect();
-    drop(s.open_chat("hello", json!({ "tools": tools })));
-    s.until("given up", || s.log().contains("a client left before its request was ready"));
-}
-
-#[test]
 fn a_reply_ends_with_a_turn_that_waits_for_a_tool() {
     let s = Server::start(2048);
     let (_, v) = s.chat("turn", json!({}));
@@ -891,11 +954,125 @@ fn a_tool_call_in_the_format_of_the_template_is_read_and_limited() {
     assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "light", "{v}");
 }
 
+#[test]
+fn requests_with_tools_use_the_template_for_them() {
+    const TOOLS: &str = "tokenizer.chat_template.tool_use";
+    // Like the usual template of Command R7B, this one knows no tools and refuses their results.
+    let usual = "{% for m in messages %}{% if m.role == 'tool' %}{{ raise_exception('no such role') }}{% endif %}usual {{ m.content }} {% endfor %}";
+    let start = |templates: &[(&str, &str)]| Server::start_model(4096, &model_with_all(templates, &[], 32), "127.0.0.1", |c| c);
+    let ask = |s: &Server, messages: &Value, more: Value| {
+        let mut body = json!({ "messages": messages });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", body)
+    };
+    let prompt = |s: &Server, messages: &Value, more: Value| {
+        let (status, v) = ask(s, messages, more);
+        assert_eq!(status, 200, "{v}");
+        v["prompt"].as_str().unwrap().to_string()
+    };
+    let hi = json!([{ "role": "user", "content": "call" }]);
+    let called = json!([
+        { "role": "user", "content": "call" },
+        { "role": "assistant", "content": "", "tool_calls": [{ "type": "function", "id": "1", "function": { "name": "light", "arguments": "{}" } }] },
+        { "role": "tool", "tool_call_id": "1", "content": "on" },
+    ]);
+
+    let s = start(&[("tokenizer.chat_template", usual), (TOOLS, TEMPLATE)]);
+    for none in [json!({}), json!({ "tools": [] }), json!({ "tools": null })] {
+        assert_eq!(prompt(&s, &hi, none), "usual call ");
+    }
+    assert!(prompt(&s, &hi, json!({ "tools": light() })).starts_with("light {\"name\""));
+    refused(ask(&s, &called, json!({})), 400, "E2401");
+    for choice in ["auto", "none"] {
+        let text = prompt(&s, &called, json!({ "tools": light(), "tool_choice": choice }));
+        assert!(text.contains("tool: on\n"), "{text}");
+    }
+    // How this model writes its calls stands only in the template for tools.
+    let (_, v) = s.chat("call", json!({ "tools": light() }));
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": true}" }), "{v}");
+    let (_, props) = s.get("/props");
+    assert_eq!((&props["chat_template"], &props["chat_template_tool_use"]), (&json!(usual), &json!(TEMPLATE)));
+
+    // The same goes for the marks of its reasoning.
+    let marked = format!("{}{{# [SYSTEM_PROMPT] [/THINK] #}}", TEMPLATE.replace("<think></think>", ""));
+    let s = start(&[("tokenizer.chat_template", &format!("{usual}<|mistral|>")), (TOOLS, &marked)]);
+    let (_, v) = s.chat("mistral", json!({ "tools": light() }));
+    assert_eq!(v["choices"][0]["message"], json!({ "role": "assistant", "content": "Done!!", "reasoning_content": "Well." }));
+
+    // A model with only that one uses it for every chat.
+    let s = start(&[(TOOLS, TEMPLATE)]);
+    assert!(prompt(&s, &hi, json!({})).starts_with("user: call\n"));
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+
+    // One that can't be read is left out.
+    for bad in ["{% if %}", ""] {
+        let s = start(&[("tokenizer.chat_template", usual), (TOOLS, bad)]);
+        assert_eq!(prompt(&s, &hi, json!({ "tools": light() })), "usual call ");
+        assert!(s.get("/props").1.get("chat_template_tool_use").is_none());
+    }
+}
+
 /// A server with the usual template, but with these texts for earlier calls and for the marks of its reasoning.
 fn with_own_marks(calls: &str, marks: &str) -> Server {
     let calls = format!("{{% for c in m.tool_calls %}}{calls}{{% endfor %}}{{# {marks} #}}");
     let template = TEMPLATE.replace(ASKS[0], "").replace(CALLS, &calls).replace("<think></think>", "");
     Server::start_model(4096, &model_with(&template), "127.0.0.1", |c| c)
+}
+
+#[test]
+fn a_plan_before_a_call_is_reasoning() {
+    let template = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}<|{{ m.role }}|>\
+        {% if m.tool_calls %}<|START_THINKING|>{{ m.tool_plan }}<|END_THINKING|><|START_ACTION|>[\n\
+        {% for c in m.tool_calls %}    {\"tool_call_id\": \"{{ loop.index0 }}\", \"tool_name\": \"{{ c.function.name }}\", \"parameters\": {{ c.function.arguments | tojson }}}{% if not loop.last %},{% endif %}{{ '\\n' }}{% endfor %}\
+        ]<|END_ACTION|>{% else %}{{ m.content }}{% endif %}<|end|>{% endfor %}{% if add_generation_prompt %}<|{{ messages[-1].content.split(' ')[-1] }}|>{% endif %}";
+    let s = Server::start_model(4096, &model_with(template), "127.0.0.1", |c| c);
+    let light_on = json!({ "name": "light", "arguments": "{\"on\": true}" });
+    for (ask, plan) in [("command", "I look it up."), ("planned", "First <|END_of it.")] {
+        for choice in ["auto", "required"] {
+            let more = json!({ "tools": light(), "tool_choice": choice });
+            let (_, v) = s.chat(ask, more.clone());
+            let message = &v["choices"][0]["message"];
+            assert_eq!((&message["reasoning_content"], &message["content"]), (&json!(plan), &json!("")), "{v}");
+            assert_eq!(message["tool_calls"][0]["function"], light_on, "{v}");
+            let ev = s.stream(ask, more);
+            assert_eq!((pieces(&ev, "reasoning_content").concat(), pieces(&ev, "content").concat()), (plan.into(), String::new()));
+            let calls: Vec<_> = ev.iter().filter_map(|e| e["choices"][0]["delta"].get("tool_calls")).map(|c| &c[0]["function"]).collect();
+            let arguments: String = calls.iter().filter_map(|c| c["arguments"].as_str()).collect();
+            assert_eq!(json!({ "name": calls[0]["name"], "arguments": arguments }), light_on, "{ev:?}");
+        }
+    }
+    // The plan stands before the call in the next prompt too.
+    let call = json!({ "type": "function", "id": "x", "function": light_on });
+    let old = json!([{ "role": "user", "content": "a" }, { "role": "assistant", "reasoning_content": "Hm.", "tool_calls": [call] },
+        { "role": "tool", "tool_call_id": "x", "content": "on" }]);
+    let prompt = s.post("/apply-template", json!({ "messages": old, "add_generation_prompt": false })).1["prompt"].to_string();
+    assert!(prompt.contains("<|START_THINKING|>Hm.<|END_THINKING|><|START_ACTION|>["), "{prompt}");
+}
+
+#[test]
+fn reads_the_messages_and_the_calls_of_muse_glimmer() {
+    let template = "{% if tools %}{{ tools | tojson }}{% endif %}{% for m in messages %}{% if m.role != 'assistant' %}<|start|>{{ m.role }}<|message|>{{ m.content }}\
+        {% else %}{% if m.reasoning_content %}<|start|>assistant to=self<|message|>{{ m.reasoning_content }}<|eom|>{% endif %}\
+        {% for c in m.tool_calls %}<|start|>assistant to={{ c.function.name }}<|message|><atem:function_calls>\n<atem:invoke name=\"{{ c.function.name }}\">\n\
+        {% for k, v in c.function.arguments | items %}<atem:parameter name=\"{{ k }}\">{% if v is string %}{{ v }}{% else %}{{ v | tojson }}{% endif %}</atem:parameter>\n{% endfor %}\
+        </atem:invoke>\n</atem:function_calls>{% else %}<|start|>assistant to=user<|message|>{{ m.content }}{% endfor %}{% endif %}<|eot|>{% endfor %}\
+        {% if add_generation_prompt %}<|start|>assistant<|{{ messages[-1].content.split(' ')[-1] }}|>{% endif %}";
+    let s = Server::start_model(4096, &model_with(template), "127.0.0.1", |c| c);
+    let (_, v) = s.chat("muse", json!({ "tools": light() }));
+    let message = &v["choices"][0]["message"];
+    assert_eq!((&message["reasoning_content"], &message["content"]), (&json!("Hm."), &json!("")), "{v}");
+    assert_eq!(message["tool_calls"][0]["function"], json!({ "name": "light", "arguments": "{\"on\": true}" }), "{v}");
+    let (_, v) = s.chat("hello", json!({ "tools": light(), "tool_choice": "required" }));
+    assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "light", "{v}");
+    // A reply that the client began is for the user.
+    let begun = |more: Value| {
+        let mut begun = json!({ "role": "assistant", "content": "So" });
+        begun.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] })).1["prompt"].clone()
+    };
+    assert_eq!(begun(json!({})), "<|start|>user<|message|>x<|eot|><|start|>assistant<|x|> to=user<|message|>So");
+    let thought = " to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>So";
+    assert_eq!(begun(json!({ "reasoning_content": "hm" })), format!("<|start|>user<|message|>x<|eot|><|start|>assistant<|x|>{thought}"));
 }
 
 /// `none` asks for no reasoning, also where a template only knows other words.
@@ -1046,12 +1223,6 @@ fn only_local_programs_may_ask_and_only_so_much() {
     refused(ask(&(host.clone() + &many)), 431, "E7002");
     refused(ask(&format!("{host}\r\nContent-Length: 99999999")), 413, "E7002");
     refused(reply(s.send(b"hello there\r\n\r\n")), 400, "E7002");
-    // Clients that say nothing take up connections, but not all of them.
-    let idle: Vec<_> = (0..64).map(|_| s.send(b"")).collect();
-    s.until("full", || s.get("/health").0 == 503);
-    refused(s.get("/health"), 503, "E7004");
-    drop(idle);
-    s.until("free again", || s.get("/health").0 == 200);
 }
 
 /// macOS has no other loopback address than 127.0.0.1.
@@ -1097,6 +1268,137 @@ fn a_large_tool_call_is_not_kept_twice() {
     assert!(code == 200 && took < 1000, "{code} {took} MB");
 }
 
+/// A request of which only the head arrives.
+fn head_only(s: &Server, length: usize) -> TcpStream {
+    let host = format!("{}:{}", s.host, s.port);
+    s.send(format!("POST /tokenize HTTP/1.1\r\nHost: {host}\r\nContent-Length: {length}\r\n\r\n").as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_body_is_read_when_there_is_room_for_it() {
+    let s = Server::start(256);
+    let before = status(&s, "VmRSS");
+    let part = "a".repeat(8 << 20);
+    std::thread::scope(|scope| {
+        for _ in 0..24 {
+            scope.spawn(|| {
+                // The last byte is missing, so all of them would be in memory together.
+                let mut c = head_only(&s, part.len() + 1);
+                c.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+                let _ = c.write_all(part.as_bytes());
+                std::thread::sleep(Duration::from_secs(1));
+            });
+        }
+    });
+    let took = (status(&s, "VmHWM") - before) >> 10;
+    // Together they are 192 MB. The memory of a body that is gone can stay with the program for a while.
+    assert!(took < 100, "{took} MB");
+}
+
+#[test]
+fn a_body_that_never_comes_gives_its_room_back() {
+    let s = Server::start(256);
+    let asked = Instant::now();
+    let host = format!("{}:{}", s.host, s.port);
+    let head = format!("POST /tokenize HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n", 16 << 20);
+    let mut never = s.send(head.as_bytes());
+    // Once this arrives, all the room belongs to that request.
+    never.read_exact(&mut [0; GO_ON.len()]).unwrap();
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    assert!(asked.elapsed() < Duration::from_secs(25), "{:?}", asked.elapsed());
+    drop(never);
+}
+
+#[test]
+fn silent_connections_keep_nobody_out() {
+    let s = Server::start(256);
+    let asked = Instant::now();
+    let silent: Vec<_> = (0..300).map(|i| s.send(if i % 2 == 0 { b"" } else { b"GET /health HT" })).collect();
+    assert_eq!(s.get("/health").0, 200);
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    // One that waits alone is not kept for long either.
+    assert_eq!(silent.last().unwrap().read(&mut [0]).unwrap_or(0), 0);
+    assert!(asked.elapsed() < Duration::from_secs(25), "{:?}", asked.elapsed());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_so_many_connections_are_open_at_once() {
+    let s = Server::start(256);
+    let open = || std::fs::read_dir(format!("/proc/{}/fd", s.child.id())).unwrap().count();
+    let (own, done, most) = (open(), AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while done.load(Ordering::Relaxed) < 4 {
+                most.fetch_max(open(), Ordering::Relaxed);
+            }
+        });
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let _silent: Vec<_> = (0..200).map(|_| s.send(b"")).collect();
+                most.fetch_max(open(), Ordering::Relaxed);
+                done.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+    });
+    let most = most.into_inner();
+    assert!(most < own + 300, "{most}");
+    assert_eq!(s.get("/health").0, 200);
+}
+
+#[test]
+fn health_is_answered_when_every_place_is_taken() {
+    let s = Server::start(256);
+    let (taken, answer) = (RefCell::new(Vec::new()), RefCell::new((0, Value::Null)));
+    s.until("full", || {
+        // Asking takes a place for a moment, so that one of these can be refused. The next round makes up for it.
+        taken.borrow_mut().extend((0..64).map(|_| head_only(&s, 1)));
+        *answer.borrow_mut() = s.get("/props");
+        answer.borrow().0 == 503
+    });
+    for path in ["/health", "/v1/health"] {
+        assert_eq!(s.get(path).0, 200, "{path}");
+    }
+    refused(answer.take(), 503, "E7004");
+    drop(taken);
+    s.until("free", || s.get("/props").0 == 200);
+}
+
+#[test]
+fn a_client_that_is_done_sending_still_gets_its_reply() {
+    let s = Server::start(LONG);
+    let done = |word: &str, more: Value| {
+        let c = s.open_chat(word, more);
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        c
+    };
+    let mut first = done("loop", json!({ "stream": true }));
+    wait_for_text(&mut first);
+    // These wait behind the first one. One of the two that are done sending leaves.
+    let mut usual = s.open_chat("hello", json!({}));
+    let (mut stays, leaves) = (done("hello", json!({})), done("hello", json!({})));
+    let mut sign = [0; GO_ON.len()];
+    stays.read_exact(&mut sign).unwrap();
+    assert_eq!(sign, GO_ON);
+    drop(leaves);
+    // No sign goes into a reply that has begun.
+    let mut part = vec![0; 1 << 20];
+    let n = first.read(&mut part).unwrap();
+    assert!(n > 0 && !String::from_utf8_lossy(&part[..n]).contains("Continue"));
+    std::thread::sleep(Duration::from_secs(5));
+    drop(first);
+    assert_eq!(content(&reply(stays).1), "Hello world");
+    // Some clients take an interim reply that they didn't ask for as an error.
+    let mut whole = Vec::new();
+    usual.read_to_end(&mut whole).unwrap();
+    assert!(whole.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&whole));
+    // This one comes after the client that left, which got none.
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+    s.until("logged", || s.log().matches("generated 5 tokens").count() == 3);
+    assert_eq!(s.log().matches("prompt ").count(), 4, "{}", s.log());
+}
+
 #[test]
 fn a_key_keeps_others_out() {
     let s = Server::start_with(256, "127.0.0.1", |mut c| {
@@ -1125,7 +1427,7 @@ fn a_key_keeps_others_out() {
 
 #[test]
 fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
-    let file = |penalty| model_and_numbers(TEMPLATE, &[("general.sampling.penalty_repeat", penalty)]);
+    let file = |penalty| model_and_numbers(TEMPLATE, &[("general.sampling.penalty_repeat", penalty), ("general.sampling.temp", 0.5)]);
     for (penalty, used) in [(1000.0, false), (0.0, false), (f32::NAN, false), (1.5, true)] {
         let s = Server::start_model(256, &file(penalty), "127.0.0.1", |c| c);
         let (status, v) = s.chat("hello", json!({}));
@@ -1135,6 +1437,8 @@ fn a_value_of_the_file_that_no_request_could_have_is_not_used() {
             s.until("warned", warned);
         }
         assert_eq!(warned(), !used, "{}", s.log());
+        let params = &s.get("/props").1["default_generation_settings"]["params"];
+        assert_eq!((&params["repeat_penalty"], &params["temperature"]), (&json!(if used { 1.5 } else { 1.0 }), &json!(0.5)));
     }
 }
 
@@ -1151,6 +1455,29 @@ fn a_client_that_reads_nothing_holds_nobody_up() {
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
     assert!(asked.elapsed() < Duration::from_secs(100), "{:?}", asked.elapsed());
     drop(slow);
+}
+
+/// Nothing is written while the prompt is read, so only the closed connection shows that nobody waits any more.
+#[test]
+fn a_client_that_leaves_during_the_prompt_of_a_stream_stops_it() {
+    let s = Server::start(LONG);
+    let body = chat_body(&format!("{} loop", "x".repeat(LONG - 1000)), json!({ "stream": true })).to_string();
+    for (i, version) in ["1.1", "1.0"].into_iter().enumerate() {
+        let host = format!("{}:{}", s.host, s.port);
+        let head = format!("POST /v1/chat/completions HTTP/{version}\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n", body.len());
+        let mut leaves = s.send((head + &body).as_bytes());
+        let mut seen = Vec::new();
+        while !seen.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            leaves.read_exact(&mut byte).unwrap();
+            seen.extend(byte);
+        }
+        drop(leaves);
+        assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+        // It never came to the first token.
+        s.until("logged", || s.log().matches("generated 5 tokens").count() == i + 1);
+        assert_eq!(s.log().matches("cancelled after 0 tokens").count(), i + 1, "HTTP/{version}: {}", s.log());
+    }
 }
 
 /// A reply that nobody can cancel must not start, so everything that can fail comes before it is in the queue.
@@ -1178,11 +1505,9 @@ fn a_connection_without_a_second_handle_starts_no_reply() {
     let sockets = || handles().filter_map(|e| is_socket(e).then_some(())).count();
     // The connections before this one have ended, and only the listener is left.
     s.until("alone", || sockets() == 1);
-    let mut idle = Vec::new();
-    while open() < HANDLES - 1 {
-        idle.push(s.send(b""));
-        s.until("connected", || sockets() == 1 + idle.len());
-    }
+    // All at once, because the server doesn't keep a silent connection for long.
+    let idle: Vec<_> = (open()..HANDLES - 1).map(|_| s.send(b"")).collect();
+    s.until("connected", || sockets() == 1 + idle.len() && open() == HANDLES - 1);
     let mut lost = s.open_chat("loop", json!({}));
     let end = lost.read(&mut [0; 16]).or_else(|e| if e.kind() == std::io::ErrorKind::ConnectionReset { Ok(0) } else { Err(e) });
     assert_eq!(end.expect("the server closes the connection"), 0, "there was a second handle");
@@ -1256,4 +1581,64 @@ fn answers_at_the_other_names_of_llama_server() {
     let s = Server::start(256);
     assert_eq!(s.get("/models").0, 200);
     assert_eq!(s.post("/chat/completions", chat_body("hello", json!({}))).0, 200);
+}
+
+#[test]
+fn handles_utf8_stop_boundaries_malformed_schemas_and_http_framing() {
+    let s = Server::start(256);
+
+    // Multi-byte UTF-8 ("€" split across <0xE2>, <0x82>, <0xAC>) with stop strings.
+    assert_eq!(pieces(&s.stream("euro", json!({ "stop": ["€6"] })), "content").concat(), "€5");
+    assert_eq!(pieces(&s.stream("euro", json!({ "stop": ["€"] })), "content").concat(), "");
+    assert_eq!(pieces(&s.stream("euro", json!({ "stop": ["€5"] })), "content").concat(), "");
+    let (_, v) = s.chat("euro", json!({ "stop": ["€6"] }));
+    assert_eq!(content(&v), "€5");
+
+    // Malformed json_schema inputs return 400 and leave the server healthy.
+    for (schema, code) in [
+        (json!(123), "E7002"),
+        (json!("not-a-schema"), "E7002"),
+        (json!({ "type": "bogus" }), "E7002"),
+        (json!({ "$ref": "#/does/not/exist" }), "E7003"),
+        (json!({ "type": "object", "properties": 42 }), "E7002"),
+        (json!({ "enum": [] }), "E7002"),
+    ] {
+        refused(s.chat("hello", json!({ "json_schema": schema })), 400, code);
+    }
+    assert_eq!(s.get("/health").0, 200);
+
+    // Malformed HTTP framing: chunked body, duplicate/invalid Content-Length, oversized headers/body.
+    let host = format!("Host: 127.0.0.1:{}", s.port);
+    let raw = |req: &str| reply(s.send(req.as_bytes()));
+    refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")), 411, "E7002");
+    refused(
+        raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}")),
+        400,
+        "E7002",
+    );
+    refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: -1\r\n\r\n")), 400, "E7002");
+    refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: abc\r\n\r\n")), 400, "E7002");
+    refused(raw(&format!("GET /health HTTP/1.1\r\n{host}\r\nX-Pad: {}\r\n\r\n", "a".repeat(16 << 10))), 431, "E7002");
+    let many_headers: String = (0..65).map(|i| format!("X-{i}: v\r\n")).collect();
+    refused(raw(&format!("GET /health HTTP/1.1\r\n{host}\r\n{many_headers}\r\n")), 431, "E7002");
+    refused(raw(&format!("POST /v1/chat/completions HTTP/1.1\r\n{host}\r\nContent-Length: {}\r\n\r\n", (16 << 20) + 1)), 413, "E7002");
+    assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
+}
+
+#[test]
+fn reports_all_timings_and_usage_fields() {
+    let s = Server::start(256);
+    let (status, v) = s.chat("hello", json!({}));
+    assert_eq!(status, 200);
+    let usage = &v["usage"];
+    let prompt_tokens = usage["prompt_tokens"].as_u64().unwrap();
+    let completion_tokens = usage["completion_tokens"].as_u64().unwrap();
+    let total_tokens = usage["total_tokens"].as_u64().unwrap();
+    assert_eq!(total_tokens, prompt_tokens + completion_tokens);
+    let timings = &v["timings"];
+    assert_eq!(timings["prompt_n"].as_u64().unwrap(), prompt_tokens);
+    assert_eq!(timings["predicted_n"].as_u64().unwrap(), completion_tokens);
+    for key in ["prompt_ms", "prompt_per_second", "predicted_ms", "predicted_per_second"] {
+        assert!(timings[key].as_f64().is_some_and(|x| x.is_finite() && x >= 0.0), "{key}: {timings}");
+    }
 }

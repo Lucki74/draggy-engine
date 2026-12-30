@@ -370,4 +370,7 @@ fn a_schema_can_follow_reasoning() {
     assert!(fits(&Split::off(), "12") && !fits(&Split::off(), "<think>a</think>12"));
     assert!(fits(&Split::maybe(&MARKS[0]), "12") && fits(&Split::maybe(&MARKS[0]), "<think>a</think>\n\n12"));
     assert!(fits(&Split::inside(&MARKS[0]), "a</think>12") && !fits(&Split::inside(&MARKS[0]), "12"));
+    let muse = Split::maybe(&MARKS[3]);
+    assert!(fits(&muse, " to=user<|message|>12") && !fits(&muse, "12"));
+    assert!(fits(&muse, " to=self<|message|>a<|eom|><|start|>assistant to=user<|message|>12"));
 }

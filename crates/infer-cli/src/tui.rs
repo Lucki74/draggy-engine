@@ -217,6 +217,8 @@ struct App {
     cursor: usize,
     scroll_up: usize,
     status: String,
+    /// Another model is on its way.
+    loading: bool,
     title: String,
     model: String,
     mode: Mode,
@@ -285,6 +287,7 @@ impl App {
                 "{} new  {} chats  {} palette  {} quit",
                 cfg.keys.new_chat, cfg.keys.chat_picker, cfg.keys.palette, cfg.keys.quit
             ),
+            loading: false,
             title: String::new(),
             model: String::new(),
             mode: Mode::Chat,
@@ -324,6 +327,15 @@ impl App {
         self.status = "thinking…".into();
         self.cancel.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Send(t));
+    }
+
+    /// The status, with the share of the model that is there while one loads.
+    fn shown_status(&self, share: f64) -> String {
+        if self.loading {
+            crate::progress::with_share(&self.status, share)
+        } else {
+            self.status.clone()
+        }
     }
 
     fn why_busy(&self) -> &'static str {
@@ -366,6 +378,7 @@ impl App {
                 }
                 // Nothing else may start until the model is there, or its reply would be taken for over.
                 self.busy = true;
+                self.loading = true;
                 self.status = "loading model…".into();
                 let _ = self.tx.send(Cmd::Model(PathBuf::from(arg)));
             }
@@ -435,6 +448,7 @@ impl App {
             }
             Ev::Error(s) => {
                 self.busy = false;
+                self.loading = false;
                 self.status = s;
             }
             Ev::Unanswered { text, why } => {
@@ -454,6 +468,9 @@ impl App {
                 self.live_answer.clear();
                 self.live_reasoning.clear();
                 self.busy = false;
+                if std::mem::take(&mut self.loading) {
+                    self.status = "model loaded".into();
+                }
                 self.scroll_up = 0;
             }
             Ev::Chats(v) => {
@@ -849,7 +866,10 @@ fn draw(f: &mut Frame, app: &mut App) {
 
     let flags =
         format!("reasoning {}  thinking {}", if app.show_reasoning { "shown" } else { "hidden" }, if app.thinking { "on" } else { "off" });
-    f.render_widget(Paragraph::new(Line::styled(format!(" {}  |  {}", app.status, flags), app.dim())), foot);
+    f.render_widget(
+        Paragraph::new(Line::styled(format!(" {}  |  {}", app.shown_status(infer_core::loading::share()), flags), app.dim())),
+        foot,
+    );
 
     if app.mode != Mode::Chat {
         let popup = centered(area, 60, 14);
@@ -983,11 +1003,17 @@ mod tests {
         let mut app = app(tx);
         app.send_text("/model other.gguf".into());
         assert!(matches!(commands.try_recv(), Ok(Cmd::Model(_))) && app.busy);
+        assert_eq!(app.shown_status(0.429), "loading model… 42%");
         app.send_text("hello".into());
         app.send_text("/model third.gguf".into());
+        assert_eq!(app.shown_status(0.5), format!("{STILL_LOADING} 50%"));
         assert!(commands.try_recv().is_err() && app.status == STILL_LOADING);
         app.on_event(Ev::Loaded { history: Vec::new(), title: String::new(), model: "other".into() });
         assert!(!app.busy);
+        assert_eq!(app.shown_status(0.5), "model loaded");
+        app.send_text("/model third.gguf".into());
+        app.on_event(Ev::Error("no such file".into()));
+        assert_eq!(app.shown_status(0.5), "no such file");
     }
 
     #[test]

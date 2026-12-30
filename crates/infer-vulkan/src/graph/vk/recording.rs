@@ -343,7 +343,7 @@ impl Recording {
                 }
             }
             while !d.get_fence_status(self.fence)? {
-                if start.elapsed() > self.last + POLL_AFTER {
+                if !self.gpu.traits.polls || start.elapsed() > self.last + POLL_AFTER {
                     d.wait_for_fences(&[self.fence], true, u64::MAX)?;
                     break;
                 }

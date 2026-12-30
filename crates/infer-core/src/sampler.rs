@@ -123,6 +123,31 @@ fn best_few(logits: &[f32], k: usize) -> Option<Vec<Cand>> {
     one_answer.then_some(best)
 }
 
+/// Sorts like a stable `sort_by(desc)` of candidates that are in id order, several times faster on a whole vocabulary:
+/// three counting passes over the bits of the score. No score may be NaN.
+fn sort_from_id_order(c: &mut Vec<Cand>) {
+    // Rises as the score falls. Adding zero makes -0 a plain zero, which compares equal to it.
+    let key = |l: f32| {
+        let bits = (l + 0.0).to_bits();
+        !(bits ^ if bits >> 31 == 1 { u32::MAX } else { 1 << 31 })
+    };
+    let mut to = c.clone();
+    for shift in [0, 11, 22] {
+        let digit = |x: &Cand| (key(x.1) >> shift) as usize % 2048;
+        let mut at = [0; 2048];
+        c.iter().for_each(|x| at[digit(x)] += 1);
+        let mut before = 0;
+        for n in &mut at {
+            (*n, before) = (before, before + *n);
+        }
+        for x in c.iter() {
+            to[at[digit(x)]] = *x;
+            at[digit(x)] += 1;
+        }
+        std::mem::swap(c, &mut to);
+    }
+}
+
 /// Probabilities for candidates sorted by descending logit.
 fn softmax(c: &[Cand]) -> Vec<f32> {
     let max = c.first().map(|x| x.1).unwrap_or(0.0);
@@ -251,8 +276,10 @@ impl Sampler {
                 if k > 0 && k < c.len() {
                     c.select_nth_unstable_by(k - 1, desc);
                     c.truncate(k);
+                    c.sort_by(desc);
+                } else {
+                    sort_from_id_order(&mut c);
                 }
-                c.sort_by(desc);
                 c
             }
         };
@@ -303,7 +330,7 @@ impl Sampler {
     }
 
     fn mirostat2(&mut self, mut c: Vec<Cand>) -> u32 {
-        c.sort_by(desc);
+        sort_from_id_order(&mut c);
         let probs = softmax(&c);
         // drop tokens whose surprise exceeds mu, always keeping the best
         let keep = probs.iter().take_while(|p| -p.log2() <= self.mu).count().max(1);
@@ -391,6 +418,31 @@ mod tests {
         l[60] = f32::NAN;
         assert_eq!(argmax(&l), 3);
         assert_eq!(argmax(&[f32::NEG_INFINITY; 20]), 0);
+    }
+
+    #[test]
+    fn counting_passes_order_like_a_stable_sort() {
+        let odd = [0.0, -0.0, 1.0, -1.0, f32::INFINITY, f32::MAX, -f32::MAX, f32::MIN_POSITIVE, -1e-45, 1e-45];
+        let mut state = 1u64;
+        for n in [0, 1, 2, 10, 100, 5000] {
+            // Few different scores make many ties, and any bits make every digit matter.
+            let c: Vec<Cand> = (0..n)
+                .map(|i| {
+                    let r = splitmix(&mut state);
+                    let l = match r % 3 {
+                        0 => odd[(r >> 8) as usize % odd.len()],
+                        1 => f32::from_bits((r >> 32) as u32),
+                        _ => ((r >> 8) % 7) as f32 - 3.0,
+                    };
+                    (i, if l.is_nan() { 2.0 } else { l })
+                })
+                .collect();
+            let (mut counted, mut stable) = (c.clone(), c);
+            sort_from_id_order(&mut counted);
+            stable.sort_by(desc);
+            let bits = |c: &[Cand]| c.iter().map(|x| (x.0, x.1.to_bits())).collect::<Vec<_>>();
+            assert_eq!(bits(&counted), bits(&stable));
+        }
     }
 
     #[test]

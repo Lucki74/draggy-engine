@@ -5,6 +5,7 @@ use crate::error::Result;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 enum Inner {
@@ -101,9 +102,27 @@ impl Bytes {
     pub fn wait_for(&self, start: usize, len: usize) {
         let bytes = self.as_slice();
         let end = start.saturating_add(len).min(bytes.len());
-        for page in bytes[start.min(end)..end].chunks(4096) {
-            std::hint::black_box(page[0]);
-        }
+        let range = &bytes[start.min(end)..end];
+        // Each page costs a fault even when it is cached, so several threads share them. They take small stripes in
+        // order, which keeps a disk that is still reading close to one place.
+        const STRIPE: usize = 2 << 20;
+        let next = AtomicUsize::new(0);
+        let touch = || {
+            while let Some(rest) = range.get(next.fetch_add(STRIPE, Ordering::Relaxed)..).filter(|r| !r.is_empty()) {
+                for page in rest[..STRIPE.min(rest.len())].chunks(4096) {
+                    std::hint::black_box(page[0]);
+                }
+            }
+        };
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = cores.min(8).min(range.len().div_ceil(STRIPE));
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                // A thread that can't be started leaves its share to the others.
+                let _ = std::thread::Builder::new().spawn_scoped(s, touch);
+            }
+            touch();
+        });
     }
 
     /// Fills `out` with the bytes from `start` on. It reads the file and leaves the mapping alone, whose pages come in
@@ -158,6 +177,34 @@ fn read_at(f: &File, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Bytes of this program's working set, or 0 if Windows cannot say. It is here for the `unsafe` the call takes.
+#[cfg(windows)]
+pub(crate) fn working_set() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quotas_and_pagefile: [usize; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, size: u32) -> i32;
+    }
+    let mut counters = Counters::default();
+    let size = std::mem::size_of::<Counters>() as u32;
+    // SAFETY: `Counters` is laid out as PROCESS_MEMORY_COUNTERS and `size` is its size, so the call stays inside it.
+    // The handle of the own process is always valid.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    if ok == 0 {
+        return 0;
+    }
+    counters.working_set as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +238,21 @@ mod tests {
         drop(b);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn waiting_on_several_threads_changes_nothing() {
+        let p = std::env::temp_dir().join(format!("draggy-stripes-{}", std::process::id()));
+        let data: Vec<u8> = (0..(9 << 20) + 7u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        let b = Bytes::open(&p).unwrap();
+        for (start, len) in [(0, data.len()), (4097, 5 << 20), (data.len() - 1, usize::MAX), (data.len() + 1, 1)] {
+            b.read_ahead(start, len);
+            b.wait_for(start, len);
+        }
+        assert!(b.as_slice() == data);
+        drop(b);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! draggy-engine command line.
 
+mod bench;
 mod chat;
 mod models;
 mod offload;
 mod parity;
 mod plain;
+mod progress;
 mod renderer;
 mod serve;
 mod store;
@@ -21,6 +23,7 @@ use infer_core::sampler::{Sampler, SamplerParams};
 use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
+use progress::STDERR;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,10 +122,14 @@ enum Cmd {
         /// Times to run the prompt and the generation. A GPU that sat idle is slower on the first.
         #[arg(long, default_value_t = 1)]
         repeat: usize,
+        /// Compare against a baseline JSON file or shell command using alternating paired runs
+        #[arg(long)]
+        compare: Option<String>,
         /// Then measure how long the GPU works, as a whole and per kernel (whole-token graph only)
         #[arg(long)]
         times: bool,
-        /// Then measure every matrix kernel the card could use for 512 tokens (whole-token graph only)
+        /// Then measure every matrix kernel the card could use for 512 tokens, and copies to the card (whole-token graph
+        /// only)
         #[arg(long)]
         kernels: bool,
     },
@@ -249,26 +256,42 @@ pub fn no_gpu() -> bool {
 pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     let start = Instant::now();
     infer_core::loading::reset();
+    let logs_experts = infer_core::model::expert_log()?.is_some();
     let m = load_on_backend(p)?;
+    if logs_experts && m.hp.n_expert == 0 {
+        eprintln!("DRAGGY_EXPERT_LOG gets no lines from {}, which has no experts", m.name);
+    }
     log::debug!("load: {} ms for the whole model", start.elapsed().as_millis());
     mark("the model is loaded");
     Ok(m)
 }
 
+fn try_graph_backend(kind: &str, no_cuda_graph: bool) -> bool {
+    kind == "vulkan-graph" || ((kind == "cuda" || kind == "auto") && !no_cuda_graph)
+}
+
 fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     let spec = BACKEND.get().map(|s| s.as_str()).unwrap_or("cpu");
     let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
-    if kind == "vulkan-graph" {
+    let try_graph = try_graph_backend(kind, std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_some());
+    if try_graph {
+        let graph_arg = if kind == "vulkan-graph" { arg } else { spec };
         // Opening the card and reading the file's header and vocabulary don't need each other.
-        let (dev, m) = both("open the card", || open_graph(arg), || Model::load(p));
+        let (dev, m) = both("open the card", || open_graph(graph_arg), || Model::load(p));
         let mut m = m?;
         match dev.map_err(LoadError::from).and_then(|d| m.use_graph(d.as_ref())) {
             Ok(name) => {
-                eprintln!("backend: {name} (vulkan-graph)");
+                let tag = if kind == "vulkan-graph" { " (vulkan-graph)" } else { "" };
+                STDERR.say(format_args!("backend: {name}{tag}"));
                 return Ok(Arc::new(m));
             }
-            Err(LoadError::Unsupported(e)) => eprintln!("vulkan-graph cannot run this model: {e}. Using vulkan."),
-            // The vulkan backend would start more work on the same card.
+            Err(LoadError::Unsupported(e)) if kind == "vulkan-graph" => {
+                STDERR.say(format_args!("vulkan-graph cannot run this model: {e}. Using vulkan."))
+            }
+            Err(LoadError::Unsupported(e)) => {
+                log::debug!("graph backend declined ({spec}): {e}");
+            }
+            // The GPU backend would start more work on the same card.
             Err(LoadError::Lost(e)) => {
                 return Err(Error::new(Code::Backend, "the GPU stopped working while the model loaded").with_detail(e))
             }
@@ -277,15 +300,15 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
     let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
     if acc.is_none() && kind == "auto" {
         NO_GPU.store(true, Ordering::Relaxed);
-        eprintln!("backend: cpu, as no GPU could be opened");
+        STDERR.say(format_args!("backend: cpu, as no GPU could be opened"));
     }
     let model = match acc {
         Some(a) => {
-            eprintln!("backend: {}", a.name());
+            STDERR.say(format_args!("backend: {}", a.name()));
             let counted = offload::Counted::new(a);
             let model = Model::load_with(p, Some(counted.clone()));
             if model.is_ok() {
-                eprintln!("backend: {}", counted.summary());
+                STDERR.say(format_args!("backend: {}", counted.summary()));
             }
             model
         }
@@ -297,6 +320,18 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
 /// Opens a GPU that runs whole tokens.
 #[cfg(not(target_os = "macos"))]
 fn open_graph(arg: &str) -> std::result::Result<Arc<dyn GraphDevice>, String> {
+    if let Some(rest) = arg.strip_prefix("cuda") {
+        if std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_some() {
+            return Err("CUDA graph backend disabled by DRAGGY_NO_CUDA_GRAPH".into());
+        }
+        let sel = rest.strip_prefix(':').unwrap_or(rest);
+        return infer_cuda::graph::open(sel);
+    }
+    if arg == "auto" && std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_none() {
+        if let Ok(dev) = infer_cuda::graph::open("auto") {
+            return Ok(dev);
+        }
+    }
     infer_vulkan::graph::open(arg)
 }
 
@@ -528,7 +563,7 @@ fn run() -> Result<()> {
             let n = texts.len();
             eprintln!("{n} texts, {count} tokens in {seconds:.3} s ({:.1} texts/s, {:.0} t/s)", n as f64 / seconds, count as f64 / seconds);
         }
-        Cmd::Bench { c, prompt_len, gen, repeat, times, kernels } => {
+        Cmd::Bench { c, prompt_len, gen, repeat, compare, times, kernels } => {
             setup_threads(c.threads);
             let m = load_model(&c.model)?;
             let n_vocab = m.hp.n_vocab as u32;
@@ -537,13 +572,13 @@ fn run() -> Result<()> {
             mark("the session has its memory");
             let mut sampler = Sampler::new(SamplerParams::greedy());
             println!("model {} ({:.2} GiB)", m.name, m.file_bytes as f64 / 1073741824.0);
-            for i in 0..repeat.max(1) {
+            let mut once = |first: bool| -> Result<bench::Sample> {
                 let _ = s.truncate(0);
                 // ignore end tokens so the run always produces `gen` tokens
                 let t = Instant::now();
                 let mut logits = s.forward(&ids, false)?;
                 let pre = t.elapsed();
-                if i == 0 {
+                if first {
                     println!("first token {} ms after the program started", since_start());
                     mark("the first token");
                 }
@@ -554,8 +589,10 @@ fn run() -> Result<()> {
                     s.forward_into(&[id], false, &mut logits)?;
                 }
                 let dec = t.elapsed();
-                println!("prompt   {:>4} tok  {:>8.1} t/s", prompt_len, prompt_len as f64 / pre.as_secs_f64());
-                println!("generate {:>4} tok  {:>8.1} t/s", gen, gen as f64 / dec.as_secs_f64());
+                let prompt_tok_s = prompt_len as f64 / pre.as_secs_f64();
+                let gen_tok_s = gen as f64 / dec.as_secs_f64();
+                println!("prompt   {:>4} tok  {:>8.1} t/s", prompt_len, prompt_tok_s);
+                println!("generate {:>4} tok  {:>8.1} t/s", gen, gen_tok_s);
                 if let (Some(a), Some(b)) = (before, s.graph_stats()) {
                     let per = |n: u64| n as f64 / gen.max(1) as f64;
                     println!(
@@ -564,12 +601,25 @@ fn run() -> Result<()> {
                         per(b.dispatches - a.dispatches)
                     );
                 }
+                Ok(bench::Sample { prompt_tok_s, gen_tok_s })
+            };
+            if let Some(target) = compare {
+                let mut first = true;
+                bench::compare(&target, repeat.max(1), || {
+                    let res = once(first);
+                    first = false;
+                    res
+                })?;
+            } else {
+                for i in 0..repeat.max(1) {
+                    once(i == 0)?;
+                }
             }
             if times {
                 gpu_times(&mut s, &ids, gen.max(1))?;
             }
             if kernels {
-                println!("each matrix kernel, median:");
+                println!("each matrix kernel and copy to the card, median:");
                 for t in m.measure_kernels()?.ok_or_else(no_graph)? {
                     println!("  {:>9.3} ms {}", t.ms, t.name);
                 }
@@ -596,7 +646,10 @@ fn run() -> Result<()> {
                         .ok_or_else(|| Error::new(Code::NotFound, "no models found; pass a model file or run `models pull`"))?
                 }
             };
-            let m = load_model(&path)?;
+            let m = match std::io::stderr().is_terminal() {
+                true => STDERR.while_loading(infer_core::loading::share, || load_model(&path)),
+                false => load_model(&path),
+            }?;
             let dir = config::data_dir();
             config::ensure_dir(&dir)?;
             let store = store::Store::open(&dir.join("chats.db"))?;
@@ -727,5 +780,17 @@ mod tests {
     #[test]
     fn no_thread_count_and_zero_mean_the_default() {
         assert_eq!([None, Some(0), Some(1), Some(12)].map(|n| thread_count(n, || 6)), [6, 6, 1, 12]);
+    }
+
+    #[test]
+    fn no_cuda_graph_disables_auto_and_cuda_only() {
+        assert!(try_graph_backend("auto", false));
+        assert!(!try_graph_backend("auto", true));
+        assert!(try_graph_backend("cuda", false));
+        assert!(!try_graph_backend("cuda", true));
+        assert!(try_graph_backend("vulkan-graph", false));
+        assert!(try_graph_backend("vulkan-graph", true));
+        assert!(!try_graph_backend("vulkan", false));
+        assert!(!try_graph_backend("cpu", false));
     }
 }

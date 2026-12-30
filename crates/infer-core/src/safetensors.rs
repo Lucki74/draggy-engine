@@ -182,7 +182,8 @@ impl Checkpoint {
         let in_file =
             |file: &str, e: Error| Error { message: format!("{file}: {}", e.message), detail: format!("{file}: {}", e.detail), ..e };
         let index = path.file_name().unwrap_or_default().to_string_lossy();
-        let idx: Value = serde_json::from_slice(&std::fs::read(path)?).map_err(|e| in_file(&index, st_err(format!("header json: {e}"))))?;
+        let raw_idx = read_limited(path, MAX_HEADER).map_err(|e| in_file(&index, e))?;
+        let idx: Value = serde_json::from_slice(&raw_idx).map_err(|e| in_file(&index, st_err(format!("header json: {e}"))))?;
         let wm = idx.get("weight_map").and_then(Value::as_object).ok_or_else(|| in_file(&index, st_err("no weight_map")))?;
         let mut files: Vec<String> = Vec::new();
         let mut weight_map = HashMap::new();
@@ -226,6 +227,18 @@ impl Checkpoint {
         let s = &self.shards[i];
         s.tensor(name).map(|t| (s, t))
     }
+}
+
+/// Reads a file up to `max` bytes, returning an error if it exceeds the limit.
+fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Err(st_err(format!("index file exceeds {max} bytes")));
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -295,5 +308,14 @@ mod tests {
             assert!(message.contains("plain file name"), "{name:?}: {message}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_limited_rejects_oversized_file() {
+        let path = std::env::temp_dir().join(format!("draggy-st-limit-{}.json", std::process::id()));
+        std::fs::write(&path, [b'a'; 16]).unwrap();
+        assert!(read_limited(&path, 8).is_err());
+        assert_eq!(read_limited(&path, 16).unwrap().len(), 16);
+        let _ = std::fs::remove_file(&path);
     }
 }
