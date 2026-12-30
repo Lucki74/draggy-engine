@@ -152,6 +152,7 @@ fn rope_kv_write_ptx(f16: bool, dpos: bool) -> String {
     mov.u32 %r7, %tid.x;
     div.u32 %r8, %r6, %r1;
     add.u32 %r8, %r8, %r4;
+    cvt.rn.f32.u32 %f2, %r8;
     cvt.rn.f64.u32 %fd1, %r8;
     shr.u32 %r9, %r3, 1;
     setp.ne.u32 %p2, %r5, 0;
@@ -169,19 +170,30 @@ fn rope_kv_write_ptx(f16: bool, dpos: bool) -> String {
     add.u64 %rd9, %rd4, %rd8;
     add.u64 %rd8, %rd3, %rd8;
 
+    // Warp 0: K RoPE pairs; warp 1: unrotated K tail; warps 2..3: V copy in parallel.
+    setp.ge.u32 %p1, %r7, 64;
+    @%p1 bra V_START;
+    setp.ge.u32 %p1, %r7, 32;
+    @%p1 bra TAIL_START;
+
     mov.u32 %r10, %r7;
 ROPE_LOOP:
     setp.ge.u32 %p1, %r10, %r9;
-    @%p1 bra ROPE_DONE;
+    @%p1 bra DONE;
     mul.wide.u32 %rd10, %r10, 4;
     add.u64 %rd10, %rd5, %rd10;
     ld.global.f32 %f3, [%rd10];
+    mul.f32 %f4, %f2, %f3;
+    abs.f32 %f13, %f4;
+    setp.le.f32 %p3, %f13, 0f42800000;
+    @%p3 bra ANGLE_OK;
     cvt.f64.f32 %fd2, %f3;
     mul.f64 %fd2, %fd1, %fd2;
     mul.f64 %fd3, %fd2, {inv_2pi};
     cvt.rni.f64.f64 %fd3, %fd3;
     fma.rn.f64 %fd2, %fd3, {neg_2pi}, %fd2;
     cvt.rn.f32.f64 %f4, %fd2;
+ANGLE_OK:
     cos.approx.f32 %f5, %f4;
     sin.approx.f32 %f6, %f4;
     mul.f32 %f5, %f5, %f1;
@@ -217,11 +229,12 @@ ROPE_LOOP:
 
     add.u32 %r10, %r10, 32;
     bra ROPE_LOOP;
-ROPE_DONE:
-    add.u32 %r10, %r7, %r3;
+TAIL_START:
+    sub.u32 %r10, %r7, 32;
+    add.u32 %r10, %r10, %r3;
 TAIL_LOOP:
     setp.ge.u32 %p1, %r10, %r2;
-    @%p1 bra TAIL_DONE;
+    @%p1 bra DONE;
     mul.wide.u32 %rd10, %r10, 4;
     add.u64 %rd11, %rd6, %rd10;
     ld.global.f32 %f7, [%rd11];
@@ -231,8 +244,8 @@ TAIL_LOOP:
     {store_kt}
     add.u32 %r10, %r10, 32;
     bra TAIL_LOOP;
-TAIL_DONE:
-    mov.u32 %r10, %r7;
+V_START:
+    sub.u32 %r10, %r7, 64;
 V_LOOP:
     setp.ge.u32 %p1, %r10, %r2;
     @%p1 bra DONE;
@@ -243,7 +256,7 @@ V_LOOP:
     shl.b64 %rd10, %rd10, {dst_shift};
     add.u64 %rd12, %rd9, %rd10;
     {store_v}
-    add.u32 %r10, %r10, 32;
+    add.u32 %r10, %r10, 64;
     bra V_LOOP;
 DONE:
     ret;
@@ -1271,7 +1284,7 @@ impl AttentionOps {
         ];
         let grid = n.saturating_mul(n_head_kv);
         let func = if f16 { self.rope_kv_write_f16 } else { self.rope_kv_write };
-        if (self.api.launch)(func, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        if (self.api.launch)(func, grid, 1, 1, 128, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("rope_kv_write launch failed".into());
         }
         Ok(())
@@ -1319,7 +1332,7 @@ impl AttentionOps {
         ];
         let grid = n.saturating_mul(n_head_kv);
         let func = if self.f16 { self.rope_kv_write_f16_dpos } else { self.rope_kv_write_dpos };
-        if (self.api.launch)(func, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        if (self.api.launch)(func, grid, 1, 1, 128, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("rope_kv_write_dpos launch failed".into());
         }
         Ok(())
