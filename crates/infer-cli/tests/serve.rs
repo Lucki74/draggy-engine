@@ -639,6 +639,22 @@ fn a_template_gets_tools_as_llama_server_writes_them() {
 }
 
 #[test]
+fn template_switches_are_set_as_llama_server_sets_them() {
+    let switches = "{% if enable_thinking %}think{% else %}plain{% endif %} {{ add_generation_prompt is defined }}";
+    let prompt = |template: &str, more: Value| {
+        let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+        let mut body = json!({ "messages": [{ "role": "user", "content": "x" }] });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", body).1["prompt"].as_str().unwrap().to_string()
+    };
+    assert_eq!(prompt(switches, json!({})), "plain True");
+    assert_eq!(prompt(switches, json!({ "chat_template_kwargs": { "enable_thinking": true } })), "think True");
+    assert_eq!(prompt(switches, json!({ "add_generation_prompt": false })), "plain False");
+    let marked = format!("{switches}{{% if false %}}</think>{{% endif %}}");
+    assert_eq!(prompt(&marked, json!({})), "think True");
+}
+
+#[test]
 fn a_template_gets_messages_the_way_it_reads_them() {
     let start = |template: &str| Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
     let prompt = |s: &Server, messages: Value| {
@@ -1094,7 +1110,7 @@ fn reads_the_messages_and_the_calls_of_muse_glimmer() {
 /// `none` asks for no reasoning, also where a template only knows other words.
 #[test]
 fn a_template_may_not_know_an_effort_of_none() {
-    let template = "{% if reasoning_effort | default('high') not in ['low', 'high'] %}{{ raise_exception('low or high') }}{% endif %}{{ enable_thinking }}";
+    let template = "{% if reasoning_effort | default('high') not in ['low', 'high'] %}{{ raise_exception('low or high') }}{% endif %}{{ enable_thinking }}{% if false %}</think>{% endif %}";
     let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
     let ask =
         |effort: &str| s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }], "reasoning_effort": effort }));

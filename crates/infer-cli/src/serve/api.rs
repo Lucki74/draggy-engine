@@ -572,7 +572,9 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
         thinking = Some(!begun.0.is_empty());
     }
 
-    vars.insert("enable_thinking".into(), json!(thinking.unwrap_or(true)));
+    // As in llama-server a request that says nothing turns thinking on only for a template that can think.
+    let marks = Marks::of(renderer.template().source());
+    vars.insert("enable_thinking".into(), json!(thinking.unwrap_or(marks.is_some())));
     vars.insert("messages".into(), Value::Array(messages.into_iter().map(Value::Object).collect()));
     // A model that may not call a tool is not told about any.
     vars.remove("tools");
@@ -580,7 +582,11 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
         vars.insert("tools".into(), listed(&body["tools"]));
     }
     let ask = continues || flag(body, "add_generation_prompt")?.unwrap_or(true);
-    vars.insert("add_generation_prompt".into(), json!(ask));
+    // llama-server leaves it unset when it is off, and a template can take that to mean on.
+    vars.remove("add_generation_prompt");
+    if ask {
+        vars.insert("add_generation_prompt".into(), json!(true));
+    }
     // Some templates only know the efforts of a model that always thinks.
     let without = (field(&vars, "reasoning_effort").is_some_and(|e| e == "none")).then(|| {
         let mut vars = vars.clone();
@@ -598,7 +604,6 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     if ask && text.ends_with("<turn|>\n") {
         text.push_str("<|turn>model\n");
     }
-    let marks = Marks::of(renderer.template().source());
     let end = text.trim_end();
     let mut split = match marks {
         None => Split::off(),
