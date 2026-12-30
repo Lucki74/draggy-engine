@@ -45,7 +45,7 @@ pub fn supports(ty: GgmlType) -> bool {
 
 /// Returns `true` when `cc` (`major * 10 + minor`) supports `sm_80` FP16 `mma.sync.m16n8k16`.
 pub fn is_available(cc: u32) -> bool {
-    cc >= MIN_CC && std::env::var_os("DRAGGY_CUDA_NO_F16_MMA").is_none()
+    cc >= MIN_CC && std::env::var_os("DRAGGY_CUDA_NO_MMA").is_none() && std::env::var_os("DRAGGY_CUDA_NO_F16_MMA").is_none()
 }
 
 /// PTX for vectorized `f32 -> f16` cast (`count` must be even; 2 elements per thread).

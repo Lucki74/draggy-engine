@@ -36,9 +36,10 @@ fn parse_max_batch(ov: Option<&str>) -> usize {
     ov.and_then(|s| s.trim().parse::<usize>().ok()).filter(|&v| v > 0).map_or(MAX_BATCH, |v| v.min(MAX_BATCH))
 }
 
-fn session_scratch(batch: usize, n_embd: usize, qd: usize, kvd: usize, n_ff: usize, n_vocab: usize) -> Option<([usize; 13], usize)> {
+fn session_scratch(batch: usize, n_embd: usize, qd: usize, kvd: usize, n_ff: usize, n_vocab: usize) -> Option<([usize; 14], usize)> {
     let max_cols = n_embd.max(qd).max(n_ff);
     let q8_bytes = batch.checked_mul(max_cols / 32 + 1)?.checked_mul(ptx::Q8_1_BYTES)?;
+    let f16_bytes = batch.checked_mul(max_cols)?.checked_mul(2)?;
     let scratch = [
         batch.checked_mul(n_embd)?.checked_mul(4)?,  // x
         batch.checked_mul(n_embd)?.checked_mul(4)?,  // norm
@@ -52,6 +53,7 @@ fn session_scratch(batch: usize, n_embd: usize, qd: usize, kvd: usize, n_ff: usi
         batch.checked_mul(n_ff)?.checked_mul(4)?,    // ffn_mid
         batch.checked_mul(n_vocab)?.checked_mul(4)?, // logits
         q8_bytes,                                    // q8 scratch
+        f16_bytes,                                   // f16 activation scratch
         size_of::<u32>(),                            // d_pos scalar
     ];
     let need = scratch.iter().try_fold(0usize, |acc, &b| acc.checked_add(align_up(b.max(1), ALIGN)?))?;
@@ -68,7 +70,7 @@ fn choose_max_batch(
     n_ff: usize,
     n_vocab: usize,
     ov: Option<&str>,
-) -> Result<(usize, [usize; 13], usize), String> {
+) -> Result<(usize, [usize; 14], usize), String> {
     let target = parse_max_batch(ov);
     let floor = target.min(MIN_BATCH);
     let mut batch = target;
@@ -435,7 +437,9 @@ impl GraphDevice for CudaGraphDevice {
             } else {
                 None
             };
-            let mut mode = if matmul.use_mma_tiled() {
+            let mut mode = if matmul.use_f16_mma() {
+                "f16-mma".to_string()
+            } else if matmul.use_mma_tiled() {
                 "mma-tiled".to_string()
             } else if matmul.use_mma() {
                 "mma".to_string()
@@ -506,7 +510,7 @@ impl GraphModel for ModelHandle {
             let stream = Stream::new(m.api.clone(), m.ctx.raw)?;
             let kv = KvCache::new(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)?;
             let alloc = |p: &mut DevPool, b: usize| p.alloc(b).ok_or_else(|| "out of VRAM allocating scratch".to_string());
-            let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, logits, q8) = (
+            let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, logits, q8, x_f16) = (
                 alloc(&mut pool, scratch[0])?,
                 alloc(&mut pool, scratch[1])?,
                 alloc(&mut pool, scratch[2])?,
@@ -519,6 +523,7 @@ impl GraphModel for ModelHandle {
                 alloc(&mut pool, scratch[9])?,
                 alloc(&mut pool, scratch[10])?,
                 alloc(&mut pool, scratch[11])?,
+                alloc(&mut pool, scratch[12])?,
             );
             let d_pos = DeviceScalarU32::new(&mut pool).ok_or_else(|| "out of VRAM allocating d_pos".to_string())?;
             Ok(Box::new(CudaGraphSession {
@@ -543,6 +548,7 @@ impl GraphModel for ModelHandle {
                 ffn_mid,
                 logits,
                 q8,
+                x_f16,
                 max_batch,
                 host_in: vec![0f32; max_batch * m.n_embd],
                 stats: GraphStats::default(),
@@ -583,6 +589,7 @@ struct CudaGraphSession {
     ffn_mid: DevPtr,
     logits: DevPtr,
     q8: DevPtr,
+    x_f16: DevPtr,
     max_batch: usize,
     host_in: Vec<f32>,
     stats: GraphStats,
@@ -755,19 +762,29 @@ impl GraphSession for CudaGraphSession {
             })?;
 
             for (li, l) in m.layers.iter().enumerate() {
+                let qkv_shared_f16 = m.matmul.will_use_f16_mma(l.wq.ty, l.wq.cols, n)
+                    && m.matmul.will_use_f16_mma(l.wk.ty, l.wk.cols, n)
+                    && m.matmul.will_use_f16_mma(l.wv.ty, l.wv.cols, n);
                 let qkv_shared_q8 = m.matmul.will_use_q8(l.wq.ty, l.wq.cols, n)
                     && m.matmul.will_use_q8(l.wk.ty, l.wk.cols, n)
                     && m.matmul.will_use_q8(l.wv.ty, l.wv.cols, n);
                 time_op(timer, stream, times, "qkv", || {
-                    if qkv_shared_q8 {
+                    if qkv_shared_f16 {
+                        m.matmul.cast_f16(stream, self.norm, self.x_f16, d, n)?;
+                        m.matmul.launch_f16(stream, l.wq.ty, l.wq.ptr, self.x_f16, self.q, l.wq.rows, l.wq.cols, n)?;
+                        m.matmul.launch_f16(stream, l.wk.ty, l.wk.ptr, self.x_f16, self.k, l.wk.rows, l.wk.cols, n)?;
+                        m.matmul.launch_f16(stream, l.wv.ty, l.wv.ptr, self.x_f16, self.v, l.wv.rows, l.wv.cols, n)
+                    } else if qkv_shared_q8 {
                         m.matmul.quantize_q8_1(stream, self.norm, self.q8, d, n)?;
                         m.matmul.launch_q8(stream, l.wq.ty, l.wq.ptr, self.q8, self.q, l.wq.rows, l.wq.cols, n)?;
                         m.matmul.launch_q8(stream, l.wk.ty, l.wk.ptr, self.q8, self.k, l.wk.rows, l.wk.cols, n)?;
                         m.matmul.launch_q8(stream, l.wv.ty, l.wv.ptr, self.q8, self.v, l.wv.rows, l.wv.cols, n)
                     } else {
-                        m.matmul.launch(stream, l.wq.ty, l.wq.ptr, self.norm, self.q, self.q8, l.wq.rows, l.wq.cols, n)?;
-                        m.matmul.launch(stream, l.wk.ty, l.wk.ptr, self.norm, self.k, self.q8, l.wk.rows, l.wk.cols, n)?;
-                        m.matmul.launch(stream, l.wv.ty, l.wv.ptr, self.norm, self.v, self.q8, l.wv.rows, l.wv.cols, n)
+                        m.matmul
+                            .launch_with_f16(stream, l.wq.ty, l.wq.ptr, self.norm, self.q, self.q8, self.x_f16, l.wq.rows, l.wq.cols, n)?;
+                        m.matmul
+                            .launch_with_f16(stream, l.wk.ty, l.wk.ptr, self.norm, self.k, self.q8, self.x_f16, l.wk.rows, l.wk.cols, n)?;
+                        m.matmul.launch_with_f16(stream, l.wv.ty, l.wv.ptr, self.norm, self.v, self.q8, self.x_f16, l.wv.rows, l.wv.cols, n)
                     }
                 })?;
                 if let Some(qn) = l.q_norm {
@@ -842,7 +859,18 @@ impl GraphSession for CudaGraphSession {
                     )
                 })?;
                 time_op(timer, stream, times, "wo", || {
-                    m.matmul.launch(stream, l.wo.ty, l.wo.ptr, self.attn_out, self.proj, self.q8, l.wo.rows, l.wo.cols, n)
+                    m.matmul.launch_with_f16(
+                        stream,
+                        l.wo.ty,
+                        l.wo.ptr,
+                        self.attn_out,
+                        self.proj,
+                        self.q8,
+                        self.x_f16,
+                        l.wo.rows,
+                        l.wo.cols,
+                        n,
+                    )
                 })?;
                 if let Some(pn) = l.attn_post_norm {
                     time_op(timer, stream, times, "rmsnorm", || {
@@ -852,15 +880,33 @@ impl GraphSession for CudaGraphSession {
                 time_op(timer, stream, times, "add_rmsnorm", || {
                     m.ops.launch_add_rmsnorm(stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)
                 })?;
+                let gate_up_shared_f16 =
+                    m.matmul.will_use_f16_mma(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_f16_mma(l.up.ty, l.up.cols, n);
                 let gate_up_shared = m.matmul.will_use_q8(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_q8(l.up.ty, l.up.cols, n);
                 time_op(timer, stream, times, "gate_up", || {
-                    if gate_up_shared {
+                    if gate_up_shared_f16 {
+                        m.matmul.cast_f16(stream, self.norm, self.x_f16, d, n)?;
+                        m.matmul.launch_f16(stream, l.gate.ty, l.gate.ptr, self.x_f16, self.gate, l.gate.rows, l.gate.cols, n)?;
+                        m.matmul.launch_f16(stream, l.up.ty, l.up.ptr, self.x_f16, self.up, l.up.rows, l.up.cols, n)
+                    } else if gate_up_shared {
                         m.matmul.quantize_q8_1(stream, self.norm, self.q8, d, n)?;
                         m.matmul.launch_q8(stream, l.gate.ty, l.gate.ptr, self.q8, self.gate, l.gate.rows, l.gate.cols, n)?;
                         m.matmul.launch_q8(stream, l.up.ty, l.up.ptr, self.q8, self.up, l.up.rows, l.up.cols, n)
                     } else {
-                        m.matmul.launch(stream, l.gate.ty, l.gate.ptr, self.norm, self.gate, self.q8, l.gate.rows, l.gate.cols, n)?;
-                        m.matmul.launch(stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, l.up.rows, l.up.cols, n)
+                        m.matmul.launch_with_f16(
+                            stream,
+                            l.gate.ty,
+                            l.gate.ptr,
+                            self.norm,
+                            self.gate,
+                            self.q8,
+                            self.x_f16,
+                            l.gate.rows,
+                            l.gate.cols,
+                            n,
+                        )?;
+                        m.matmul
+                            .launch_with_f16(stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, self.x_f16, l.up.rows, l.up.cols, n)
                     }
                 })?;
                 let glu_name = if m.gelu { "geglu" } else { "swiglu" };
@@ -868,7 +914,18 @@ impl GraphSession for CudaGraphSession {
                     m.ops.launch_glu(stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)
                 })?;
                 time_op(timer, stream, times, "down", || {
-                    m.matmul.launch(stream, l.down.ty, l.down.ptr, self.ffn_mid, self.proj, self.q8, l.down.rows, l.down.cols, n)
+                    m.matmul.launch_with_f16(
+                        stream,
+                        l.down.ty,
+                        l.down.ptr,
+                        self.ffn_mid,
+                        self.proj,
+                        self.q8,
+                        self.x_f16,
+                        l.down.rows,
+                        l.down.cols,
+                        n,
+                    )
                 })?;
                 if let Some(pn) = l.ffn_post_norm {
                     time_op(timer, stream, times, "rmsnorm", || {
@@ -883,7 +940,18 @@ impl GraphSession for CudaGraphSession {
             }
             let (out_n, norm_ptr) = if all { (n, self.norm) } else { (1, self.norm + ((n - 1) * d * 4) as u64) };
             time_op(timer, stream, times, "lm_head", || {
-                m.matmul.launch(stream, m.out.ty, m.out.ptr, norm_ptr, self.logits, self.q8, m.out.rows, m.out.cols, out_n)
+                m.matmul.launch_with_f16(
+                    stream,
+                    m.out.ty,
+                    m.out.ptr,
+                    norm_ptr,
+                    self.logits,
+                    self.q8,
+                    self.x_f16,
+                    m.out.rows,
+                    m.out.cols,
+                    out_n,
+                )
             })?;
             if whole {
                 if let Some(t) = self.timer.as_ref() {
