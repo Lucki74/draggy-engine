@@ -909,23 +909,32 @@ impl GraphSession for CudaGraphSession {
                             .launch_with_f16(stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, self.x_f16, l.up.rows, l.up.cols, n)
                     }
                 })?;
+                let down_f16 = m.matmul.will_use_f16_mma(l.down.ty, l.down.cols, n);
                 let glu_name = if m.gelu { "geglu" } else { "swiglu" };
                 time_op(timer, stream, times, glu_name, || {
-                    m.ops.launch_glu(stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)
+                    if down_f16 {
+                        m.ops.launch_glu_f16(stream, m.gelu, self.gate, self.up, self.x_f16, (n * m.n_ff) as u32)
+                    } else {
+                        m.ops.launch_glu(stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)
+                    }
                 })?;
                 time_op(timer, stream, times, "down", || {
-                    m.matmul.launch_with_f16(
-                        stream,
-                        l.down.ty,
-                        l.down.ptr,
-                        self.ffn_mid,
-                        self.proj,
-                        self.q8,
-                        self.x_f16,
-                        l.down.rows,
-                        l.down.cols,
-                        n,
-                    )
+                    if down_f16 {
+                        m.matmul.launch_f16(stream, l.down.ty, l.down.ptr, self.x_f16, self.proj, l.down.rows, l.down.cols, n)
+                    } else {
+                        m.matmul.launch_with_f16(
+                            stream,
+                            l.down.ty,
+                            l.down.ptr,
+                            self.ffn_mid,
+                            self.proj,
+                            self.q8,
+                            self.x_f16,
+                            l.down.rows,
+                            l.down.cols,
+                            n,
+                        )
+                    }
                 })?;
                 if let Some(pn) = l.ffn_post_norm {
                     time_op(timer, stream, times, "rmsnorm", || {
