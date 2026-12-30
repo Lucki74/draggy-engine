@@ -7,6 +7,7 @@ pub mod capture;
 pub mod gemv;
 pub mod matmul;
 pub mod matmul_mma;
+pub mod matmul_mma_big;
 pub mod matmul_mma_tiled;
 pub mod ops;
 
