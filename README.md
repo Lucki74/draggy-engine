@@ -34,7 +34,12 @@ Llama 3.2 1B in Q4_K_M gets 0.0013. LFM3 1.7B gets 0.0035. My first try with the
 
 Before the engine replaces llama.cpp for a model, it needs to be about as fast, use less memory and give the first word sooner. That's checked per model and per kind of hardware. Even then, llama.cpp only leaves Draggy if everyone involved agrees.
 
-On my numbers so far, reading a prompt on a Ryzen 9 PRO 8945HS goes at 1,072 tokens per second against 888 for llama.cpp at its best setting there, and writing is a tie at 63 and 62. That's Llama 3.2 1B in Q4_K_M. [PLAN.md](PLAN.md) has the ranges and the graphics card results.
+On my numbers so far, reading a prompt goes faster than llama.cpp at its best setting there, and writing is a tie. [PLAN.md](PLAN.md) has the graphics card results.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/speed-dark.svg">
+  <img src=".github/media/speed-light.svg" width="720" alt="Bar charts of tokens per second on a Ryzen 9 PRO 8945HS. Reading a prompt: draggy-engine 1,072, llama.cpp at its fastest setting 888, llama.cpp by default 652. Writing: 63.0, 62.4 and 59.6.">
+</picture>
 
 ## Try it
 
