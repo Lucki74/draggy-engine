@@ -281,10 +281,9 @@ impl Vulkan {
             for from in (0..n).step_by(step) {
                 let m = step.min(n - from);
                 let part = &x[from * cols..(from + m) * cols];
-                if !batch.pieces.is_empty() && !batch.fits(part, rows * m, rows * cols * m, cap) {
-                    if self.finish(st, &mut batch, products).is_none() {
-                        return;
-                    }
+                let full = !batch.pieces.is_empty() && !batch.fits(part, rows * m, rows * cols * m, cap);
+                if full && self.finish(st, &mut batch, products).is_none() {
+                    return;
                 }
                 let t = products[i].id as usize;
                 batch.add(Piece { product: i, t, row0, rows, cols, n: m, from, x: 0, y: 0 }, part);
