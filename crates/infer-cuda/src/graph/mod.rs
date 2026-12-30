@@ -10,14 +10,15 @@ pub mod matmul_mma;
 pub mod matmul_mma_64;
 pub mod matmul_mma_tiled;
 pub mod ops;
+pub mod timing;
 
 use crate::ptx;
 use attention::{kv_total_bytes, AttentionOps, AttnParams, KvCache};
 use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, GraphApi, Stream, ALIGN};
 use capture::{CapturedDecode, DeviceScalarU32, GraphCaptureApi};
 use infer_core::graph::{
-    Decoder, DecoderEntry, DecoderFfn, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, QueryGrowth,
-    StepTime, Timing, Weight,
+    part, Decoder, DecoderEntry, DecoderFfn, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
+    QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use infer_core::loading;
 use infer_core::quant::GgmlType;
@@ -25,6 +26,7 @@ use matmul::MatmulOps;
 use ops::Ops;
 use std::ffi::{c_int, c_void};
 use std::sync::{Arc, Mutex};
+use timing::{drain_times, time_op, EventApi, EventTimer};
 
 const MAX_BATCH: usize = 64;
 
@@ -483,6 +485,7 @@ impl GraphModel for ModelHandle {
                 captured: None,
                 decode_warmed: false,
                 capture_disabled: false,
+                timer: None,
                 stream,
                 pool,
                 model: self.0.clone(),
@@ -502,7 +505,7 @@ impl GraphModel for ModelHandle {
                 q8,
                 host_in: vec![0f32; MAX_BATCH * m.n_embd],
                 stats: GraphStats::default(),
-                timing: Timing::Off,
+                times: Times::new(Timing::Off),
             }))
         }
     }
@@ -519,6 +522,8 @@ struct CudaGraphSession {
     decode_warmed: bool,
     /// Set if `CapturedDecode::capture` fails so subsequent decode tokens run uncaptured.
     capture_disabled: bool,
+    /// Lazily created only when `set_timing` enables `Timing::Whole` or `Timing::Each`.
+    timer: Option<EventTimer>,
     stream: Stream,
     #[allow(dead_code)]
     pool: DevPool,
@@ -539,7 +544,7 @@ struct CudaGraphSession {
     q8: DevPtr,
     host_in: Vec<f32>,
     stats: GraphStats,
-    timing: Timing,
+    times: Times,
 }
 
 impl GraphSession for CudaGraphSession {
@@ -569,7 +574,16 @@ impl GraphSession for CudaGraphSession {
                 return Err("cuCtxSetCurrent failed".into());
             }
             let (d, qd, kvd) = (m.n_embd, m.n_head * m.head_dim, m.n_head_kv * m.head_dim);
-            if let Some(cap_api) = m.capture_api.as_ref().filter(|_| n == 1 && !all && self.decode_warmed && !self.capture_disabled) {
+            let timing = self.times.timing;
+            if timing != Timing::Off && self.timer.is_none() {
+                if let Some(ev_api) = EventApi::load() {
+                    self.timer = Some(EventTimer::new(Arc::new(ev_api))?);
+                }
+            }
+            let whole = timing == Timing::Whole;
+            if let Some(cap_api) =
+                m.capture_api.as_ref().filter(|_| n == 1 && !all && self.decode_warmed && !self.capture_disabled && timing != Timing::Each)
+            {
                 self.d_pos.write_async(&self.stream, pos as u32)?;
                 self.stream.htod_async(self.x, f32_bytes(&self.host_in[..d]))?;
                 let out_buf = self.logits;
@@ -664,7 +678,18 @@ impl GraphSession for CudaGraphSession {
                     }
                 }
                 if let Some(cap) = self.captured.as_mut() {
+                    if whole {
+                        if let Some(t) = self.timer.as_ref() {
+                            t.begin(&self.stream)?;
+                        }
+                    }
                     cap.replay(&self.stream)?;
+                    if whole {
+                        if let Some(t) = self.timer.as_ref() {
+                            let ms = t.finish_ms(&self.stream)?;
+                            self.times.add(part::GPU, ms);
+                        }
+                    }
                     let start = logits.len();
                     logits.resize(start + m.n_vocab, 0.0);
                     self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
@@ -674,108 +699,156 @@ impl GraphSession for CudaGraphSession {
                 }
             }
             self.stream.htod_async(self.x, f32_bytes(&self.host_in[..n * d]))?;
+            if whole {
+                if let Some(t) = self.timer.as_ref() {
+                    t.begin(&self.stream)?;
+                }
+            }
+            let timer = self.timer.as_ref();
+            let stream = &self.stream;
+            let times = &mut self.times;
             let _ = kvd;
-            m.ops.launch_rmsnorm(&self.stream, self.x, m.layers[0].attn_norm, self.norm, d as u32, m.eps, n as u32)?;
+            time_op(timer, stream, times, "rmsnorm", || {
+                m.ops.launch_rmsnorm(stream, self.x, m.layers[0].attn_norm, self.norm, d as u32, m.eps, n as u32)
+            })?;
 
             for (li, l) in m.layers.iter().enumerate() {
                 let qkv_shared_q8 = m.matmul.will_use_q8(l.wq.ty, l.wq.cols, n)
                     && m.matmul.will_use_q8(l.wk.ty, l.wk.cols, n)
                     && m.matmul.will_use_q8(l.wv.ty, l.wv.cols, n);
-                if qkv_shared_q8 {
-                    m.matmul.quantize_q8_1(&self.stream, self.norm, self.q8, d, n)?;
-                    m.matmul.launch_q8(&self.stream, l.wq.ty, l.wq.ptr, self.q8, self.q, l.wq.rows, l.wq.cols, n)?;
-                    m.matmul.launch_q8(&self.stream, l.wk.ty, l.wk.ptr, self.q8, self.k, l.wk.rows, l.wk.cols, n)?;
-                    m.matmul.launch_q8(&self.stream, l.wv.ty, l.wv.ptr, self.q8, self.v, l.wv.rows, l.wv.cols, n)?;
-                } else {
-                    m.matmul.launch(&self.stream, l.wq.ty, l.wq.ptr, self.norm, self.q, self.q8, l.wq.rows, l.wq.cols, n)?;
-                    m.matmul.launch(&self.stream, l.wk.ty, l.wk.ptr, self.norm, self.k, self.q8, l.wk.rows, l.wk.cols, n)?;
-                    m.matmul.launch(&self.stream, l.wv.ty, l.wv.ptr, self.norm, self.v, self.q8, l.wv.rows, l.wv.cols, n)?;
-                }
+                time_op(timer, stream, times, "qkv", || {
+                    if qkv_shared_q8 {
+                        m.matmul.quantize_q8_1(stream, self.norm, self.q8, d, n)?;
+                        m.matmul.launch_q8(stream, l.wq.ty, l.wq.ptr, self.q8, self.q, l.wq.rows, l.wq.cols, n)?;
+                        m.matmul.launch_q8(stream, l.wk.ty, l.wk.ptr, self.q8, self.k, l.wk.rows, l.wk.cols, n)?;
+                        m.matmul.launch_q8(stream, l.wv.ty, l.wv.ptr, self.q8, self.v, l.wv.rows, l.wv.cols, n)
+                    } else {
+                        m.matmul.launch(stream, l.wq.ty, l.wq.ptr, self.norm, self.q, self.q8, l.wq.rows, l.wq.cols, n)?;
+                        m.matmul.launch(stream, l.wk.ty, l.wk.ptr, self.norm, self.k, self.q8, l.wk.rows, l.wk.cols, n)?;
+                        m.matmul.launch(stream, l.wv.ty, l.wv.ptr, self.norm, self.v, self.q8, l.wv.rows, l.wv.cols, n)
+                    }
+                })?;
                 if let Some(qn) = l.q_norm {
-                    m.ops.launch_rmsnorm(&self.stream, self.q, qn, self.q, m.head_dim as u32, m.eps, (n * m.n_head) as u32)?;
+                    time_op(timer, stream, times, "rmsnorm", || {
+                        m.ops.launch_rmsnorm(stream, self.q, qn, self.q, m.head_dim as u32, m.eps, (n * m.n_head) as u32)
+                    })?;
                 }
                 if let Some(kn) = l.k_norm {
-                    m.ops.launch_rmsnorm(&self.stream, self.k, kn, self.k, m.head_dim as u32, m.eps, (n * m.n_head_kv) as u32)?;
+                    time_op(timer, stream, times, "rmsnorm", || {
+                        m.ops.launch_rmsnorm(stream, self.k, kn, self.k, m.head_dim as u32, m.eps, (n * m.n_head_kv) as u32)
+                    })?;
                 }
                 let view = &m.views[l.view];
-                m.ops.launch_rope(
-                    &self.stream,
-                    self.q,
-                    view.inv_freq,
-                    m.n_head as u32,
-                    m.head_dim as u32,
-                    view.n_rot as u32,
-                    pos as u32,
-                    view.rope_mscale,
-                    m.halves,
-                    n as u32,
-                )?;
+                time_op(timer, stream, times, "rope", || {
+                    m.ops.launch_rope(
+                        stream,
+                        self.q,
+                        view.inv_freq,
+                        m.n_head as u32,
+                        m.head_dim as u32,
+                        view.n_rot as u32,
+                        pos as u32,
+                        view.rope_mscale,
+                        m.halves,
+                        n as u32,
+                    )
+                })?;
                 if let Some(qg) = m.query_growth {
                     let f = qg.at(pos);
                     if (f - 1.0).abs() > f32::EPSILON {
-                        m.ops.launch_scale(&self.stream, self.q, self.q, f, (n * qd) as u32)?;
+                        m.ops.launch_scale(stream, self.q, self.q, f, (n * qd) as u32)?;
                     }
                 }
                 let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
-                m.attn.launch_rope_kv_write(
-                    &self.stream,
-                    self.k,
-                    self.v,
-                    kc,
-                    vc,
-                    view.inv_freq,
-                    m.n_head_kv as u32,
-                    m.head_dim as u32,
-                    view.n_rot as u32,
-                    pos as u32,
-                    view.rope_mscale,
-                    m.halves,
-                    n as u32,
-                    self.kv.n_ctx() as u32,
-                )?;
-                m.attn.launch_gqa(
-                    &self.stream,
-                    self.q,
-                    kc,
-                    vc,
-                    self.attn_out,
-                    AttnParams {
-                        n_head: m.n_head as u32,
-                        n_head_kv: m.n_head_kv as u32,
-                        head_dim: m.head_dim as u32,
-                        pos0: pos as u32,
-                        n: n as u32,
-                        n_ctx: self.kv.n_ctx() as u32,
-                        attn_scale: m.attn_scale,
-                        attn_softcap: m.attn_softcap,
-                        window: view.window,
-                        gated: false,
-                    },
-                )?;
-                m.matmul.launch(&self.stream, l.wo.ty, l.wo.ptr, self.attn_out, self.proj, self.q8, l.wo.rows, l.wo.cols, n)?;
+                time_op(timer, stream, times, "rope_kv_write", || {
+                    m.attn.launch_rope_kv_write(
+                        stream,
+                        self.k,
+                        self.v,
+                        kc,
+                        vc,
+                        view.inv_freq,
+                        m.n_head_kv as u32,
+                        m.head_dim as u32,
+                        view.n_rot as u32,
+                        pos as u32,
+                        view.rope_mscale,
+                        m.halves,
+                        n as u32,
+                        self.kv.n_ctx() as u32,
+                    )
+                })?;
+                time_op(timer, stream, times, "gqa", || {
+                    m.attn.launch_gqa(
+                        stream,
+                        self.q,
+                        kc,
+                        vc,
+                        self.attn_out,
+                        AttnParams {
+                            n_head: m.n_head as u32,
+                            n_head_kv: m.n_head_kv as u32,
+                            head_dim: m.head_dim as u32,
+                            pos0: pos as u32,
+                            n: n as u32,
+                            n_ctx: self.kv.n_ctx() as u32,
+                            attn_scale: m.attn_scale,
+                            attn_softcap: m.attn_softcap,
+                            window: view.window,
+                            gated: false,
+                        },
+                    )
+                })?;
+                time_op(timer, stream, times, "wo", || {
+                    m.matmul.launch(stream, l.wo.ty, l.wo.ptr, self.attn_out, self.proj, self.q8, l.wo.rows, l.wo.cols, n)
+                })?;
                 if let Some(pn) = l.attn_post_norm {
-                    m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                    time_op(timer, stream, times, "rmsnorm", || {
+                        m.ops.launch_rmsnorm(stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)
+                    })?;
                 }
-                m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)?;
-                if m.matmul.will_use_q8(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_q8(l.up.ty, l.up.cols, n) {
-                    m.matmul.quantize_q8_1(&self.stream, self.norm, self.q8, d, n)?;
-                    m.matmul.launch_q8(&self.stream, l.gate.ty, l.gate.ptr, self.q8, self.gate, l.gate.rows, l.gate.cols, n)?;
-                    m.matmul.launch_q8(&self.stream, l.up.ty, l.up.ptr, self.q8, self.up, l.up.rows, l.up.cols, n)?;
-                } else {
-                    m.matmul.launch(&self.stream, l.gate.ty, l.gate.ptr, self.norm, self.gate, self.q8, l.gate.rows, l.gate.cols, n)?;
-                    m.matmul.launch(&self.stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, l.up.rows, l.up.cols, n)?;
-                }
-                m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)?;
-                m.matmul.launch(&self.stream, l.down.ty, l.down.ptr, self.ffn_mid, self.proj, self.q8, l.down.rows, l.down.cols, n)?;
+                time_op(timer, stream, times, "add_rmsnorm", || {
+                    m.ops.launch_add_rmsnorm(stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)
+                })?;
+                let gate_up_shared = m.matmul.will_use_q8(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_q8(l.up.ty, l.up.cols, n);
+                time_op(timer, stream, times, "gate_up", || {
+                    if gate_up_shared {
+                        m.matmul.quantize_q8_1(stream, self.norm, self.q8, d, n)?;
+                        m.matmul.launch_q8(stream, l.gate.ty, l.gate.ptr, self.q8, self.gate, l.gate.rows, l.gate.cols, n)?;
+                        m.matmul.launch_q8(stream, l.up.ty, l.up.ptr, self.q8, self.up, l.up.rows, l.up.cols, n)
+                    } else {
+                        m.matmul.launch(stream, l.gate.ty, l.gate.ptr, self.norm, self.gate, self.q8, l.gate.rows, l.gate.cols, n)?;
+                        m.matmul.launch(stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, l.up.rows, l.up.cols, n)
+                    }
+                })?;
+                let glu_name = if m.gelu { "geglu" } else { "swiglu" };
+                time_op(timer, stream, times, glu_name, || {
+                    m.ops.launch_glu(stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)
+                })?;
+                time_op(timer, stream, times, "down", || {
+                    m.matmul.launch(stream, l.down.ty, l.down.ptr, self.ffn_mid, self.proj, self.q8, l.down.rows, l.down.cols, n)
+                })?;
                 if let Some(pn) = l.ffn_post_norm {
-                    m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                    time_op(timer, stream, times, "rmsnorm", || {
+                        m.ops.launch_rmsnorm(stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)
+                    })?;
                 }
                 let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
-                m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, next_norm, self.norm, d as u32, m.eps, n as u32)?;
+                let label = if li + 1 == m.layers.len() { "add_out_norm" } else { "add_rmsnorm" };
+                time_op(timer, stream, times, label, || {
+                    m.ops.launch_add_rmsnorm(stream, self.x, self.proj, next_norm, self.norm, d as u32, m.eps, n as u32)
+                })?;
             }
-
             let (out_n, norm_ptr) = if all { (n, self.norm) } else { (1, self.norm + ((n - 1) * d * 4) as u64) };
-            m.matmul.launch(&self.stream, m.out.ty, m.out.ptr, norm_ptr, self.logits, self.q8, m.out.rows, m.out.cols, out_n)?;
+            time_op(timer, stream, times, "lm_head", || {
+                m.matmul.launch(stream, m.out.ty, m.out.ptr, norm_ptr, self.logits, self.q8, m.out.rows, m.out.cols, out_n)
+            })?;
+            if whole {
+                if let Some(t) = self.timer.as_ref() {
+                    let ms = t.finish_ms(stream)?;
+                    times.add(part::GPU, ms);
+                }
+            }
             let start = logits.len();
             logits.resize(start + out_n * m.n_vocab, 0.0);
             self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
@@ -794,11 +867,11 @@ impl GraphSession for CudaGraphSession {
     }
 
     fn set_timing(&mut self, timing: Timing) {
-        self.timing = timing;
+        self.times = Times::new(timing);
     }
 
     fn take_times(&mut self) -> Vec<StepTime> {
-        Vec::new()
+        drain_times(&mut self.times)
     }
 }
 
