@@ -102,7 +102,14 @@ pub fn own_memory() -> u64 {
 }
 
 /// Bytes of memory this program takes up now, or 0 if nobody can say.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn own_memory() -> u64 {
+    // sysinfo takes over 10 ms here, and the template renderer asks after every request.
+    crate::mmap::working_set()
+}
+
+/// Bytes of memory this program takes up now, or 0 if nobody can say.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn own_memory() -> u64 {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
     let Ok(me) = sysinfo::get_current_pid() else { return 0 };
@@ -150,5 +157,15 @@ mod tests {
         let after = own_memory();
         assert!(before > 0 && after > before + (100 << 20), "{before} {after}");
         drop(used);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn own_memory_is_quick_enough_for_every_request() {
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(own_memory() > 0);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
     }
 }
