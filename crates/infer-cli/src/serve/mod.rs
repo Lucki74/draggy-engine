@@ -1380,7 +1380,7 @@ mod tests {
                 if let Some(mut client) = client {
                     let mut got = String::new();
                     client.read_to_string(&mut got).unwrap();
-                    let rest = got.strip_prefix("3\r\n:\n\n\r\n").expect("a comment");
+                    let rest = got.strip_prefix(&"3\r\n:\n\n\r\n".repeat(2)).expect("two comments");
                     assert!(!rest.contains("\n:") && rest.contains("made up") && rest.ends_with("\r\n0\r\n\r\n"), "{got}");
                 }
             });
