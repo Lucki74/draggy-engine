@@ -292,6 +292,9 @@ impl ChatTemplate {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_function("strftime_now", |fmt: String| -> String { strftime(&fmt) });
+        // llama-server gives every template the date under these names. Llama 3 writes it into its system prompt.
+        env.add_global("date_string", strftime("%d %b %Y"));
+        env.add_global("datetime", strftime("%b %d %Y"));
         // Those whose work grows with the value they get.
         for (name, filter) in [
             ("dictsort", JVal::from_function(filters::dictsort)),
@@ -513,6 +516,15 @@ mod tests {
         let src = "{{ 7 * 3 / 2*4 ** 2 }} {{ 'ab'*2 }} {{ '-' * -1 }}{{ 2 * [1, 'é'] }} {{ 1.5*3 * -2 }} {{ dict(a=2)['a'] * 2 }}";
         let text = ChatTemplate::new(src, "", "").unwrap().render(&[], false, None).unwrap();
         assert_eq!(text, "168.0 abab [1, 'é', 1, 'é'] -9.0 4");
+    }
+
+    #[test]
+    fn knows_the_date_as_llama_server_tells_it() {
+        let t = ChatTemplate::new("{{ date_string }}|{{ datetime }}", "", "").unwrap();
+        let now = [strftime("%d %b %Y"), strftime("%b %d %Y")].join("|");
+        assert_eq!(t.render(&[], false, None).unwrap(), now);
+        // A request can name its own.
+        assert_eq!(t.render_with(context! { date_string => "a", datetime => "b" }).unwrap(), "a|b");
     }
 
     #[test]
