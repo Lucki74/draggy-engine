@@ -15,6 +15,7 @@ log.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+half.workspace = true
 wgpu = { version = "31", default-features = false, features = ["vulkan", "wgsl"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
