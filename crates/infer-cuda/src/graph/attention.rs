@@ -459,31 +459,250 @@ fn causal_gqa_fast_ptx(f16: bool, dpos: bool) -> String {
     let kv_shift = if f16 { 1 } else { 2 };
     let kv_elem = if f16 { 2 } else { 4 };
     let h_decl = if f16 { "\n    .reg .b16 %h<4>;" } else { "" };
-    let load_kv = if f16 {
-        "@%p5 ld.global.v2.u32 {%r29, %r30}, [%rd10];\n    \
-         mov.b32 {%h0, %h1}, %r29;\n    \
-         mov.b32 {%h2, %h3}, %r30;\n    \
-         cvt.f32.f16 %f18, %h0;\n    \
-         cvt.f32.f16 %f19, %h1;\n    \
-         cvt.f32.f16 %f20, %h2;\n    \
-         cvt.f32.f16 %f21, %h3;"
+    let r_count = if f16 { 38 } else { 32 };
+    let rd_count = if f16 { 20 } else { 19 };
+    let p_count = if f16 { 11 } else { 10 };
+    let load_kv = "@%p5 ld.global.v4.f32 {%f18, %f19, %f20, %f21}, [%rd10];";
+    let load_v = "@%p5 ld.global.v4.f32 {%f18, %f19, %f20, %f21}, [%rd11];";
+    let pos_loop = if f16 {
+        r#"    // Hoist K/V base pointers and 8-position stride outside POS_LOOP.
+    add.u32 %r23, %r19, %r21;
+    setp.ge.u32 %p7, %r23, %r18;
+    @%p7 bra POS_DONE;
+
+    mul.wide.u32 %rd8, %r23, %r15;
+    mul.wide.u32 %rd9, %r14, %r3;
+    add.u64 %rd8, %rd8, %rd9;
+    shl.b64 %rd8, %rd8, 1;
+    add.u64 %rd10, %rd2, %rd8;
+    add.u64 %rd10, %rd10, %rd18;
+    add.u64 %rd11, %rd3, %rd8;
+    add.u64 %rd11, %rd11, %rd18;
+
+    mul.wide.u32 %rd19, %r15, 16;
+
+    // Zero packed K/V buffers so inactive lanes (%p5 == false) unpack to +0.0f.
+    mov.b32 %r29, 0;
+    mov.b32 %r30, 0;
+    mov.b32 %r32, 0;
+    mov.b32 %r33, 0;
+    mov.b32 %r34, 0;
+    mov.b32 %r35, 0;
+    mov.b32 %r36, 0;
+    mov.b32 %r37, 0;
+
+    // Prologue: issue both K(pos) and V(pos) v2.u32 loads up front.
+    @%p5 ld.global.v2.u32 {%r29, %r30}, [%rd10];
+    @%p5 ld.global.v2.u32 {%r34, %r35}, [%rd11];
+POS_LOOP:
+    // Software-pipelined prefetch: issue K/V for next_pos = pos + 8 while computing pos.
+    add.u32 %r31, %r23, 8;
+    setp.lt.u32 %p10, %r31, %r18;
+    and.pred %p9, %p5, %p10;
+    add.u64 %rd10, %rd10, %rd19;
+    add.u64 %rd11, %rd11, %rd19;
+    @%p9 ld.global.v2.u32 {%r32, %r33}, [%rd10];
+    @%p9 ld.global.v2.u32 {%r36, %r37}, [%rd11];
+
+    mov.b32 {%h0, %h1}, %r29;
+    mov.b32 {%h2, %h3}, %r30;
+    cvt.f32.f16 %f18, %h0;
+    cvt.f32.f16 %f19, %h1;
+    cvt.f32.f16 %f20, %h2;
+    cvt.f32.f16 %f21, %h3;
+
+    mul.f32 %f5, %f10, %f18;
+    fma.rn.f32 %f5, %f11, %f19, %f5;
+    fma.rn.f32 %f5, %f12, %f20, %f5;
+    fma.rn.f32 %f5, %f13, %f21, %f5;
+
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 16, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 8, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 4, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 2, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 1, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.idx.b32 %r26, %r25, 0, 31, -1;
+    mov.b32 %f5, %r26;
+
+    mul.f32 %f5, %f5, %f1;
+    @!%p6 bra NO_CAP;
+    div.rn.f32 %f8, %f5, %f2;
+    abs.f32 %f9, %f8;
+    mul.f32 %f9, %f9, __NEG_2LOG2E__;
+    ex2.approx.f32 %f9, %f9;
+    sub.f32 %f22, 0f3F800000, %f9;
+    add.f32 %f23, 0f3F800000, %f9;
+    div.rn.f32 %f22, %f22, %f23;
+    neg.f32 %f24, %f22;
+    setp.lt.f32 %p8, %f8, 0f00000000;
+    selp.f32 %f22, %f24, %f22, %p8;
+    mul.f32 %f5, %f2, %f22;
+NO_CAP:
+    max.f32 %f25, %f3, %f5;
+    setp.ne.u32 %p8, %r24, 0;
+    sub.f32 %f26, %f3, %f25;
+    mul.f32 %f26, %f26, __LOG2E__;
+    ex2.approx.f32 %f26, %f26;
+    selp.f32 %f26, 0f00000000, %f26, %p8;
+
+    sub.f32 %f27, %f5, %f25;
+    mul.f32 %f27, %f27, __LOG2E__;
+    ex2.approx.f32 %f27, %f27;
+
+    fma.rn.f32 %f4, %f4, %f26, %f27;
+    mov.f32 %f3, %f25;
+    mov.u32 %r24, 0;
+
+    mov.b32 {%h0, %h1}, %r34;
+    mov.b32 {%h2, %h3}, %r35;
+    cvt.f32.f16 %f18, %h0;
+    cvt.f32.f16 %f19, %h1;
+    cvt.f32.f16 %f20, %h2;
+    cvt.f32.f16 %f21, %h3;
+
+    mul.f32 %f14, %f14, %f26;
+    fma.rn.f32 %f14, %f18, %f27, %f14;
+    mul.f32 %f15, %f15, %f26;
+    fma.rn.f32 %f15, %f19, %f27, %f15;
+    mul.f32 %f16, %f16, %f26;
+    fma.rn.f32 %f16, %f20, %f27, %f16;
+    mul.f32 %f17, %f17, %f26;
+    fma.rn.f32 %f17, %f21, %f27, %f17;
+
+    @!%p10 bra POS_DONE;
+    mov.u32 %r23, %r31;
+    mov.b32 %r29, %r32;
+    mov.b32 %r30, %r33;
+    mov.b32 %r34, %r36;
+    mov.b32 %r35, %r37;
+    bra POS_LOOP;"#
     } else {
-        "@%p5 ld.global.v4.f32 {%f18, %f19, %f20, %f21}, [%rd10];"
-    };
-    let load_v = if f16 {
-        "@%p5 ld.global.v2.u32 {%r29, %r30}, [%rd11];\n    \
-         mov.b32 {%h0, %h1}, %r29;\n    \
-         mov.b32 {%h2, %h3}, %r30;\n    \
-         cvt.f32.f16 %f18, %h0;\n    \
-         cvt.f32.f16 %f19, %h1;\n    \
-         cvt.f32.f16 %f20, %h2;\n    \
-         cvt.f32.f16 %f21, %h3;"
-    } else {
-        "@%p5 ld.global.v4.f32 {%f18, %f19, %f20, %f21}, [%rd11];"
+        r#"    add.u32 %r23, %r19, %r21;
+POS_LOOP:
+    setp.ge.u32 %p7, %r23, %r18;
+    @%p7 bra POS_DONE;
+
+    // K/V vector address for (pos=%r23, kv_head=%r14, d_base=%r22).
+    mul.wide.u32 %rd8, %r23, %r15;
+    mul.wide.u32 %rd9, %r14, %r3;
+    add.u64 %rd8, %rd8, %rd9;
+    shl.b64 %rd8, %rd8, __KV_SHIFT__;
+    add.u64 %rd10, %rd2, %rd8;
+    add.u64 %rd10, %rd10, %rd18;
+    add.u64 %rd11, %rd3, %rd8;
+    add.u64 %rd11, %rd11, %rd18;
+
+    mov.b32 %r29, 0;
+    mov.b32 %r30, 0;
+    mov.f32 %f18, 0f00000000;
+    mov.f32 %f19, 0f00000000;
+    mov.f32 %f20, 0f00000000;
+    mov.f32 %f21, 0f00000000;
+    __LOAD_KV__
+
+    mul.f32 %f5, %f10, %f18;
+    fma.rn.f32 %f5, %f11, %f19, %f5;
+    fma.rn.f32 %f5, %f12, %f20, %f5;
+    fma.rn.f32 %f5, %f13, %f21, %f5;
+
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 16, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 8, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 4, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 2, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.down.b32 %r26, %r25, 1, 31, -1;
+    mov.b32 %f6, %r26;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r25, %f5;
+    shfl.sync.idx.b32 %r26, %r25, 0, 31, -1;
+    mov.b32 %f5, %r26;
+
+    mul.f32 %f5, %f5, %f1;
+    @!%p6 bra NO_CAP;
+    div.rn.f32 %f8, %f5, %f2;
+    abs.f32 %f9, %f8;
+    mul.f32 %f9, %f9, __NEG_2LOG2E__;
+    ex2.approx.f32 %f9, %f9;
+    sub.f32 %f22, 0f3F800000, %f9;
+    add.f32 %f23, 0f3F800000, %f9;
+    div.rn.f32 %f22, %f22, %f23;
+    neg.f32 %f24, %f22;
+    setp.lt.f32 %p8, %f8, 0f00000000;
+    selp.f32 %f22, %f24, %f22, %p8;
+    mul.f32 %f5, %f2, %f22;
+NO_CAP:
+    max.f32 %f25, %f3, %f5;
+    setp.ne.u32 %p8, %r24, 0;
+    sub.f32 %f26, %f3, %f25;
+    mul.f32 %f26, %f26, __LOG2E__;
+    ex2.approx.f32 %f26, %f26;
+    selp.f32 %f26, 0f00000000, %f26, %p8;
+
+    sub.f32 %f27, %f5, %f25;
+    mul.f32 %f27, %f27, __LOG2E__;
+    ex2.approx.f32 %f27, %f27;
+
+    fma.rn.f32 %f4, %f4, %f26, %f27;
+    mov.f32 %f3, %f25;
+    mov.u32 %r24, 0;
+
+    mov.b32 %r29, 0;
+    mov.b32 %r30, 0;
+    mov.f32 %f18, 0f00000000;
+    mov.f32 %f19, 0f00000000;
+    mov.f32 %f20, 0f00000000;
+    mov.f32 %f21, 0f00000000;
+    __LOAD_V__
+
+    mul.f32 %f14, %f14, %f26;
+    fma.rn.f32 %f14, %f18, %f27, %f14;
+    mul.f32 %f15, %f15, %f26;
+    fma.rn.f32 %f15, %f19, %f27, %f15;
+    mul.f32 %f16, %f16, %f26;
+    fma.rn.f32 %f16, %f20, %f27, %f16;
+    mul.f32 %f17, %f17, %f26;
+    fma.rn.f32 %f17, %f21, %f27, %f17;
+
+    add.u32 %r23, %r23, 8;
+    bra POS_LOOP;"#
     };
     let log2e = f32_hex(std::f32::consts::LOG2_E);
     let neg_2log2e = f32_hex(-2.0_f32 * std::f32::consts::LOG2_E);
     let neg_log2e = f32_hex(-std::f32::consts::LOG2_E);
+    let pos_loop = pos_loop
+        .replace("__KV_SHIFT__", &kv_shift.to_string())
+        .replace("__LOAD_KV__", load_kv)
+        .replace("__LOAD_V__", load_v)
+        .replace("__LOG2E__", &log2e)
+        .replace("__NEG_2LOG2E__", &neg_2log2e);
     format!(
         r#".version 7.0
 .target sm_52
@@ -507,9 +726,9 @@ fn causal_gqa_fast_ptx(f16: bool, dpos: bool) -> String {
     .param .u32 pgated
 )
 {{
-    .reg .pred %p<10>;
-    .reg .b32 %r<32>;
-    .reg .b64 %rd<19>;
+    .reg .pred %p<{p_count}>;
+    .reg .b32 %r<{r_count}>;
+    .reg .b64 %rd<{rd_count}>;
     .reg .f32 %f<36>;{h_decl}
 
     ld.param.u64 %rd1, [pq];
@@ -590,106 +809,7 @@ fn causal_gqa_fast_ptx(f16: bool, dpos: bool) -> String {
     mov.u32 %r24, 1;
     setp.ne.f32 %p6, %f2, 0f00000000;
 
-    add.u32 %r23, %r19, %r21;
-POS_LOOP:
-    setp.ge.u32 %p7, %r23, %r18;
-    @%p7 bra POS_DONE;
-
-    // K/V vector address for (pos=%r23, kv_head=%r14, d_base=%r22).
-    mul.wide.u32 %rd8, %r23, %r15;
-    mul.wide.u32 %rd9, %r14, %r3;
-    add.u64 %rd8, %rd8, %rd9;
-    shl.b64 %rd8, %rd8, {kv_shift};
-    add.u64 %rd10, %rd2, %rd8;
-    add.u64 %rd10, %rd10, %rd18;
-    add.u64 %rd11, %rd3, %rd8;
-    add.u64 %rd11, %rd11, %rd18;
-
-    mov.b32 %r29, 0;
-    mov.b32 %r30, 0;
-    mov.f32 %f18, 0f00000000;
-    mov.f32 %f19, 0f00000000;
-    mov.f32 %f20, 0f00000000;
-    mov.f32 %f21, 0f00000000;
-    {load_kv}
-
-    mul.f32 %f5, %f10, %f18;
-    fma.rn.f32 %f5, %f11, %f19, %f5;
-    fma.rn.f32 %f5, %f12, %f20, %f5;
-    fma.rn.f32 %f5, %f13, %f21, %f5;
-
-    mov.b32 %r25, %f5;
-    shfl.sync.down.b32 %r26, %r25, 16, 31, -1;
-    mov.b32 %f6, %r26;
-    add.f32 %f5, %f5, %f6;
-    mov.b32 %r25, %f5;
-    shfl.sync.down.b32 %r26, %r25, 8, 31, -1;
-    mov.b32 %f6, %r26;
-    add.f32 %f5, %f5, %f6;
-    mov.b32 %r25, %f5;
-    shfl.sync.down.b32 %r26, %r25, 4, 31, -1;
-    mov.b32 %f6, %r26;
-    add.f32 %f5, %f5, %f6;
-    mov.b32 %r25, %f5;
-    shfl.sync.down.b32 %r26, %r25, 2, 31, -1;
-    mov.b32 %f6, %r26;
-    add.f32 %f5, %f5, %f6;
-    mov.b32 %r25, %f5;
-    shfl.sync.down.b32 %r26, %r25, 1, 31, -1;
-    mov.b32 %f6, %r26;
-    add.f32 %f5, %f5, %f6;
-    mov.b32 %r25, %f5;
-    shfl.sync.idx.b32 %r26, %r25, 0, 31, -1;
-    mov.b32 %f5, %r26;
-
-    mul.f32 %f5, %f5, %f1;
-    @!%p6 bra NO_CAP;
-    div.rn.f32 %f8, %f5, %f2;
-    abs.f32 %f9, %f8;
-    mul.f32 %f9, %f9, {neg_2log2e};
-    ex2.approx.f32 %f9, %f9;
-    sub.f32 %f22, 0f3F800000, %f9;
-    add.f32 %f23, 0f3F800000, %f9;
-    div.rn.f32 %f22, %f22, %f23;
-    neg.f32 %f24, %f22;
-    setp.lt.f32 %p8, %f8, 0f00000000;
-    selp.f32 %f22, %f24, %f22, %p8;
-    mul.f32 %f5, %f2, %f22;
-NO_CAP:
-    max.f32 %f25, %f3, %f5;
-    setp.ne.u32 %p8, %r24, 0;
-    sub.f32 %f26, %f3, %f25;
-    mul.f32 %f26, %f26, {log2e};
-    ex2.approx.f32 %f26, %f26;
-    selp.f32 %f26, 0f00000000, %f26, %p8;
-
-    sub.f32 %f27, %f5, %f25;
-    mul.f32 %f27, %f27, {log2e};
-    ex2.approx.f32 %f27, %f27;
-
-    fma.rn.f32 %f4, %f4, %f26, %f27;
-    mov.f32 %f3, %f25;
-    mov.u32 %r24, 0;
-
-    mov.b32 %r29, 0;
-    mov.b32 %r30, 0;
-    mov.f32 %f18, 0f00000000;
-    mov.f32 %f19, 0f00000000;
-    mov.f32 %f20, 0f00000000;
-    mov.f32 %f21, 0f00000000;
-    {load_v}
-
-    mul.f32 %f14, %f14, %f26;
-    fma.rn.f32 %f14, %f18, %f27, %f14;
-    mul.f32 %f15, %f15, %f26;
-    fma.rn.f32 %f15, %f19, %f27, %f15;
-    mul.f32 %f16, %f16, %f26;
-    fma.rn.f32 %f16, %f20, %f27, %f16;
-    mul.f32 %f17, %f17, %f26;
-    fma.rn.f32 %f17, %f21, %f27, %f17;
-
-    add.u32 %r23, %r23, 8;
-    bra POS_LOOP;
+{pos_loop}
 
 POS_DONE:
     // Write per-warp (acc[0..head_dim], m, l) to shared memory once.
@@ -1165,6 +1285,8 @@ mod tests {
         check_ptx("causal_gqa_f16", &ptx_causal_gqa_f16());
         check_ptx("causal_gqa_fast", &ptx_causal_gqa_fast());
         check_ptx("causal_gqa_fast_f16", &ptx_causal_gqa_fast_f16());
+        check_ptx("causal_gqa_fast_dpos", &causal_gqa_fast_ptx(false, true));
+        check_ptx("causal_gqa_fast_f16_dpos", &causal_gqa_fast_ptx(true, true));
         assert!(uses_fast_gqa(64));
         assert!(uses_fast_gqa(128));
         assert!(!uses_fast_gqa(37));
@@ -1197,7 +1319,7 @@ mod tests {
                 let ops = AttentionOps::new(api.clone()).unwrap();
                 let mut seed = 137u64;
                 for head_dim in [64usize, 128] {
-                    let (n_ctx, n_head, n_head_kv) = (520usize, 8usize, 2usize);
+                    let (n_ctx, n_head, n_head_kv) = (1032usize, 8usize, 2usize);
                     let kv = KvCache::new_with_dtype(&mut pool, 1, n_ctx, n_head_kv, head_dim, true).unwrap();
                     assert!(kv.is_f16());
                     let (kc, vc) = kv.layer(0).unwrap();
@@ -1213,9 +1335,13 @@ mod tests {
                     let k_ref = &host_k;
                     let v_ref = &host_v;
 
-                    for (pos0, n, window, softcap, gated) in
-                        [(0usize, 3usize, 0u32, 0.0f32, false), (512, 1, 0, 0.0, false), (200, 12, 16, 30.0, false), (120, 2, 0, 0.0, true)]
-                    {
+                    for (pos0, n, window, softcap, gated) in [
+                        (0usize, 3usize, 0u32, 0.0f32, false),
+                        (512, 1, 0, 0.0, false),
+                        (1024, 1, 0, 0.0, false),
+                        (200, 12, 16, 30.0, false),
+                        (120, 2, 0, 0.0, true),
+                    ] {
                         let q_len = n * n_head * head_dim * if gated { 2 } else { 1 };
                         let q: Vec<f32> = (0..q_len).map(|_| lcg(&mut seed)).collect();
                         let dq = pool.alloc(q.len() * 4).unwrap();
