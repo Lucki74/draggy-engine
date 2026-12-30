@@ -88,7 +88,8 @@ fn small_passes_match_the_cpu(sizes: &Sizes) {
     if no_gpu() {
         return;
     }
-    let [cpu, gpu] = both(&common::model(sizes), Without { background: true, ..Without::default() });
+    // Beside the kernels for NVIDIA cards they take fewer tokens.
+    let [cpu, gpu] = both(&common::model(sizes), Without { background: true, nv_matrix: true, ..Without::default() });
     let mut s = session(&gpu);
     s.set_graph_timing(Timing::Each);
     s.forward(&tokens(7, 5), true).unwrap();

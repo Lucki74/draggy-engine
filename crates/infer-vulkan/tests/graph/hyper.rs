@@ -7,6 +7,8 @@ use infer_vulkan::graph::Without;
 
 /// Most distance from the CPU with 32-bit weights.
 const MOST: f64 = 0.01;
+/// The same with 8-bit weights and the kernels for NVIDIA cards. Measured was 0.0081.
+const MOST_8_BITS: f64 = 0.02;
 
 fn sizes(streams: usize, rank: usize, like: Sizes) -> Sizes {
     let qwen4 = Qwen4 { streams, rank, index_heads: 4, index_dim: 32, ratios: vec![0], top_k: 128, table: None };
@@ -37,7 +39,7 @@ fn hyper_connections_match_the_cpu() {
         ("separate", separate(), none, MOST),
         ("separate with wide kernels", separate(), Without { subgroup_64: true, wide_vectors: true, ..none }, MOST),
         ("joined", joined(), none, MOST),
-        ("8 bits", bytes(), none, 0.1),
+        ("8 bits", bytes(), Without { nv_matrix: true, ..none }, 0.1),
     ] {
         let [cpu, gpu] = both(&g, without);
         let (toks, pieces) = (tokens(1, 420), [1, 1, 2, 3, 4, 1, 40, 128, 1, 200]);
@@ -46,6 +48,20 @@ fn hyper_connections_match_the_cpu() {
         let [want, got] = [&cpu, &gpu].map(|m| read(&mut session(m), &toks[..100], &[70, 30], true));
         assert_within(most, &format!("{name}, every token"), &got, &want);
     }
+}
+
+/// The CPU and the integer kernels round what they multiply 8-bit weights with to 8 bits. The kernels for NVIDIA cards
+/// don't, so their answers belong next to those for the same weights in 32 bits.
+#[test]
+fn hyper_connections_with_8_bit_weights_on_the_kernels_for_nvidia_cards() {
+    if no_gpu() {
+        return;
+    }
+    let [exact, _] = both(&bytes().unpacked(), Without::default());
+    let [_, gpu] = both(&bytes(), Without { nv_hardware: true, background: true, ..Without::default() });
+    let toks = tokens(1, 100);
+    let [want, got] = [&exact, &gpu].map(|m| read(&mut session(m), &toks, &[70, 30], true));
+    assert_within(MOST_8_BITS, "every token", &got, &want);
 }
 
 /// The streams of dropped tokens and of an earlier piece lie in the same memory.

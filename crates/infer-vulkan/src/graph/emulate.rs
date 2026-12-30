@@ -829,13 +829,18 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/spv");
         let files = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
         let kernels: Vec<_> = files.filter(|p| p.file_stem().unwrap().to_str().unwrap().starts_with("mat_nv")).collect();
-        assert_eq!(kernels.len(), 12);
+        assert_eq!(kernels.len(), 24);
         for p in kernels {
             let whole = words(&std::fs::read(&p).unwrap());
             let plain = without_decode_vector(&whole);
             let vectors = |code: &[Inst]| code.iter().any(|i| is_extension(i, "SPV_NV_cooperative_matrix_decode_vector"));
-            assert!(vectors(&parse(&whole)) && !vectors(&parse(&plain)), "{p:?}");
-            assert_eq!(whole.len() - plain.len(), 2 + 11 + loads(&whole), "{p:?}");
+            // Those for Q5_K and Q8_0 decode one weight at a time on every card.
+            let name = p.file_stem().unwrap().to_str().unwrap();
+            let decodes_vectors = name.starts_with("mat_nv_q4_k") || name.starts_with("mat_nv_q6_k");
+            assert_eq!(vectors(&parse(&whole)), decodes_vectors, "{p:?}");
+            assert!(!vectors(&parse(&plain)), "{p:?}");
+            let removed = if decodes_vectors { 2 + 11 + loads(&whole) } else { 0 };
+            assert_eq!(whole.len() - plain.len(), removed, "{p:?}");
             for code in [&whole, &plain] {
                 let left = parse(&emulate(code, 4, false));
                 assert!(!left.iter().any(|i| i.op > 4000 || i.op == op::EXTENSION && is_matrix_extension(&i.w)), "{p:?}");

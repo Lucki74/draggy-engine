@@ -506,7 +506,10 @@ fn float_weights_match_the_cpu() {
 fn q8_0_and_q5_k_weights_match_the_cpu() {
     let none = Without::default();
     for (name, ty) in [("q8_0", Q8_0), ("q5_k", Q5_K)] {
-        compare_types(name, [[ty; 7]; N_LAYER], ty, &[none, Without { int_matrix: true, wide_vectors: true, ..none }]);
+        // The kernels for NVIDIA cards decode these one weight at a time.
+        let nv = Without { nv_hardware: true, background: true, decode_vector: true, ..none };
+        let cases = [none, Without { int_matrix: true, wide_vectors: true, ..none }, nv, Without { half_sums: true, ..nv }];
+        compare_types(name, [[ty; 7]; N_LAYER], ty, &cases);
     }
 }
 
@@ -539,7 +542,7 @@ fn cards_from_nvidia_use_the_usual_kernels_for_other_types() {
     if no_gpu() {
         return;
     }
-    let file = TestModel::new("usual", Shape { types: [[Q8_0; 7], [F32; 7]], output: Some(BF16), ..SHAPE });
+    let file = TestModel::new("usual", Shape { types: [[BF16; 7], [F32; 7]], output: Some(BF16), ..SHAPE });
     let mut m = Model::load(&file.0).unwrap();
     let name = m.use_graph(open(Without { nv_hardware: true, background: true, ..Without::default() }).unwrap().as_ref()).unwrap();
     assert!(!name.contains("workgroup matrices"), "{name}");

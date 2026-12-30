@@ -68,7 +68,10 @@ fn qwen35_matches_llama_cpp() {
         return;
     }
     let all: serde_json::Value = serde_json::from_str(include_str!("../../../infer-core/tests/data/qwen35.json")).unwrap();
-    let [cpu, gpu] = both(&common::model(&common::joined()), Without::default()).map(|m| compare::divergence(&m, &all["joined"]));
+    // The recorded scores come from 8-bit products. The kernels for NVIDIA cards don't round what they multiply, which
+    // takes them as far from these as the same weights in 32 bits are on the CPU, 0.014 and 0.017.
+    let without = Without { nv_matrix: true, ..Without::default() };
+    let [cpu, gpu] = both(&common::model(&common::joined()), without).map(|m| compare::divergence(&m, &all["joined"]));
     println!("{gpu:.7} away from llama.cpp, the CPU {cpu:.7}");
     // The same limit as for the CPU with 8-bit weights.
     assert!(gpu.abs() < 2e-3, "{gpu}");

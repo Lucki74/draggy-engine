@@ -259,6 +259,11 @@ fn vector_kind(t: &Traits, ty: GgmlType, rows: usize, cols: usize) -> VectorKind
 
 /// Whether there are `mat_nv` kernels for weights of this type.
 fn has_nv_tiles(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
+}
+
+/// Whether those can decode four weights at a time.
+fn has_vector_decoder(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
 }
 
@@ -403,11 +408,16 @@ impl Kernels {
 
     /// The tiles of `mat_nv` kernels, with llama.cpp's sizes.
     fn nv_tiles(t: &Traits, ty: GgmlType, make: &Make) -> Result<Vec<Tile>, String> {
-        let [mul, mul_add, mul_kv] = match (ty == GgmlType::Q6K, t.half_sums) {
-            (false, true) => [spv!("mat_nv_q4_k_half"), spv!("mat_nv_q4_k_half_add"), spv!("mat_nv_q4_k_half_kv")],
-            (true, true) => [spv!("mat_nv_q6_k_half"), spv!("mat_nv_q6_k_half_add"), spv!("mat_nv_q6_k_half_kv")],
-            (false, false) => [spv!("mat_nv_q4_k"), spv!("mat_nv_q4_k_add"), spv!("mat_nv_q4_k_kv")],
-            (true, false) => [spv!("mat_nv_q6_k"), spv!("mat_nv_q6_k_add"), spv!("mat_nv_q6_k_kv")],
+        let [mul, mul_add, mul_kv] = match (ty, t.half_sums) {
+            (GgmlType::Q4K, true) => [spv!("mat_nv_q4_k_half"), spv!("mat_nv_q4_k_half_add"), spv!("mat_nv_q4_k_half_kv")],
+            (GgmlType::Q4K, false) => [spv!("mat_nv_q4_k"), spv!("mat_nv_q4_k_add"), spv!("mat_nv_q4_k_kv")],
+            (GgmlType::Q5K, true) => [spv!("mat_nv_q5_k_half"), spv!("mat_nv_q5_k_half_add"), spv!("mat_nv_q5_k_half_kv")],
+            (GgmlType::Q5K, false) => [spv!("mat_nv_q5_k"), spv!("mat_nv_q5_k_add"), spv!("mat_nv_q5_k_kv")],
+            (GgmlType::Q6K, true) => [spv!("mat_nv_q6_k_half"), spv!("mat_nv_q6_k_half_add"), spv!("mat_nv_q6_k_half_kv")],
+            (GgmlType::Q6K, false) => [spv!("mat_nv_q6_k"), spv!("mat_nv_q6_k_add"), spv!("mat_nv_q6_k_kv")],
+            (GgmlType::Q8_0, true) => [spv!("mat_nv_q8_0_half"), spv!("mat_nv_q8_0_half_add"), spv!("mat_nv_q8_0_half_kv")],
+            (GgmlType::Q8_0, false) => [spv!("mat_nv_q8_0"), spv!("mat_nv_q8_0_add"), spv!("mat_nv_q8_0_kv")],
+            (o, _) => return Err(format!("the whole-token graph has no kernels for {} weights", o.name())),
         };
         // Invocations, rows, tokens, depth, and whether a last column of few tokens uses smaller matrices. After those,
         // the activations are aligned to 16 bytes, and the subgroup size.
@@ -792,8 +802,10 @@ impl Net {
             ngrams: d.layers.iter().any(|l| matches!(&l.mixer, DecoderMixer::Linear(l) if l.ngrams.is_some())),
         };
         let start = Instant::now();
-        let special =
-            (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| has_nv_tiles(m.0))).then(|| Traits { nv_matrix: true, ..t.clone() });
+        let special = (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| has_nv_tiles(m.0))).then(|| {
+            let decode_vector = t.decode_vector && mats.iter().any(|m| has_vector_decoder(m.0));
+            Traits { nv_matrix: true, decode_vector, ..t.clone() }
+        });
         let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, extras, &d.views, &mats)?;
         log::debug!("kernels: {} ms to compile with {}", start.elapsed().as_millis(), t.matrices());
         let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
