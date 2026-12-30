@@ -3,6 +3,7 @@
 
 pub mod attention;
 pub mod buf;
+pub mod capture;
 pub mod gemv;
 pub mod matmul;
 pub mod matmul_mma;
