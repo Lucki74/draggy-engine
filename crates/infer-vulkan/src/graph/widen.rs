@@ -1,5 +1,5 @@
 //! Weights in formats without kernels. They lie on the card in a larger format that has them and holds the same numbers,
-//! save for a rounded scale in IQ4_XS.
+//! save for a rounded scale in some.
 
 use half::f16;
 use infer_core::graph::Weight;
@@ -13,9 +13,9 @@ const UNIT: usize = 256;
 pub fn stored(ty: GgmlType) -> GgmlType {
     use GgmlType::*;
     match ty {
-        F16 => F32,
+        F16 | Q4_1 | Q5_1 => F32,
         // A whole number from -128 to 127 times a scale that 32 weights share.
-        Q4_0 | Q5_0 | Iq4Nl | Tq1_0 | Tq2_0 | Q3K | Iq4Xs => Q8_0,
+        Q4_0 | Q5_0 | Iq4Nl | Tq1_0 | Tq2_0 | Q3K | Iq4Xs | Iq3Xxs | Iq3S => Q8_0,
         _ => ty,
     }
 }
@@ -84,11 +84,13 @@ fn scale(ty: GgmlType, unit: &[u8], i: usize) -> f32 {
         GgmlType::Q3K => -half(108),
         GgmlType::Tq1_0 => half(52),
         GgmlType::Tq2_0 => half(64),
-        // The only product that a 16-bit float may have to round, by a 2048th at most.
+        // From here on a 16-bit float may have to round the product, by a 2048th at most.
         GgmlType::Iq4Xs => {
             let l = unit[4 + i / 2] >> (i % 2 * 4) & 15 | (unit[2 + i / 4] >> (i % 4 * 2) & 3) << 4;
             half(0) * (l as i32 - 32) as f32
         }
+        GgmlType::Iq3Xxs => half(0) * (0.5 + (unit[69 + i * 4] >> 4) as f32) * 0.5,
+        GgmlType::Iq3S => half(0) * (1 + 2 * (unit[106 + i / 2] >> (i % 2 * 4) & 15)) as f32,
         _ => half(i * ty.type_size()),
     }
 }
@@ -98,7 +100,7 @@ mod tests {
     use super::*;
     use GgmlType::*;
 
-    const ALL: [GgmlType; 8] = [F16, Q4_0, Q5_0, Iq4Nl, Tq1_0, Tq2_0, Q3K, Iq4Xs];
+    const ALL: [GgmlType; 12] = [F16, Q4_0, Q4_1, Q5_0, Q5_1, Iq4Nl, Tq1_0, Tq2_0, Q3K, Iq4Xs, Iq3Xxs, Iq3S];
 
     /// Bytes that look random, with finite scales.
     fn units(ty: GgmlType, n: usize) -> Vec<u8> {
@@ -117,6 +119,9 @@ mod tests {
         };
         for b in all.chunks_exact_mut(ty.type_size()) {
             b[at] = b[at] & 0x83 | 0x10;
+            if matches!(ty, Q4_1 | Q5_1) {
+                b[3] = b[3] & 0x83 | 0x10;
+            }
         }
         all
     }
@@ -130,7 +135,7 @@ mod tests {
             let (mut want, mut got) = (vec![0.0; 200 * UNIT], vec![0.0; 200 * UNIT]);
             dequantize_row(ty, &from, &mut want);
             dequantize_row(stored(ty), &wide, &mut got);
-            let slack = if ty == Iq4Xs { 1.0 / 2048.0 } else { 0.0 };
+            let slack = if matches!(ty, Iq4Xs | Iq3Xxs | Iq3S) { 1.0 / 2048.0 } else { 0.0 };
             for (i, (w, g)) in want.iter().zip(&got).enumerate() {
                 assert!((w - g).abs() <= w.abs() * slack, "{ty:?} weight {i}: {g} for {w}");
             }

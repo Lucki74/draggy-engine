@@ -44,9 +44,13 @@ const BF16: u32 = 30;
 /// And of those that it stores in a larger format.
 const F16: u32 = 1;
 const Q4_0: u32 = 2;
+const Q4_1: u32 = 3;
 const Q5_0: u32 = 6;
+const Q5_1: u32 = 7;
 const Q3_K: u32 = 11;
+const IQ3_XXS: u32 = 18;
 const IQ4_NL: u32 = 20;
+const IQ3_S: u32 = 21;
 const IQ4_XS: u32 = 23;
 const TQ1_0: u32 = 34;
 const TQ2_0: u32 = 35;
@@ -178,10 +182,24 @@ impl Rng {
                     out.extend(self.bytes(bytes));
                 }
             }
-            IQ4_XS => {
+            // A scale and the least of every 32.
+            Q4_1 | Q5_1 => {
+                let (d, bytes) = if ty == Q4_1 { (0.01, 16) } else { (5e-3, 20) };
+                for _ in 0..elements / 32 {
+                    out.extend(scale(d));
+                    out.extend(scale(-0.075));
+                    out.extend(self.bytes(bytes));
+                }
+            }
+            IQ4_XS | IQ3_XXS | IQ3_S => {
+                let (d, bytes) = match ty {
+                    IQ4_XS => (4e-5, 134),
+                    IQ3_XXS => (5e-4, 96),
+                    _ => (4e-4, 108),
+                };
                 for _ in 0..elements / 256 {
-                    out.extend(scale(4e-5));
-                    out.extend(self.bytes(134));
+                    out.extend(scale(d));
+                    out.extend(self.bytes(bytes));
                 }
             }
             // One scale after every 256.
@@ -192,7 +210,13 @@ impl Rng {
                     _ => (0.04, 64),
                 };
                 for _ in 0..elements / 256 {
-                    out.extend(self.bytes(bytes));
+                    let mut codes = self.bytes(bytes);
+                    if ty == TQ2_0 {
+                        // No file holds the code 3. With it the weights have a mean, whose sum with the
+                        // activations is near 0 and changes sign with the rounding.
+                        codes.iter_mut().for_each(|b| *b ^= (*b & (*b >> 1) & 0x55) << 1);
+                    }
+                    out.extend(codes);
                     out.extend(scale(d));
                 }
             }
@@ -489,7 +513,10 @@ fn q8_0_and_q5_k_weights_match_the_cpu() {
 /// Formats without kernels, which the card holds as Q8_0 or F32.
 #[test]
 fn weights_in_a_larger_format_match_the_cpu() {
-    for (name, ty) in [("f16", F16), ("q4_0", Q4_0), ("q5_0", Q5_0), ("q3_k", Q3_K), ("iq4_nl", IQ4_NL), ("iq4_xs", IQ4_XS)] {
+    for (name, ty) in [("f16", F16), ("q4_0", Q4_0), ("q4_1", Q4_1), ("q5_0", Q5_0), ("q5_1", Q5_1), ("q3_k", Q3_K)] {
+        compare_types(name, [[ty; 7]; N_LAYER], ty, &[Without::default()]);
+    }
+    for (name, ty) in [("iq3_xxs", IQ3_XXS), ("iq3_s", IQ3_S), ("iq4_nl", IQ4_NL), ("iq4_xs", IQ4_XS)] {
         compare_types(name, [[ty; 7]; N_LAYER], ty, &[Without::default()]);
     }
     for (name, ty) in [("tq1_0", TQ1_0), ("tq2_0", TQ2_0)] {
