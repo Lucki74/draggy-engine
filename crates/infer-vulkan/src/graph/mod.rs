@@ -86,6 +86,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "few-tokens" => without.few_tokens = true,
             "host-inputs" => without.host_inputs = true,
             "host-logits" => without.host_logits = true,
+            "tile-limit" => without.tile_limit = true,
             "polling" => without.polling = true,
             _ => return Err(format!("DRAGGY_VULKAN_WITHOUT has no feature '{f}'")),
         }
@@ -453,6 +454,7 @@ impl Kernels {
             let rows = if q6 { 64 } else { 128 };
             [(16, 16, 16), (64, 32, 16), (64, 64, 32), (rows, 128, 32), (rows, 256, 32)]
                 .iter()
+                .filter(|size| t.long_tiles || size.1 <= 128)
                 .map(|&(rows, tokens, part)| {
                     let size = rows / part * (tokens / part) * 32;
                     vec![size, rows, tokens, 32, part, part, 2, 16, 16, 16, 32, order, t.offset_sums as u32]
@@ -1653,6 +1655,36 @@ mod tests {
             );
             let bad: Vec<_> = other.iter().filter(|(v, _)| modes.round_even && (modes.keep_small || !small(**v))).collect();
             assert!(bad.is_empty(), "{modes:?}: {bad:?}");
+        }
+    }
+
+    /// Tiles of 256 tokens come only when asked for, and only where they fit into the shared memory. They are listed and
+    /// not compiled, as few cards have the matrices for them.
+    #[test]
+    fn long_tiles_need_the_switch_and_the_room() {
+        let gpu = match Gpu::open(&std::env::var("DRAGGY_TEST_GPU").unwrap_or_default(), Without::default()) {
+            Err(e) if std::env::var("DRAGGY_TEST_GPU").is_err() => return eprintln!("skipped: {e}"),
+            done => done.unwrap(),
+        };
+        assert!(!gpu.traits.long_tiles);
+        // The rows and tokens of each tile, and how many kernels are made for 256 tokens only.
+        let tiles = |ty, long_tiles, shared_bytes| {
+            let t = Traits { nv_matrix: false, int_matrix: true, long_tiles, shared_bytes, invocations: 1024, ..gpu.traits.clone() };
+            let list = List::new(&gpu, &t);
+            let sizes = Tiles::listed(&list, &[ty])?.by_type[&ty].iter().map(|t| (t.rows, t.tokens)).collect::<Vec<_>>();
+            let short = list.kernels.borrow().iter().filter(|(k, _)| k.name.contains("_short")).count();
+            Ok::<_, String>((sizes, short))
+        };
+        if let Err(e) = tiles(GgmlType::Q4K, false, 65_536) {
+            assert!(e.contains("SPIR-V capability"), "{e}");
+            return eprintln!("skipped: {e}");
+        }
+        for (ty, rows, short) in [(GgmlType::Q4K, 128, 3), (GgmlType::Q5K, 128, 3), (GgmlType::Q6K, 64, 0), (GgmlType::Q8_0, 128, 3)] {
+            let mut sizes = vec![(16, 16), (64, 32), (64, 64), (rows, 128)];
+            assert_eq!(tiles(ty, false, 65_536).unwrap(), (sizes.clone(), 0), "{}", ty.name());
+            assert_eq!(tiles(ty, true, 32_768), tiles(ty, false, 32_768), "{}", ty.name());
+            sizes.push((rows, 256));
+            assert_eq!(tiles(ty, true, 65_536).unwrap(), (sizes, short), "{}", ty.name());
         }
     }
 
