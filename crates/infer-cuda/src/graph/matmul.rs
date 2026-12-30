@@ -772,12 +772,49 @@ mod tests {
                         stream.dtoh_async(as_bytes_mut(&mut got), dy).unwrap();
                         stream.sync().unwrap();
                         let mut wrow = vec![0f32; cols];
+                        let use_q8 = ops.will_use_dp4a(ty, cols, n);
                         for t in 0..n {
+                            let xt = &x[t * cols..(t + 1) * cols];
+                            // Exact `quant_q8_1_module` reference per 32-element block.
+                            let mut x_q8 = vec![0f32; cols];
+                            let mut x_d = vec![0f32; cols / 32];
+                            if use_q8 {
+                                for (bi, (blk, dst)) in xt.chunks_exact(32).zip(x_q8.chunks_exact_mut(32)).enumerate() {
+                                    let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                                    let d = amax / 127.0;
+                                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                                    x_d[bi] = d;
+                                    for (j, &v) in blk.iter().enumerate() {
+                                        let q = (v * inv).round_ties_even().clamp(-127.0, 127.0);
+                                        dst[j] = q * d;
+                                    }
+                                }
+                            }
                             for r in 0..rows {
                                 dequantize_row(ty, &wdata[r * rb..(r + 1) * rb], &mut wrow);
-                                let want: f64 = wrow.iter().zip(&x[t * cols..]).map(|(a, b)| *a as f64 * *b as f64).sum();
+                                let want_f32: f64 = wrow.iter().zip(xt).map(|(a, b)| *a as f64 * *b as f64).sum();
                                 let g = got[t * rows + r] as f64;
-                                assert!((g - want).abs() < 2e-2 * (1.0 + want.abs()), "{ty:?} n={n} t={t} r={r}: {g} vs {want}");
+                                if use_q8 {
+                                    let want_q8: f64 = wrow.iter().zip(&x_q8).map(|(a, b)| *a as f64 * *b as f64).sum();
+                                    let err_bound: f64 = wrow
+                                        .chunks_exact(32)
+                                        .zip(&x_d)
+                                        .map(|(wb, &d)| 0.5 * d as f64 * wb.iter().map(|w| w.abs() as f64).sum::<f64>())
+                                        .sum();
+                                    assert!(
+                                        (g - want_q8).abs() < 1e-3 * (1.0 + want_q8.abs()),
+                                        "{ty:?} n={n} t={t} r={r} q8: {g} vs {want_q8}"
+                                    );
+                                    assert!(
+                                        (g - want_f32).abs() < err_bound + 1e-3 * (1.0 + want_f32.abs()),
+                                        "{ty:?} n={n} t={t} r={r} f32: {g} vs {want_f32} (bound {err_bound})"
+                                    );
+                                } else {
+                                    assert!(
+                                        (g - want_f32).abs() < 1e-3 * (1.0 + want_f32.abs()),
+                                        "{ty:?} n={n} t={t} r={r}: {g} vs {want_f32}"
+                                    );
+                                }
                             }
                         }
                     }
