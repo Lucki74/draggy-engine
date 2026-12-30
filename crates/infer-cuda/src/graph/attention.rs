@@ -1,46 +1,80 @@
-//! Device-resident fp32 KV cache and `sm_52`-safe causal GQA online-softmax attention.
+//! Device-resident fp32/fp16 KV cache and `sm_52`-safe causal GQA online-softmax attention.
 
 use super::buf::{align_up, DevPool, DevPtr, GraphApi, Stream, ALIGN};
 use std::ffi::{c_void, CString};
 use std::sync::Arc;
+
+/// Returns true when `DRAGGY_KV_F16=1` selects half-precision KV cache storage.
+pub fn use_f16_kv() -> bool {
+    std::env::var("DRAGGY_KV_F16").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn kv_elem_bytes(f16: bool) -> usize {
+    if f16 {
+        size_of::<u16>()
+    } else {
+        size_of::<f32>()
+    }
+}
 
 fn f32_hex(v: f32) -> String {
     format!("0f{:08X}", v.to_bits())
 }
 
 /// Unaligned byte size of one K (or V) cache plane for a single layer.
-pub fn kv_layer_bytes(n_ctx: usize, n_head_kv: usize, head_dim: usize) -> Option<usize> {
-    n_ctx.checked_mul(n_head_kv)?.checked_mul(head_dim)?.checked_mul(size_of::<f32>())
+pub fn kv_layer_bytes_for(n_ctx: usize, n_head_kv: usize, head_dim: usize, f16: bool) -> Option<usize> {
+    n_ctx.checked_mul(n_head_kv)?.checked_mul(head_dim)?.checked_mul(kv_elem_bytes(f16))
 }
 
-/// Total aligned bytes required in [`DevPool`] for K and V caches across all layers.
+/// Unaligned byte size of one K (or V) cache plane for a single layer (honors `DRAGGY_KV_F16`).
+pub fn kv_layer_bytes(n_ctx: usize, n_head_kv: usize, head_dim: usize) -> Option<usize> {
+    kv_layer_bytes_for(n_ctx, n_head_kv, head_dim, use_f16_kv())
+}
+
+/// Total aligned bytes required in [`DevPool`] for K and V caches across all layers (honors `DRAGGY_KV_F16`).
 pub fn kv_total_bytes(n_layer: usize, n_ctx: usize, n_head_kv: usize, head_dim: usize) -> Option<usize> {
     let plane = align_up(kv_layer_bytes(n_ctx, n_head_kv, head_dim)?.max(1), ALIGN)?;
     n_layer.checked_mul(2)?.checked_mul(plane)
 }
 
-/// Device-resident fp32 KV cache: `[n_layer][n_ctx][n_head_kv * head_dim]`.
+/// Device-resident fp32 or fp16 KV cache: `[n_layer][n_ctx][n_head_kv * head_dim]`.
 pub struct KvCache {
     k: Vec<DevPtr>,
     v: Vec<DevPtr>,
     n_ctx: usize,
     n_head_kv: usize,
     head_dim: usize,
+    f16: bool,
 }
 
 impl KvCache {
     pub fn new(pool: &mut DevPool, n_layer: usize, n_ctx: usize, n_head_kv: usize, head_dim: usize) -> Result<KvCache, String> {
+        KvCache::new_with_dtype(pool, n_layer, n_ctx, n_head_kv, head_dim, use_f16_kv())
+    }
+
+    pub fn new_with_dtype(
+        pool: &mut DevPool,
+        n_layer: usize,
+        n_ctx: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        f16: bool,
+    ) -> Result<KvCache, String> {
         if n_layer == 0 || n_ctx == 0 || n_head_kv == 0 || head_dim == 0 {
             return Err("KV cache dimensions must be non-zero".into());
         }
-        let plane = kv_layer_bytes(n_ctx, n_head_kv, head_dim).ok_or("KV cache size overflow")?;
+        let plane = kv_layer_bytes_for(n_ctx, n_head_kv, head_dim, f16).ok_or("KV cache size overflow")?;
         let mut k = Vec::with_capacity(n_layer);
         let mut v = Vec::with_capacity(n_layer);
         for _ in 0..n_layer {
             k.push(pool.alloc(plane).ok_or("out of VRAM allocating K cache")?);
             v.push(pool.alloc(plane).ok_or("out of VRAM allocating V cache")?);
         }
-        Ok(KvCache { k, v, n_ctx, n_head_kv, head_dim })
+        Ok(KvCache { k, v, n_ctx, n_head_kv, head_dim, f16 })
+    }
+
+    pub fn is_f16(&self) -> bool {
+        self.f16
     }
 
     pub fn layer(&self, i: usize) -> Option<(DevPtr, DevPtr)> {
@@ -60,13 +94,18 @@ impl KvCache {
     }
 }
 
-/// PTX kernel writing `n` tokens of K and V into the cache at `pos0..pos0+n` (with `n_ctx` guard).
-pub fn ptx_kv_write() -> String {
-    r#".version 7.0
+fn kv_write_ptx(f16: bool) -> String {
+    let entry = if f16 { "kv_write_f16" } else { "kv_write" };
+    let dst_shift = if f16 { 1 } else { 2 };
+    let h_decl = if f16 { "\n    .reg .b16 %h<3>;" } else { "" };
+    let store_k = if f16 { "cvt.rn.f16.f32 %h1, %f1;\n    st.global.u16 [%rd2], %h1;" } else { "st.global.f32 [%rd2], %f1;" };
+    let store_v = if f16 { "cvt.rn.f16.f32 %h2, %f2;\n    st.global.u16 [%rd4], %h2;" } else { "st.global.f32 [%rd4], %f2;" };
+    format!(
+        r#".version 7.0
 .target sm_52
 .address_size 64
 
-.visible .entry kv_write(
+.visible .entry {entry}(
     .param .u64 pk_src,
     .param .u64 pv_src,
     .param .u64 pk_dst,
@@ -76,11 +115,11 @@ pub fn ptx_kv_write() -> String {
     .param .u32 pn,
     .param .u32 pn_ctx
 )
-{
+{{
     .reg .pred %p<3>;
     .reg .b32 %r<9>;
     .reg .b64 %rd<8>;
-    .reg .f32 %f<3>;
+    .reg .f32 %f<3>;{h_decl}
 
     mov.u32 %r1, %ctaid.x;
     mov.u32 %r2, %ntid.x;
@@ -106,33 +145,45 @@ pub fn ptx_kv_write() -> String {
     mul.wide.u32 %rd6, %r6, %r3;
     cvt.u64.u32 %rd7, %r7;
     add.u64 %rd6, %rd6, %rd7;
-    shl.b64 %rd6, %rd6, 2;
+    shl.b64 %rd6, %rd6, {dst_shift};
 
     ld.param.u64 %rd1, [pk_src];
     add.u64 %rd1, %rd1, %rd5;
     ld.global.f32 %f1, [%rd1];
     ld.param.u64 %rd2, [pk_dst];
     add.u64 %rd2, %rd2, %rd6;
-    st.global.f32 [%rd2], %f1;
+    {store_k}
 
     ld.param.u64 %rd3, [pv_src];
     add.u64 %rd3, %rd3, %rd5;
     ld.global.f32 %f2, [%rd3];
     ld.param.u64 %rd4, [pv_dst];
     add.u64 %rd4, %rd4, %rd6;
-    st.global.f32 [%rd4], %f2;
+    {store_v}
 DONE:
     ret;
-}
+}}
 "#
-    .to_string()
+    )
 }
 
-/// PTX kernel for causal GQA online-softmax attention (1 warp per `(token, q_head)`).
-/// Supports arbitrary `head_dim` via dynamic shared memory (`head_dim * 4` bytes),
-/// optional `attn_softcap` (overflow-safe `ex2` tanh), optional sliding `window` (`0` = full),
-/// and optional per-head query gate (`gated != 0`, matching `DecoderAttention::gated`).
-pub fn ptx_causal_gqa() -> String {
+/// PTX kernel writing `n` tokens of fp32 K and V into the cache at `pos0..pos0+n`.
+pub fn ptx_kv_write() -> String {
+    kv_write_ptx(false)
+}
+
+/// PTX kernel writing `n` tokens of fp32 K and V as fp16 into the cache at `pos0..pos0+n`.
+pub fn ptx_kv_write_f16() -> String {
+    kv_write_ptx(true)
+}
+
+fn causal_gqa_ptx(f16: bool) -> String {
+    let entry = if f16 { "causal_gqa_f16" } else { "causal_gqa" };
+    let kv_shift = if f16 { 1 } else { 2 };
+    let kv_elem = if f16 { 2 } else { 4 };
+    let h_decl = if f16 { "\n    .reg .b16 %h<2>;" } else { "" };
+    let load_k = if f16 { "ld.global.u16 %h0, [%rd14];\n    cvt.f32.f16 %f7, %h0;" } else { "ld.global.f32 %f7, [%rd14];" };
+    let load_v = if f16 { "ld.global.u16 %h1, [%rd15];\n    cvt.f32.f16 %f17, %h1;" } else { "ld.global.f32 %f17, [%rd15];" };
     let log2e = f32_hex(std::f32::consts::LOG2_E);
     let neg_2log2e = f32_hex(-2.0_f32 * std::f32::consts::LOG2_E);
     let neg_log2e = f32_hex(-std::f32::consts::LOG2_E);
@@ -143,7 +194,7 @@ pub fn ptx_causal_gqa() -> String {
 
 .extern .shared .align 16 .b8 smem[];
 
-.visible .entry causal_gqa(
+.visible .entry {entry}(
     .param .u64 pq,
     .param .u64 pk_cache,
     .param .u64 pv_cache,
@@ -161,8 +212,8 @@ pub fn ptx_causal_gqa() -> String {
 {{
     .reg .pred %p<8>;
     .reg .b32 %r<26>;
-    .reg .b64 %rd<18>;
-    .reg .f32 %f<20>;
+    .reg .b64 %rd<19>;
+    .reg .f32 %f<20>;{h_decl}
 
     ld.param.u64 %rd1, [pq];
     ld.param.u64 %rd2, [pk_cache];
@@ -242,7 +293,7 @@ POS_LOOP:
     mul.wide.u32 %rd8, %r23, %r15;
     mul.wide.u32 %rd9, %r14, %r3;
     add.u64 %rd8, %rd8, %rd9;
-    shl.b64 %rd8, %rd8, 2;
+    shl.b64 %rd8, %rd8, {kv_shift};
     add.u64 %rd10, %rd2, %rd8;
     add.u64 %rd11, %rd3, %rd8;
 
@@ -254,8 +305,9 @@ DOT_LOOP:
     mul.wide.u32 %rd12, %r21, 4;
     add.u64 %rd13, %rd5, %rd12;
     ld.global.f32 %f6, [%rd13];
-    add.u64 %rd14, %rd10, %rd12;
-    ld.global.f32 %f7, [%rd14];
+    mul.wide.u32 %rd18, %r21, {kv_elem};
+    add.u64 %rd14, %rd10, %rd18;
+    {load_k}
     fma.rn.f32 %f5, %f6, %f7, %f5;
     add.u32 %r21, %r21, 32;
     bra DOT_LOOP;
@@ -319,8 +371,9 @@ ACC_LOOP:
     mul.wide.u32 %rd12, %r21, 4;
     add.u64 %rd17, %rd16, %rd12;
     ld.f32 %f16, [%rd17];
-    add.u64 %rd15, %rd11, %rd12;
-    ld.global.f32 %f17, [%rd15];
+    mul.wide.u32 %rd18, %r21, {kv_elem};
+    add.u64 %rd15, %rd11, %rd18;
+    {load_v}
     mul.f32 %f16, %f16, %f14;
     fma.rn.f32 %f16, %f17, %f15, %f16;
     st.f32 [%rd17], %f16;
@@ -363,6 +416,16 @@ DONE:
     )
 }
 
+/// PTX kernel for causal GQA online-softmax attention over fp32 KV cache.
+pub fn ptx_causal_gqa() -> String {
+    causal_gqa_ptx(false)
+}
+
+/// PTX kernel for causal GQA online-softmax attention over fp16 KV cache.
+pub fn ptx_causal_gqa_f16() -> String {
+    causal_gqa_ptx(true)
+}
+
 const FAST_WARPS: u32 = 8;
 
 /// Returns true when `head_dim` can use the register-resident 8-warp split-K `v4.f32` attention kernel.
@@ -370,10 +433,33 @@ pub fn uses_fast_gqa(head_dim: u32) -> bool {
     head_dim > 0 && head_dim <= 128 && head_dim % 4 == 0
 }
 
-/// PTX kernel for fast causal GQA decode/prefill (`head_dim <= 128 && head_dim % 4 == 0`).
-/// Uses 8 warps (256 threads) per `(token, q_head)` splitting `start_p..end_p` across warps,
-/// keeping `q` and `acc[4]` in registers with `ld.global.v4.f32` and combining once in shared memory.
-pub fn ptx_causal_gqa_fast() -> String {
+fn causal_gqa_fast_ptx(f16: bool) -> String {
+    let entry = if f16 { "causal_gqa_fast_f16" } else { "causal_gqa_fast" };
+    let kv_shift = if f16 { 1 } else { 2 };
+    let kv_elem = if f16 { 2 } else { 4 };
+    let h_decl = if f16 { "\n    .reg .b16 %h<4>;" } else { "" };
+    let load_kv = if f16 {
+        "@%p5 ld.global.v2.u32 {{%r29, %r30}}, [%rd10];\n    \
+         mov.b32 {{%h0, %h1}}, %r29;\n    \
+         mov.b32 {{%h2, %h3}}, %r30;\n    \
+         cvt.f32.f16 %f18, %h0;\n    \
+         cvt.f32.f16 %f19, %h1;\n    \
+         cvt.f32.f16 %f20, %h2;\n    \
+         cvt.f32.f16 %f21, %h3;"
+    } else {
+        "@%p5 ld.global.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd10];"
+    };
+    let load_v = if f16 {
+        "@%p5 ld.global.v2.u32 {{%r29, %r30}}, [%rd11];\n    \
+         mov.b32 {{%h0, %h1}}, %r29;\n    \
+         mov.b32 {{%h2, %h3}}, %r30;\n    \
+         cvt.f32.f16 %f18, %h0;\n    \
+         cvt.f32.f16 %f19, %h1;\n    \
+         cvt.f32.f16 %f20, %h2;\n    \
+         cvt.f32.f16 %f21, %h3;"
+    } else {
+        "@%p5 ld.global.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd11];"
+    };
     let log2e = f32_hex(std::f32::consts::LOG2_E);
     let neg_2log2e = f32_hex(-2.0_f32 * std::f32::consts::LOG2_E);
     let neg_log2e = f32_hex(-std::f32::consts::LOG2_E);
@@ -384,7 +470,7 @@ pub fn ptx_causal_gqa_fast() -> String {
 
 .extern .shared .align 16 .b8 smem[];
 
-.visible .entry causal_gqa_fast(
+.visible .entry {entry}(
     .param .u64 pq,
     .param .u64 pk_cache,
     .param .u64 pv_cache,
@@ -401,9 +487,9 @@ pub fn ptx_causal_gqa_fast() -> String {
 )
 {{
     .reg .pred %p<10>;
-    .reg .b32 %r<30>;
-    .reg .b64 %rd<18>;
-    .reg .f32 %f<36>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<19>;
+    .reg .f32 %f<36>;{h_decl}
 
     ld.param.u64 %rd1, [pq];
     ld.param.u64 %rd2, [pk_cache];
@@ -469,6 +555,7 @@ pub fn ptx_causal_gqa_fast() -> String {
     mov.f32 %f12, 0f00000000;
     mov.f32 %f13, 0f00000000;
     mul.wide.u32 %rd12, %r22, 4;
+    mul.wide.u32 %rd18, %r22, {kv_elem};
     add.u64 %rd13, %rd5, %rd12;
     @%p5 ld.global.v4.f32 {{%f10, %f11, %f12, %f13}}, [%rd13];
 
@@ -491,17 +578,19 @@ POS_LOOP:
     mul.wide.u32 %rd8, %r23, %r15;
     mul.wide.u32 %rd9, %r14, %r3;
     add.u64 %rd8, %rd8, %rd9;
-    shl.b64 %rd8, %rd8, 2;
+    shl.b64 %rd8, %rd8, {kv_shift};
     add.u64 %rd10, %rd2, %rd8;
-    add.u64 %rd10, %rd10, %rd12;
+    add.u64 %rd10, %rd10, %rd18;
     add.u64 %rd11, %rd3, %rd8;
-    add.u64 %rd11, %rd11, %rd12;
+    add.u64 %rd11, %rd11, %rd18;
 
+    mov.b32 %r29, 0;
+    mov.b32 %r30, 0;
     mov.f32 %f18, 0f00000000;
     mov.f32 %f19, 0f00000000;
     mov.f32 %f20, 0f00000000;
     mov.f32 %f21, 0f00000000;
-    @%p5 ld.global.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd10];
+    {load_kv}
 
     mul.f32 %f5, %f10, %f18;
     fma.rn.f32 %f5, %f11, %f19, %f5;
@@ -561,11 +650,13 @@ NO_CAP:
     mov.f32 %f3, %f25;
     mov.u32 %r24, 0;
 
+    mov.b32 %r29, 0;
+    mov.b32 %r30, 0;
     mov.f32 %f18, 0f00000000;
     mov.f32 %f19, 0f00000000;
     mov.f32 %f20, 0f00000000;
     mov.f32 %f21, 0f00000000;
-    @%p5 ld.global.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd11];
+    {load_v}
 
     mul.f32 %f14, %f14, %f26;
     fma.rn.f32 %f14, %f18, %f27, %f14;
@@ -702,6 +793,16 @@ DONE:
     )
 }
 
+/// PTX kernel for fast causal GQA decode/prefill over fp32 KV cache (`head_dim <= 128 && head_dim % 4 == 0`).
+pub fn ptx_causal_gqa_fast() -> String {
+    causal_gqa_fast_ptx(false)
+}
+
+/// PTX kernel for fast causal GQA decode/prefill over fp16 KV cache (`head_dim <= 128 && head_dim % 4 == 0`).
+pub fn ptx_causal_gqa_fast_f16() -> String {
+    causal_gqa_fast_ptx(true)
+}
+
 /// Parameters for [`AttentionOps::launch_gqa`].
 #[derive(Debug, Clone, Copy)]
 pub struct AttnParams {
@@ -720,9 +821,13 @@ pub struct AttnParams {
 /// Compiled KV-write and causal GQA attention kernels.
 pub struct AttentionOps {
     api: Arc<GraphApi>,
+    f16: bool,
     kv_write: *mut c_void,
+    kv_write_f16: *mut c_void,
     causal_gqa: *mut c_void,
+    causal_gqa_f16: *mut c_void,
     causal_gqa_fast: *mut c_void,
+    causal_gqa_fast_f16: *mut c_void,
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -744,15 +849,19 @@ unsafe fn compile(api: &GraphApi, ptx: &str, entry: &str) -> Result<*mut c_void,
 }
 
 impl AttentionOps {
-    /// Compiles both attention kernels on the current CUDA context.
+    /// Compiles all attention kernels on the current CUDA context.
     ///
     /// # Safety
     /// A valid CUDA context must be current on the calling thread.
     pub unsafe fn new(api: Arc<GraphApi>) -> Result<AttentionOps, String> {
         Ok(AttentionOps {
+            f16: use_f16_kv(),
             kv_write: compile(&api, &ptx_kv_write(), "kv_write")?,
+            kv_write_f16: compile(&api, &ptx_kv_write_f16(), "kv_write_f16")?,
             causal_gqa: compile(&api, &ptx_causal_gqa(), "causal_gqa")?,
+            causal_gqa_f16: compile(&api, &ptx_causal_gqa_f16(), "causal_gqa_f16")?,
             causal_gqa_fast: compile(&api, &ptx_causal_gqa_fast(), "causal_gqa_fast")?,
+            causal_gqa_fast_f16: compile(&api, &ptx_causal_gqa_fast_f16(), "causal_gqa_fast_f16")?,
             api,
         })
     }
@@ -774,6 +883,27 @@ impl AttentionOps {
         n: u32,
         n_ctx: u32,
     ) -> Result<(), String> {
+        self.launch_kv_write_with(stream, k_src, v_src, k_cache, v_cache, kvd, pos0, n, n_ctx, self.f16)
+    }
+
+    /// Writes `n` tokens of K and V into an fp32 or fp16 cache starting at `pos0`.
+    ///
+    /// # Safety
+    /// Buffers must be valid and sized for `n * kvd` (`k_src`, `v_src`) and `n_ctx * kvd` (caches).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_kv_write_with(
+        &self,
+        stream: &Stream,
+        k_src: DevPtr,
+        v_src: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        kvd: u32,
+        pos0: u32,
+        n: u32,
+        n_ctx: u32,
+        f16: bool,
+    ) -> Result<(), String> {
         let total = n.saturating_mul(kvd);
         if total == 0 {
             return Ok(());
@@ -794,7 +924,8 @@ impl AttentionOps {
             std::ptr::from_mut(&mut n_ctx).cast(),
         ];
         let grid = total.div_ceil(256).max(1);
-        if (self.api.launch)(self.kv_write, grid, 1, 1, 256, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        let func = if f16 { self.kv_write_f16 } else { self.kv_write };
+        if (self.api.launch)(func, grid, 1, 1, 256, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("kv_write launch failed".into());
         }
         Ok(())
@@ -812,6 +943,24 @@ impl AttentionOps {
         v_cache: DevPtr,
         out: DevPtr,
         p: AttnParams,
+    ) -> Result<(), String> {
+        self.launch_gqa_with(stream, q, k_cache, v_cache, out, p, self.f16)
+    }
+
+    /// Launches causal GQA online-softmax attention over an fp32 or fp16 cache.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for the query, cache, and output dimensions.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gqa_with(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        p: AttnParams,
+        f16: bool,
     ) -> Result<(), String> {
         if p.n == 0 || p.n_head == 0 || p.n_head_kv == 0 || p.head_dim == 0 || p.n_head % p.n_head_kv != 0 {
             return Err("invalid attention dimensions".into());
@@ -840,9 +989,11 @@ impl AttentionOps {
         ];
         let grid = p.n.saturating_mul(p.n_head);
         let (func, block_x, smem) = if uses_fast_gqa(p.head_dim) {
-            (self.causal_gqa_fast, FAST_WARPS * 32, FAST_WARPS.saturating_mul(p.head_dim.saturating_add(4)).saturating_mul(4))
+            let f = if f16 { self.causal_gqa_fast_f16 } else { self.causal_gqa_fast };
+            (f, FAST_WARPS * 32, FAST_WARPS.saturating_mul(p.head_dim.saturating_add(4)).saturating_mul(4))
         } else {
-            (self.causal_gqa, 32, p.head_dim.saturating_mul(4))
+            let f = if f16 { self.causal_gqa_f16 } else { self.causal_gqa };
+            (f, 32, p.head_dim.saturating_mul(4))
         };
         if (self.api.launch)(func, grid, 1, 1, block_x, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("causal_gqa launch failed".into());
@@ -875,18 +1026,104 @@ mod tests {
 
     #[test]
     fn kv_sizing_and_ptx_are_well_formed() {
-        assert_eq!(kv_layer_bytes(37, 2, 17), Some(37 * 2 * 17 * 4));
-        assert_eq!(kv_layer_bytes(usize::MAX, 2, 16), None);
+        assert_eq!(kv_layer_bytes_for(37, 2, 17, false), Some(37 * 2 * 17 * 4));
+        assert_eq!(kv_layer_bytes_for(37, 2, 17, true), Some(37 * 2 * 17 * 2));
+        assert_eq!(kv_layer_bytes_for(usize::MAX, 2, 16, false), None);
+        assert_eq!(kv_layer_bytes_for(usize::MAX, 2, 16, true), None);
         let total = kv_total_bytes(4, 37, 2, 17).unwrap();
         assert_eq!(total % ALIGN, 0);
         assert!(total >= 8 * kv_layer_bytes(37, 2, 17).unwrap());
         check_ptx("kv_write", &ptx_kv_write());
+        check_ptx("kv_write_f16", &ptx_kv_write_f16());
         check_ptx("causal_gqa", &ptx_causal_gqa());
+        check_ptx("causal_gqa_f16", &ptx_causal_gqa_f16());
         check_ptx("causal_gqa_fast", &ptx_causal_gqa_fast());
+        check_ptx("causal_gqa_fast_f16", &ptx_causal_gqa_fast_f16());
         assert!(uses_fast_gqa(64));
         assert!(uses_fast_gqa(128));
         assert!(!uses_fast_gqa(37));
         assert!(!uses_fast_gqa(160));
+    }
+
+    #[test]
+    fn cuda_gpu_kv_f16_matches_cpu() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                eprintln!("cuInit failed, skipping");
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                eprintln!("no CUDA device, skipping");
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 32 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = AttentionOps::new(api.clone()).unwrap();
+                let mut seed = 137u64;
+                for head_dim in [64usize, 128] {
+                    let (n_ctx, n_head, n_head_kv) = (520usize, 8usize, 2usize);
+                    let kv = KvCache::new_with_dtype(&mut pool, 1, n_ctx, n_head_kv, head_dim, true).unwrap();
+                    assert!(kv.is_f16());
+                    let (kc, vc) = kv.layer(0).unwrap();
+                    let kvd = n_head_kv * head_dim;
+                    let host_k: Vec<f32> = (0..n_ctx * kvd).map(|_| lcg(&mut seed)).collect();
+                    let host_v: Vec<f32> = (0..n_ctx * kvd).map(|_| lcg(&mut seed)).collect();
+                    let dk = pool.alloc(host_k.len() * 4).unwrap();
+                    let dv = pool.alloc(host_v.len() * 4).unwrap();
+                    stream.htod_async(dk, as_bytes(&host_k)).unwrap();
+                    stream.htod_async(dv, as_bytes(&host_v)).unwrap();
+                    ops.launch_kv_write_with(&stream, dk, dv, kc, vc, kvd as u32, 0, n_ctx as u32, n_ctx as u32, true).unwrap();
+
+                    let k_ref = &host_k;
+                    let v_ref = &host_v;
+
+                    for (pos0, n, window, softcap, gated) in
+                        [(0usize, 3usize, 0u32, 0.0f32, false), (512, 1, 0, 0.0, false), (200, 12, 16, 30.0, false), (120, 2, 0, 0.0, true)]
+                    {
+                        let q_len = n * n_head * head_dim * if gated { 2 } else { 1 };
+                        let q: Vec<f32> = (0..q_len).map(|_| lcg(&mut seed)).collect();
+                        let dq = pool.alloc(q.len() * 4).unwrap();
+                        let dout = pool.alloc(n * n_head * head_dim * 4).unwrap();
+                        stream.htod_async(dq, as_bytes(&q)).unwrap();
+                        let p = AttnParams {
+                            n_head: n_head as u32,
+                            n_head_kv: n_head_kv as u32,
+                            head_dim: head_dim as u32,
+                            pos0: pos0 as u32,
+                            n: n as u32,
+                            n_ctx: n_ctx as u32,
+                            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+                            attn_softcap: softcap,
+                            window,
+                            gated,
+                        };
+                        ops.launch_gqa_with(&stream, dq, kc, vc, dout, p, true).unwrap();
+                        let mut got = vec![0f32; n * n_head * head_dim];
+                        stream.dtoh_async(as_bytes_mut(&mut got), dout).unwrap();
+                        stream.sync().unwrap();
+                        let want = cpu_gqa(&q, k_ref, v_ref, p);
+                        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                            assert!(
+                                (g - w).abs() < 2e-3 * (1.0 + w.abs()),
+                                "f16 hd={head_dim} pos0={pos0} n={n} win={window} cap={softcap} gate={gated} i={i}: {g} vs {w}"
+                            );
+                        }
+                    }
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
     }
 
     #[test]
