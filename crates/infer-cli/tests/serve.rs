@@ -371,6 +371,21 @@ fn continues_a_reply_that_the_client_began() {
 }
 
 #[test]
+fn a_continued_reply_is_spaced_as_the_template_spaces_earlier_ones() {
+    let template = "{% for m in messages %}[{{ m.role }}]{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>\
+        {% endif %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}[assistant]{% endif %}";
+    let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+    let prompt = |last: Value| {
+        let body = json!({ "messages": [{ "role": "user", "content": "x" }, last] });
+        s.post("/apply-template", body).1["prompt"].as_str().unwrap().to_string()
+    };
+    let answer = json!({ "role": "assistant", "content": "A" });
+    assert_eq!(prompt(answer), "[user]x[assistant]<think></think>A");
+    let both = json!({ "role": "assistant", "content": "A", "reasoning_content": "hm" });
+    assert_eq!(prompt(both), "[user]x[assistant]<think>hm</think>A");
+}
+
+#[test]
 fn keeps_what_two_turns_share() {
     let s = Server::start(2048);
     let ask = |messages: Value, more: Value| {

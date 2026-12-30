@@ -527,6 +527,20 @@ struct Prompt {
     begun: (String, String),
 }
 
+/// Stand-ins for the answer and the reasoning of an earlier reply.
+const SAID: &str = "oneanswer";
+const THOUGHT: &str = "onethought";
+
+/// What `history` has inside and after the reasoning block around `THOUGHT`, if it is only space.
+fn spacing<'a>(history: &'a str, marks: &Marks) -> Option<[&'a str; 3]> {
+    let (before, rest) = history.split_once(THOUGHT)?;
+    let (between, _) = rest.split_once(SAID)?;
+    let opened = &before[before.rfind(marks.open)? + marks.open.len()..];
+    let (ending, closed) = between.split_once(marks.end)?;
+    let space = [opened, ending, closed];
+    space.iter().all(|s| s.trim().is_empty()).then_some(space)
+}
+
 fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     let messages = field(body, "messages").ok_or_else(|| invalid("field 'messages' is required"))?;
     let messages = messages.as_array().ok_or_else(|| invalid("field 'messages' must be a list"))?;
@@ -620,7 +634,14 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
         let mut reply = text.split_off(shared);
         let (reasoning, content) = (&begun.0, &begun.1);
         if let Some(marks) = marks {
-            let [opened, ending, closed] = marks.space;
+            // llama-server writes the block with the space that the template writes around it in an earlier reply.
+            let mut sample = vars.clone();
+            sample.insert(
+                "messages".into(),
+                json!([{ "role": "user", "content": "q" }, { "role": "assistant", "content": SAID, "reasoning_content": THOUGHT }]),
+            );
+            let sample = draw(&sample).ok();
+            let [opened, ending, closed] = sample.as_deref().and_then(|s| spacing(s, marks)).unwrap_or(marks.space);
             reply.truncate(reply.find(marks.open).unwrap_or(reply.len()));
             reply.extend([marks.open, opened, reasoning]);
             if !content.is_empty() {
