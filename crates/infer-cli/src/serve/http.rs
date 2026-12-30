@@ -270,6 +270,7 @@ fn reason(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -489,5 +490,12 @@ mod tests {
         let other = head("GET / HTTP/1.1\r\nHost: 127.0.0.2:9\r\n\r\n").unwrap();
         assert!(check_source(&other, at("127.0.0.2:9")).is_ok());
         assert!(check_source(&other, at("127.0.0.1:9")).is_err());
+    }
+
+    #[test]
+    fn a_status_line_names_its_own_status() {
+        // What a server says when it is asked for what it was not started to do.
+        assert_eq!(reason(501), "Not Implemented");
+        assert_eq!(reason(500), "Internal Server Error");
     }
 }
