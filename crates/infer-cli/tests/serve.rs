@@ -673,6 +673,19 @@ fn template_switches_are_set_as_llama_server_sets_them() {
 }
 
 #[test]
+fn a_system_message_the_template_cannot_take_joins_the_next_one() {
+    let turns = "{% for m in messages %}{{ m.role }}: {{ m.content }}|{% endfor %}";
+    let refuses = format!("{{% if messages[0].role == 'system' %}}{{{{ raise_exception('no system') }}}}{{% endif %}}{turns}");
+    let drops = "{% for m in messages %}{% if m.role != 'system' %}{{ m.role }}: {{ m.content }}|{% endif %}{% endfor %}";
+    let system = json!({ "role": "system", "content": "Be brief." });
+    for template in [&*refuses, drops] {
+        let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+        let prompt = |messages: Value| s.post("/apply-template", json!({ "messages": messages })).1["prompt"].clone();
+        assert_eq!(prompt(json!([system, { "role": "user", "content": "Hi" }])), "user: Be brief.\nHi|");
+    }
+}
+
+#[test]
 fn a_template_gets_messages_the_way_it_reads_them() {
     let start = |template: &str| Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
     let prompt = |s: &Server, messages: Value| {

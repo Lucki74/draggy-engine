@@ -521,6 +521,12 @@ fn joins_parts(renderer: &Renderer) -> bool {
     renderer.render(vars).is_ok_and(|text| text.contains("oneanother"))
 }
 
+/// Whether the template writes the text of a system message.
+fn knows_system(renderer: &Renderer) -> bool {
+    let vars = json!({ "messages": [{ "role": "system", "content": "oneanother" }, { "role": "user", "content": "x" }] });
+    renderer.render(vars).is_ok_and(|text| text.contains("oneanother"))
+}
+
 struct Prompt {
     text: String,
     split: Split,
@@ -550,6 +556,16 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     let parts = |m: &Value| m.get("content").and_then(Value::as_array).is_some_and(|parts| parts.len() > 1);
     let between = if messages.iter().any(parts) && joins_parts(renderer) { "" } else { "\n" };
     let mut messages = messages.iter().map(|m| message(m, between)).collect::<Answer<Vec<_>>>()?;
+
+    // Gemma 2 and others refuse a system message or drop it. llama-server puts its text before the next message.
+    if messages[0]["role"] == "system" && !knows_system(renderer) {
+        let system = messages.remove(0);
+        if let Some(next) = messages.first_mut() {
+            let [system, content] = [&system, next].map(|m| m["content"].as_str().unwrap_or_default());
+            let both = format!("{system}\n{content}");
+            next.insert("content".into(), json!(both));
+        }
+    }
 
     let mut vars = typed(body, "chat_template_kwargs", "an object", Value::as_object)?.cloned().unwrap_or_default();
     let mut thinking = flag(&vars, "enable_thinking")?;
