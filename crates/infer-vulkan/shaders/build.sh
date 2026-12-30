@@ -51,11 +51,12 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
             c mat_vec_q6_k$w$d mul_mat_vec_q6_k.comp $mv -DDATA_A_Q6_K=1 $b32 $to
             c mat_vec_q5_k$w$d mul_mat_vecq.comp $mv -DDATA_A_Q5_K=1 $to
             c mat_vec_q8_0$w$d mul_mat_vecq.comp $mv -DDATA_A_Q8_0=1 $to
+            c mat_vec_f16$w$d mul_mat_vec.comp $mv -DDATA_A_F16=1 $b32 $to
             c mat_vec_bf16$w$d mul_mat_vec.comp $mv -DDATA_A_BF16=1 $b32 $to
             c mat_vec_f32$w$d mul_mat_vec.comp $mv -DDATA_A_F32=1 $b32 $to
         done
     done
-    for t in q4_k q5_k q6_k q8_0; do
+    for t in q4_k q5_k q6_k q8_0 f16; do
         T=$(echo $t | tr a-z A-Z)
         case $t in
             q4_k | q6_k) nv="nv" vectors="-DGGML_VULKAN_COOPMAT2_DECODE_VECTOR=1" ;;
@@ -84,11 +85,11 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
         c mat_dot_${t}_add mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float -DDRAGGY_RESIDUAL=1
         c mat_dot_${t}_kv mul_mmq.comp $md -DDATA_A_$T=1 -DD_TYPE=float16_t -DDRAGGY_KV_STORE=1
     done
-    # Both read float activations.
-    for t in bf16 f32; do
+    # These read float activations.
+    for t in f16 bf16 f32; do
         T=$(echo $t | tr a-z A-Z)
         a="$mf -DDATA_A_$T=1"
-        [ $t = f32 ] || a="$a -DTO_FLOAT_TYPE=bf16_to_fp32"
+        [ $t != bf16 ] || a="$a -DTO_FLOAT_TYPE=bf16_to_fp32"
         c mat_float_$t mul_mm.comp $a -DD_TYPE=float
         c mat_float_${t}_add mul_mm.comp $a -DD_TYPE=float -DDRAGGY_RESIDUAL=1
         c mat_float_${t}_kv mul_mm.comp $a $kv

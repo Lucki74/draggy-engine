@@ -13,7 +13,7 @@ const UNIT: usize = 256;
 pub fn stored(ty: GgmlType) -> GgmlType {
     use GgmlType::*;
     match ty {
-        F16 | Q4_1 | Q5_1 => F32,
+        Q4_1 | Q5_1 => F32,
         // A whole number from -128 to 127 times a scale that 32 weights share.
         Q4_0 | Q5_0 | Iq4Nl | Tq1_0 | Tq2_0 | Q3K | Iq4Xs | Iq3Xxs | Iq3S => Q8_0,
         _ => ty,
@@ -100,7 +100,7 @@ mod tests {
     use super::*;
     use GgmlType::*;
 
-    const ALL: [GgmlType; 12] = [F16, Q4_0, Q4_1, Q5_0, Q5_1, Iq4Nl, Tq1_0, Tq2_0, Q3K, Iq4Xs, Iq3Xxs, Iq3S];
+    const ALL: [GgmlType; 11] = [Q4_0, Q4_1, Q5_0, Q5_1, Iq4Nl, Tq1_0, Tq2_0, Q3K, Iq4Xs, Iq3Xxs, Iq3S];
 
     /// Bytes that look random, with finite scales.
     fn units(ty: GgmlType, n: usize) -> Vec<u8> {

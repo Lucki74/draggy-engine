@@ -100,6 +100,7 @@ impl Rng {
             let mut power = || (self.next() >> 30) as u8 * 4;
             match ty {
                 GgmlType::F32 => b.copy_from_slice(&self.float().to_le_bytes()),
+                GgmlType::F16 => b.copy_from_slice(&half::f16::from_f32(self.float()).to_le_bytes()),
                 GgmlType::Bf16 => b.copy_from_slice(&self.float().to_le_bytes()[2..]),
                 GgmlType::Q4K | GgmlType::Q5K => b[..4].copy_from_slice(&[0x18, 0x08 + power(), 0x20, 0x10 + power()]),
                 GgmlType::Q8_0 => b[..2].copy_from_slice(&[0x18, 0x08 + power()]),

@@ -497,9 +497,12 @@ fn compare_types(name: &str, types: [[u32; 7]; N_LAYER], output: u32, without: &
 #[test]
 fn float_weights_match_the_cpu() {
     let none = Without::default();
-    for (name, ty) in [("f32", F32), ("bf16", BF16)] {
-        compare_types(name, [[ty; 7]; N_LAYER], ty, &[none, Without { subgroup_64: true, wide_vectors: true, ..none }]);
+    let cases = [none, Without { subgroup_64: true, wide_vectors: true, ..none }];
+    for (name, ty) in [("f32", F32), ("bf16", BF16), ("f16", F16)] {
+        compare_types(name, [[ty; 7]; N_LAYER], ty, &cases);
     }
+    let nv = Without { nv_hardware: true, background: true, decode_vector: true, ..none };
+    compare_types("f16-nv", [[F16; 7]; N_LAYER], F16, &[nv, Without { half_sums: true, ..nv }]);
 }
 
 #[test]
@@ -516,7 +519,7 @@ fn q8_0_and_q5_k_weights_match_the_cpu() {
 /// Formats without kernels, which the card holds as Q8_0 or F32.
 #[test]
 fn weights_in_a_larger_format_match_the_cpu() {
-    for (name, ty) in [("f16", F16), ("q4_0", Q4_0), ("q4_1", Q4_1), ("q5_0", Q5_0), ("q5_1", Q5_1), ("q3_k", Q3_K)] {
+    for (name, ty) in [("q4_0", Q4_0), ("q4_1", Q4_1), ("q5_0", Q5_0), ("q5_1", Q5_1), ("q3_k", Q3_K)] {
         compare_types(name, [[ty; 7]; N_LAYER], ty, &[Without::default()]);
     }
     for (name, ty) in [("iq3_xxs", IQ3_XXS), ("iq3_s", IQ3_S), ("iq4_nl", IQ4_NL), ("iq4_xs", IQ4_XS)] {
@@ -530,7 +533,7 @@ fn weights_in_a_larger_format_match_the_cpu() {
 /// Matrices that share their activations but read them in different forms.
 #[test]
 fn a_mix_of_weight_types_matches_the_cpu() {
-    let types = [[Q8_0, BF16, Q4_K, Q5_K, F32, Q6_K, BF16], [F32, Q5_K, Q8_0, BF16, Q4_K, F32, Q8_0]];
+    let types = [[Q8_0, BF16, Q4_K, Q5_K, F32, Q6_K, F16], [F16, Q5_K, Q8_0, BF16, Q4_K, F32, Q8_0]];
     let none = Without::default();
     let nv = Without { nv_hardware: true, background: true, ..none };
     compare_types("mix", types, Q5_K, &[none, Without { int_matrix: true, ..none }, nv]);
@@ -650,7 +653,7 @@ fn small_passes_with_q8_0_and_q5_k_weights() {
 
 #[test]
 fn small_passes_with_float_weights() {
-    let shape = Shape { types: [[BF16; 7], [F32; 7]], ..SHAPE };
+    let shape = Shape { types: [[BF16; 7], [F16, F16, F16, F16, F32, F32, F32]], ..SHAPE };
     small_passes_match_the_cpu("small-floats", shape, Without::default(), &[1, 2, 8, 9], &[2, 8]);
 }
 

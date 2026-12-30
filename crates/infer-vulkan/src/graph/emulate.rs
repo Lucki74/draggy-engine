@@ -445,9 +445,9 @@ pub fn emulate(words: &[u32], binding: u32, wrong: bool) -> Vec<u32> {
         let len = r.spec_op(op::I_MUL, rows, cols);
         matrices.insert(id, MatrixType { half: component == r.half, cols, role, len });
     }
-    // The pair type of the kernel's own decode functions.
+    // The pair type of the kernel's own decode functions. Those for F16 have none.
     let is_two = |id: Id| find(op::CONSTANT, &|c| c[1] == id && c[2] == 2).is_some();
-    r.pair = find(op::TYPE_ARRAY, &|w| w[1] == uint && is_two(w[2])).expect("a decode function")[0];
+    r.pair = find(op::TYPE_ARRAY, &|w| w[1] == uint && is_two(w[2])).map_or(0, |w| w[0]);
     let clamped = |layout: Id| {
         let mode = made[&layout].w[2];
         find(op::CONSTANT, &|w| w[1] == mode).expect("a clamp mode")[2] != 0
@@ -829,12 +829,12 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/spv");
         let files = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
         let kernels: Vec<_> = files.filter(|p| p.file_stem().unwrap().to_str().unwrap().starts_with("mat_nv")).collect();
-        assert_eq!(kernels.len(), 24);
+        assert_eq!(kernels.len(), 30);
         for p in kernels {
             let whole = words(&std::fs::read(&p).unwrap());
             let plain = without_decode_vector(&whole);
             let vectors = |code: &[Inst]| code.iter().any(|i| is_extension(i, "SPV_NV_cooperative_matrix_decode_vector"));
-            // Those for Q5_K and Q8_0 decode one weight at a time on every card.
+            // Those for Q5_K and Q8_0 decode one weight at a time on every card, and those for F16 read them as they are.
             let name = p.file_stem().unwrap().to_str().unwrap();
             let decodes_vectors = name.starts_with("mat_nv_q4_k") || name.starts_with("mat_nv_q6_k");
             assert_eq!(vectors(&parse(&whole)), decodes_vectors, "{p:?}");

@@ -259,7 +259,7 @@ fn vector_kind(t: &Traits, ty: GgmlType, rows: usize, cols: usize) -> VectorKind
 
 /// Whether there are `mat_nv` kernels for weights of this type.
 fn has_nv_tiles(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::F16)
 }
 
 /// Whether those can decode four weights at a time.
@@ -280,6 +280,8 @@ fn vector_kernels(list: &List, kind: VectorKind, n: u32) -> Result<(Arc<Pipeline
         (GgmlType::Q5K, _, true) => (spv!("mat_vec_q5_k_wide"), spv!("mat_vec_q5_k_wide_kv")),
         (GgmlType::Q8_0, _, false) => (spv!("mat_vec_q8_0"), spv!("mat_vec_q8_0_kv")),
         (GgmlType::Q8_0, _, true) => (spv!("mat_vec_q8_0_wide"), spv!("mat_vec_q8_0_wide_kv")),
+        (GgmlType::F16, _, false) => (spv!("mat_vec_f16"), spv!("mat_vec_f16_kv")),
+        (GgmlType::F16, _, true) => (spv!("mat_vec_f16_wide"), spv!("mat_vec_f16_wide_kv")),
         (GgmlType::Bf16, _, false) => (spv!("mat_vec_bf16"), spv!("mat_vec_bf16_kv")),
         (GgmlType::Bf16, _, true) => (spv!("mat_vec_bf16_wide"), spv!("mat_vec_bf16_wide_kv")),
         (GgmlType::F32, _, false) => (spv!("mat_vec_f32"), spv!("mat_vec_f32_kv")),
@@ -294,7 +296,7 @@ fn vector_kernels(list: &List, kind: VectorKind, n: u32) -> Result<(Arc<Pipeline
 /// Rows one workgroup of those kernels computes.
 fn vector_rows(kind: VectorKind) -> usize {
     match kind {
-        (GgmlType::Q4K, true, _) | (GgmlType::Q6K | GgmlType::Bf16, ..) => 2,
+        (GgmlType::Q4K, true, _) | (GgmlType::Q6K | GgmlType::F16 | GgmlType::Bf16, ..) => 2,
         _ => 1,
     }
 }
@@ -417,6 +419,8 @@ impl Kernels {
             (GgmlType::Q6K, false) => [spv!("mat_nv_q6_k"), spv!("mat_nv_q6_k_add"), spv!("mat_nv_q6_k_kv")],
             (GgmlType::Q8_0, true) => [spv!("mat_nv_q8_0_half"), spv!("mat_nv_q8_0_half_add"), spv!("mat_nv_q8_0_half_kv")],
             (GgmlType::Q8_0, false) => [spv!("mat_nv_q8_0"), spv!("mat_nv_q8_0_add"), spv!("mat_nv_q8_0_kv")],
+            (GgmlType::F16, true) => [spv!("mat_nv_f16_half"), spv!("mat_nv_f16_half_add"), spv!("mat_nv_f16_half_kv")],
+            (GgmlType::F16, false) => [spv!("mat_nv_f16"), spv!("mat_nv_f16_add"), spv!("mat_nv_f16_kv")],
             (o, _) => return Err(format!("the whole-token graph has no kernels for {} weights", o.name())),
         };
         // Invocations, rows, tokens, depth, and whether a last column of few tokens uses smaller matrices. After those,
@@ -442,7 +446,7 @@ impl Kernels {
         if t.nv_matrix && has_nv_tiles(ty) {
             return Kernels::nv_tiles(t, ty, make);
         }
-        let floats = matches!(ty, GgmlType::F32 | GgmlType::Bf16);
+        let floats = matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16);
         let q6 = ty == GgmlType::Q6K;
         let spv = match (ty, t.int_matrix) {
             (GgmlType::Q4K, true) => [spv!("mat_mul_q4_k"), spv!("mat_mul_q4_k_add"), spv!("mat_mul_q4_k_kv")],
@@ -453,6 +457,7 @@ impl Kernels {
             (GgmlType::Q5K, false) => [spv!("mat_dot_q5_k"), spv!("mat_dot_q5_k_add"), spv!("mat_dot_q5_k_kv")],
             (GgmlType::Q6K, false) => [spv!("mat_dot_q6_k"), spv!("mat_dot_q6_k_add"), spv!("mat_dot_q6_k_kv")],
             (GgmlType::Q8_0, false) => [spv!("mat_dot_q8_0"), spv!("mat_dot_q8_0_add"), spv!("mat_dot_q8_0_kv")],
+            (GgmlType::F16, _) => [spv!("mat_float_f16"), spv!("mat_float_f16_add"), spv!("mat_float_f16_kv")],
             (GgmlType::Bf16, _) => [spv!("mat_float_bf16"), spv!("mat_float_bf16_add"), spv!("mat_float_bf16_kv")],
             (GgmlType::F32, _) => [spv!("mat_float_f32"), spv!("mat_float_f32_add"), spv!("mat_float_f32_kv")],
             (o, _) => return Err(format!("the whole-token graph has no kernels for {} weights", o.name())),
@@ -482,7 +487,7 @@ impl Kernels {
         // Bytes of shared memory per row and per token: values, scales, and what removes offsets.
         let (per_row, per_token) = match (ty, t.int_matrix) {
             (GgmlType::F32, _) => (136, 136),
-            (GgmlType::Bf16, _) => (72, 72),
+            (GgmlType::F16 | GgmlType::Bf16, _) => (72, 72),
             (_, true) => (176, 176),
             (GgmlType::Q4K, false) => (80, 144),
             _ => (144, 144),
