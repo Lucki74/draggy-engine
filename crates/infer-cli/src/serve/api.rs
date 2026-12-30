@@ -626,7 +626,11 @@ fn message(m: &Value, between: &str) -> Answer<Map<String, Value>> {
         None if calls.is_none() && reasoning.is_none() => return Err(invalid("an assistant message needs 'content' or 'tool_calls'")),
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts.iter().map(part).collect::<Answer<Vec<_>>>()?.join(between),
+        Some(Value::Array(parts)) => {
+            let texts = parts.iter().map(part).collect::<Answer<Vec<_>>>()?;
+            // As llama-server joins them, nothing comes before the first part that says something.
+            texts[texts.iter().take_while(|t| t.is_empty()).count()..].join(between)
+        }
         Some(_) => return Err(invalid("a message's 'content' must be text or a list of parts")),
     };
     // Few templates know the newer name.
