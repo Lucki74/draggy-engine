@@ -296,24 +296,6 @@ impl Embedder {
         Ok(out)
     }
 
-    /// An error when there is too little memory for a text of `n` tokens, as a failed allocation would end the whole program.
-    /// The most tokens that the file allows can be any number.
-    fn has_room(&self, n: usize) -> Result<()> {
-        let ff = self.layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
-        // The six buffers of `forward`, keys and values as F16, sine and cosine for two kinds of layers, and in `Worker` the
-        // two halves of the feed-forward block and a copy of the input of a matrix.
-        let token = 6 * 4 * self.dim + 2 * 2 * self.dim + 2 * 4 * (self.dim / self.heads) + 2 * 4 * ff + 4 * self.dim.max(ff);
-        let need = (n as u64).saturating_mul(token as u64);
-        // 0 when the system doesn't say.
-        let free = crate::hardware::ram_available();
-        if free > 0 && need > free {
-            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-            let message = format!("a text of {n} tokens needs {:.1} GiB of memory, and {:.1} GiB are free", gib(need), gib(free));
-            return Err(Error::new(Code::OutOfMemory, message));
-        }
-        Ok(())
-    }
-
     fn forward(&self, w: &mut Worker, texts: &[&[u32]]) -> Vec<Vec<f32>> {
         let (d, head_dim) = (self.dim, self.dim / self.heads);
         // The text and the position of every token, and the rows of each text in the cache.
@@ -389,6 +371,24 @@ impl Embedder {
             self.pool(w, own)
         };
         texts.iter().map(one).collect()
+    }
+
+    /// An error when there is too little memory for a text of `n` tokens, as a failed allocation would end the whole program.
+    /// The most tokens that the file allows can be any number.
+    fn has_room(&self, n: usize) -> Result<()> {
+        let ff = self.layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
+        // The six buffers of `forward`, keys and values as F16, sine and cosine for two kinds of layers, and in `Worker` the
+        // two halves of the feed-forward block and a copy of the input of a matrix.
+        let token = 6 * 4 * self.dim + 2 * 2 * self.dim + 2 * 4 * (self.dim / self.heads) + 2 * 4 * ff + 4 * self.dim.max(ff);
+        let need = (n as u64).saturating_mul(token as u64);
+        // 0 when the system doesn't say.
+        let free = crate::hardware::ram_available();
+        if free > 0 && need > free {
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            let message = format!("a text of {n} tokens needs {:.1} GiB of memory, and {:.1} GiB are free", gib(need), gib(free));
+            return Err(Error::new(Code::OutOfMemory, message));
+        }
+        Ok(())
     }
 
     fn normalise(&self, cpu: crate::cpu::Cpu, x: &mut [f32], norm: &Norm) {
