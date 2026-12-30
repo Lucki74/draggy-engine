@@ -1,0 +1,846 @@
+//! Pure-PTX `sm_52`-safe multi-row vectorized `n = 1` GEMV kernels (`Q4_K`, `Q6_K`, `Q8_0`).
+//! Uses `ROWS_PER_CTA = 4` warps (128 threads/CTA), zero shared memory, and zero `bar.sync`:
+//! all 4 warps read the same `x` vector straight from L1/L2 cache while streaming coalesced weights.
+
+use super::buf::{DevPtr, GraphApi, Stream};
+use crate::ptx;
+use infer_core::quant::GgmlType;
+use std::collections::HashMap;
+use std::ffi::{c_void, CString};
+use std::sync::{Arc, Mutex};
+
+/// Output rows computed per thread block (1 warp per row).
+pub const ROWS_PER_CTA: u32 = 4;
+
+/// Returns `true` when `ty` has a vectorized multi-row `n = 1` GEMV kernel.
+pub fn supports(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0)
+}
+
+/// Returns the `sm_52`-safe PTX 7.0 GEMV kernel source for `ty`, or `None` if unsupported.
+pub fn ptx_module(ty: GgmlType) -> Option<&'static str> {
+    match ty {
+        GgmlType::Q4K => Some(PTX_GEMV_Q4K),
+        GgmlType::Q6K => Some(PTX_GEMV_Q6K),
+        GgmlType::Q8_0 => Some(PTX_GEMV_Q8_0),
+        _ => None,
+    }
+}
+
+/// Multi-row `Q4_K` (144B / 256) GEMV.
+/// `144` is a multiple of `16`, so `qs[0..128]` at `w + 16` is always 4-byte aligned.
+/// One warp sweeps all 128 bytes of a super-block in a single coalesced `ld.global.b32`
+/// (`lane = 0..31` owns `c = lane >> 3`, `u = lane & 7`, `8` weights) with `v4.f32` `x` loads.
+const PTX_GEMV_Q4K: &str = r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gemv(
+    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols
+)
+{
+    .reg .pred %p<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<20>;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [px];
+    ld.param.u64 %rd3, [py];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shr.u32 %r5, %r4, 5;          // warp_id (0..3)
+    and.b32 %r6, %r4, 31;         // lane (0..31)
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r7, %r7, %r5;        // row = cta_x * 4 + warp_id
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra DONE;
+
+    shr.u32 %r8, %r2, 8;          // nblk = cols / 256
+    mul.lo.u32 %r9, %r8, 144;     // row_stride bytes
+    mul.wide.u32 %rd4, %r7, %r9;
+    add.u64 %rd4, %rd1, %rd4;     // w_row
+
+    // Lane mapping within a 256-elem super-block:
+    // c = lane >> 3 (0..3), u = lane & 7 (0..7)
+    // qs byte offset = 16 + lane * 4 (coalesced 128B load across the warp)
+    // x_lo element offset = c * 64 + u * 4
+    // x_hi element offset = c * 64 + 32 + u * 4
+    shr.u32 %r10, %r6, 3;         // c (0..3)
+    and.b32 %r11, %r6, 7;         // u (0..7)
+    shl.b32 %r12, %r6, 2;         // lane * 4
+    add.u32 %r12, %r12, 16;       // 16 + lane * 4
+    cvt.u64.u32 %rd5, %r12;
+
+    shl.b32 %r13, %r10, 6;        // c * 64
+    shl.b32 %r14, %r11, 2;        // u * 4
+    add.u32 %r13, %r13, %r14;     // x_lo elem
+    shl.b32 %r13, %r13, 2;        // x_lo byte offset
+    cvt.u64.u32 %rd6, %r13;
+    add.u64 %rd7, %rd2, %rd6;     // x_lo ptr
+
+    shl.b32 %r15, %r10, 1;        // j_lo = 2 * c
+    add.u32 %r16, %r15, 1;        // j_hi = 2 * c + 1
+    setp.lt.u32 %p2, %r10, 2;     // j_lo, j_hi < 4 when c < 2
+
+    mov.f32 %f1, 0f00000000;      // acc
+    mov.u32 %r17, 0;              // blk
+
+LOOP:
+    setp.ge.u32 %p3, %r17, %r8;
+    @%p3 bra LOOP_DONE;
+
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %h2, [%rd4+2];
+    cvt.f32.f16 %f2, %h1;         // d
+    cvt.f32.f16 %f3, %h2;         // dmin
+
+    // Decode (sc_lo, mn_lo) and (sc_hi, mn_hi) for c = 0..3.
+    cvt.u64.u32 %rd8, %r15;
+    add.u64 %rd9, %rd4, %rd8;
+    @%p2 bra SC_LOW;
+    // j_lo = 2*c >= 4 (c = 2, 3)
+    ld.global.u8 %r18, [%rd9+8];
+    ld.global.u8 %r19, [%rd9];
+    ld.global.u8 %r20, [%rd9+4];
+    and.b32 %r21, %r18, 15;
+    shr.u32 %r19, %r19, 6;
+    bfi.b32 %r21, %r19, %r21, 4, 2; // sc_lo
+    shr.u32 %r22, %r18, 4;
+    shr.u32 %r20, %r20, 6;
+    bfi.b32 %r22, %r20, %r22, 4, 2; // mn_lo
+
+    ld.global.u8 %r18, [%rd9+9];
+    ld.global.u8 %r19, [%rd9+1];
+    ld.global.u8 %r20, [%rd9+5];
+    and.b32 %r23, %r18, 15;
+    shr.u32 %r19, %r19, 6;
+    bfi.b32 %r23, %r19, %r23, 4, 2; // sc_hi
+    shr.u32 %r18, %r18, 4;
+    shr.u32 %r20, %r20, 6;
+    bfi.b32 %r18, %r20, %r18, 4, 2; // mn_hi
+    bra SC_DONE;
+SC_LOW:
+    ld.global.u8 %r18, [%rd9+4];
+    ld.global.u8 %r19, [%rd9+8];
+    and.b32 %r21, %r18, 63;       // sc_lo
+    and.b32 %r22, %r19, 63;       // mn_lo
+    ld.global.u8 %r18, [%rd9+5];
+    ld.global.u8 %r19, [%rd9+9];
+    and.b32 %r23, %r18, 63;       // sc_hi
+    and.b32 %r18, %r19, 63;       // mn_hi
+SC_DONE:
+    cvt.rn.f32.u32 %f4, %r21;
+    mul.f32 %f4, %f2, %f4;        // dl_lo
+    cvt.rn.f32.u32 %f5, %r22;
+    mul.f32 %f5, %f3, %f5;        // ml_lo
+    cvt.rn.f32.u32 %f6, %r23;
+    mul.f32 %f6, %f2, %f6;        // dl_hi
+    cvt.rn.f32.u32 %f7, %r18;
+    mul.f32 %f7, %f3, %f7;        // ml_hi
+
+    // Coalesced 4-byte weight load (128B per warp).
+    add.u64 %rd10, %rd4, %rd5;
+    ld.global.b32 %r19, [%rd10];
+
+    // Vectorized 16B x loads (L1/L2 cached across all 4 warps).
+    ld.global.v4.f32 {%f8, %f9, %f10, %f11}, [%rd7];
+    ld.global.v4.f32 {%f12, %f13, %f14, %f15}, [%rd7+128];
+
+    // Accumulate 4 low nibbles.
+    and.b32 %r20, %r19, 15;
+    cvt.rn.f32.u32 %f16, %r20;
+    mul.f32 %f17, %f16, %f8;
+    shr.u32 %r20, %r19, 8;
+    and.b32 %r20, %r20, 15;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f9, %f17;
+    shr.u32 %r20, %r19, 16;
+    and.b32 %r20, %r20, 15;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f10, %f17;
+    shr.u32 %r20, %r19, 24;
+    and.b32 %r20, %r20, 15;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f11, %f17;
+
+    add.f32 %f18, %f8, %f9;
+    add.f32 %f18, %f18, %f10;
+    add.f32 %f18, %f18, %f11;
+
+    fma.rn.f32 %f1, %f4, %f17, %f1;
+    neg.f32 %f19, %f5;
+    fma.rn.f32 %f1, %f19, %f18, %f1;
+
+    // Accumulate 4 high nibbles.
+    shr.u32 %r20, %r19, 4;
+    and.b32 %r20, %r20, 15;
+    cvt.rn.f32.u32 %f16, %r20;
+    mul.f32 %f17, %f16, %f12;
+    shr.u32 %r20, %r19, 12;
+    and.b32 %r20, %r20, 15;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f13, %f17;
+    shr.u32 %r20, %r19, 20;
+    and.b32 %r20, %r20, 15;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f14, %f17;
+    shr.u32 %r20, %r19, 28;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f15, %f17;
+
+    add.f32 %f18, %f12, %f13;
+    add.f32 %f18, %f18, %f14;
+    add.f32 %f18, %f18, %f15;
+
+    fma.rn.f32 %f1, %f6, %f17, %f1;
+    neg.f32 %f19, %f7;
+    fma.rn.f32 %f1, %f19, %f18, %f1;
+
+    add.u64 %rd4, %rd4, 144;
+    add.u64 %rd7, %rd7, 1024;
+    add.u32 %r17, %r17, 1;
+    bra LOOP;
+
+LOOP_DONE:
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 16, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 8, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 4, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 2, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 1, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra DONE;
+    mul.wide.u32 %rd11, %r7, 4;
+    add.u64 %rd11, %rd3, %rd11;
+    st.global.f32 [%rd11], %f1;
+DONE:
+    ret;
+}
+"#;
+
+/// Multi-row `Q6_K` (210B / 256) GEMV.
+/// `210` is 2-byte aligned (not 4-byte), so `d` uses `ld.global.u16` and `ql`/`qh`/`sc` use byte loads.
+/// All 32 lanes read `ql[l]`, `ql[l+32]`, and `qh[l]` coalesced per half.
+const PTX_GEMV_Q6K: &str = r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gemv(
+    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols
+)
+{
+    .reg .pred %p<4>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<16>;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [px];
+    ld.param.u64 %rd3, [py];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shr.u32 %r5, %r4, 5;          // warp_id
+    and.b32 %r6, %r4, 31;         // lane (l = 0..31)
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r7, %r7, %r5;        // row
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra DONE;
+
+    shr.u32 %r8, %r2, 8;          // nblk = cols / 256
+    mul.lo.u32 %r9, %r8, 210;     // row_stride
+    mul.wide.u32 %rd4, %r7, %r9;
+    add.u64 %rd4, %rd1, %rd4;     // w_row
+
+    cvt.u64.u32 %rd5, %r6;        // l
+    shl.b32 %r10, %r6, 2;         // l * 4 bytes
+    cvt.u64.u32 %rd6, %r10;
+    add.u64 %rd7, %rd2, %rd6;     // x + l * 4
+
+    shr.u32 %r11, %r6, 4;         // is = l / 16 (0 or 1)
+    add.u32 %r11, %r11, 192;      // 192 + is
+    cvt.u64.u32 %rd8, %r11;
+
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r12, 0;
+
+LOOP:
+    setp.ge.u32 %p2, %r12, %r8;
+    @%p2 bra LOOP_DONE;
+
+    ld.global.u16 %h1, [%rd4+208];
+    cvt.f32.f16 %f2, %h1;         // d
+    mov.f32 %f3, 0f00000000;      // block sum
+
+    // Half 0
+    add.u64 %rd9, %rd4, %rd5;
+    add.u64 %rd10, %rd4, %rd8;
+    ld.global.u8 %r13, [%rd9];        // ql[l]
+    ld.global.u8 %r14, [%rd9+32];     // ql[l+32]
+    ld.global.u8 %r15, [%rd9+128];    // qh[l]
+
+    and.b32 %r16, %r13, 15;
+    and.b32 %r17, %r15, 3;
+    shl.b32 %r17, %r17, 4;
+    or.b32 %r16, %r16, %r17;
+    sub.s32 %r16, %r16, 32;
+    ld.global.s8 %r18, [%rd10];
+    cvt.rn.f32.s32 %f4, %r16;
+    cvt.rn.f32.s32 %f5, %r18;
+    ld.global.f32 %f6, [%rd7];
+    mul.f32 %f4, %f4, %f5;
+    fma.rn.f32 %f3, %f4, %f6, %f3;
+
+    and.b32 %r16, %r14, 15;
+    shr.u32 %r17, %r15, 2;
+    and.b32 %r17, %r17, 3;
+    shl.b32 %r17, %r17, 4;
+    or.b32 %r16, %r16, %r17;
+    sub.s32 %r16, %r16, 32;
+    ld.global.s8 %r18, [%rd10+2];
+    cvt.rn.f32.s32 %f4, %r16;
+    cvt.rn.f32.s32 %f5, %r18;
+    ld.global.f32 %f6, [%rd7+128];
+    mul.f32 %f4, %f4, %f5;
+    fma.rn.f32 %f3, %f4, %f6, %f3;
+
+    shr.u32 %r16, %r13, 4;
+    shr.u32 %r17, %r15, 4;
+    and.b32 %r17, %r17, 3;
+    shl.b32 %r17, %r17, 4;
+    or.b32 %r16, %r16, %r17;
+    sub.s32 %r16, %r16, 32;
+    ld.global.s8 %r18, [%rd10+4];
+    cvt.rn.f32.s32 %f4, %r16;
+    cvt.rn.f32.s32 %f5, %r18;
+    ld.global.f32 %f6, [%rd7+256];
+    mul.f32 %f4, %f4, %f5;
+    fma.rn.f32 %f3, %f4, %f6, %f3;
+
+    shr.u32 %r16, %r14, 4;
+    shr.u32 %r17, %r15, 6;
+    shl.b32 %r17, %r17, 4;
+    or.b32 %r16, %r16, %r17;
+    sub.s32 %r16, %r16, 32;
+    ld.global.s8 %r18, [%rd10+6];
+    cvt.rn.f32.s32 %f4, %r16;
+    cvt.rn.f32.s32 %f5, %r18;
+    ld.global.f32 %f6, [%rd7+384];
+    mul.f32 %f4, %f4, %f5;
+    fma.rn.f32 %f3, %f4, %f6, %f3;
+
+    // Half 1
+    ld.global.u8 %r13, [%rd9+64];     // ql[64+l]
+    ld.global.u8 %r14, [%rd9+96];     // ql[96+l]
+    ld.global.u8 %r15, [%rd9+160];    // qh[32+l]
+
+    and.b32 %r16, %r13, 15;
+    and.b32 %r17, %r15, 3;
+    shl.b32 %r17, %r17, 4;
+    or.b32 %r16, %r16, %r17;
+    sub.s32 %r16, %r16, 32;
+    ld.global.s8 %r18, [%rd10+8];
+    cvt.rn.f32.s32 %f4, %r16;
+    cvt.rn.f32.s32 %f5, %r18;
+    ld.global.f32 %f6, [%rd7+512];
+    mul.f32 %f4, %f4, %f5;
+    fma.rn.f32 %f3, %f4, %f6, %f3;
+
+    and.b32 %r16, %r14, 15;
+    shr.u32 %r17, %r15, 2;
+    and.b32 %r17, %r17, 3;
+    shl.b32 %r17, %r17, 4;
+    or.b32 %r16, %r16, %r17;
+    sub.s32 %r16, %r16, 32;
+    ld.global.s8 %r18, [%rd10+10];
+    cvt.rn.f32.s32 %f4, %r16;
+    cvt.rn.f32.s32 %f5, %r18;
+    ld.global.f32 %f6, [%rd7+640];
+    mul.f32 %f4, %f4, %f5;
+    fma.rn.f32 %f3, %f4, %f6, %f3;
+
+    shr.u32 %r16, %r13, 4;
+    shr.u32 %r17, %r15, 4;
+    and.b32 %r17, %r17, 3;
+    shl.b32 %r17, %r17, 4;
+    or.b32 %r16, %r16, %r17;
+    sub.s32 %r16, %r16, 32;
+    ld.global.s8 %r18, [%rd10+12];
+    cvt.rn.f32.s32 %f4, %r16;
+    cvt.rn.f32.s32 %f5, %r18;
+    ld.global.f32 %f6, [%rd7+768];
+    mul.f32 %f4, %f4, %f5;
+    fma.rn.f32 %f3, %f4, %f6, %f3;
+
+    shr.u32 %r16, %r14, 4;
+    shr.u32 %r17, %r15, 6;
+    shl.b32 %r17, %r17, 4;
+    or.b32 %r16, %r16, %r17;
+    sub.s32 %r16, %r16, 32;
+    ld.global.s8 %r18, [%rd10+14];
+    cvt.rn.f32.s32 %f4, %r16;
+    cvt.rn.f32.s32 %f5, %r18;
+    ld.global.f32 %f6, [%rd7+896];
+    mul.f32 %f4, %f4, %f5;
+    fma.rn.f32 %f3, %f4, %f6, %f3;
+
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u64 %rd4, %rd4, 210;
+    add.u64 %rd7, %rd7, 1024;
+    add.u32 %r12, %r12, 1;
+    bra LOOP;
+
+LOOP_DONE:
+    mov.b32 %r19, %f1;
+    shfl.sync.down.b32 %r20, %r19, 16, 31, -1;
+    mov.b32 %f2, %r20;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r19, %f1;
+    shfl.sync.down.b32 %r20, %r19, 8, 31, -1;
+    mov.b32 %f2, %r20;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r19, %f1;
+    shfl.sync.down.b32 %r20, %r19, 4, 31, -1;
+    mov.b32 %f2, %r20;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r19, %f1;
+    shfl.sync.down.b32 %r20, %r19, 2, 31, -1;
+    mov.b32 %f2, %r20;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r19, %f1;
+    shfl.sync.down.b32 %r20, %r19, 1, 31, -1;
+    mov.b32 %f2, %r20;
+    add.f32 %f1, %f1, %f2;
+
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra DONE;
+    mul.wide.u32 %rd11, %r7, 4;
+    add.u64 %rd11, %rd3, %rd11;
+    st.global.f32 [%rd11], %f1;
+DONE:
+    ret;
+}
+"#;
+
+/// Multi-row `Q8_0` (34B / 32) GEMV.
+/// `34` is 2-byte aligned (not 4-byte), so `d` uses `ld.global.u16` and `qs[0..32]` uses coalesced `ld.global.s8`.
+/// Unrolls 2 blocks per iteration to hide global memory latency.
+const PTX_GEMV_Q8_0: &str = r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gemv(
+    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols
+)
+{
+    .reg .pred %p<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<10>;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [px];
+    ld.param.u64 %rd3, [py];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shr.u32 %r5, %r4, 5;          // warp_id
+    and.b32 %r6, %r4, 31;         // lane (0..31)
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r7, %r7, %r5;        // row
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra DONE;
+
+    shr.u32 %r8, %r2, 5;          // nblk = cols / 32
+    mul.lo.u32 %r9, %r8, 34;      // row_stride
+    mul.wide.u32 %rd4, %r7, %r9;
+    add.u64 %rd4, %rd1, %rd4;     // w_row
+
+    cvt.u64.u32 %rd5, %r6;        // lane
+    shl.b32 %r10, %r6, 2;         // lane * 4 bytes
+    cvt.u64.u32 %rd6, %r10;
+    add.u64 %rd7, %rd2, %rd6;     // x + lane * 4
+
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r11, 0;
+    and.b32 %r12, %r8, 0xFFFFFFFE; // even pair count
+
+LOOP2:
+    setp.ge.u32 %p2, %r11, %r12;
+    @%p2 bra TAIL;
+
+    add.u64 %rd8, %rd4, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %h2, [%rd4+34];
+    ld.global.s8 %r13, [%rd8+2];
+    ld.global.s8 %r14, [%rd8+36];
+    ld.global.f32 %f4, [%rd7];
+    ld.global.f32 %f5, [%rd7+128];
+
+    cvt.f32.f16 %f2, %h1;
+    cvt.f32.f16 %f3, %h2;
+    cvt.rn.f32.s32 %f6, %r13;
+    cvt.rn.f32.s32 %f7, %r14;
+    mul.f32 %f6, %f6, %f4;
+    mul.f32 %f7, %f7, %f5;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+    fma.rn.f32 %f1, %f3, %f7, %f1;
+
+    add.u64 %rd4, %rd4, 68;
+    add.u64 %rd7, %rd7, 256;
+    add.u32 %r11, %r11, 2;
+    bra LOOP2;
+
+TAIL:
+    setp.ge.u32 %p3, %r11, %r8;
+    @%p3 bra REDUCE;
+    add.u64 %rd8, %rd4, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.s8 %r13, [%rd8+2];
+    ld.global.f32 %f4, [%rd7];
+    cvt.f32.f16 %f2, %h1;
+    cvt.rn.f32.s32 %f6, %r13;
+    mul.f32 %f6, %f6, %f4;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+
+REDUCE:
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 16, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 8, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 4, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 2, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 1, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra DONE;
+    mul.wide.u32 %rd9, %r7, 4;
+    add.u64 %rd9, %rd3, %rd9;
+    st.global.f32 [%rd9], %f1;
+DONE:
+    ret;
+}
+"#;
+
+/// Lazily compiles and launches multi-row `n = 1` GEMV kernels.
+pub struct GemvFast {
+    api: Arc<GraphApi>,
+    funcs: Mutex<HashMap<GgmlType, *mut c_void>>,
+}
+
+// SAFETY: driver function handles are immutable once loaded on the context.
+unsafe impl Send for GemvFast {}
+unsafe impl Sync for GemvFast {}
+
+unsafe fn load_entry(api: &GraphApi, ptx_src: &str, entry: &str) -> Result<*mut c_void, String> {
+    let src = CString::new(ptx_src).map_err(|e| e.to_string())?;
+    let name = CString::new(entry).map_err(|e| e.to_string())?;
+    let mut module = std::ptr::null_mut();
+    if (api.module_load)(&mut module, src.as_ptr().cast()) != 0 {
+        return Err(format!("cuModuleLoadData failed for {entry}"));
+    }
+    let mut func = std::ptr::null_mut();
+    if (api.module_get_function)(&mut func, module, name.as_ptr()) != 0 {
+        return Err(format!("cuModuleGetFunction failed for {entry}"));
+    }
+    Ok(func)
+}
+
+impl GemvFast {
+    pub fn new(api: Arc<GraphApi>) -> GemvFast {
+        GemvFast { api, funcs: Mutex::new(HashMap::new()) }
+    }
+
+    /// Launches `y[r] = dot(w[r, :], x[:])` for `n = 1` decode token.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `(rows, cols)`, `(cols,)`, and `(rows,)`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevPtr,
+        x: DevPtr,
+        y: DevPtr,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), String> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let k = ptx::kernel(ty).ok_or_else(|| format!("unsupported weight type {ty:?}"))?;
+        if !supports(ty) {
+            return Err(format!("no GemvFast kernel for {ty:?}"));
+        }
+        if cols % k.be != 0 {
+            return Err(format!("cols {cols} not divisible by block size {}", k.be));
+        }
+        let func = {
+            let mut map = self.funcs.lock().map_err(|_| "gemv cache poisoned".to_string())?;
+            if let Some(&f) = map.get(&ty) {
+                f
+            } else {
+                let src = ptx_module(ty).ok_or_else(|| format!("no GemvFast PTX for {ty:?}"))?;
+                let f = load_entry(&self.api, src, "gemv")?;
+                map.insert(ty, f);
+                f
+            }
+        };
+        let (mut w_ptr, mut x_ptr, mut y_ptr) = (w, x, y);
+        let (mut rows_u, mut cols_u) = (rows as u32, cols as u32);
+        let mut params: [*mut c_void; 5] = [
+            std::ptr::from_mut(&mut w_ptr).cast(),
+            std::ptr::from_mut(&mut x_ptr).cast(),
+            std::ptr::from_mut(&mut y_ptr).cast(),
+            std::ptr::from_mut(&mut rows_u).cast(),
+            std::ptr::from_mut(&mut cols_u).cast(),
+        ];
+        let gx = (rows as u32).div_ceil(ROWS_PER_CTA);
+        if (self.api.launch)(func, gx, 1, 1, ROWS_PER_CTA * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err(format!("gemv launch failed for {ty:?}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::buf::DevPool;
+    use super::*;
+    use infer_core::quant::dequantize_row;
+    use std::time::Instant;
+
+    fn check_gemv_ptx(ty: GgmlType) {
+        let src = ptx_module(ty).unwrap();
+        assert!(src.contains(".version 7.0"), "{ty:?}: missing .version 7.0");
+        assert!(src.contains(".target sm_52"), "{ty:?}: missing .target sm_52");
+        assert!(src.contains(".visible .entry gemv("), "{ty:?}: missing entry");
+        assert!(!src.contains("bar.sync"), "{ty:?}: unexpected bar.sync");
+        assert!(!src.contains(".shared"), "{ty:?}: unexpected shared memory");
+        assert!(!src.contains("tanh.approx"), "{ty:?}: unexpected tanh.approx");
+        assert!(!src.contains("bf16"), "{ty:?}: unexpected bf16");
+        let opens = src.bytes().filter(|&b| b == b'{').count();
+        let closes = src.bytes().filter(|&b| b == b'}').count();
+        assert_eq!(opens, closes, "{ty:?}: unbalanced braces");
+        for line in src.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("mad.").or_else(|| t.strip_prefix("add.")).or_else(|| t.strip_prefix("mul.")) {
+                assert!(!rest.contains("%tid.") && !rest.contains("%ctaid.") && !rest.contains("%ntid."), "{ty:?}: special reg in {t}");
+            }
+            if t.contains("shfl.sync.") {
+                assert!(!t.contains("%f"), "{ty:?}: float reg in shfl.sync: {t}");
+            }
+            if let Some(target) = t.strip_prefix("bra ").or_else(|| t.split_once("bra ").map(|(_, r)| r)) {
+                let lbl = target.trim_end_matches(';');
+                assert!(src.contains(&format!("{lbl}:")), "{ty:?}: missing label {lbl}");
+            }
+        }
+    }
+
+    #[test]
+    fn gemv_ptx_is_sm52_well_formed() {
+        assert!(supports(GgmlType::Q4K));
+        assert!(supports(GgmlType::Q6K));
+        assert!(supports(GgmlType::Q8_0));
+        assert!(!supports(GgmlType::F32));
+        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0] {
+            check_gemv_ptx(ty);
+        }
+    }
+
+    fn lcg(seed: &mut u64) -> u32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as u32
+    }
+
+    fn f32_bytes(s: &[f32]) -> &[u8] {
+        // SAFETY: f32 slice is initialized POD bytes.
+        unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), std::mem::size_of_val(s)) }
+    }
+
+    fn f32_bytes_mut(s: &mut [f32]) -> &mut [u8] {
+        // SAFETY: f32 slice is initialized POD bytes with exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), std::mem::size_of_val(s)) }
+    }
+
+    #[test]
+    fn cuda_gpu_gemv_fast_matches_cpu_and_benches() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 256 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let gemv = GemvFast::new(api.clone());
+                let mut seed = 73u64;
+
+                // 1) Correctness against CPU dequantize_row dot on odd rows=37, cols=512 (and cols=480 for Q8_0 odd blocks).
+                for (ty, cols, scales) in
+                    [(GgmlType::Q4K, 512usize, &[0usize, 2][..]), (GgmlType::Q6K, 512, &[208][..]), (GgmlType::Q8_0, 480, &[0][..])]
+                {
+                    let k = ptx::kernel(ty).unwrap();
+                    let rows = 37usize;
+                    let rb = cols / k.be * k.bs;
+                    let mut w: Vec<u8> = (0..rows * rb).map(|_| lcg(&mut seed) as u8).collect();
+                    for r in 0..rows {
+                        for b in 0..cols / k.be {
+                            for &o in scales {
+                                let h = 0x3400u16 + (lcg(&mut seed) % 0x0400) as u16;
+                                let at = r * rb + b * k.bs + o;
+                                w[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    }
+                    let x: Vec<f32> = (0..cols).map(|_| (lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).collect();
+                    let dw = pool.alloc(w.len()).unwrap();
+                    let dx = pool.alloc(x.len() * 4).unwrap();
+                    let dy = pool.alloc(rows * 4).unwrap();
+                    stream.htod_async(dw, &w).unwrap();
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                    gemv.launch(&stream, ty, dw, dx, dy, rows, cols).unwrap();
+                    let mut got = vec![0f32; rows];
+                    stream.dtoh_async(f32_bytes_mut(&mut got), dy).unwrap();
+                    stream.sync().unwrap();
+
+                    let mut wf = vec![0f32; cols];
+                    for r in 0..rows {
+                        dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut wf);
+                        let want: f64 = wf.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+                        let g = got[r] as f64;
+                        let tol = 1e-3 * (1.0 + want.abs());
+                        assert!((g - want).abs() < tol, "{ty:?} r={r}: gpu {g} cpu {want}");
+                    }
+                    pool.reset();
+                }
+
+                // 2) Micro-bench on Llama-1B shapes vs baseline `ptx::module` (tile=1).
+                for (ty, rows, cols, iters) in
+                    [(GgmlType::Q4K, 2048usize, 2048usize, 200usize), (GgmlType::Q4K, 4096, 2048, 200), (GgmlType::Q6K, 128_256, 2048, 40)]
+                {
+                    let k = ptx::kernel(ty).unwrap();
+                    let rb = cols / k.be * k.bs;
+                    let w_bytes = rows * rb;
+                    let dw = pool.alloc(w_bytes).unwrap();
+                    let dx = pool.alloc(cols * 4).unwrap();
+                    let dy = pool.alloc(rows * 4).unwrap();
+                    let x = vec![0.1f32; cols];
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+
+                    let base_fn = load_entry(&api, &ptx::module(&k, 1), "mm").unwrap();
+                    let (mut dw_p, mut dx_p, mut dy_p) = (dw, dx, dy);
+                    let (mut rows_u, mut cols_u, mut n_u) = (rows as u32, cols as u32, 1u32);
+                    let mut bparams: [*mut c_void; 6] = [
+                        std::ptr::from_mut(&mut dw_p).cast(),
+                        std::ptr::from_mut(&mut dx_p).cast(),
+                        std::ptr::from_mut(&mut dy_p).cast(),
+                        std::ptr::from_mut(&mut rows_u).cast(),
+                        std::ptr::from_mut(&mut cols_u).cast(),
+                        std::ptr::from_mut(&mut n_u).cast(),
+                    ];
+
+                    // Warmup + time baseline.
+                    for _ in 0..5 {
+                        let _ =
+                            (api.launch)(base_fn, rows as u32, 1, 1, 32, 1, 1, 0, stream.raw(), bparams.as_mut_ptr(), std::ptr::null_mut());
+                    }
+                    stream.sync().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        assert_eq!(
+                            (api.launch)(base_fn, rows as u32, 1, 1, 32, 1, 1, 0, stream.raw(), bparams.as_mut_ptr(), std::ptr::null_mut()),
+                            0
+                        );
+                    }
+                    stream.sync().unwrap();
+                    let base_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    let base_gbs = (w_bytes as f64 / 1e9) / (base_ms / 1000.0);
+
+                    // Warmup + time GemvFast.
+                    for _ in 0..5 {
+                        gemv.launch(&stream, ty, dw, dx, dy, rows, cols).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let t1 = Instant::now();
+                    for _ in 0..iters {
+                        gemv.launch(&stream, ty, dw, dx, dy, rows, cols).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let fast_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    let fast_gbs = (w_bytes as f64 / 1e9) / (fast_ms / 1000.0);
+
+                    eprintln!(
+                        "bench {ty:?} {rows}x{cols}: base {base_ms:.4} ms ({base_gbs:.1} GB/s) -> fast {fast_ms:.4} ms ({fast_gbs:.1} GB/s, {:.2}x)",
+                        base_ms / fast_ms
+                    );
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+}
