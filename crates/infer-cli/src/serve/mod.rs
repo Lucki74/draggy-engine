@@ -274,6 +274,36 @@ fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available:
     Ok(n_ctx)
 }
 
+/// Contexts below the largest are tried in multiples of this.
+const CTX_STEP: usize = 256;
+
+/// The largest context up to `most` that `make` has room for, found within an eighth, and what it made. The error is
+/// the one for `most`.
+fn largest<T>(most: usize, make: impl Fn(usize) -> Result<T>) -> Result<(usize, T)> {
+    let first = match make(most) {
+        Ok(made) => return Ok((most, made)),
+        Err(e) => e,
+    };
+    let down = |n: usize| n / CTX_STEP * CTX_STEP;
+    let (mut over, mut fits) = (most, down(most / 2));
+    // What a try makes is dropped at once, so that the next one has all of the memory.
+    while fits > 0 && make(fits).is_err() {
+        (over, fits) = (fits, down(fits / 2));
+    }
+    if fits == 0 {
+        return Err(first);
+    }
+    while over - fits > (fits / 8).max(CTX_STEP) {
+        // At least a step up, as half of the way can round down to `fits` again.
+        let between = down(fits + (over - fits) / 2).max(fits + CTX_STEP);
+        match make(between) {
+            Ok(_) => fits = between,
+            Err(_) => over = between,
+        }
+    }
+    Ok((fits, make(fits)?))
+}
+
 fn no_room(need: u64, free: u64) -> Error {
     let message = format!(
         "not enough memory: {} MiB needed and {} MiB free. Choose a smaller context or model, or close other programs",
@@ -326,9 +356,14 @@ impl Server {
         let start = Instant::now();
         let model = load(&args.model)?;
         let defaults = defaults(args, &model);
-        let n_ctx = context(args, &model, kv, on_cpu || crate::no_gpu(), hardware::ram_available())?;
+        let most = context(args, &model, kv, on_cpu || crate::no_gpu(), hardware::ram_available())?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
-        let sess = worker::session(&model, n_ctx, kv)?;
+        let make = |n| worker::session(&model, n, kv);
+        // The plan counts RAM and not what the card has left, so a context nobody asked for may have to be smaller.
+        let (n_ctx, sess) = if args.ctx_size == 0 { largest(most, make)? } else { (most, make(most)?) };
+        if n_ctx < most {
+            say(format_args!("there is no room for a context of {most} tokens, so it is {n_ctx}"));
+        }
         let renderer = model.template.clone().map(Renderer::new);
         let tool_renderer = model.tool_template.clone().map(Renderer::new);
         let format = tool_renderer.as_ref().or(renderer.as_ref()).and_then(|r| {
@@ -940,6 +975,19 @@ mod tests {
             assert_eq!(context(&args, &model, KvType::F16, true, room).unwrap(), 64);
             assert_eq!(context(&args, &model, KvType::Q8_0, true, room - 1).is_ok(), smaller, "{}", sizes.head_dim);
         }
+    }
+
+    #[test]
+    fn a_context_that_is_too_large_for_the_card_is_made_smaller() {
+        let room = |limit: usize| move |n: usize| if n <= limit { Ok(n) } else { Err(Error::new(Code::Backend, n.to_string())) };
+        assert_eq!(largest(8192, room(8192)).unwrap().0, 8192);
+        let (n, made) = largest(131_072, room(50_000)).unwrap();
+        assert!(n == made && n <= 50_000 && n > 50_000 - 50_000 / 8, "{n}");
+        assert_eq!(largest(131_072, room(256)).unwrap().0, 256);
+        // A trained context that is no multiple of the step and less than two steps above what fits.
+        assert_eq!(largest(700, room(300)).unwrap().0, 256);
+        // Nothing has room, so the reason is the one for the context that was wanted.
+        assert_eq!(largest(1000, room(0)).unwrap_err().message, "1000");
     }
 
     #[test]
