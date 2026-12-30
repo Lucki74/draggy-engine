@@ -439,26 +439,26 @@ fn causal_gqa_fast_ptx(f16: bool) -> String {
     let kv_elem = if f16 { 2 } else { 4 };
     let h_decl = if f16 { "\n    .reg .b16 %h<4>;" } else { "" };
     let load_kv = if f16 {
-        "@%p5 ld.global.v2.u32 {{%r29, %r30}}, [%rd10];\n    \
-         mov.b32 {{%h0, %h1}}, %r29;\n    \
-         mov.b32 {{%h2, %h3}}, %r30;\n    \
+        "@%p5 ld.global.v2.u32 {%r29, %r30}, [%rd10];\n    \
+         mov.b32 {%h0, %h1}, %r29;\n    \
+         mov.b32 {%h2, %h3}, %r30;\n    \
          cvt.f32.f16 %f18, %h0;\n    \
          cvt.f32.f16 %f19, %h1;\n    \
          cvt.f32.f16 %f20, %h2;\n    \
          cvt.f32.f16 %f21, %h3;"
     } else {
-        "@%p5 ld.global.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd10];"
+        "@%p5 ld.global.v4.f32 {%f18, %f19, %f20, %f21}, [%rd10];"
     };
     let load_v = if f16 {
-        "@%p5 ld.global.v2.u32 {{%r29, %r30}}, [%rd11];\n    \
-         mov.b32 {{%h0, %h1}}, %r29;\n    \
-         mov.b32 {{%h2, %h3}}, %r30;\n    \
+        "@%p5 ld.global.v2.u32 {%r29, %r30}, [%rd11];\n    \
+         mov.b32 {%h0, %h1}, %r29;\n    \
+         mov.b32 {%h2, %h3}, %r30;\n    \
          cvt.f32.f16 %f18, %h0;\n    \
          cvt.f32.f16 %f19, %h1;\n    \
          cvt.f32.f16 %f20, %h2;\n    \
          cvt.f32.f16 %f21, %h3;"
     } else {
-        "@%p5 ld.global.v4.f32 {{%f18, %f19, %f20, %f21}}, [%rd11];"
+        "@%p5 ld.global.v4.f32 {%f18, %f19, %f20, %f21}, [%rd11];"
     };
     let log2e = f32_hex(std::f32::consts::LOG2_E);
     let neg_2log2e = f32_hex(-2.0_f32 * std::f32::consts::LOG2_E);
@@ -1015,6 +1015,7 @@ mod tests {
         let opens = src.bytes().filter(|&b| b == b'{').count();
         let closes = src.bytes().filter(|&b| b == b'}').count();
         assert_eq!(opens, closes, "{name}: unbalanced braces");
+        assert!(!src.contains("{{") && !src.contains("}}"), "{name}: doubled brace in emitted PTX");
         for line in src.lines() {
             let t = line.trim();
             if let Some(target) = t.strip_prefix("bra ").or_else(|| t.split_once("bra ").map(|(_, r)| r)) {
