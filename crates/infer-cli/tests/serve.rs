@@ -1216,7 +1216,7 @@ fn reads_the_reasoning_and_the_calls_of_gemma() {
     }
     let begun = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
     let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] }));
-    assert_eq!(v["prompt"], "user: x\n<|x|><|channel>thoughthm<channel|>So");
+    assert_eq!(v["prompt"], "user: x\n<|x|><|channel>thought\nhm<channel|>So");
 }
 
 /// Gemma 4's template leaves the start of the reply out after the result of a tool.

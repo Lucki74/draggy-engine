@@ -657,8 +657,11 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
                 "messages".into(),
                 json!([{ "role": "user", "content": "q" }, { "role": "assistant", "content": SAID, "reasoning_content": THOUGHT }]),
             );
+            sample.insert("enable_thinking".into(), json!(true));
             let sample = draw(&sample).ok();
-            let [opened, ending, closed] = sample.as_deref().and_then(|s| spacing(s, marks)).unwrap_or([""; 3]);
+            // Gemma's channel name ends with a line break, which belongs to the mark.
+            let bare = [if marks.open.starts_with("<|channel>") { "\n" } else { "" }, "", ""];
+            let [opened, ending, closed] = sample.as_deref().and_then(|s| spacing(s, marks)).unwrap_or(bare);
             reply.truncate(reply.find(marks.open).unwrap_or(reply.len()));
             reply.extend([marks.open, opened, reasoning]);
             if !content.is_empty() {
