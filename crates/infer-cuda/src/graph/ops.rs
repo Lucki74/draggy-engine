@@ -106,11 +106,13 @@ DONE:
 }
 
 /// PTX for fused in-place residual add + RMSNorm: `x[i] += delta[i]; out[i] = rmsnorm(x, w, eps)`.
-/// Grid is `n` warps (1 warp per row of length `dim`).
+/// Grid is `n` blocks of 256 threads (8 warps per row of length `dim`, 32 bytes dynamic shared memory).
 pub fn ptx_add_rmsnorm() -> String {
     r#".version 7.0
 .target sm_52
 .address_size 64
+
+.extern .shared .align 16 .b8 smem[];
 
 .visible .entry add_rmsnorm(
     .param .u64 px,
@@ -123,7 +125,7 @@ pub fn ptx_add_rmsnorm() -> String {
 {
     .reg .pred %p<4>;
     .reg .b32 %r<10>;
-    .reg .b64 %rd<12>;
+    .reg .b64 %rd<13>;
     .reg .f32 %f<10>;
 
     ld.param.u64 %rd1, [px];
@@ -134,6 +136,8 @@ pub fn ptx_add_rmsnorm() -> String {
     ld.param.f32 %f1, [peps];
     mov.u32 %r2, %ctaid.x;
     mov.u32 %r3, %tid.x;
+    shr.u32 %r7, %r3, 5;
+    and.b32 %r8, %r3, 31;
     mul.wide.u32 %rd4, %r2, %r1;
     shl.b64 %rd4, %rd4, 2;
     add.u64 %rd5, %rd1, %rd4;
@@ -153,7 +157,7 @@ SUM_LOOP:
     add.f32 %f3, %f3, %f8;
     st.global.f32 [%rd8], %f3;
     fma.rn.f32 %f2, %f3, %f3, %f2;
-    add.u32 %r4, %r4, 32;
+    add.u32 %r4, %r4, 256;
     bra SUM_LOOP;
 SUM_DONE:
     mov.b32 %r5, %f2;
@@ -176,15 +180,49 @@ SUM_DONE:
     shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
     mov.b32 %f3, %r6;
     add.f32 %f2, %f2, %f3;
-    mov.b32 %r5, %f2;
-    shfl.sync.idx.b32 %r6, %r5, 0, 31, -1;
-    mov.b32 %f2, %r6;
 
+    cvta.shared.u64 %rd12, smem;
+    setp.eq.u32 %p1, %r8, 0;
+    @!%p1 bra SKIP_SMEM_ST;
+    mul.wide.u32 %rd7, %r7, 4;
+    add.u64 %rd8, %rd12, %rd7;
+    st.f32 [%rd8], %f2;
+SKIP_SMEM_ST:
+    bar.sync 0;
+
+    setp.eq.u32 %p1, %r7, 0;
+    @!%p1 bra SKIP_REDUCE;
+    setp.lt.u32 %p2, %r8, 8;
+    mov.f32 %f2, 0f00000000;
+    @!%p2 bra SKIP_SMEM_LD;
+    mul.wide.u32 %rd7, %r8, 4;
+    add.u64 %rd8, %rd12, %rd7;
+    ld.f32 %f2, [%rd8];
+SKIP_SMEM_LD:
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 4, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 2, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    setp.eq.u32 %p2, %r8, 0;
+    @!%p2 bra SKIP_INV;
     cvt.rn.f32.u32 %f4, %r1;
     div.rn.f32 %f4, %f2, %f4;
     add.f32 %f4, %f4, %f1;
     sqrt.rn.f32 %f4, %f4;
     div.rn.f32 %f5, 0f3F800000, %f4;
+    st.f32 [%rd12], %f5;
+SKIP_INV:
+SKIP_REDUCE:
+    bar.sync 0;
+    ld.f32 %f5, [%rd12];
 
     mov.u32 %r4, %r3;
 OUT_LOOP:
@@ -199,7 +237,7 @@ OUT_LOOP:
     mul.f32 %f6, %f6, %f7;
     add.u64 %rd8, %rd6, %rd7;
     st.global.f32 [%rd8], %f6;
-    add.u32 %r4, %r4, 32;
+    add.u32 %r4, %r4, 256;
     bra OUT_LOOP;
 DONE:
     ret;
@@ -618,7 +656,7 @@ impl Ops {
             std::ptr::from_mut(&mut dim).cast(),
             std::ptr::from_mut(&mut eps).cast(),
         ];
-        if (self.api.launch)(self.add_rmsnorm, n, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        if (self.api.launch)(self.add_rmsnorm, n, 1, 1, 256, 1, 1, 32, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("add_rmsnorm launch failed".into());
         }
         Ok(())
