@@ -107,8 +107,13 @@ DONE:
 
 /// PTX for in-place `rope(x, inv_freq, n_heads, head_dim, n_rot, pos0, mscale, halves)`.
 /// Grid is `n * n_heads` warps; `halves != 0` rotates `(i, i + n_rot/2)`, else `(2*i, 2*i+1)`.
+/// Reduces `pos * inv_freq` modulo `2*pi` in `f64` before `cos.approx.f32`/`sin.approx.f32`
+/// so large context positions stay accurate.
 pub fn ptx_rope() -> String {
-    r#".version 7.0
+    let inv_2pi = format!("0d{:016X}", (1.0f64 / std::f64::consts::TAU).to_bits());
+    let neg_2pi = format!("0d{:016X}", (-std::f64::consts::TAU).to_bits());
+    format!(
+        r#".version 7.0
 .target sm_52
 .address_size 64
 
@@ -122,11 +127,12 @@ pub fn ptx_rope() -> String {
     .param .f32 pmscale,
     .param .u32 phalves
 )
-{
+{{
     .reg .pred %p<4>;
     .reg .b32 %r<14>;
     .reg .b64 %rd<10>;
     .reg .f32 %f<14>;
+    .reg .f64 %fd<4>;
 
     ld.param.u64 %rd1, [px];
     ld.param.u64 %rd2, [pinv];
@@ -141,7 +147,7 @@ pub fn ptx_rope() -> String {
     mov.u32 %r7, %tid.x;
     div.u32 %r8, %r6, %r1;
     add.u32 %r8, %r8, %r4;
-    cvt.rn.f32.u32 %f2, %r8;
+    cvt.rn.f64.u32 %fd1, %r8;
     shr.u32 %r9, %r3, 1;
     setp.ne.u32 %p2, %r5, 0;
 
@@ -156,7 +162,12 @@ LOOP:
     mul.wide.u32 %rd4, %r10, 4;
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f3, [%rd5];
-    mul.f32 %f4, %f2, %f3;
+    cvt.f64.f32 %fd2, %f3;
+    mul.f64 %fd2, %fd1, %fd2;
+    mul.f64 %fd3, %fd2, {inv_2pi};
+    cvt.rni.f64.f64 %fd3, %fd3;
+    fma.rn.f64 %fd2, %fd3, {neg_2pi}, %fd2;
+    cvt.rn.f32.f64 %f4, %fd2;
     cos.approx.f32 %f5, %f4;
     sin.approx.f32 %f6, %f4;
     mul.f32 %f5, %f5, %f1;
@@ -187,9 +198,9 @@ LOOP:
     bra LOOP;
 DONE:
     ret;
-}
+}}
 "#
-    .to_string()
+    )
 }
 
 /// PTX for `swiglu(gate, up, out, count)`: `silu(gate[i]) * up[i]` using `ex2.approx.f32`.
@@ -713,6 +724,64 @@ mod tests {
                     }
 
                     pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn rope_large_pos_matches_cpu() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                eprintln!("cuInit failed, skipping");
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                eprintln!("no CUDA device, skipping");
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 1 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = Ops::new(api.clone()).unwrap();
+                let mut seed = 100_000u64;
+                let (n, n_heads, head_dim, n_rot, pos0, mscale) = (4usize, 2usize, 16usize, 16usize, 100_000u32, 1.0f32);
+                let rx: Vec<f32> = (0..n * n_heads * head_dim).map(|_| lcg(&mut seed)).collect();
+                let inv: Vec<f32> = (0..n_rot / 2).map(|i| 10_000f32.powf(-((2 * i) as f32) / n_rot as f32)).collect();
+                let drx = pool.alloc(rx.len() * 4).unwrap();
+                let dinv = pool.alloc(inv.len() * 4).unwrap();
+                stream.htod_async(dinv, bytemuck_cast(&inv)).unwrap();
+                for halves in [false, true] {
+                    stream.htod_async(drx, bytemuck_cast(&rx)).unwrap();
+                    ops.launch_rope(&stream, drx, dinv, n_heads as u32, head_dim as u32, n_rot as u32, pos0, mscale, halves, n as u32)
+                        .unwrap();
+                    let mut rgot = vec![0f32; rx.len()];
+                    stream.dtoh_async(bytemuck_cast_mut(&mut rgot), drx).unwrap();
+                    stream.sync().unwrap();
+                    for t in 0..n {
+                        let pos = (pos0 as usize + t) as f64;
+                        for h in 0..n_heads {
+                            let base = (t * n_heads + h) * head_dim;
+                            for (i, &freq) in inv.iter().enumerate().take(n_rot / 2) {
+                                let (i0, i1) = if halves { (i, i + n_rot / 2) } else { (2 * i, 2 * i + 1) };
+                                let (a, b) = (rx[base + i0], rx[base + i1]);
+                                let ang = pos * freq as f64;
+                                let (c, s) = (ang.cos() as f32 * mscale, ang.sin() as f32 * mscale);
+                                assert!((rgot[base + i0] - (a * c - b * s)).abs() < 1e-4, "halves={halves} t={t} h={h} i={i} c");
+                                assert!((rgot[base + i1] - (a * s + b * c)).abs() < 1e-4, "halves={halves} t={t} h={h} i={i} s");
+                            }
+                        }
+                    }
                 }
             }
             let _ = (api.ctx_destroy)(ctx);
