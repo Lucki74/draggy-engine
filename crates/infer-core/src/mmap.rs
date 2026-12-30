@@ -177,6 +177,34 @@ fn read_at(f: &File, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Bytes of this program's working set, or 0 if Windows cannot say. It is here for the `unsafe` the call takes.
+#[cfg(windows)]
+pub(crate) fn working_set() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quotas_and_pagefile: [usize; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, size: u32) -> i32;
+    }
+    let mut counters = Counters::default();
+    let size = std::mem::size_of::<Counters>() as u32;
+    // SAFETY: `Counters` is laid out as PROCESS_MEMORY_COUNTERS and `size` is its size, so the call stays inside it.
+    // The handle of the own process is always valid.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    if ok == 0 {
+        return 0;
+    }
+    counters.working_set as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
