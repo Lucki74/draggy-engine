@@ -559,7 +559,7 @@ impl GraphSession for CudaGraphSession {
                 return Err("cuCtxSetCurrent failed".into());
             }
             let (d, qd, kvd) = (m.n_embd, m.n_head * m.head_dim, m.n_head_kv * m.head_dim);
-            if n == 1 && !all && m.capture_api.is_some() && self.decode_warmed {
+            if let Some(cap_api) = m.capture_api.as_ref().filter(|_| n == 1 && !all && self.decode_warmed) {
                 self.d_pos.write_async(&self.stream, pos as u32)?;
                 self.stream.htod_async(self.x, f32_bytes(&self.host_in[..d]))?;
                 let out_buf = self.logits;
@@ -569,7 +569,7 @@ impl GraphSession for CudaGraphSession {
                 let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, q8) =
                     (self.x, self.norm, self.q, self.k, self.v, self.attn_out, self.proj, self.gate, self.up, self.ffn_mid, self.q8);
                 if self.captured.is_none() {
-                    let cap_api = m.capture_api.as_ref().unwrap().clone();
+                    let cap_api = cap_api.clone();
                     let cap = CapturedDecode::capture(cap_api, stream, || {
                         for (li, l) in m.layers.iter().enumerate() {
                             m.ops.launch_rmsnorm(stream, x, l.attn_norm, norm, d as u32, m.eps, 1)?;
