@@ -94,8 +94,15 @@ impl KvCache {
     }
 }
 
-fn kv_write_ptx(f16: bool) -> String {
-    let entry = if f16 { "kv_write_f16" } else { "kv_write" };
+fn kv_write_ptx(f16: bool, dpos: bool) -> String {
+    let entry = match (f16, dpos) {
+        (false, false) => "kv_write",
+        (true, false) => "kv_write_f16",
+        (false, true) => "kv_write_dpos",
+        (true, true) => "kv_write_f16_dpos",
+    };
+    let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
+    let pos_load = if dpos { "ld.param.u64 %rd7, [pdpos];\n    ld.global.u32 %r4, [%rd7];" } else { "ld.param.u32 %r4, [ppos0];" };
     let dst_shift = if f16 { 1 } else { 2 };
     let h_decl = if f16 { "\n    .reg .b16 %h<3>;" } else { "" };
     let store_k = if f16 { "cvt.rn.f16.f32 %h1, %f1;\n    st.global.u16 [%rd2], %h1;" } else { "st.global.f32 [%rd2], %f1;" };
@@ -111,7 +118,7 @@ fn kv_write_ptx(f16: bool) -> String {
     .param .u64 pk_dst,
     .param .u64 pv_dst,
     .param .u32 pkvd,
-    .param .u32 ppos0,
+    {pos_param},
     .param .u32 pn,
     .param .u32 pn_ctx
 )
@@ -135,7 +142,7 @@ fn kv_write_ptx(f16: bool) -> String {
     div.u32 %r6, %r1, %r3;
     mul.lo.u32 %r7, %r6, %r3;
     sub.u32 %r7, %r1, %r7;
-    ld.param.u32 %r4, [ppos0];
+    {pos_load}
     add.u32 %r6, %r6, %r4;
     ld.param.u32 %r4, [pn_ctx];
     setp.ge.u32 %p2, %r6, %r4;
@@ -169,16 +176,23 @@ DONE:
 
 /// PTX kernel writing `n` tokens of fp32 K and V into the cache at `pos0..pos0+n`.
 pub fn ptx_kv_write() -> String {
-    kv_write_ptx(false)
+    kv_write_ptx(false, false)
 }
 
 /// PTX kernel writing `n` tokens of fp32 K and V as fp16 into the cache at `pos0..pos0+n`.
 pub fn ptx_kv_write_f16() -> String {
-    kv_write_ptx(true)
+    kv_write_ptx(true, false)
 }
 
-fn causal_gqa_ptx(f16: bool) -> String {
-    let entry = if f16 { "causal_gqa_f16" } else { "causal_gqa" };
+fn causal_gqa_ptx(f16: bool, dpos: bool) -> String {
+    let entry = match (f16, dpos) {
+        (false, false) => "causal_gqa",
+        (true, false) => "causal_gqa_f16",
+        (false, true) => "causal_gqa_dpos",
+        (true, true) => "causal_gqa_f16_dpos",
+    };
+    let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
+    let pos_load = if dpos { "ld.param.u64 %rd15, [pdpos];\n    ld.global.u32 %r4, [%rd15];" } else { "ld.param.u32 %r4, [ppos0];" };
     let kv_shift = if f16 { 1 } else { 2 };
     let kv_elem = if f16 { 2 } else { 4 };
     let h_decl = if f16 { "\n    .reg .b16 %h<2>;" } else { "" };
@@ -202,7 +216,7 @@ fn causal_gqa_ptx(f16: bool) -> String {
     .param .u32 pn_head,
     .param .u32 pn_head_kv,
     .param .u32 phead_dim,
-    .param .u32 ppos0,
+    {pos_param},
     .param .u32 pn_ctx,
     .param .f32 pattn_scale,
     .param .f32 psoftcap,
@@ -222,7 +236,7 @@ fn causal_gqa_ptx(f16: bool) -> String {
     ld.param.u32 %r1, [pn_head];
     ld.param.u32 %r2, [pn_head_kv];
     ld.param.u32 %r3, [phead_dim];
-    ld.param.u32 %r4, [ppos0];
+    {pos_load}
     ld.param.u32 %r5, [pn_ctx];
     ld.param.f32 %f1, [pattn_scale];
     ld.param.f32 %f2, [psoftcap];
@@ -418,12 +432,12 @@ DONE:
 
 /// PTX kernel for causal GQA online-softmax attention over fp32 KV cache.
 pub fn ptx_causal_gqa() -> String {
-    causal_gqa_ptx(false)
+    causal_gqa_ptx(false, false)
 }
 
 /// PTX kernel for causal GQA online-softmax attention over fp16 KV cache.
 pub fn ptx_causal_gqa_f16() -> String {
-    causal_gqa_ptx(true)
+    causal_gqa_ptx(true, false)
 }
 
 const FAST_WARPS: u32 = 8;
@@ -433,8 +447,15 @@ pub fn uses_fast_gqa(head_dim: u32) -> bool {
     head_dim > 0 && head_dim <= 128 && head_dim % 4 == 0
 }
 
-fn causal_gqa_fast_ptx(f16: bool) -> String {
-    let entry = if f16 { "causal_gqa_fast_f16" } else { "causal_gqa_fast" };
+fn causal_gqa_fast_ptx(f16: bool, dpos: bool) -> String {
+    let entry = match (f16, dpos) {
+        (false, false) => "causal_gqa_fast",
+        (true, false) => "causal_gqa_fast_f16",
+        (false, true) => "causal_gqa_fast_dpos",
+        (true, true) => "causal_gqa_fast_f16_dpos",
+    };
+    let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
+    let pos_load = if dpos { "ld.param.u64 %rd15, [pdpos];\n    ld.global.u32 %r4, [%rd15];" } else { "ld.param.u32 %r4, [ppos0];" };
     let kv_shift = if f16 { 1 } else { 2 };
     let kv_elem = if f16 { 2 } else { 4 };
     let h_decl = if f16 { "\n    .reg .b16 %h<4>;" } else { "" };
@@ -478,7 +499,7 @@ fn causal_gqa_fast_ptx(f16: bool) -> String {
     .param .u32 pn_head,
     .param .u32 pn_head_kv,
     .param .u32 phead_dim,
-    .param .u32 ppos0,
+    {pos_param},
     .param .u32 pn_ctx,
     .param .f32 pattn_scale,
     .param .f32 psoftcap,
@@ -498,7 +519,7 @@ fn causal_gqa_fast_ptx(f16: bool) -> String {
     ld.param.u32 %r1, [pn_head];
     ld.param.u32 %r2, [pn_head_kv];
     ld.param.u32 %r3, [phead_dim];
-    ld.param.u32 %r4, [ppos0];
+    {pos_load}
     ld.param.u32 %r5, [pn_ctx];
     ld.param.f32 %f1, [pattn_scale];
     ld.param.f32 %f2, [psoftcap];
@@ -795,12 +816,12 @@ DONE:
 
 /// PTX kernel for fast causal GQA decode/prefill over fp32 KV cache (`head_dim <= 128 && head_dim % 4 == 0`).
 pub fn ptx_causal_gqa_fast() -> String {
-    causal_gqa_fast_ptx(false)
+    causal_gqa_fast_ptx(false, false)
 }
 
 /// PTX kernel for fast causal GQA decode/prefill over fp16 KV cache (`head_dim <= 128 && head_dim % 4 == 0`).
 pub fn ptx_causal_gqa_fast_f16() -> String {
-    causal_gqa_fast_ptx(true)
+    causal_gqa_fast_ptx(true, false)
 }
 
 /// Parameters for [`AttentionOps::launch_gqa`].
@@ -824,10 +845,16 @@ pub struct AttentionOps {
     f16: bool,
     kv_write: *mut c_void,
     kv_write_f16: *mut c_void,
+    kv_write_dpos: *mut c_void,
+    kv_write_f16_dpos: *mut c_void,
     causal_gqa: *mut c_void,
     causal_gqa_f16: *mut c_void,
+    causal_gqa_dpos: *mut c_void,
+    causal_gqa_f16_dpos: *mut c_void,
     causal_gqa_fast: *mut c_void,
     causal_gqa_fast_f16: *mut c_void,
+    causal_gqa_fast_dpos: *mut c_void,
+    causal_gqa_fast_f16_dpos: *mut c_void,
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -858,10 +885,16 @@ impl AttentionOps {
             f16: use_f16_kv(),
             kv_write: compile(&api, &ptx_kv_write(), "kv_write")?,
             kv_write_f16: compile(&api, &ptx_kv_write_f16(), "kv_write_f16")?,
+            kv_write_dpos: compile(&api, &kv_write_ptx(false, true), "kv_write_dpos")?,
+            kv_write_f16_dpos: compile(&api, &kv_write_ptx(true, true), "kv_write_f16_dpos")?,
             causal_gqa: compile(&api, &ptx_causal_gqa(), "causal_gqa")?,
             causal_gqa_f16: compile(&api, &ptx_causal_gqa_f16(), "causal_gqa_f16")?,
+            causal_gqa_dpos: compile(&api, &causal_gqa_ptx(false, true), "causal_gqa_dpos")?,
+            causal_gqa_f16_dpos: compile(&api, &causal_gqa_ptx(true, true), "causal_gqa_f16_dpos")?,
             causal_gqa_fast: compile(&api, &ptx_causal_gqa_fast(), "causal_gqa_fast")?,
             causal_gqa_fast_f16: compile(&api, &ptx_causal_gqa_fast_f16(), "causal_gqa_fast_f16")?,
+            causal_gqa_fast_dpos: compile(&api, &causal_gqa_fast_ptx(false, true), "causal_gqa_fast_dpos")?,
+            causal_gqa_fast_f16_dpos: compile(&api, &causal_gqa_fast_ptx(true, true), "causal_gqa_fast_f16_dpos")?,
             api,
         })
     }
@@ -927,6 +960,98 @@ impl AttentionOps {
         let func = if f16 { self.kv_write_f16 } else { self.kv_write };
         if (self.api.launch)(func, grid, 1, 1, 256, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("kv_write launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Writes `n` tokens of K and V reading `pos0` from device scalar `d_pos`.
+    ///
+    /// # Safety
+    /// `d_pos` must point to a valid 4-byte `u32` in device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_kv_write_dpos(
+        &self,
+        stream: &Stream,
+        k_src: DevPtr,
+        v_src: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        kvd: u32,
+        d_pos: DevPtr,
+        n: u32,
+        n_ctx: u32,
+    ) -> Result<(), String> {
+        let total = n.saturating_mul(kvd);
+        if total == 0 {
+            return Ok(());
+        }
+        let (mut k_src, mut v_src, mut k_cache, mut v_cache) = (k_src, v_src, k_cache, v_cache);
+        let (mut kvd, mut d_pos, mut n, mut n_ctx) = (kvd, d_pos, n, n_ctx);
+        let mut params: [*mut c_void; 8] = [
+            std::ptr::from_mut(&mut k_src).cast(),
+            std::ptr::from_mut(&mut v_src).cast(),
+            std::ptr::from_mut(&mut k_cache).cast(),
+            std::ptr::from_mut(&mut v_cache).cast(),
+            std::ptr::from_mut(&mut kvd).cast(),
+            std::ptr::from_mut(&mut d_pos).cast(),
+            std::ptr::from_mut(&mut n).cast(),
+            std::ptr::from_mut(&mut n_ctx).cast(),
+        ];
+        let grid = total.div_ceil(256).max(1);
+        let func = if self.f16 { self.kv_write_f16_dpos } else { self.kv_write_dpos };
+        if (self.api.launch)(func, grid, 1, 1, 256, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("kv_write_dpos launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches causal GQA attention reading `pos0` from device scalar `d_pos`.
+    ///
+    /// # Safety
+    /// `d_pos` must point to a valid 4-byte `u32` in device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gqa_dpos(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        d_pos: DevPtr,
+        p: AttnParams,
+    ) -> Result<(), String> {
+        if p.n == 0 || p.n_head == 0 || p.n_head_kv == 0 || p.head_dim == 0 || p.n_head % p.n_head_kv != 0 {
+            return Err("invalid attention dimensions".into());
+        }
+        let (mut q, mut k_cache, mut v_cache, mut out) = (q, k_cache, v_cache, out);
+        let (mut n_head, mut n_head_kv, mut head_dim, mut d_pos, mut n_ctx) = (p.n_head, p.n_head_kv, p.head_dim, d_pos, p.n_ctx);
+        let (mut scale, mut softcap, mut window) = (p.attn_scale, p.attn_softcap, p.window);
+        let mut gated: u32 = if p.gated { 1 } else { 0 };
+        let mut params: [*mut c_void; 13] = [
+            std::ptr::from_mut(&mut q).cast(),
+            std::ptr::from_mut(&mut k_cache).cast(),
+            std::ptr::from_mut(&mut v_cache).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut n_head).cast(),
+            std::ptr::from_mut(&mut n_head_kv).cast(),
+            std::ptr::from_mut(&mut head_dim).cast(),
+            std::ptr::from_mut(&mut d_pos).cast(),
+            std::ptr::from_mut(&mut n_ctx).cast(),
+            std::ptr::from_mut(&mut scale).cast(),
+            std::ptr::from_mut(&mut softcap).cast(),
+            std::ptr::from_mut(&mut window).cast(),
+            std::ptr::from_mut(&mut gated).cast(),
+        ];
+        let grid = p.n.saturating_mul(p.n_head);
+        let (func, block_x, smem) = if uses_fast_gqa(p.head_dim) {
+            let f = if self.f16 { self.causal_gqa_fast_f16_dpos } else { self.causal_gqa_fast_dpos };
+            (f, FAST_WARPS * 32, FAST_WARPS.saturating_mul(p.head_dim.saturating_add(4)).saturating_mul(4))
+        } else {
+            let f = if self.f16 { self.causal_gqa_f16_dpos } else { self.causal_gqa_dpos };
+            (f, 32, p.head_dim.saturating_mul(4))
+        };
+        if (self.api.launch)(func, grid, 1, 1, block_x, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("causal_gqa_dpos launch failed".into());
         }
         Ok(())
     }

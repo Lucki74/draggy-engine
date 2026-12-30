@@ -4,6 +4,7 @@
 //! quantization so projection groups (`Q/K/V`, `gate/up`) quantize once.
 
 use super::buf::{DevPtr, GraphApi, Stream};
+use super::gemv::{self, GemvFast};
 use super::matmul_mma::{self, MmaMatmul};
 use crate::ptx;
 use infer_core::quant::GgmlType;
@@ -26,6 +27,8 @@ unsafe impl Send for CompiledMatmul {}
 pub struct MatmulOps {
     api: Arc<GraphApi>,
     use_dp4a: bool,
+    use_gemv: bool,
+    gemv: GemvFast,
     mma: MmaMatmul,
     cache: Mutex<CompiledMatmul>,
 }
@@ -55,9 +58,13 @@ impl MatmulOps {
 
     pub fn with_mma(api: Arc<GraphApi>, cc: u32, use_dp4a: bool) -> MatmulOps {
         let mma = MmaMatmul::new(api.clone(), cc);
+        let gemv = GemvFast::new(api.clone());
+        let use_gemv = std::env::var_os("DRAGGY_NO_GEMV_FAST").is_none();
         MatmulOps {
             api,
             use_dp4a,
+            use_gemv,
+            gemv,
             mma,
             cache: Mutex::new(CompiledMatmul { funcs: HashMap::new(), funcs_dp4a: HashMap::new(), quant_fn: None }),
         }
@@ -65,6 +72,10 @@ impl MatmulOps {
 
     pub fn use_dp4a(&self) -> bool {
         self.use_dp4a
+    }
+
+    pub fn use_gemv(&self) -> bool {
+        self.use_gemv
     }
 
     pub fn use_mma(&self) -> bool {
@@ -207,6 +218,9 @@ impl MatmulOps {
     ) -> Result<(), String> {
         if rows == 0 || n == 0 {
             return Ok(());
+        }
+        if n == 1 && self.use_gemv && gemv::supports(ty) && ptx::kernel(ty).is_some_and(|k| cols % k.be == 0) {
+            return self.gemv.launch(stream, ty, w, x, y, rows, cols);
         }
         if self.will_use_q8(ty, cols, n) {
             self.quantize_q8_1(stream, x, q8_scratch, cols, n)?;

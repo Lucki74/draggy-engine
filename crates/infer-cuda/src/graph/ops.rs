@@ -110,20 +110,33 @@ DONE:
 /// Reduces `pos * inv_freq` modulo `2*pi` in `f64` before `cos.approx.f32`/`sin.approx.f32`
 /// so large context positions stay accurate.
 pub fn ptx_rope() -> String {
+    rope_ptx(false)
+}
+
+/// PTX for in-place `rope` reading `pos0` from a 4-byte device scalar (`*pdpos`),
+/// safe to capture once and replay with changing token positions.
+pub fn ptx_rope_dpos() -> String {
+    rope_ptx(true)
+}
+
+fn rope_ptx(dpos: bool) -> String {
     let inv_2pi = format!("0d{:016X}", (1.0f64 / std::f64::consts::TAU).to_bits());
     let neg_2pi = format!("0d{:016X}", (-std::f64::consts::TAU).to_bits());
+    let entry = if dpos { "rope_dpos" } else { "rope" };
+    let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
+    let pos_load = if dpos { "ld.param.u64 %rd8, [pdpos];\n    ld.global.u32 %r4, [%rd8];" } else { "ld.param.u32 %r4, [ppos0];" };
     format!(
         r#".version 7.0
 .target sm_52
 .address_size 64
 
-.visible .entry rope(
+.visible .entry {entry}(
     .param .u64 px,
     .param .u64 pinv,
     .param .u32 pn_heads,
     .param .u32 phead_dim,
     .param .u32 pn_rot,
-    .param .u32 ppos0,
+    {pos_param},
     .param .f32 pmscale,
     .param .u32 phalves
 )
@@ -139,7 +152,7 @@ pub fn ptx_rope() -> String {
     ld.param.u32 %r1, [pn_heads];
     ld.param.u32 %r2, [phead_dim];
     ld.param.u32 %r3, [pn_rot];
-    ld.param.u32 %r4, [ppos0];
+    {pos_load}
     ld.param.f32 %f1, [pmscale];
     ld.param.u32 %r5, [phalves];
 
@@ -403,6 +416,7 @@ pub struct Ops {
     api: Arc<GraphApi>,
     rmsnorm: *mut c_void,
     rope: *mut c_void,
+    rope_dpos: *mut c_void,
     swiglu: *mut c_void,
     geglu: *mut c_void,
     add: *mut c_void,
@@ -436,6 +450,7 @@ impl Ops {
         Ok(Ops {
             rmsnorm: compile(&api, &ptx_rmsnorm(), "rmsnorm")?,
             rope: compile(&api, &ptx_rope(), "rope")?,
+            rope_dpos: compile(&api, &ptx_rope_dpos(), "rope_dpos")?,
             swiglu: compile(&api, &ptx_swiglu(), "swiglu")?,
             geglu: compile(&api, &ptx_geglu(), "geglu")?,
             add: compile(&api, &ptx_add(), "add")?,
@@ -507,6 +522,44 @@ impl Ops {
         ];
         if (self.api.launch)(self.rope, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("rope launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches in-place `rope_dpos` reading `pos0` from device pointer `d_pos`.
+    ///
+    /// # Safety
+    /// `d_pos` must point to a valid 4-byte `u32` in device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rope_dpos(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        inv_freq: DevPtr,
+        n_heads: u32,
+        head_dim: u32,
+        n_rot: u32,
+        d_pos: DevPtr,
+        mscale: f32,
+        halves: bool,
+        n: u32,
+    ) -> Result<(), String> {
+        let (mut x, mut inv_freq, mut n_heads, mut head_dim, mut n_rot, mut d_pos, mut mscale) =
+            (x, inv_freq, n_heads, head_dim, n_rot, d_pos, mscale);
+        let mut halves: u32 = if halves { 1 } else { 0 };
+        let grid = n.saturating_mul(n_heads);
+        let mut params: [*mut c_void; 8] = [
+            std::ptr::from_mut(&mut x).cast(),
+            std::ptr::from_mut(&mut inv_freq).cast(),
+            std::ptr::from_mut(&mut n_heads).cast(),
+            std::ptr::from_mut(&mut head_dim).cast(),
+            std::ptr::from_mut(&mut n_rot).cast(),
+            std::ptr::from_mut(&mut d_pos).cast(),
+            std::ptr::from_mut(&mut mscale).cast(),
+            std::ptr::from_mut(&mut halves).cast(),
+        ];
+        if (self.api.launch)(self.rope_dpos, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("rope_dpos launch failed".into());
         }
         Ok(())
     }
