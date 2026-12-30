@@ -1080,13 +1080,49 @@ mod tests {
                         let mut got = vec![0f32; n * rows];
                         stream.dtoh_async(f32_bytes_mut(&mut got), dy).unwrap();
                         stream.sync().unwrap();
+                        // Quantize x with the exact same Q8_1 formula as `ptx::quant_q8_1_module`
+                        // so we assert tight 1e-3 accuracy against the quantized reference and
+                        // also verify the mathematical rounding bound against unquantized f32.
+                        let mut xq = vec![0i8; n * cols];
+                        let mut xd = vec![0f32; n * (cols / 32)];
+                        for t in 0..n {
+                            for b in 0..cols / 32 {
+                                let blk = &x[t * cols + b * 32..t * cols + (b + 1) * 32];
+                                let amax = blk.iter().fold(0f32, |m, &v| m.max(v.abs()));
+                                let d = amax / 127.0;
+                                let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                                xd[t * (cols / 32) + b] = d;
+                                for j in 0..32 {
+                                    xq[t * cols + b * 32 + j] = (blk[j] * id).round_ties_even().clamp(-127.0, 127.0) as i8;
+                                }
+                            }
+                        }
                         for t in [0usize, n / 2, n - 1] {
                             for r in [0usize, 15, 16, rows - 1] {
                                 dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut wf);
-                                let want: f64 = wf.iter().zip(&x[t * cols..]).map(|(a, b)| *a as f64 * *b as f64).sum();
+                                let want_q8: f64 = (0..cols / 32)
+                                    .map(|b| {
+                                        let d = xd[t * (cols / 32) + b] as f64;
+                                        (0..32).map(|j| wf[b * 32 + j] as f64 * (xq[t * cols + b * 32 + j] as f64 * d)).sum::<f64>()
+                                    })
+                                    .sum();
+                                let want_f32: f64 = wf.iter().zip(&x[t * cols..]).map(|(a, b)| *a as f64 * *b as f64).sum();
+                                let max_q8_err: f64 = (0..cols / 32)
+                                    .map(|b| {
+                                        let half_d = 0.5 * xd[t * (cols / 32) + b] as f64;
+                                        (0..32).map(|j| wf[b * 32 + j].abs() as f64 * half_d).sum::<f64>()
+                                    })
+                                    .sum();
                                 let g = got[t * rows + r] as f64;
-                                let tol = 0.02 * (1.0 + want.abs());
-                                assert!((g - want).abs() < tol, "{ty:?} n={n} t={t} r={r}: gpu {g} cpu {want}");
+                                let tol_q8 = 1e-3 * (1.0 + want_q8.abs());
+                                assert!(
+                                    (g - want_q8).abs() < tol_q8,
+                                    "{ty:?} n={n} t={t} r={r}: gpu {g} q8_ref {want_q8} (f32 {want_f32})"
+                                );
+                                assert!(
+                                    (g - want_f32).abs() <= max_q8_err + 1e-3 * (1.0 + want_f32.abs()),
+                                    "{ty:?} n={n} t={t} r={r}: gpu {g} f32_ref {want_f32} max_err {max_q8_err}"
+                                );
                             }
                         }
                     }
