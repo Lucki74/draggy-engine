@@ -230,13 +230,13 @@ impl Checkpoint {
 }
 
 /// Reads a file up to `max` bytes, returning an error if it exceeds the limit.
-fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
     file.take(max.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > max {
-        return Err(st_err(format!("index file exceeds {max} bytes")));
+        return Err(st_err(format!("file exceeds {max} bytes")));
     }
     Ok(buf)
 }

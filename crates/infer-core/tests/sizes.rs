@@ -135,6 +135,22 @@ fn a_config_has_to_give_possible_sizes() {
 }
 
 #[test]
+fn a_config_has_a_largest_size() {
+    let dir = Folder::new("long-config");
+    dir.checkpoint([4, 64], |_| 64, r#"{"a": 3}"#);
+    let path = dir.0.join("config.json");
+    let mut config = std::fs::read(&path).unwrap();
+    // The spaces change nothing in what it says.
+    config.resize(10 * 1024 * 1024, b' ');
+    std::fs::write(&path, &config).unwrap();
+    assert_eq!(Model::load(&dir.0).err().unwrap().code, Code::MissingTensor);
+    config.push(b' ');
+    std::fs::write(&path, &config).unwrap();
+    let e = Model::load(&dir.0).err().unwrap();
+    assert!(e.code == Code::SafetensorsCorrupt && e.message.starts_with("config.json: file exceeds"), "{e}");
+}
+
+#[test]
 fn tensors_do_not_share_bytes() {
     let mut bytes = model(&split()).bytes();
     let name = b"blk.1.attn_norm.weight";
