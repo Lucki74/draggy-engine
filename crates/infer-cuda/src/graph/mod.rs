@@ -25,7 +25,67 @@ use ops::Ops;
 use std::ffi::{c_int, c_void};
 use std::sync::{Arc, Mutex};
 
-const MAX_BATCH: usize = 64;
+const MAX_BATCH: usize = 512;
+const MIN_BATCH: usize = 64;
+
+fn parse_max_batch(ov: Option<&str>) -> usize {
+    ov.and_then(|s| s.trim().parse::<usize>().ok()).filter(|&v| v > 0).map_or(MAX_BATCH, |v| v.min(MAX_BATCH))
+}
+
+fn session_scratch(batch: usize, n_embd: usize, qd: usize, kvd: usize, n_ff: usize, n_vocab: usize) -> Option<([usize; 13], usize)> {
+    let max_cols = n_embd.max(qd).max(n_ff);
+    let q8_bytes = batch.checked_mul(max_cols / 32 + 1)?.checked_mul(ptx::Q8_1_BYTES)?;
+    let scratch = [
+        batch.checked_mul(n_embd)?.checked_mul(4)?,  // x
+        batch.checked_mul(n_embd)?.checked_mul(4)?,  // norm
+        batch.checked_mul(qd)?.checked_mul(4)?,      // q
+        batch.checked_mul(kvd)?.checked_mul(4)?,     // k
+        batch.checked_mul(kvd)?.checked_mul(4)?,     // v
+        batch.checked_mul(qd)?.checked_mul(4)?,      // attn_out
+        batch.checked_mul(n_embd)?.checked_mul(4)?,  // proj
+        batch.checked_mul(n_ff)?.checked_mul(4)?,    // gate
+        batch.checked_mul(n_ff)?.checked_mul(4)?,    // up
+        batch.checked_mul(n_ff)?.checked_mul(4)?,    // ffn_mid
+        batch.checked_mul(n_vocab)?.checked_mul(4)?, // logits
+        q8_bytes,                                    // q8 scratch
+        size_of::<u32>(),                            // d_pos scalar
+    ];
+    let need = scratch.iter().try_fold(0usize, |acc, &b| acc.checked_add(align_up(b.max(1), ALIGN)?))?;
+    Some((scratch, need))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_max_batch(
+    budget: usize,
+    kv_need: usize,
+    n_embd: usize,
+    qd: usize,
+    kvd: usize,
+    n_ff: usize,
+    n_vocab: usize,
+    ov: Option<&str>,
+) -> Result<(usize, [usize; 13], usize), String> {
+    let target = parse_max_batch(ov);
+    let floor = target.min(MIN_BATCH);
+    let mut batch = target;
+    loop {
+        if let Some((scratch, scratch_need)) = session_scratch(batch, n_embd, qd, kvd, n_ff, n_vocab) {
+            if let Some(need) = kv_need.checked_add(scratch_need) {
+                if need <= budget || batch == floor {
+                    if need > budget {
+                        return Err(format!("CUDA session needs {} MiB, budget is {} MiB", need >> 20, budget >> 20));
+                    }
+                    return Ok((batch, scratch, need));
+                }
+            }
+        }
+        if batch <= floor {
+            return Err("session memory overflow".into());
+        }
+        let next = if batch.is_power_of_two() { batch / 2 } else { batch.next_power_of_two() / 2 };
+        batch = next.max(floor);
+    }
+}
 
 /// Returns whether a weight quantization type is supported by the CUDA graph MVP.
 pub fn is_supported_weight(ty: GgmlType) -> bool {
@@ -427,29 +487,8 @@ impl GraphModel for ModelHandle {
         let kv_need = kv_total_bytes(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim).ok_or("KV cache size overflow")?;
         let qd = m.n_head * m.head_dim;
         let kvd = m.n_head_kv * m.head_dim;
-        let max_cols = m.n_embd.max(qd).max(m.n_ff);
-        let q8_bytes = MAX_BATCH * (max_cols / 32 + 1) * ptx::Q8_1_BYTES;
-        let scratch = [
-            MAX_BATCH * m.n_embd * 4,  // x
-            MAX_BATCH * m.n_embd * 4,  // norm
-            MAX_BATCH * qd * 4,        // q
-            MAX_BATCH * kvd * 4,       // k
-            MAX_BATCH * kvd * 4,       // v
-            MAX_BATCH * qd * 4,        // attn_out
-            MAX_BATCH * m.n_embd * 4,  // proj
-            MAX_BATCH * m.n_ff * 4,    // gate
-            MAX_BATCH * m.n_ff * 4,    // up
-            MAX_BATCH * m.n_ff * 4,    // ffn_mid
-            MAX_BATCH * m.n_vocab * 4, // logits
-            q8_bytes,                  // q8 scratch
-            size_of::<u32>(),          // d_pos scalar
-        ];
-        let scratch_need: usize =
-            scratch.iter().try_fold(0usize, |acc, &b| acc.checked_add(align_up(b.max(1), ALIGN)?)).ok_or("scratch size overflow")?;
-        let need = kv_need.checked_add(scratch_need).ok_or("session memory overflow")?;
-        if need > m.budget {
-            return Err(format!("CUDA session needs {} MiB, budget is {} MiB", need >> 20, m.budget >> 20));
-        }
+        let ov = std::env::var("DRAGGY_CUDA_MAX_BATCH").ok();
+        let (max_batch, scratch, need) = choose_max_batch(m.budget, kv_need, m.n_embd, qd, kvd, m.n_ff, m.n_vocab, ov.as_deref())?;
         let _guard = m.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
         // SAFETY: `m.ctx.raw` is valid and serialized by `m.lock`.
         unsafe {
@@ -496,7 +535,8 @@ impl GraphModel for ModelHandle {
                 ffn_mid,
                 logits,
                 q8,
-                host_in: vec![0f32; MAX_BATCH * m.n_embd],
+                max_batch,
+                host_in: vec![0f32; max_batch * m.n_embd],
                 stats: GraphStats::default(),
                 timing: Timing::Off,
             }))
@@ -533,6 +573,7 @@ struct CudaGraphSession {
     ffn_mid: DevPtr,
     logits: DevPtr,
     q8: DevPtr,
+    max_batch: usize,
     host_in: Vec<f32>,
     stats: GraphStats,
     timing: Timing,
@@ -540,7 +581,7 @@ struct CudaGraphSession {
 
 impl GraphSession for CudaGraphSession {
     fn max_batch(&self, _all: bool) -> usize {
-        MAX_BATCH
+        self.max_batch
     }
 
     fn input(&mut self, n: usize) -> &mut [f32] {
@@ -554,8 +595,8 @@ impl GraphSession for CudaGraphSession {
             if n == 0 {
                 return Ok(());
             }
-            if n > MAX_BATCH {
-                return Err(format!("batch {n} exceeds max_batch {MAX_BATCH}"));
+            if n > self.max_batch {
+                return Err(format!("batch {n} exceeds max_batch {}", self.max_batch));
             }
             if pos + n > self.kv.n_ctx() {
                 return Err(format!("position {} exceeds n_ctx {}", pos + n, self.kv.n_ctx()));
@@ -809,5 +850,26 @@ mod tests {
         }
         assert!(!is_supported_weight(GgmlType::Iq4Nl));
         assert!(!is_supported_weight(GgmlType::Mxfp4));
+    }
+
+    #[test]
+    fn max_batch_respects_budget_and_override() {
+        assert_eq!(parse_max_batch(None), 512);
+        assert_eq!(parse_max_batch(Some("64")), 64);
+        assert_eq!(parse_max_batch(Some("1024")), 512);
+        assert_eq!(parse_max_batch(Some("0")), 512);
+        assert_eq!(parse_max_batch(Some("invalid")), 512);
+
+        let (b_big, _, _) = choose_max_batch(2 << 30, 64 << 20, 2048, 2048, 512, 8192, 128256, None).unwrap();
+        assert_eq!(b_big, 512);
+
+        let (_, need_128) = session_scratch(128, 2048, 2048, 512, 8192, 128256).unwrap();
+        let (b_tight, _, _) = choose_max_batch(need_128, 0, 2048, 2048, 512, 8192, 128256, None).unwrap();
+        assert_eq!(b_tight, 128);
+
+        let (b_ov, _, _) = choose_max_batch(2 << 30, 64 << 20, 2048, 2048, 512, 8192, 128256, Some("64")).unwrap();
+        assert_eq!(b_ov, 64);
+
+        assert!(choose_max_batch(1 << 20, 0, 2048, 2048, 512, 8192, 128256, None).is_err());
     }
 }
