@@ -18,6 +18,7 @@ use infer_core::graph::{
     Decoder, DecoderEntry, DecoderFfn, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, QueryGrowth,
     StepTime, Timing, Weight,
 };
+use infer_core::loading;
 use infer_core::quant::GgmlType;
 use matmul::MatmulOps;
 use ops::Ops;
@@ -306,9 +307,12 @@ impl GraphDevice for CudaGraphDevice {
             }
             let mut pool = DevPool::new(self.api.clone(), self.ctx.raw, total).map_err(LoadError::Unsupported)?;
             let stream = Stream::new(self.api.clone(), self.ctx.raw).map_err(LoadError::Unsupported)?;
+            loading::expect(total as u64);
             let upload_bytes = |pool: &mut DevPool, bytes: &[u8]| -> Result<DevPtr, LoadError> {
                 let ptr = pool.alloc(bytes.len()).ok_or_else(|| LoadError::Unsupported("out of VRAM uploading weights".into()))?;
                 stream.htod_async(ptr, bytes).map_err(LoadError::Unsupported)?;
+                let padded = align_up(bytes.len(), ALIGN).unwrap_or(bytes.len());
+                loading::add(padded as u64);
                 Ok(ptr)
             };
             let upload_w = |pool: &mut DevPool, w: &Weight| -> Result<DevWeight, LoadError> {
