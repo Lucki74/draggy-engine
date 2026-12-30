@@ -455,6 +455,10 @@ impl Server {
                 true => Ok(http::reply(&mut sock, 200, &json!({ "status": "ok" }).to_string())?),
                 false => Err(Refusal::loading()),
             },
+            // Neither does this, which llama-server has no path for. An embedding server has no replies to tell of.
+            Ok(head) if head.is("GET", "/status") && self.embeddings.is_none() => {
+                Ok(http::reply(&mut sock, 200, &self.status().to_string())?)
+            }
             Ok(head) => match self.place() {
                 Some(_place) => {
                     guest = None;
@@ -470,6 +474,19 @@ impl Server {
             http::close_after_refusal(&mut sock, &|| guest.may_stay());
         }
         Ok(())
+    }
+
+    /// What the model is doing.
+    fn status(&self) -> Value {
+        let n_ctx = self.loaded.get().map(|l| l.n_ctx);
+        let mut status = api::status(&self.path, n_ctx, self.failed.get(), &self.queue.activity(), self.queue.waiting());
+        if let (Some(_), Some((name, offload))) = (n_ctx, crate::runs_on()) {
+            status["backend"] = json!(name);
+            if let Some(offload) = offload {
+                status["offload"] = json!(offload);
+            }
+        }
+        status
     }
 
     /// A place among the requests that are served, if one is free.
@@ -1171,6 +1188,31 @@ mod tests {
     }
 
     #[test]
+    fn the_status_says_what_the_model_does() {
+        let mut now = worker::Activity::default();
+        let of = |n_ctx, failed: Option<&Error>, now: &worker::Activity| api::status("x", n_ctx, failed, now, 1);
+        assert_eq!(of(None, None, &now)["state"], "loading");
+        let ready = of(Some(512), None, &now);
+        assert_eq!((&ready["state"], &ready["n_ctx"], &ready["queued"]), (&json!("ready"), &json!(512), &json!(1)));
+        assert!(ready["memory"]["process_bytes"].as_u64().unwrap() > 0);
+        assert!(ready.get("task").is_none() && ready.get("error").is_none());
+
+        let mut reply = worker::Progress { prompt: 9, cached: 2, processed: 5, generated: 0, started: Instant::now() };
+        now.reply = Some(reply);
+        let reading = of(Some(512), None, &now);
+        assert_eq!((&reading["state"], &reading["task"]["processed_tokens"]), (&json!("processing_prompt"), &json!(5)));
+        reply.generated = 3;
+        now.reply = Some(reply);
+        assert_eq!(of(Some(512), None, &now)["state"], "generating");
+
+        let lost = Error::new(Code::Backend, "made up");
+        (now.reply, now.error) = (None, Some(lost.clone()));
+        let after = of(Some(512), None, &now);
+        assert_eq!((&after["state"], &after["error"]["engine_code"]), (&json!("ready"), &json!(Code::Backend.as_str())));
+        assert_eq!(of(None, Some(&lost), &now)["state"], "error");
+    }
+
+    #[test]
     fn a_connection_beyond_the_most_waits_until_another_one_ends() {
         let server = Arc::new(Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new()));
         server.connections.store(MAX_CONNECTIONS, Ordering::SeqCst);
@@ -1395,6 +1437,9 @@ mod tests {
         assert_eq!((e.code, e.detail.as_str()), (Code::Backend, "no room"));
         let failures = replies.try_iter().filter(|e| matches!(e, Event::Failed(e) if e.detail == "lost")).count();
         assert_eq!(failures, 3, "each job had a session of its own");
+        let now = server.queue.activity();
+        assert!(now.reply.is_none());
+        assert_eq!(now.error.map(|e| e.detail).as_deref(), Some("lost"));
         // The last one still waits. It and a later one hear why there is no reply.
         server.finish(Err(e)).unwrap_err();
         assert!(matches!(replies.try_recv(), Ok(Event::Failed(e)) if e.detail == "no room"));

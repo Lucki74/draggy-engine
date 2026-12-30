@@ -2,12 +2,13 @@
 
 use super::text::{Marks, Split, MARKS};
 use super::tools::{schema_grammar, Choice, Reader, Tool};
-use super::worker::Task;
+use super::worker::{Activity, Task};
 use super::Loaded;
 use crate::renderer::Renderer;
 use infer_core::generate::GenStats;
 use infer_core::grammar::{Grammar, Meter};
 use infer_core::sampler::SamplerParams;
+use infer_core::{hardware, loading};
 use infer_core::{Code, Error};
 use serde_json::{json, Map, Value};
 use std::ops::RangeInclusive;
@@ -843,6 +844,43 @@ pub fn load_event(path: &str, loaded: Option<f64>) -> Value {
         None => json!({ "status": "loaded" }),
     };
     json!({ "model": path, "event": "status_change", "data": data })
+}
+
+/// The answer to `/status`. `n_ctx` is there once the model is loaded, and `failed` once the server can't go on. Errors
+/// hold no text of a request, as they also go to the log.
+pub fn status(path: &str, n_ctx: Option<usize>, failed: Option<&Error>, now: &Activity, queued: usize) -> Value {
+    let state = match (failed, n_ctx, &now.reply) {
+        (Some(_), ..) => "error",
+        (None, None, _) => "loading",
+        (None, Some(_), None) => "ready",
+        (None, Some(_), Some(r)) if r.generated == 0 => "processing_prompt",
+        (None, Some(_), Some(_)) => "generating",
+    };
+    let mut memory = json!({ "process_bytes": hardware::own_memory() });
+    let device = hardware::device_memory();
+    if device > 0 {
+        memory["device_bytes"] = json!(device);
+    }
+    let mut status = json!({ "state": state, "model": path, "queued": queued, "memory": memory });
+    if let Some(share) = loading::known_share().filter(|_| state == "loading") {
+        status["progress"] = json!(share);
+    }
+    if let Some(n_ctx) = n_ctx {
+        status["n_ctx"] = json!(n_ctx);
+    }
+    if let Some(r) = &now.reply {
+        status["task"] = json!({
+            "prompt_tokens": r.prompt,
+            "cached_tokens": r.cached,
+            "processed_tokens": r.processed,
+            "generated_tokens": r.generated,
+            "time_ms": r.started.elapsed().as_millis() as u64,
+        });
+    }
+    if let Some(e) = failed.or(now.error.as_ref()) {
+        status["error"] = json!({ "engine_code": e.code.as_str(), "message": e.message });
+    }
+    status
 }
 
 /// The last line of the feed when the model could not be loaded. llama-server sends `unloaded` before it exits.

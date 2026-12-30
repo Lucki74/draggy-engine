@@ -2,6 +2,7 @@
 //! backend crates and is merged by the CLI.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use sysinfo::System;
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +91,23 @@ fn within_limit(free: u64, total: u64, limit: Option<(u64, u64)>) -> u64 {
         Some((most, held)) if most < total => free.min(most.saturating_sub(held)),
         _ => free,
     }
+}
+
+static DEVICE: AtomicU64 = AtomicU64::new(0);
+
+/// A graph backend allocated `bytes` on its device.
+pub fn device_took(bytes: u64) {
+    DEVICE.fetch_add(bytes, Relaxed);
+}
+
+/// A graph backend freed `bytes` again.
+pub fn device_gave(bytes: u64) {
+    DEVICE.fetch_sub(bytes, Relaxed);
+}
+
+/// Bytes that the graph backends hold on their devices. 0 when none runs the model: offloading backends don't count.
+pub fn device_memory() -> u64 {
+    DEVICE.load(Relaxed)
 }
 
 /// Bytes of memory this program takes up now, or 0 if nobody can say.
