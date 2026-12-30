@@ -480,7 +480,9 @@ mod tests {
         use GgmlType::*;
         for ty in [Q2K, Q3K, Q4K, Q5K, Q6K, Iq4Xs, Iq3Xxs, Iq3S, Iq2Xxs, Iq2Xs, Iq2S, Iq1S, Iq1M, Tq1_0, Tq2_0, Q8_0] {
             // With 45 rows, a task has full panels and then a part of one.
-            for (rows, cols, n) in [(1, 256, 1), (37, 512, 1), (70, 768, 2), (16, 256, 3), (45, 256, 4), (131, 512, 15), (65, 2048, 22)] {
+            for (rows, cols, n) in
+                [(1, 256, 1), (37, 512, 1), (70, 768, 2), (16, 256, 3), (45, 256, 4), (48, 256, 8), (131, 512, 15), (65, 2048, 22)]
+            {
                 let (w, x) = data(ty, rows, cols, n);
                 let fmt = act_format(ty);
                 let mut act = vec![0u8; n * fmt.row_bytes(cols)];
