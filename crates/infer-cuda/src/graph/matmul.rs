@@ -6,6 +6,7 @@
 use super::buf::{DevPtr, GraphApi, Stream};
 use super::gemv::{self, GemvFast};
 use super::matmul_mma::{self, MmaMatmul};
+use super::matmul_mma_64::{self, Mma64Matmul};
 use super::matmul_mma_tiled::{self, MmaTiledMatmul};
 use crate::ptx;
 use infer_core::quant::GgmlType;
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 const MMA_MIN_N: usize = 16;
 const MMA_TILED_MIN_N: usize = 32;
+const MMA_64_MIN_N: usize = 64;
 
 struct CompiledMatmul {
     funcs: HashMap<(GgmlType, usize), *mut c_void>,
@@ -33,6 +35,7 @@ pub struct MatmulOps {
     gemv: GemvFast,
     mma: MmaMatmul,
     mma_tiled: MmaTiledMatmul,
+    mma_64: Mma64Matmul,
     cache: Mutex<CompiledMatmul>,
 }
 
@@ -62,6 +65,7 @@ impl MatmulOps {
     pub fn with_mma(api: Arc<GraphApi>, cc: u32, use_dp4a: bool) -> MatmulOps {
         let mma = MmaMatmul::new(api.clone(), cc);
         let mma_tiled = MmaTiledMatmul::new(api.clone(), cc);
+        let mma_64 = Mma64Matmul::new(api.clone(), cc);
         let gemv = GemvFast::new(api.clone());
         let use_gemv = std::env::var_os("DRAGGY_NO_GEMV_FAST").is_none();
         MatmulOps {
@@ -71,6 +75,7 @@ impl MatmulOps {
             gemv,
             mma,
             mma_tiled,
+            mma_64,
             cache: Mutex::new(CompiledMatmul { funcs: HashMap::new(), funcs_dp4a: HashMap::new(), quant_fn: None }),
         }
     }
@@ -89,6 +94,16 @@ impl MatmulOps {
 
     pub fn use_mma_tiled(&self) -> bool {
         self.mma_tiled.is_available()
+    }
+
+    pub fn use_mma_64(&self) -> bool {
+        self.mma_64.is_available()
+    }
+
+    /// Returns whether `sm_80` 4-warp `64x64` INT8 Tensor Core `mm_mma_64` is selected for `(ty, cols, n)`.
+    pub fn will_use_mma_64(&self, ty: GgmlType, cols: usize, n: usize) -> bool {
+        let ok_cols = cols % 256 == 0 && ptx::kernel(ty).is_some_and(|k| cols % k.be == 0);
+        self.mma_64.is_available() && n >= MMA_64_MIN_N && ok_cols && matmul_mma_64::supports(ty)
     }
 
     /// Returns whether `sm_80` tiled `64x32` INT8 Tensor Core `mm_mma_tiled` is selected for `(ty, cols, n)`.
@@ -166,6 +181,9 @@ impl MatmulOps {
     ) -> Result<(), String> {
         if rows == 0 || n == 0 {
             return Ok(());
+        }
+        if self.will_use_mma_64(ty, cols, n) {
+            return self.mma_64.gemm_q8(stream, ty, w, q8_src, y, rows, cols, n);
         }
         if self.will_use_mma_tiled(ty, cols, n) {
             return self.mma_tiled.gemm_q8(stream, ty, w, q8_src, y, rows, cols, n);

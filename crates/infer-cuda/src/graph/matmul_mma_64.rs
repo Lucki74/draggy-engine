@@ -418,6 +418,67 @@ impl Mma64Matmul {
         is_available(self.cc)
     }
 
+    /// Launches `y[t * rows + r] = dot(w[r, :], q8_src[t, :])` on pre-quantized `Q8_1` activations
+    /// using 4-warp `64x64` `mma.sync.m16n8k32`.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `(rows, cols)`, `q8_src`
+    /// (`n * (cols / 32) * ptx::Q8_1_BYTES` bytes), and `(n, rows)`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_q8(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevPtr,
+        q8_src: DevPtr,
+        y: DevPtr,
+        rows: usize,
+        cols: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        if !self.is_available() {
+            return Err(format!("sm_80 64x64 MMA requires compute capability >= 8.0 (got {})", self.cc));
+        }
+        if rows == 0 || cols == 0 || n == 0 {
+            return Ok(());
+        }
+        let k = ptx::kernel(ty).ok_or_else(|| format!("unsupported weight type {ty:?}"))?;
+        if !supports(ty) {
+            return Err(format!("no sm_80 64x64 MMA kernel for {ty:?}"));
+        }
+        if cols % k.be != 0 || cols % 256 != 0 {
+            return Err(format!("cols {cols} not divisible by block size {}", k.be));
+        }
+        let mma_fn = {
+            let mut st = self.cache.lock().map_err(|_| "mma64 cache poisoned".to_string())?;
+            if let Some(f) = st.funcs.get(&ty) {
+                *f
+            } else {
+                let src = ptx_module(ty).ok_or_else(|| format!("no sm_80 64x64 MMA PTX for {ty:?}"))?;
+                let f = load_entry(&self.api, &src, "mm_mma_64")?;
+                st.funcs.insert(ty, f);
+                f
+            }
+        };
+
+        let (mut w_ptr, mut q8_ptr, mut y_ptr) = (w, q8_src, y);
+        let (mut rows_u, mut cols_u, mut n_u) = (rows as u32, cols as u32, n as u32);
+        let mut params: [*mut c_void; 6] = [
+            std::ptr::from_mut(&mut w_ptr).cast(),
+            std::ptr::from_mut(&mut q8_ptr).cast(),
+            std::ptr::from_mut(&mut y_ptr).cast(),
+            std::ptr::from_mut(&mut rows_u).cast(),
+            std::ptr::from_mut(&mut cols_u).cast(),
+            std::ptr::from_mut(&mut n_u).cast(),
+        ];
+        let gx = rows.div_ceil(TILE_M) as u32;
+        let gy = n.div_ceil(TILE_N) as u32;
+        if (self.api.launch)(mma_fn, gx, gy, 1, 128, 1, 1, SMEM_BYTES, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err(format!("mm_mma_64 launch failed for {ty:?}"));
+        }
+        Ok(())
+    }
+
     /// Launches `y[t * rows + r] = dot(w[r, :], x[t, :])` using 4-warp `64x64` `mma.sync.m16n8k32`.
     /// Quantizes `x` into `q8_scratch` (`n * (cols / 32) * ptx::Q8_1_BYTES` bytes) first.
     ///
@@ -440,7 +501,7 @@ impl Mma64Matmul {
         if !self.is_available() {
             return Err(format!("sm_80 64x64 MMA requires compute capability >= 8.0 (got {})", self.cc));
         }
-        if rows == 0 || n == 0 {
+        if rows == 0 || cols == 0 || n == 0 {
             return Ok(());
         }
         let k = ptx::kernel(ty).ok_or_else(|| format!("unsupported weight type {ty:?}"))?;
@@ -450,24 +511,15 @@ impl Mma64Matmul {
         if cols % k.be != 0 || cols % 256 != 0 {
             return Err(format!("cols {cols} not divisible by block size {}", k.be));
         }
-        let (quant_fn, mma_fn) = {
+        let quant_fn = {
             let mut st = self.cache.lock().map_err(|_| "mma64 cache poisoned".to_string())?;
-            let qfn = if let Some(f) = st.quant_fn {
+            if let Some(f) = st.quant_fn {
                 f
             } else {
                 let f = load_entry(&self.api, ptx::quant_q8_1_module(), "quant_q8_1")?;
                 st.quant_fn = Some(f);
                 f
-            };
-            let mfn = if let Some(f) = st.funcs.get(&ty) {
-                *f
-            } else {
-                let src = ptx_module(ty).ok_or_else(|| format!("no sm_80 64x64 MMA PTX for {ty:?}"))?;
-                let f = load_entry(&self.api, &src, "mm_mma_64")?;
-                st.funcs.insert(ty, f);
-                f
-            };
-            (qfn, mfn)
+            }
         };
 
         let mut x_ptr = x;
@@ -478,23 +530,7 @@ impl Mma64Matmul {
         if (self.api.launch)(quant_fn, nblk.max(1), 1, 1, 32, 1, 1, 0, stream.raw(), qparams.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("quant_q8_1 launch failed".into());
         }
-
-        let (mut w_ptr, mut y_ptr) = (w, y);
-        let (mut rows_u, mut cols_u, mut n_u) = (rows as u32, cols as u32, n as u32);
-        let mut params: [*mut c_void; 6] = [
-            std::ptr::from_mut(&mut w_ptr).cast(),
-            std::ptr::from_mut(&mut q8_ptr).cast(),
-            std::ptr::from_mut(&mut y_ptr).cast(),
-            std::ptr::from_mut(&mut rows_u).cast(),
-            std::ptr::from_mut(&mut cols_u).cast(),
-            std::ptr::from_mut(&mut n_u).cast(),
-        ];
-        let gx = rows.div_ceil(TILE_M) as u32;
-        let gy = n.div_ceil(TILE_N) as u32;
-        if (self.api.launch)(mma_fn, gx, gy, 1, 128, 1, 1, SMEM_BYTES, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
-            return Err(format!("mm_mma_64 launch failed for {ty:?}"));
-        }
-        Ok(())
+        self.gemm_q8(stream, ty, w, q8_scratch, y, rows, cols, n)
     }
 }
 
@@ -618,6 +654,12 @@ mod tests {
                         let mut got = vec![0f32; n * rows];
                         stream.dtoh_async(f32_bytes_mut(&mut got), dy).unwrap();
                         stream.sync().unwrap();
+
+                        let mut got_q8 = vec![0f32; n * rows];
+                        mma64.gemm_q8(&stream, GgmlType::Q4K, dw, dq, dy, rows, cols, n).unwrap();
+                        stream.dtoh_async(f32_bytes_mut(&mut got_q8), dy).unwrap();
+                        stream.sync().unwrap();
+                        assert_eq!(got, got_q8, "gemm_q8 mismatch for rows={rows} n={n}");
 
                         let mut xq = vec![0i8; n * cols];
                         let mut xd = vec![0f32; n * (cols / 32)];
