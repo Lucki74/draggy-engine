@@ -142,6 +142,30 @@ fn ranks(merges: &[Value]) -> Option<HashMap<String, u32>> {
     Some(ranks)
 }
 
+/// Whether patterns from a file could take gigabytes once they are compiled. Each look-around cuts a pattern into parts, a part
+/// can take 12 MB, and `{200}` makes one that large from a few characters. The patterns of models stay far below both limits.
+fn too_large(patterns: &[String]) -> bool {
+    const MOST_BYTES: usize = 4096;
+    const MOST_REPEATS: usize = 1000;
+    let mut repeats = 1usize;
+    for p in patterns {
+        let mut rest = p.chars();
+        while let Some(c) = rest.next() {
+            // The braces in `\x{4E00}` and `\p{N}` hold no count.
+            let named = c == '\\' && matches!(rest.next(), Some('x' | 'u' | 'U' | 'p' | 'P')) && rest.as_str().starts_with('{');
+            if named {
+                rest.find(|c| *c == '}');
+            } else if c == '{' {
+                let count = rest.as_str().split('}').next().unwrap_or("");
+                let count =
+                    count.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(|n| n.parse().unwrap_or(usize::MAX)).max();
+                repeats = repeats.saturating_mul(count.unwrap_or(1).max(1));
+            }
+        }
+    }
+    repeats > MOST_REPEATS || patterns.iter().map(String::len).sum::<usize>() > MOST_BYTES
+}
+
 /// Splits `text` into characters and joins neighbours until `priority` allows no pair any more. The highest priority goes
 /// first, and the leftmost pair among equals.
 fn merge<P: Ord>(text: &str, priority: impl Fn(&str, &str) -> Option<P>) -> Vec<&str> {
@@ -625,6 +649,9 @@ impl Tokenizer {
         }
         if patterns.is_empty() {
             patterns.push(GPT2.to_string());
+        }
+        if too_large(&patterns) {
+            return Err(bad("the pre-tokenizer patterns are too large"));
         }
         let mut pre = Vec::new();
         for p in &patterns {
@@ -1255,6 +1282,32 @@ mod tests {
         std::fs::write(dir.join("tokenizer.json"), body).unwrap();
         let e = Tokenizer::from_hf_dir(&dir, 0).err().unwrap();
         assert!(e.detail.contains("too sparse"), "{e} {}", e.detail);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_hf_dir_rejects_patterns_that_need_much_memory() {
+        let dir = std::env::temp_dir().join(format!("draggy-tok-patterns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |patterns: Vec<String>| {
+            let split = |p: String| serde_json::json!({"type": "Split", "pattern": {"Regex": p}});
+            let pre = serde_json::json!({"type": "Sequence", "pretokenizers": patterns.into_iter().map(split).collect::<Vec<_>>()});
+            let body = serde_json::json!({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}, "pre_tokenizer": pre});
+            std::fs::write(dir.join("tokenizer.json"), body.to_string()).unwrap();
+            Tokenizer::from_hf_dir(&dir, 0)
+        };
+        for patterns in [vec![r"(?=\w{50})".repeat(20)], vec![r"\w{50}".into(); 20], vec!["a".into(); 5000]] {
+            let e = load(patterns).err().expect("the patterns are taken");
+            assert!(e.detail.contains("too large"), "{e} {}", e.detail);
+        }
+        // The names of the patterns that models have, and one with classes written as numbers.
+        for name in
+            ["llama3", "qwen2", "qwen35", "gpt-2", "smollm", "tekken", "tekken-num3", "inkling2", "deepseek-v3", "falcon", "default"]
+        {
+            load(pre_patterns(name).unwrap().iter().map(|p| p.to_string()).collect()).unwrap();
+        }
+        load(vec![r"[\x{4E00}-\x{9FFF}]{1,8}|\p{N}{1,3}".into()]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
