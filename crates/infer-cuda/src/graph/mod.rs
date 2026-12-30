@@ -13,6 +13,7 @@ pub mod ops;
 use crate::ptx;
 use attention::{kv_total_bytes, AttentionOps, AttnParams, KvCache};
 use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, GraphApi, Stream, ALIGN};
+use capture::{CapturedDecode, DeviceScalarU32, GraphCaptureApi};
 use infer_core::graph::{
     Decoder, DecoderEntry, DecoderFfn, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, QueryGrowth,
     StepTime, Timing, Weight,
@@ -196,8 +197,10 @@ struct LoadedModel {
     api: Arc<GraphApi>,
     name: String,
     budget: usize,
+    #[allow(dead_code)]
     pool: DevPool,
     ctx: Arc<CudaCtx>,
+    capture_api: Option<Arc<GraphCaptureApi>>,
     ops: Ops,
     attn: AttentionOps,
     matmul: MatmulOps,
@@ -359,19 +362,31 @@ impl GraphDevice for CudaGraphDevice {
             let ops = Ops::new(self.api.clone()).map_err(LoadError::Unsupported)?;
             let attn = AttentionOps::new(self.api.clone()).map_err(LoadError::Unsupported)?;
             let matmul = MatmulOps::with_mma(self.api.clone(), self.cc, self.use_dp4a);
-            let mode = if matmul.use_mma() {
-                "mma"
-            } else if self.use_dp4a {
-                "dp4a"
+            let capture_api = if std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
+                GraphCaptureApi::load().map(Arc::new)
             } else {
-                "sm_52"
+                None
             };
+            let mut mode = if matmul.use_mma() {
+                "mma".to_string()
+            } else if self.use_dp4a {
+                "dp4a".to_string()
+            } else {
+                "sm_52".to_string()
+            };
+            if matmul.use_gemv() {
+                mode.push_str("+gemv");
+            }
+            if capture_api.is_some() {
+                mode.push_str("+cugraph");
+            }
             Ok(Arc::new(ModelHandle(Arc::new(LoadedModel {
                 api: self.api.clone(),
-                ctx: self.ctx.clone(),
                 name: format!("{} graph-{mode}", self.name),
                 budget: self.budget.saturating_sub(total),
                 pool,
+                ctx: self.ctx.clone(),
+                capture_api,
                 ops,
                 attn,
                 matmul,
@@ -424,6 +439,7 @@ impl GraphModel for ModelHandle {
             MAX_BATCH * m.n_ff * 4,    // ffn_mid
             MAX_BATCH * m.n_vocab * 4, // logits
             q8_bytes,                  // q8 scratch
+            size_of::<u32>(),          // d_pos scalar
         ];
         let scratch_need: usize =
             scratch.iter().try_fold(0usize, |acc, &b| acc.checked_add(align_up(b.max(1), ALIGN)?)).ok_or("scratch size overflow")?;
@@ -455,11 +471,14 @@ impl GraphModel for ModelHandle {
                 alloc(&mut pool, scratch[10])?,
                 alloc(&mut pool, scratch[11])?,
             );
+            let d_pos = DeviceScalarU32::new(&mut pool).ok_or_else(|| "out of VRAM allocating d_pos".to_string())?;
             Ok(Box::new(CudaGraphSession {
                 model: self.0.clone(),
+                captured: None,
                 pool,
                 stream,
                 kv,
+                d_pos,
                 x,
                 norm,
                 q,
@@ -486,10 +505,13 @@ impl GraphModel for ModelHandle {
 
 struct CudaGraphSession {
     model: Arc<LoadedModel>,
+    /// Dropped BEFORE `pool` and `model` (`CudaCtx`) so `cuGraphExecDestroy` runs while valid.
+    captured: Option<CapturedDecode>,
     #[allow(dead_code)]
     pool: DevPool,
     stream: Stream,
     kv: KvCache,
+    d_pos: DeviceScalarU32,
     x: DevPtr,
     norm: DevPtr,
     q: DevPtr,
@@ -534,6 +556,105 @@ impl GraphSession for CudaGraphSession {
                 return Err("cuCtxSetCurrent failed".into());
             }
             let (d, qd, kvd) = (m.n_embd, m.n_head * m.head_dim, m.n_head_kv * m.head_dim);
+            if n == 1 && !all && m.capture_api.is_some() {
+                self.d_pos.write_async(&self.stream, pos as u32)?;
+                self.stream.htod_async(self.x, f32_bytes(&self.host_in[..d]))?;
+                let out_buf = self.logits;
+                let stream = &self.stream;
+                let kv = &self.kv;
+                let d_pos_ptr = self.d_pos.ptr();
+                let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, q8) =
+                    (self.x, self.norm, self.q, self.k, self.v, self.attn_out, self.proj, self.gate, self.up, self.ffn_mid, self.q8);
+                if self.captured.is_none() {
+                    let cap_api = m.capture_api.as_ref().unwrap().clone();
+                    let cap = CapturedDecode::capture(cap_api, stream, || {
+                        for (li, l) in m.layers.iter().enumerate() {
+                            m.ops.launch_rmsnorm(stream, x, l.attn_norm, norm, d as u32, m.eps, 1)?;
+                            m.matmul.launch(stream, l.wq.ty, l.wq.ptr, norm, q, q8, l.wq.rows, l.wq.cols, 1)?;
+                            m.matmul.launch(stream, l.wk.ty, l.wk.ptr, norm, k, q8, l.wk.rows, l.wk.cols, 1)?;
+                            m.matmul.launch(stream, l.wv.ty, l.wv.ptr, norm, v, q8, l.wv.rows, l.wv.cols, 1)?;
+                            if let Some(qn) = l.q_norm {
+                                m.ops.launch_rmsnorm(stream, q, qn, q, m.head_dim as u32, m.eps, m.n_head as u32)?;
+                            }
+                            if let Some(kn) = l.k_norm {
+                                m.ops.launch_rmsnorm(stream, k, kn, k, m.head_dim as u32, m.eps, m.n_head_kv as u32)?;
+                            }
+                            let view = &m.views[l.view];
+                            m.ops.launch_rope_dpos(
+                                stream,
+                                q,
+                                view.inv_freq,
+                                m.n_head as u32,
+                                m.head_dim as u32,
+                                view.n_rot as u32,
+                                d_pos_ptr,
+                                view.rope_mscale,
+                                m.halves,
+                                1,
+                            )?;
+                            m.ops.launch_rope_dpos(
+                                stream,
+                                k,
+                                view.inv_freq,
+                                m.n_head_kv as u32,
+                                m.head_dim as u32,
+                                view.n_rot as u32,
+                                d_pos_ptr,
+                                view.rope_mscale,
+                                m.halves,
+                                1,
+                            )?;
+                            let (kc, vc) = kv.layer(li).ok_or("missing KV cache layer")?;
+                            m.attn.launch_kv_write_dpos(stream, k, v, kc, vc, kvd as u32, d_pos_ptr, 1, kv.n_ctx() as u32)?;
+                            m.attn.launch_gqa_dpos(
+                                stream,
+                                q,
+                                kc,
+                                vc,
+                                attn_out,
+                                d_pos_ptr,
+                                AttnParams {
+                                    n_head: m.n_head as u32,
+                                    n_head_kv: m.n_head_kv as u32,
+                                    head_dim: m.head_dim as u32,
+                                    pos0: 0,
+                                    n: 1,
+                                    n_ctx: kv.n_ctx() as u32,
+                                    attn_scale: m.attn_scale,
+                                    attn_softcap: m.attn_softcap,
+                                    window: view.window,
+                                    gated: false,
+                                },
+                            )?;
+                            m.matmul.launch(stream, l.wo.ty, l.wo.ptr, attn_out, proj, q8, l.wo.rows, l.wo.cols, 1)?;
+                            if let Some(pn) = l.attn_post_norm {
+                                m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
+                            }
+                            m.ops.launch_add(stream, x, proj, x, d as u32)?;
+                            m.ops.launch_rmsnorm(stream, x, l.ffn_norm, norm, d as u32, m.eps, 1)?;
+                            m.matmul.launch(stream, l.gate.ty, l.gate.ptr, norm, gate, q8, l.gate.rows, l.gate.cols, 1)?;
+                            m.matmul.launch(stream, l.up.ty, l.up.ptr, norm, up, q8, l.up.rows, l.up.cols, 1)?;
+                            m.ops.launch_glu(stream, m.gelu, gate, up, ffn_mid, m.n_ff as u32)?;
+                            m.matmul.launch(stream, l.down.ty, l.down.ptr, ffn_mid, proj, q8, l.down.rows, l.down.cols, 1)?;
+                            if let Some(pn) = l.ffn_post_norm {
+                                m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
+                            }
+                            m.ops.launch_add(stream, x, proj, x, d as u32)?;
+                        }
+                        m.ops.launch_rmsnorm(stream, x, m.out_norm, norm, d as u32, m.eps, 1)?;
+                        m.matmul.launch(stream, m.out.ty, m.out.ptr, norm, out_buf, q8, m.out.rows, m.out.cols, 1)?;
+                        Ok(())
+                    })?;
+                    self.captured = Some(cap);
+                }
+                self.captured.as_mut().unwrap().replay(&self.stream)?;
+                let start = logits.len();
+                logits.resize(start + m.n_vocab, 0.0);
+                self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
+                self.stream.sync()?;
+                self.stats.submits += 1;
+                return Ok(());
+            }
             self.stream.htod_async(self.x, f32_bytes(&self.host_in[..n * d]))?;
 
             for (li, l) in m.layers.iter().enumerate() {
