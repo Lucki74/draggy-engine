@@ -1,4 +1,5 @@
-//! Weights in formats without kernels. They lie on the card in a larger format that has them and holds the same numbers, save for a rounded scale in IQ4_XS.
+//! Weights in formats without kernels. They lie on the card in a larger format that has them and holds the same numbers,
+//! save for a rounded scale in IQ4_XS.
 
 use half::f16;
 use infer_core::graph::Weight;
