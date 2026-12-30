@@ -5,7 +5,7 @@
 pub mod graph;
 mod kernels;
 
-use infer_core::accel::Accel;
+use infer_core::accel::{Accel, Product};
 use infer_core::quant::GgmlType;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,8 +17,17 @@ const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
 #[cfg(not(target_os = "macos"))]
 const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN;
 
-/// Largest activation or output slice moved per dispatch, in bytes.
+/// Most bytes of activations or results in a batch.
 const CHUNK_BYTES: u64 = 64 << 20;
+/// Most multiplications in a batch, so that a slow card isn't reset for being busy too long.
+const CHUNK_WORK: u64 = 1 << 32;
+/// Elements that a workgroup of the kernels computes.
+const LANES: usize = 64;
+/// Bytes of the parameters of a dispatch, and the distance between those of two.
+const PARAM_BYTES: u64 = 32;
+const PARAM_STRIDE: u64 = 256;
+/// Most dispatches in a batch.
+const DISPATCHES: usize = 64;
 
 struct Tensor {
     buf: wgpu::Buffer,
@@ -28,12 +37,56 @@ struct Tensor {
     row_bytes: usize,
 }
 
-/// One matmul request: tensor index, first row, row count and activation count.
-struct Job {
+/// One dispatch: rows `row0..row0 + rows` of a tensor times `n` activations of a product.
+struct Piece {
+    product: usize,
     t: usize,
     row0: usize,
     rows: usize,
+    cols: usize,
     n: usize,
+    /// The first of its activations in the product.
+    from: usize,
+    /// Where its activations and results start in the scratch buffers, in numbers.
+    x: u64,
+    y: u64,
+}
+
+/// Dispatches that go to the device together.
+#[derive(Default)]
+struct Batch<'a> {
+    pieces: Vec<Piece>,
+    /// Activations and where they start. Products that share them, such as queries and keys, find them here.
+    inputs: Vec<(&'a [f32], u64)>,
+    x: u64,
+    y: u64,
+    work: u64,
+    /// Products whose last piece is in this batch.
+    whole: Vec<usize>,
+}
+
+impl<'a> Batch<'a> {
+    fn known(&self, x: &[f32]) -> Option<u64> {
+        self.inputs.iter().find(|(o, _)| std::ptr::eq(*o, x)).map(|(_, at)| *at)
+    }
+
+    /// Whether the batch has room for `y` more results that take `work` multiplications. `cap` numbers fit into a buffer.
+    fn fits(&self, x: &[f32], y: usize, work: usize, cap: u64) -> bool {
+        let more = if self.known(x).is_some() { 0 } else { x.len() as u64 };
+        self.pieces.len() < DISPATCHES && self.x + more <= cap && self.y + y as u64 <= cap && self.work + work as u64 <= CHUNK_WORK
+    }
+
+    fn add(&mut self, mut p: Piece, x: &'a [f32]) {
+        p.x = self.known(x).unwrap_or_else(|| {
+            self.inputs.push((x, self.x));
+            self.x += x.len() as u64;
+            self.x - x.len() as u64
+        });
+        p.y = self.y;
+        self.y += (p.rows * p.n) as u64;
+        self.work += (p.rows * p.cols * p.n) as u64;
+        self.pieces.push(p);
+    }
 }
 
 struct Scratch {
@@ -50,6 +103,8 @@ struct State {
     pipes: HashMap<GgmlType, Arc<wgpu::ComputePipeline>>,
     lut: Option<wgpu::Buffer>,
     scratch: Option<Scratch>,
+    /// The buffers of a product, for each tensor used since the scratch buffers were made.
+    binds: HashMap<usize, wgpu::BindGroup>,
     used: u64,
 }
 
@@ -61,6 +116,8 @@ pub struct Vulkan {
     budget: u64,
     lost: Arc<AtomicBool>,
     ubuf: wgpu::Buffer,
+    /// Layouts of the kernels without and with the lookup table.
+    layouts: [wgpu::BindGroupLayout; 2],
     state: Mutex<State>,
 }
 
@@ -99,7 +156,30 @@ fn u32_bytes(v: &[u32]) -> Vec<u8> {
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|e| e.to_le_bytes()).collect()
+    let mut out = vec![0; v.len() * 4];
+    out.chunks_exact_mut(4).zip(v).for_each(|(o, e)| o.copy_from_slice(&e.to_le_bytes()));
+    out
+}
+
+/// The buffers of a kernel: weights, activations, results, parameters and, for some, the lookup table.
+fn layout(dev: &wgpu::Device, lut: bool) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty, dynamic, size| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: dynamic, min_binding_size: std::num::NonZeroU64::new(size) },
+        count: None,
+    };
+    let read = wgpu::BufferBindingType::Storage { read_only: true };
+    let mut entries = vec![
+        entry(0, read, false, 4),
+        entry(1, read, false, 4),
+        entry(2, wgpu::BufferBindingType::Storage { read_only: false }, false, 4),
+        entry(3, wgpu::BufferBindingType::Uniform, true, PARAM_BYTES),
+    ];
+    if lut {
+        entries.push(entry(4, read, false, 4));
+    }
+    dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries })
 }
 
 impl Vulkan {
@@ -128,10 +208,11 @@ impl Vulkan {
         let budget = vram_budget_bytes(override_mb.as_deref(), info.device_type);
         let ubuf = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
-            size: 32,
+            size: DISPATCHES as u64 * PARAM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let layouts = [layout(&dev, false), layout(&dev, true)];
         Ok(Vulkan {
             dev,
             queue,
@@ -140,6 +221,7 @@ impl Vulkan {
             budget,
             lost,
             ubuf,
+            layouts,
             state: Mutex::new(State::default()),
         })
     }
@@ -162,9 +244,12 @@ impl Vulkan {
         let scope = self.dev.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
             self.dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let bind = &self.layouts[k.uses_lut as usize];
+        let layout =
+            self.dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { bind_group_layouts: &[Some(bind)], ..Default::default() });
         let pipe = self.dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: None,
-            layout: None,
+            layout: Some(&layout),
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
@@ -179,89 +264,141 @@ impl Vulkan {
         Some(p)
     }
 
-    fn run(&self, st: &mut State, job: Job, x: &[f32], out: &mut [f32]) -> Option<()> {
-        let Job { t, row0, rows, n } = job;
-        let (ty, cols, rb) = {
-            let t = &st.tensors[t];
-            (t.ty, t.cols, t.row_bytes)
-        };
-        let k = kernels::kernel(ty)?;
-        let pipe = self.pipeline(st, ty)?;
-        let per = (rows.max(cols) * 4) as u64;
-        let step = ((CHUNK_BYTES.min(self.max_bind) / per).max(1) as usize).min(n);
-        let need_x = (step * cols * 4) as u64;
-        let need_y = (step * rows * 4) as u64;
-        if need_x > self.max_bind || need_y > self.max_bind {
-            return None;
+    /// Computes the products in as few round trips to the device as the scratch buffers allow. Marks those that worked.
+    fn run_all(&self, st: &mut State, products: &mut [Product]) {
+        let cap = CHUNK_BYTES.min(self.max_bind) / 4;
+        let mut batch = Batch::default();
+        for i in 0..products.len() {
+            let p = &products[i];
+            let (x, n, rows, row0) = (p.x, p.n, p.rows, p.row0);
+            let Some(t) = st.tensors.get(p.id as usize) else { continue };
+            let cols = t.cols;
+            let widest = rows.max(cols) as u64;
+            if n == 0 || rows == 0 || row0 + rows > t.rows || x.len() < n * cols || p.out.len() < n * rows || widest * 4 > self.max_bind {
+                continue;
+            }
+            let step = (cap / widest).min(CHUNK_WORK / (rows * cols) as u64).max(1) as usize;
+            for from in (0..n).step_by(step) {
+                let m = step.min(n - from);
+                let part = &x[from * cols..(from + m) * cols];
+                if !batch.pieces.is_empty() && !batch.fits(part, rows * m, rows * cols * m, cap) {
+                    if self.finish(st, &mut batch, products).is_none() {
+                        return;
+                    }
+                }
+                let t = products[i].id as usize;
+                batch.add(Piece { product: i, t, row0, rows, cols, n: m, from, x: 0, y: 0 }, part);
+            }
+            batch.whole.push(i);
         }
-        let grow = st.scratch.as_ref().is_none_or(|s| s.cap_x < need_x || s.cap_y < need_y);
-        if grow {
-            st.scratch = None;
-            let cx = need_x.max(1 << 16);
-            let cy = need_y.max(1 << 16);
-            st.scratch = Some(Scratch {
-                x: self.buffer(cx, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)?,
-                y: self.buffer(cy, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)?,
-                read: self.buffer(cy, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)?,
-                cap_x: cx,
-                cap_y: cy,
-            });
+        self.finish(st, &mut batch, products);
+    }
+
+    /// Runs a batch and empties it. `None` when the device failed.
+    fn finish(&self, st: &mut State, batch: &mut Batch, products: &mut [Product]) -> Option<()> {
+        if !batch.pieces.is_empty() {
+            self.submit(st, batch, products)?;
+        }
+        batch.whole.iter().for_each(|&i| products[i].done = true);
+        *batch = Batch::default();
+        Some(())
+    }
+
+    /// Room for `x` and `y` numbers.
+    fn scratch(&self, st: &mut State, x: u64, y: u64) -> Option<()> {
+        let (x, y) = (x * 4, y * 4);
+        if st.scratch.as_ref().is_some_and(|s| s.cap_x >= x && s.cap_y >= y) {
+            return Some(());
+        }
+        let old = st.scratch.take().map_or((1 << 16, 1 << 16), |s| (s.cap_x, s.cap_y));
+        st.binds.clear();
+        let grown = |need: u64, old: u64| need.next_power_of_two().min(self.max_bind).max(need).max(old);
+        let (cap_x, cap_y) = (grown(x, old.0), grown(y, old.1));
+        st.scratch = Some(Scratch {
+            x: self.buffer(cap_x, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)?,
+            y: self.buffer(cap_y, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)?,
+            read: self.buffer(cap_y, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)?,
+            cap_x,
+            cap_y,
+        });
+        Some(())
+    }
+
+    /// The buffers of a product with tensor `t`. They stay the same until the scratch buffers grow.
+    fn bind(&self, st: &mut State, t: usize) -> Option<wgpu::BindGroup> {
+        if let Some(b) = st.binds.get(&t) {
+            return Some(b.clone());
+        }
+        let k = kernels::kernel(st.tensors[t].ty)?;
+        if k.uses_lut && st.lut.is_none() {
+            let bytes = kernels::lut_bytes();
+            let buf = self.buffer(bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)?;
+            self.queue.write_buffer(&buf, 0, &bytes);
+            st.lut = Some(buf);
         }
         let sc = st.scratch.as_ref()?;
-        let tensor = &st.tensors[t];
-        let layout = pipe.get_bind_group_layout(0);
+        let slot = wgpu::BufferBinding { buffer: &self.ubuf, offset: 0, size: std::num::NonZeroU64::new(PARAM_BYTES) };
         let mut entries = vec![
-            wgpu::BindGroupEntry { binding: 0, resource: tensor.buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 0, resource: st.tensors[t].buf.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: sc.x.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: sc.y.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: self.ubuf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(slot) },
         ];
         if k.uses_lut {
-            if st.lut.is_none() {
-                let bytes = kernels::lut_bytes();
-                let buf = self.buffer(bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)?;
-                self.queue.write_buffer(&buf, 0, &bytes);
-                st.lut = Some(buf);
-            }
             entries.push(wgpu::BindGroupEntry { binding: 4, resource: st.lut.as_ref()?.as_entire_binding() });
         }
-        let bind = self.dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries });
-        let mut t0 = 0;
-        while t0 < n {
-            let m = step.min(n - t0);
-            let p = [rows as u32, cols as u32, row0 as u32, m as u32, (cols / k.be) as u32, rb as u32, 0, 0];
-            self.queue.write_buffer(&self.ubuf, 0, &u32_bytes(&p));
-            self.queue.write_buffer(&sc.x, 0, &f32_bytes(&x[t0 * cols..(t0 + m) * cols]));
-            let groups = (rows * m) as u32;
-            let gx = groups.min(65535);
-            let gy = groups.div_ceil(65535);
-            let bytes = (m * rows * 4) as u64;
-            let mut enc = self.dev.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipe);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
+        let layout = &self.layouts[k.uses_lut as usize];
+        let b = self.dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries });
+        st.binds.insert(t, b.clone());
+        Some(b)
+    }
+
+    fn submit(&self, st: &mut State, batch: &Batch, products: &mut [Product]) -> Option<()> {
+        self.scratch(st, batch.x, batch.y)?;
+        let mut params = vec![0u8; batch.pieces.len() * PARAM_STRIDE as usize];
+        let mut steps = Vec::with_capacity(batch.pieces.len());
+        for (p, slot) in batch.pieces.iter().zip(params.chunks_exact_mut(PARAM_STRIDE as usize)) {
+            let (ty, row_bytes) = (st.tensors[p.t].ty, st.tensors[p.t].row_bytes);
+            let blocks = p.cols / kernels::kernel(ty)?.be;
+            let v = [p.rows as u32, p.cols as u32, p.row0 as u32, p.n as u32, blocks as u32, row_bytes as u32, p.x as u32, p.y as u32];
+            slot[..PARAM_BYTES as usize].copy_from_slice(&u32_bytes(&v));
+            steps.push((self.pipeline(st, ty)?, self.bind(st, p.t)?, (p.rows * p.n).div_ceil(LANES) as u32));
+        }
+        let sc = st.scratch.as_ref()?;
+        self.queue.write_buffer(&self.ubuf, 0, &params);
+        for (x, at) in &batch.inputs {
+            self.queue.write_buffer(&sc.x, at * 4, &f32_bytes(x));
+        }
+        let bytes = batch.y * 4;
+        let mut enc = self.dev.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            for (i, (pipe, bind, groups)) in steps.iter().enumerate() {
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bind, &[i as u32 * PARAM_STRIDE as u32]);
+                pass.dispatch_workgroups((*groups).min(65535), groups.div_ceil(65535), 1);
             }
-            enc.copy_buffer_to_buffer(&sc.y, 0, &sc.read, 0, bytes);
-            self.queue.submit([enc.finish()]);
-            let slice = sc.read.slice(..bytes);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-            self.dev.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-            rx.recv().ok()?.ok()?;
-            {
-                let data = slice.get_mapped_range().ok()?;
-                let dst = &mut out[t0 * rows..(t0 + m) * rows];
-                for (d, c) in dst.iter_mut().zip(data.chunks_exact(4)) {
-                    *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        enc.copy_buffer_to_buffer(&sc.y, 0, &sc.read, 0, bytes);
+        self.queue.submit([enc.finish()]);
+        let slice = sc.read.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.dev.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        rx.recv().ok()?.ok()?;
+        {
+            let data = slice.get_mapped_range().ok()?;
+            for p in &batch.pieces {
+                let (at, len) = (p.y as usize * 4, p.rows * p.n);
+                let out = &mut products[p.product].out[p.from * p.rows..][..len];
+                for (o, c) in out.iter_mut().zip(data[at..at + len * 4].chunks_exact(4)) {
+                    *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 }
             }
-            sc.read.unmap();
-            t0 += m;
         }
+        sc.read.unmap();
         Some(())
     }
 }
@@ -316,20 +453,18 @@ impl Accel for Vulkan {
     }
 
     fn matmul(&self, id: u64, row0: usize, rows: usize, x: &[f32], n: usize, out: &mut [f32]) -> bool {
-        if self.lost.load(Ordering::SeqCst) || n == 0 {
-            return false;
+        let mut one = [Product { id, row0, rows, x, n, out, done: false }];
+        self.matmul_all(&mut one);
+        one[0].done
+    }
+
+    fn matmul_all(&self, products: &mut [Product]) {
+        if self.lost.load(Ordering::SeqCst) {
+            return;
         }
-        let Ok(mut st) = self.state.lock() else { return false };
-        let Some(t) = st.tensors.get(id as usize) else { return false };
-        if row0 + rows > t.rows || x.len() < n * t.cols || out.len() < n * rows {
-            return false;
+        if let Ok(mut st) = self.state.lock() {
+            self.run_all(&mut st, products);
         }
-        let mut tmp = vec![0f32; n * rows];
-        if self.run(&mut st, Job { t: id as usize, row0, rows, n }, x, &mut tmp).is_none() {
-            return false;
-        }
-        out[..n * rows].copy_from_slice(&tmp);
-        true
     }
 
     fn memory_budget(&self) -> Option<u64> {
@@ -439,6 +574,48 @@ mod tests {
                     let tol = 1e-3 * (1.0 + want.abs());
                     assert!((g - want).abs() < tol, "{ty:?} t{t} r{r}: gpu {g} cpu {want}");
                 }
+            }
+        }
+    }
+
+    /// Products that share activations, that need more than one batch and that can't run, in one call.
+    #[test]
+    fn products_together_match_products_alone() {
+        let Ok(acc) = open("auto") else {
+            eprintln!("no Vulkan adapter, skipping");
+            return;
+        };
+        let (rows, cols, n) = (48usize, 64usize, 3usize);
+        let mut seed = 11u64;
+        let mut floats = |n: usize| -> Vec<f32> { (0..n).map(|_| (lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).collect() };
+        let tensors: Vec<(u64, Vec<f32>)> = (0..DISPATCHES + 3)
+            .map(|_| {
+                let w = floats(rows * cols);
+                (acc.upload(GgmlType::F32, rows, cols, &f32_bytes(&w)).expect("upload"), w)
+            })
+            .collect();
+        let (shared, other) = (floats(n * cols), floats(n * cols));
+        let x = |i: usize| if i % 3 == 2 { &other } else { &shared };
+        let (row0, take) = (7, 41);
+        let mut outs = vec![vec![0.0; n * take]; tensors.len()];
+        let bad = 5;
+        let mut products: Vec<_> = outs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, out)| {
+                let row0 = if i == bad { rows } else { row0 };
+                Product { id: tensors[i].0, row0, rows: take, x: x(i), n, out, done: false }
+            })
+            .collect();
+        acc.matmul_all(&mut products);
+        for (i, p) in products.iter().enumerate() {
+            assert_eq!(p.done, i != bad, "product {i}");
+        }
+        for (i, out) in outs.iter().enumerate().filter(|(i, _)| *i != bad) {
+            for (at, got) in out.iter().enumerate() {
+                let (w, x) = (&tensors[i].1[(row0 + at % take) * cols..][..cols], &x(i)[at / take * cols..][..cols]);
+                let want: f32 = w.iter().zip(x).map(|(a, b)| a * b).sum();
+                assert!((got - want).abs() < 1e-3, "product {i} result {at}: {got} for {want}");
             }
         }
     }

@@ -91,8 +91,8 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
             uses_lut: false,
             body: "
     var s = 0.0;
-    for (var j = 0u; j < 32u; j++) {
-        s += s8(base + 2u + j) * x[xo + j];
+    for (var j = 0u; j < 32u; j += 4u) {
+        s += dot(i4(u32le(base + 2u + j)), x4(xo + j));
     }
     return h16(base) * s;",
         },
@@ -102,9 +102,9 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
             uses_lut: false,
             body: "
     var s = 0.0;
-    for (var j = 0u; j < 16u; j++) {
-        let q = b8(base + 2u + j);
-        s += (f32(q & 15u) - 8.0) * x[xo + j] + (f32(q >> 4u) - 8.0) * x[xo + j + 16u];
+    for (var j = 0u; j < 16u; j += 4u) {
+        let q = u32le(base + 2u + j);
+        s += dot(u4(q, 15u) - 8.0, x4(xo + j)) + dot(u4(q >> 4u, 15u) - 8.0, x4(xo + j + 16u));
     }
     return h16(base) * s;",
         },
@@ -136,18 +136,19 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
         let c = scale_min(2u * g + 1u, base + 4u);
         var s1 = 0.0;
         var s2 = 0.0;
-        var xs1 = 0.0;
-        var xs2 = 0.0;
-        for (var l = 0u; l < 32u; l++) {
-            let q = b8(base + 16u + g * 32u + l);
-            let x1 = x[xo + g * 64u + l];
-            let x2 = x[xo + g * 64u + 32u + l];
-            s1 += f32(q & 15u) * x1;
-            s2 += f32(q >> 4u) * x2;
+        var xs1 = vec4<f32>(0.0);
+        var xs2 = vec4<f32>(0.0);
+        for (var l = 0u; l < 32u; l += 4u) {
+            let q = u32le(base + 16u + g * 32u + l);
+            let x1 = x4(xo + g * 64u + l);
+            let x2 = x4(xo + g * 64u + 32u + l);
+            s1 += dot(u4(q, 15u), x1);
+            s2 += dot(u4(q >> 4u, 15u), x2);
             xs1 += x1;
             xs2 += x2;
         }
-        s += d * a.x * s1 - dmin * a.y * xs1 + d * c.x * s2 - dmin * c.y * xs2;
+        let ones = vec4<f32>(1.0);
+        s += d * (a.x * s1 + c.x * s2) - dmin * (a.y * dot(xs1, ones) + c.y * dot(xs2, ones));
     }
     return s;",
         },
@@ -164,19 +165,20 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
         let c = scale_min(2u * g + 1u, base + 4u);
         var s1 = 0.0;
         var s2 = 0.0;
-        var xs1 = 0.0;
-        var xs2 = 0.0;
-        for (var l = 0u; l < 32u; l++) {
-            let q = b8(base + 48u + g * 32u + l);
-            let h = b8(base + 16u + l);
-            let x1 = x[xo + g * 64u + l];
-            let x2 = x[xo + g * 64u + 32u + l];
-            s1 += f32((q & 15u) + select(0u, 16u, (h & (1u << (2u * g))) != 0u)) * x1;
-            s2 += f32((q >> 4u) + select(0u, 16u, (h & (2u << (2u * g))) != 0u)) * x2;
+        var xs1 = vec4<f32>(0.0);
+        var xs2 = vec4<f32>(0.0);
+        for (var l = 0u; l < 32u; l += 4u) {
+            let q = u32le(base + 48u + g * 32u + l);
+            let h = u32le(base + 16u + l) >> (2u * g);
+            let x1 = x4(xo + g * 64u + l);
+            let x2 = x4(xo + g * 64u + 32u + l);
+            s1 += dot(u4(q, 15u) + 16.0 * u4(h, 1u), x1);
+            s2 += dot(u4(q >> 4u, 15u) + 16.0 * u4(h >> 1u, 1u), x2);
             xs1 += x1;
             xs2 += x2;
         }
-        s += d * a.x * s1 - dmin * a.y * xs1 + d * c.x * s2 - dmin * c.y * xs2;
+        let ones = vec4<f32>(1.0);
+        s += d * (a.x * s1 + c.x * s2) - dmin * (a.y * dot(xs1, ones) + c.y * dot(xs2, ones));
     }
     return s;",
         },
@@ -185,29 +187,24 @@ pub fn kernel(ty: GgmlType) -> Option<Kernel> {
             be: 256,
             uses_lut: false,
             body: "
-    let d = h16(base + 208u);
     var s = 0.0;
     for (var hf = 0u; hf < 2u; hf++) {
         let ql = base + 64u * hf;
         let qh = base + 128u + 32u * hf;
         let sc = base + 192u + 8u * hf;
         let xb = xo + 128u * hf;
-        for (var l = 0u; l < 32u; l++) {
-            let is = l / 16u;
-            let a = b8(ql + l);
-            let b = b8(ql + l + 32u);
-            let h = b8(qh + l);
-            let q1 = f32((a & 15u) | (((h >> 0u) & 3u) << 4u)) - 32.0;
-            let q2 = f32((b & 15u) | (((h >> 2u) & 3u) << 4u)) - 32.0;
-            let q3 = f32((a >> 4u) | (((h >> 4u) & 3u) << 4u)) - 32.0;
-            let q4 = f32((b >> 4u) | (((h >> 6u) & 3u) << 4u)) - 32.0;
-            s += s8(sc + is) * q1 * x[xb + l];
-            s += s8(sc + is + 2u) * q2 * x[xb + l + 32u];
-            s += s8(sc + is + 4u) * q3 * x[xb + l + 64u];
-            s += s8(sc + is + 6u) * q4 * x[xb + l + 96u];
+        for (var l = 0u; l < 32u; l += 4u) {
+            let is = sc + l / 16u;
+            let a = u32le(ql + l);
+            let b = u32le(ql + l + 32u);
+            let h = u32le(qh + l);
+            s += s8(is) * dot(u4(a, 15u) + 16.0 * u4(h, 3u) - 32.0, x4(xb + l));
+            s += s8(is + 2u) * dot(u4(b, 15u) + 16.0 * u4(h >> 2u, 3u) - 32.0, x4(xb + l + 32u));
+            s += s8(is + 4u) * dot(u4(a >> 4u, 15u) + 16.0 * u4(h >> 4u, 3u) - 32.0, x4(xb + l + 64u));
+            s += s8(is + 6u) * dot(u4(b >> 4u, 15u) + 16.0 * u4(h >> 6u, 3u) - 32.0, x4(xb + l + 96u));
         }
     }
-    return d * s;",
+    return h16(base + 208u) * s;",
         },
         GgmlType::Mxfp4 => Kernel {
             bs: 17,
