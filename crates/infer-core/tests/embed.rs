@@ -8,6 +8,8 @@ use common::{Gguf, Meta, Tensor};
 use infer_core::embed::Embedder;
 use infer_core::{Code, Result};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 type Named = (&'static str, fn() -> Gguf, f32);
 /// Each with the most that a value may differ from llama.cpp. The values are about 0.06 in the first and 0.12 in the second.
@@ -154,6 +156,25 @@ fn a_text_too_long_for_the_memory_is_an_error() {
     // One of the buffers alone would take a quarter of the memory.
     let n = free as usize / (16 * m.dim());
     assert_eq!(m.embed(&[vec![5], vec![5; n]]).unwrap_err().code, Code::OutOfMemory);
+}
+
+#[test]
+fn a_long_text_can_be_cancelled() {
+    let mut g = nomic_first();
+    g.set("nomic-bert.context_length", Meta::U32(1 << 20));
+    let m = load(&g).unwrap();
+    let text = [vec![5; 50_000]];
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let e = m.embed_until(&text, &cancel).unwrap_err();
+        println!("gave up after {:?}", start.elapsed());
+        assert_eq!(e.code, Code::Cancelled);
+    });
 }
 
 #[test]
