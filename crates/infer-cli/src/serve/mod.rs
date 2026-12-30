@@ -501,7 +501,7 @@ impl Server {
     }
 
     /// Reports the load as it happens, in steps of at least a hundredth while weights are copied to a device, and ends
-    /// with it.
+    /// with it. The step that reaches 1 is sent however small it is, because a client reads it as the weights being in.
     fn follow_load(&self, sock: &mut TcpStream, chunked: bool, gone: &AtomicBool) -> io::Result<()> {
         let mut events = http::Events::start(sock, chunked)?;
         if !self.ready() {
@@ -524,7 +524,8 @@ impl Server {
                     return Ok(());
                 }
                 let share = loading::known_share();
-                if told.zip(share).map_or(told != share, |(told, share)| share - told >= 0.01) {
+                let news = |(told, share): (f64, f64)| share - told >= 0.01 || (share >= 1.0 && told < 1.0);
+                if told.zip(share).map_or(told != share, news) {
                     told = share;
                     events.send(&line(told))?;
                 }
@@ -1056,10 +1057,19 @@ mod tests {
         assert!(next().contains(r#""value":0.25"#));
         loading::add(2);
         assert!(next().contains(r#""value":0.75"#));
+        loading::expect(1000);
+        loading::add(995);
+        assert!(next().contains(r#""value":0.995"#));
+        // Too small a step for the feed, if it were not the last one.
+        loading::add(5);
+        assert!(next().contains(r#""value":1.0"#));
         // Nothing says how far weights are that are not read ahead, so the line has no share.
         loading::skip();
         let line = next();
         assert!(line.contains(r#""status":"loading""#) && !line.contains("progress"), "{line}");
+        // Once the model is loaded there is nothing left to count.
+        loading::done();
+        assert!(next().contains(r#""value":1.0"#));
         server.stopping.store(true, Ordering::SeqCst);
         feed.join().unwrap().unwrap();
     }

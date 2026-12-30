@@ -258,6 +258,8 @@ pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
     infer_core::loading::reset();
     let logs_experts = infer_core::model::expert_log()?.is_some();
     let m = load_on_backend(p)?;
+    // Not every backend counts every byte, and a server still has a context to set up after this.
+    infer_core::loading::done();
     if logs_experts && m.hp.n_expert == 0 {
         eprintln!("DRAGGY_EXPERT_LOG gets no lines from {}, which has no experts", m.name);
     }
