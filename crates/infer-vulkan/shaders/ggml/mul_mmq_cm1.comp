@@ -116,7 +116,8 @@ layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #define BK 32
 #ifdef MUL_MAT_ID
 #define BK_STEP 2
-#else
+// draggy-engine: build.sh sets 2 for tiles of 256 tokens, which would not fit into the shared memory with 4.
+#elif !defined(BK_STEP)
 #define BK_STEP 4
 #endif
 

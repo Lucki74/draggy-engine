@@ -32,6 +32,8 @@ pub struct Traits {
     /// Matrix kernels use 16 x 16 x 16 products of 8-bit integer matrices. Vulkan lets a driver choose which
     /// invocation holds which element of a matrix, and the kernels rely on the choice RDNA3 drivers make.
     pub int_matrix: bool,
+    /// Those kernels have a tile of 256 tokens beside the ones of up to 128. Nobody has measured whether it is faster.
+    pub long_tiles: bool,
     /// Matrix kernels use VK_NV_cooperative_matrix2: matrices of 16-bit floats that a whole workgroup shares, into
     /// which the driver loads the weights with a function that decodes them.
     pub nv_matrix: bool,
@@ -112,10 +114,12 @@ pub struct Without {
     /// Shared memory past the 32 KB that AMD's Windows driver has, and workgroups past 256.
     pub large_groups: bool,
     pub few_tokens: bool,
-    /// These three leave out what the graph does by default.
+    /// These four leave out what the graph does by default.
     pub int_vectors: bool,
     pub host_inputs: bool,
     pub host_logits: bool,
+    /// See `Traits::long_tiles`.
+    pub tile_limit: bool,
     /// Sleeps until the GPU is done instead of asking all the time near the end.
     pub polling: bool,
     /// Goes without the hardware for the kernels that need VK_NV_cooperative_matrix2 and runs them slowly.
@@ -504,6 +508,7 @@ fn traits(card: Card, matrices: &Matrices, mapped: bool, without: Without) -> Tr
         // AMD's own driver crashes on this kernel, says llama.cpp.
         wide_attention: !amd_own && !without.wide_attention,
         int_matrix: matrices.int && !without.int_matrix,
+        long_tiles: without.tile_limit,
         nv_matrix: (matrices.nv || without.nv_hardware) && !without.nv_matrix,
         decode_vector: (matrices.decode_vector || without.nv_hardware) && !without.decode_vector,
         half_sums: !without.half_sums,
