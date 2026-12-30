@@ -567,13 +567,14 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
         None => Default::default(),
     };
     let continues = begun != Default::default();
-    if continues {
-        // Its own reasoning is written below. Without any, the reply is past thinking.
-        thinking = Some(!begun.0.is_empty());
-    }
 
     // As in llama-server a request that says nothing turns thinking on only for a template that can think.
     let marks = Marks::of(renderer.template().source());
+    // Reasoning in a message of its own is written below. Without any, the reply is past thinking.
+    let headed = marks.is_some_and(|m| m.header.is_some());
+    if continues && headed {
+        thinking = Some(!begun.0.is_empty());
+    }
     vars.insert("enable_thinking".into(), json!(thinking.unwrap_or(marks.is_some())));
     vars.insert("messages".into(), Value::Array(messages.into_iter().map(Value::Object).collect()));
     // A model that may not call a tool is not told about any.
@@ -587,22 +588,44 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     if ask {
         vars.insert("add_generation_prompt".into(), json!(true));
     }
-    // Some templates only know the efforts of a model that always thinks.
-    let without = (field(&vars, "reasoning_effort").is_some_and(|e| e == "none")).then(|| {
-        let mut vars = vars.clone();
-        vars.retain(|name, _| !matches!(&**name, "reasoning_effort" | "reasoning_strength"));
-        vars
-    });
-    let rendered = renderer.render(Value::Object(vars)).or_else(|e| without.map_or(Err(e), |v| renderer.render(Value::Object(v))));
-    let mut text = rendered.map_err(|e| {
-        // The detail can quote the conversation, so it goes to the client and never to the log.
-        let message = format!("{}: {}", e.message, e.detail);
-        Refusal::from(Error::new(e.code, message))
-    })?;
-
-    // After a text and the result of its call, Gemma 4's template forgets to begin the reply. llama.cpp adds this too.
-    if ask && text.ends_with("<turn|>\n") {
-        text.push_str("<|turn>model\n");
+    let draw = |vars: &Map<String, Value>| {
+        // Some templates only know the efforts of a model that always thinks.
+        let without = (field(vars, "reasoning_effort").is_some_and(|e| e == "none")).then(|| {
+            let mut vars = vars.clone();
+            vars.retain(|name, _| !matches!(&**name, "reasoning_effort" | "reasoning_strength"));
+            vars
+        });
+        let rendered =
+            renderer.render(Value::Object(vars.clone())).or_else(|e| without.map_or(Err(e), |v| renderer.render(Value::Object(v))));
+        let mut text = rendered.map_err(|e| {
+            // The detail can quote the conversation, so it goes to the client and never to the log.
+            let message = format!("{}: {}", e.message, e.detail);
+            Refusal::from(Error::new(e.code, message))
+        })?;
+        // After a text and the result of its call, Gemma 4's template forgets to begin the reply. llama.cpp adds this too.
+        if vars.contains_key("add_generation_prompt") && text.ends_with("<turn|>\n") {
+            text.push_str("<|turn>model\n");
+        }
+        Ok::<_, Refusal>(text)
+    };
+    let mut text = draw(&vars)?;
+    // llama-server writes the start of the reply after what the template adds to ask for one, and writes its
+    // reasoning block anew. A template that cannot think gets the answer alone.
+    if continues && !headed {
+        vars.remove("add_generation_prompt");
+        let before = draw(&vars)?;
+        let shared: usize = before.chars().zip(text.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+        let mut reply = text.split_off(shared);
+        let (reasoning, content) = (&begun.0, &begun.1);
+        if let Some(marks) = marks {
+            let [opened, ending, closed] = marks.space;
+            reply.truncate(reply.find(marks.open).unwrap_or(reply.len()));
+            reply.extend([marks.open, opened, reasoning]);
+            if !content.is_empty() {
+                reply.extend([ending, marks.end, closed]);
+            }
+        }
+        text = before + &reply + content;
     }
     let end = text.trim_end();
     let mut split = match marks {
@@ -611,7 +634,7 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
         Some(marks) if end.ends_with(marks.open) => Split::inside(marks),
         Some(marks) => Split::maybe(marks),
     };
-    if continues {
+    if continues && headed {
         let marks = marks.unwrap_or(&MARKS[0]);
         split = Split::answer(marks);
         if begun.0.is_empty() {
@@ -629,6 +652,10 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
             }
         }
         text.push_str(&begun.1);
+    } else if let Some(marks) = marks.filter(|_| continues) {
+        split = if begun.1.is_empty() { Split::inside(marks) } else { Split::answer(marks) };
+    } else if continues {
+        split = Split::off();
     }
     Ok(Prompt { text, split, begun })
 }

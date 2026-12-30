@@ -360,7 +360,9 @@ fn continues_a_reply_that_the_client_began() {
     let ask = |last: Value| json!({ "messages": [{ "role": "user", "content": "x" }, last], "temperature": 0, "max_tokens": 1 });
     let prompt = |last: Value| s.post("/apply-template", ask(last)).1["prompt"].as_str().unwrap().to_string();
     let start = "user: x\n";
-    assert_eq!(prompt(json!({ "role": "assistant", "content": "Answer:\n" })), format!("{start}<|x|><think></think>Answer:\n"));
+    // As in llama-server the reply starts with a reasoning block, also an empty one.
+    let answer = json!({ "role": "assistant", "content": "Answer:\n" });
+    assert_eq!(prompt(answer), format!("{start}<|x|><think>\n\n</think>\n\nAnswer:\n"));
     let both = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
     assert_eq!(prompt(both), format!("{start}<|x|><think>\nhm\n</think>\n\nSo"));
     let (_, v) = s.post("/v1/chat/completions", ask(json!({ "role": "assistant", "content": "Go <|hello|>" })));
@@ -1105,6 +1107,31 @@ fn reads_the_messages_and_the_calls_of_muse_glimmer() {
     assert_eq!(begun(json!({})), "<|start|>user<|message|>x<|eot|><|start|>assistant<|x|> to=user<|message|>So");
     let thought = " to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>So";
     assert_eq!(begun(json!({ "reasoning_content": "hm" })), format!("<|start|>user<|message|>x<|eot|><|start|>assistant<|x|>{thought}"));
+}
+
+#[test]
+fn a_reply_continues_in_the_block_the_template_opened() {
+    let start = |template: &str| Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+    let begun = |s: &Server, more: Value| {
+        let mut begun = json!({ "role": "assistant" });
+        begun.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let body = json!({ "messages": [{ "role": "user", "content": "x" }, begun] });
+        s.post("/apply-template", body).1["prompt"].as_str().unwrap().to_string()
+    };
+    let both = json!({ "content": "So", "reasoning_content": "hm" });
+    // A template without thinking marks cannot take reasoning, and llama-server leaves it out.
+    let s = start("{% for m in messages %}{{ m.content }};{% endfor %}{% if add_generation_prompt %}>{% endif %}");
+    assert_eq!(begun(&s, both.clone()), "x;>So");
+    assert_eq!(begun(&s, json!({ "content": "", "reasoning_content": "hm" })), "x;>");
+    // One that opens the block itself, and one that reads an unset switch as on.
+    for (template, start_of) in [
+        ("{% for m in messages %}{{ m.content }};{% endfor %}{% if add_generation_prompt %}><think>\n{% endif %}{% if false %}</think>{% endif %}", "x;>"),
+        ("{% if add_generation_prompt is not defined %}{% set add_generation_prompt = true %}{% endif %}{% for m in messages %}{{ m.content }};{% endfor %}{% if add_generation_prompt %}>{% endif %}{% if false %}</think>{% endif %}", "x;>"),
+    ] {
+        let s = start(template);
+        assert_eq!(begun(&s, both.clone()), format!("{start_of}<think>\nhm\n</think>\n\nSo"));
+        assert_eq!(begun(&s, json!({ "content": "", "reasoning_content": "hm" })), format!("{start_of}<think>\nhm"));
+    }
 }
 
 /// `none` asks for no reasoning, also where a template only knows other words.
