@@ -626,6 +626,19 @@ fn keeps_tool_calls_of_earlier_turns_as_they_were() {
 }
 
 #[test]
+fn a_template_gets_tools_as_llama_server_writes_them() {
+    let s = Server::start_model(256, &model_with("{{ tools | tojson }}"), "127.0.0.1", |c| c);
+    let tools = json!([
+        { "x": 1, "function": { "parameters": { "type": "object" }, "strict": true, "name": "f", "description": "d" }, "type": "function" },
+        { "type": "function", "function": { "name": "g", "description": null } },
+    ]);
+    let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }], "tools": tools }));
+    let first = r#"{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}"#;
+    let second = r#"{"type": "function", "function": {"name": "g", "description": "", "parameters": {}}}"#;
+    assert_eq!(v["prompt"], format!("[{first}, {second}]"), "{v}");
+}
+
+#[test]
 fn a_template_gets_messages_the_way_it_reads_them() {
     let start = |template: &str| Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
     let prompt = |s: &Server, messages: Value| {

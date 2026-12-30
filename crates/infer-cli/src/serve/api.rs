@@ -500,6 +500,19 @@ fn tools(body: &Map<String, Value>) -> Answer<Option<(Vec<Tool<'_>>, Choice)>> {
     }
 }
 
+/// The tools as a template gets them from llama-server: three fields in this order and nothing else the client sent.
+fn listed(tools: &Value) -> Value {
+    let tool = |tool: &Value| {
+        let of = |name: &str, none: Value| tool["function"].get(name).filter(|v| !v.is_null()).cloned().unwrap_or(none);
+        json!({ "type": "function", "function": {
+            "name": of("name", json!("")),
+            "description": of("description", json!("")),
+            "parameters": of("parameters", json!({})),
+        } })
+    };
+    tools.as_array().into_iter().flatten().map(tool).collect()
+}
+
 /// Whether a template takes a message in several parts and puts nothing between them. Others only take one text.
 fn joins_parts(renderer: &Renderer) -> bool {
     let part = |text: &str| json!({ "type": "text", "text": text });
@@ -563,7 +576,7 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
     // A model that may not call a tool is not told about any.
     vars.remove("tools");
     if tools(body)?.is_some() {
-        vars.insert("tools".into(), body["tools"].clone());
+        vars.insert("tools".into(), listed(&body["tools"]));
     }
     let ask = continues || flag(body, "add_generation_prompt")?.unwrap_or(true);
     vars.insert("add_generation_prompt".into(), json!(ask));
