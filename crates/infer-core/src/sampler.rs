@@ -204,11 +204,12 @@ impl Sampler {
     /// DRY: penalize tokens that would extend a sequence already present in the recent history.
     fn apply_dry(&self, logits: &mut [f32]) {
         let p = &self.p;
-        if p.dry_multiplier <= 0.0 || self.history.len() < 2 {
-            return;
-        }
         let h = &self.history[self.history.len().saturating_sub(p.dry_penalty_last_n)..];
         let n = h.len();
+        // A window of 0 turns DRY off, as in llama.cpp, and one token repeats nothing.
+        if p.dry_multiplier <= 0.0 || n < 2 {
+            return;
+        }
         let last = h[n - 1];
         if p.dry_breakers.contains(&last) {
             return;
@@ -404,6 +405,55 @@ mod tests {
             for (mirostat, top_n_sigma) in [(0, 0.0), (0, 1.0), (2, 0.0)] {
                 let mut s = Sampler::new(SamplerParams { mirostat, top_n_sigma, temperature: 1.0, ..plain(1) });
                 assert!(s.sample(&mut logits.clone()) < 3);
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_settings_and_scores_give_a_token_of_the_vocabulary() {
+        const ODD: [f32; 11] = [0.0, -1.0, 0.5, 2.0, 1e-45, 1e30, f32::MAX, -f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+        const COUNTS: [usize; 6] = [0, 1, 2, 5, 40, usize::MAX];
+        let mut state = 1u64;
+        for case in 0..20_000 {
+            let mut next = |n: usize| (splitmix(&mut state) % n as u64) as usize;
+            let mut p = SamplerParams { seed: Some(case), ..Default::default() };
+            for slot in [
+                &mut p.temperature,
+                &mut p.top_p,
+                &mut p.min_p,
+                &mut p.typical_p,
+                &mut p.top_n_sigma,
+                &mut p.repeat_penalty,
+                &mut p.frequency_penalty,
+                &mut p.presence_penalty,
+                &mut p.dry_multiplier,
+                &mut p.dry_base,
+                &mut p.xtc_probability,
+                &mut p.xtc_threshold,
+                &mut p.mirostat_tau,
+                &mut p.mirostat_eta,
+            ] {
+                if next(3) == 0 {
+                    *slot = ODD[next(ODD.len())];
+                }
+            }
+            for slot in [&mut p.penalty_last_n, &mut p.dry_allowed_length, &mut p.dry_penalty_last_n] {
+                if next(3) == 0 {
+                    *slot = COUNTS[next(COUNTS.len())];
+                }
+            }
+            p.top_k = [0, 1, 40, u32::MAX][next(4)];
+            p.mirostat = [0, 0, 2][next(3)];
+            p.dry_breakers = (0..next(3)).map(|_| next(4) as u32).collect();
+            let n = [1, 2, 10, 400][next(4)];
+            let mut s = Sampler::new(p.clone());
+            s.prime(&(0..next(30)).map(|_| next(4) as u32).collect::<Vec<_>>());
+            for _ in 0..3 {
+                let mut l: Vec<f32> =
+                    (0..n).map(|_| if next(8) == 0 { ODD[next(ODD.len())] } else { next(1000) as f32 / 50.0 - 10.0 }).collect();
+                let t = s.sample(&mut l);
+                assert!((t as usize) < n, "case {case}: {t} of {n} with {p:?}");
+                s.accept(t);
             }
         }
     }
