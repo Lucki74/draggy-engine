@@ -386,6 +386,10 @@ const SLOTS: usize = 4;
 /// Tokens at the end of a prompt that the next turn of a chat may have in another form, where the template opens the answer.
 const OPENING: usize = 16;
 
+/// Tokens that may be lost from the end of a session before a shared prefix counts as another conversation.
+/// Matches llama.cpp `25c79c810` (`server: save the outgoing conversation to the prompt cache`).
+const DROPPED: usize = 256;
+
 /// A session and the length of the last prompt it was given.
 struct Slot {
     sess: Session,
@@ -397,10 +401,10 @@ fn shared(held: &[u32], prompt: &[u32]) -> usize {
 }
 
 /// Whether `prompt` can go on in a session that holds `held` without much being lost: it goes on where the last prompt
-/// of the session ended, or it keeps at least half of what the session holds.
+/// of the session ended, or it keeps at least half of what the session holds while dropping fewer than `DROPPED` tokens.
 fn goes_on(held: &[u32], asked: usize, prompt: &[u32]) -> bool {
     let shared = shared(held, prompt);
-    shared * 2 >= held.len() || (shared * 2 >= asked && shared + OPENING >= asked)
+    (shared * 2 >= held.len() && held.len().saturating_sub(shared) < DROPPED) || (shared * 2 >= asked && shared + OPENING >= asked)
 }
 
 /// Whether there is memory for one more session when there are `held`. A session on the graph backend has its cache on
@@ -626,6 +630,13 @@ mod tests {
         assert!(!goes_on(&held, 90, &next(0)));
         assert!(!goes_on(&held, 90, &next(30)));
         assert!(!goes_on(&held, 10, &next(1)));
+        // Two long conversations sharing a system prompt stay above half kept, but dropping >= DROPPED tokens is a fork.
+        let long: Vec<u32> = (0..1300).collect();
+        let forked = |shared: u32| (0..shared).chain(5000..5300).collect::<Vec<u32>>();
+        assert!(goes_on(&long, 1300, &forked(1045)));
+        assert!(!goes_on(&long, 1300, &forked(1000)));
+        // Continuing right where the previous prompt ended still reuses the slot even when >= DROPPED reply tokens are dropped.
+        assert!(goes_on(&long, 1000, &forked(1000)));
     }
 
     #[test]
