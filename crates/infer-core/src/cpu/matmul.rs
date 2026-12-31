@@ -315,7 +315,11 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
             let most = (panels * PANEL).clamp(PANEL, PANEL_ROWS);
             // Small enough that a fast core has more to take while a slow one is still at its first task. A task with
             // blocks of 32 first prepares the whole prompt, so more of those would cost more than they save.
-            if kernel.is_some() { (rows / (threads * 4) / PANEL * PANEL).clamp(PANEL, most) } else { most }
+            if kernel.is_some() {
+                (rows / (threads * 4) / PANEL * PANEL).clamp(PANEL, most)
+            } else {
+                most
+            }
         }
         None => (rows / (threads * 4)).clamp(8, 64),
     };
