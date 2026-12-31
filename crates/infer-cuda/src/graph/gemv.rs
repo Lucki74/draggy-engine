@@ -1230,12 +1230,362 @@ DONE:
 }
 "#;
 
+/// Fused `Q8_0` (34B / 32) `gate_up_glu`: computes `act(dot(w_gate[r], x)) * dot(w_up[r], x)` reading `x` once.
+/// Unrolls 2 blocks per iteration to hide global memory latency; `gelu == 0` -> SiLU, else tanh-form GeLU.
+fn ptx_gemv_q8_0_gate_up_glu() -> String {
+    let neg_log2e = format!("0f{:08X}", (-std::f32::consts::LOG2_E).to_bits());
+    let c3 = format!("0f{:08X}", 0.044_715_f32.to_bits());
+    let neg_k = format!("0f{:08X}", (-2.0_f32 * (2.0_f32 / std::f32::consts::PI).sqrt() * std::f32::consts::LOG2_E).to_bits());
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gemv_q8_0_gate_up_glu(
+    .param .u64 pw_gate,
+    .param .u64 pw_up,
+    .param .u64 px,
+    .param .u64 pout,
+    .param .u32 prows,
+    .param .u32 pcols,
+    .param .u32 pgelu
+)
+{{
+    .reg .pred %p<4>;
+    .reg .b16 %h<5>;
+    .reg .b32 %r<18>;
+    .reg .b64 %rd<13>;
+    .reg .f32 %f<18>;
+
+    ld.param.u64 %rd1, [pw_gate];
+    ld.param.u64 %rd10, [pw_up];
+    ld.param.u64 %rd2, [px];
+    ld.param.u64 %rd3, [pout];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+    ld.param.u32 %r17, [pgelu];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shr.u32 %r5, %r4, 5;          // warp_id
+    and.b32 %r6, %r4, 31;         // lane (0..31)
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r7, %r7, %r5;        // row
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra DONE;
+
+    shr.u32 %r8, %r2, 5;          // nblk = cols / 32
+    mul.lo.u32 %r9, %r8, 34;      // row_stride
+    mul.wide.u32 %rd4, %r7, %r9;
+    add.u64 %rd11, %rd10, %rd4;   // w_up_row
+    add.u64 %rd4, %rd1, %rd4;     // w_gate_row
+
+    cvt.u64.u32 %rd5, %r6;        // lane
+    shl.b32 %r10, %r6, 2;         // lane * 4 bytes
+    cvt.u64.u32 %rd6, %r10;
+    add.u64 %rd7, %rd2, %rd6;     // x + lane * 4
+
+    mov.f32 %f1, 0f00000000;      // gate_acc
+    mov.f32 %f10, 0f00000000;     // up_acc
+    mov.u32 %r11, 0;
+    and.b32 %r12, %r8, 0xFFFFFFFE;
+
+LOOP2:
+    setp.ge.u32 %p2, %r11, %r12;
+    @%p2 bra TAIL;
+
+    ld.global.f32 %f4, [%rd7];
+    ld.global.f32 %f5, [%rd7+128];
+
+    add.u64 %rd8, %rd4, %rd5;
+    add.u64 %rd12, %rd11, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %h2, [%rd4+34];
+    ld.global.s8 %r13, [%rd8+2];
+    ld.global.s8 %r14, [%rd8+36];
+    ld.global.u16 %h3, [%rd11];
+    ld.global.u16 %h4, [%rd11+34];
+    ld.global.s8 %r15, [%rd12+2];
+    ld.global.s8 %r16, [%rd12+36];
+
+    cvt.f32.f16 %f2, %h1;
+    cvt.f32.f16 %f3, %h2;
+    cvt.rn.f32.s32 %f6, %r13;
+    cvt.rn.f32.s32 %f7, %r14;
+    mul.f32 %f6, %f6, %f4;
+    mul.f32 %f7, %f7, %f5;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+    fma.rn.f32 %f1, %f3, %f7, %f1;
+
+    cvt.f32.f16 %f11, %h3;
+    cvt.f32.f16 %f12, %h4;
+    cvt.rn.f32.s32 %f13, %r15;
+    cvt.rn.f32.s32 %f14, %r16;
+    mul.f32 %f13, %f13, %f4;
+    mul.f32 %f14, %f14, %f5;
+    fma.rn.f32 %f10, %f11, %f13, %f10;
+    fma.rn.f32 %f10, %f12, %f14, %f10;
+
+    add.u64 %rd4, %rd4, 68;
+    add.u64 %rd11, %rd11, 68;
+    add.u64 %rd7, %rd7, 256;
+    add.u32 %r11, %r11, 2;
+    bra LOOP2;
+
+TAIL:
+    setp.ge.u32 %p3, %r11, %r8;
+    @%p3 bra REDUCE;
+    ld.global.f32 %f4, [%rd7];
+    add.u64 %rd8, %rd4, %rd5;
+    add.u64 %rd12, %rd11, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.s8 %r13, [%rd8+2];
+    ld.global.u16 %h3, [%rd11];
+    ld.global.s8 %r15, [%rd12+2];
+    cvt.f32.f16 %f2, %h1;
+    cvt.rn.f32.s32 %f6, %r13;
+    mul.f32 %f6, %f6, %f4;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+    cvt.f32.f16 %f11, %h3;
+    cvt.rn.f32.s32 %f13, %r15;
+    mul.f32 %f13, %f13, %f4;
+    fma.rn.f32 %f10, %f11, %f13, %f10;
+
+REDUCE:
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 16, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 8, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 4, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 2, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 1, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+
+    mov.b32 %r14, %f10;
+    shfl.sync.down.b32 %r15, %r14, 16, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f10, %f10, %f2;
+    mov.b32 %r14, %f10;
+    shfl.sync.down.b32 %r15, %r14, 8, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f10, %f10, %f2;
+    mov.b32 %r14, %f10;
+    shfl.sync.down.b32 %r15, %r14, 4, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f10, %f10, %f2;
+    mov.b32 %r14, %f10;
+    shfl.sync.down.b32 %r15, %r14, 2, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f10, %f10, %f2;
+    mov.b32 %r14, %f10;
+    shfl.sync.down.b32 %r15, %r14, 1, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f10, %f10, %f2;
+
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra DONE;
+    setp.ne.u32 %p3, %r17, 0;
+    @%p3 bra DO_GELU;
+    mul.f32 %f15, %f1, {neg_log2e};
+    ex2.approx.f32 %f15, %f15;
+    add.f32 %f15, %f15, 0f3F800000;
+    div.rn.f32 %f16, %f1, %f15;
+    bra WRITE_OUT;
+DO_GELU:
+    mul.f32 %f15, %f1, %f1;
+    mul.f32 %f15, %f15, %f1;
+    fma.rn.f32 %f17, %f15, {c3}, %f1;
+    mul.f32 %f17, %f17, {neg_k};
+    ex2.approx.f32 %f17, %f17;
+    add.f32 %f17, %f17, 0f3F800000;
+    div.rn.f32 %f16, %f1, %f17;
+WRITE_OUT:
+    mul.f32 %f16, %f16, %f10;
+    mul.wide.u32 %rd9, %r7, 4;
+    add.u64 %rd9, %rd3, %rd9;
+    st.global.f32 [%rd9], %f16;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+/// Fused `Q8_0` (34B / 32) `qkv` GEMV: single launch reading `x` once for `Q`, `K`, and `V`.
+/// Partitions CTAs at `ROWS_PER_CTA = 4` granularity (zero warp divergence).
+fn ptx_gemv_q8_0_qkv() -> String {
+    r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gemv_q8_0_qkv(
+    .param .u64 pwq,
+    .param .u64 pwk,
+    .param .u64 pwv,
+    .param .u64 px,
+    .param .u64 pq,
+    .param .u64 pk,
+    .param .u64 pv,
+    .param .u32 pnq,
+    .param .u32 pnk,
+    .param .u32 pnv,
+    .param .u32 pcols
+)
+{
+    .reg .pred %p<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<22>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<10>;
+
+    ld.param.u64 %rd2, [px];
+    ld.param.u32 %r2, [pcols];
+    ld.param.u32 %r18, [pnq];
+    ld.param.u32 %r19, [pnk];
+    ld.param.u32 %r20, [pnv];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shr.u32 %r5, %r4, 5;
+    and.b32 %r6, %r4, 31;
+
+    add.u32 %r13, %r18, 3;
+    shr.u32 %r13, %r13, 2;
+    add.u32 %r14, %r19, 3;
+    shr.u32 %r14, %r14, 2;
+    add.u32 %r15, %r13, %r14;
+
+    setp.lt.u32 %p1, %r3, %r13;
+    @%p1 bra SEL_Q;
+    setp.lt.u32 %p1, %r3, %r15;
+    @%p1 bra SEL_K;
+    sub.u32 %r3, %r3, %r15;
+    ld.param.u64 %rd1, [pwv];
+    ld.param.u64 %rd3, [pv];
+    mov.u32 %r1, %r20;
+    bra SEL_DONE;
+SEL_Q:
+    ld.param.u64 %rd1, [pwq];
+    ld.param.u64 %rd3, [pq];
+    mov.u32 %r1, %r18;
+    bra SEL_DONE;
+SEL_K:
+    sub.u32 %r3, %r3, %r13;
+    ld.param.u64 %rd1, [pwk];
+    ld.param.u64 %rd3, [pk];
+    mov.u32 %r1, %r19;
+SEL_DONE:
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r7, %r7, %r5;
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra DONE;
+
+    shr.u32 %r8, %r2, 5;
+    mul.lo.u32 %r9, %r8, 34;
+    mul.wide.u32 %rd4, %r7, %r9;
+    add.u64 %rd4, %rd1, %rd4;
+
+    cvt.u64.u32 %rd5, %r6;
+    shl.b32 %r10, %r6, 2;
+    cvt.u64.u32 %rd6, %r10;
+    add.u64 %rd7, %rd2, %rd6;
+
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r11, 0;
+    and.b32 %r12, %r8, 0xFFFFFFFE;
+
+LOOP2:
+    setp.ge.u32 %p2, %r11, %r12;
+    @%p2 bra TAIL;
+
+    add.u64 %rd8, %rd4, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %h2, [%rd4+34];
+    ld.global.s8 %r13, [%rd8+2];
+    ld.global.s8 %r14, [%rd8+36];
+    ld.global.f32 %f4, [%rd7];
+    ld.global.f32 %f5, [%rd7+128];
+
+    cvt.f32.f16 %f2, %h1;
+    cvt.f32.f16 %f3, %h2;
+    cvt.rn.f32.s32 %f6, %r13;
+    cvt.rn.f32.s32 %f7, %r14;
+    mul.f32 %f6, %f6, %f4;
+    mul.f32 %f7, %f7, %f5;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+    fma.rn.f32 %f1, %f3, %f7, %f1;
+
+    add.u64 %rd4, %rd4, 68;
+    add.u64 %rd7, %rd7, 256;
+    add.u32 %r11, %r11, 2;
+    bra LOOP2;
+
+TAIL:
+    setp.ge.u32 %p3, %r11, %r8;
+    @%p3 bra REDUCE;
+    add.u64 %rd8, %rd4, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.s8 %r13, [%rd8+2];
+    ld.global.f32 %f4, [%rd7];
+    cvt.f32.f16 %f2, %h1;
+    cvt.rn.f32.s32 %f6, %r13;
+    mul.f32 %f6, %f6, %f4;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+
+REDUCE:
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 16, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 8, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 4, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 2, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 1, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra DONE;
+    mul.wide.u32 %rd9, %r7, 4;
+    add.u64 %rd9, %rd3, %rd9;
+    st.global.f32 [%rd9], %f1;
+DONE:
+    ret;
+}
+"#
+    .to_string()
+}
+
 /// Lazily compiles and launches multi-row `n = 1` GEMV kernels.
 pub struct GemvFast {
     api: Arc<GraphApi>,
     funcs: Mutex<HashMap<GgmlType, *mut c_void>>,
     gate_up_fn: Mutex<Option<*mut c_void>>,
     qkv_fn: Mutex<Option<*mut c_void>>,
+    gate_up_q8_fn: Mutex<Option<*mut c_void>>,
+    qkv_q8_fn: Mutex<Option<*mut c_void>>,
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -1258,7 +1608,14 @@ unsafe fn load_entry(api: &GraphApi, ptx_src: &str, entry: &str) -> Result<*mut 
 
 impl GemvFast {
     pub fn new(api: Arc<GraphApi>) -> GemvFast {
-        GemvFast { api, funcs: Mutex::new(HashMap::new()), gate_up_fn: Mutex::new(None), qkv_fn: Mutex::new(None) }
+        GemvFast {
+            api,
+            funcs: Mutex::new(HashMap::new()),
+            gate_up_fn: Mutex::new(None),
+            qkv_fn: Mutex::new(None),
+            gate_up_q8_fn: Mutex::new(None),
+            qkv_q8_fn: Mutex::new(None),
+        }
     }
 
     /// Launches `y[r] = dot(w[r, :], x[:])` for `n = 1` decode token.
@@ -1333,22 +1690,36 @@ impl GemvFast {
         if rows == 0 {
             return Ok(());
         }
-        if ty != GgmlType::Q4K {
-            return Err(format!("no fused gate_up_glu kernel for {ty:?}"));
-        }
-        if cols % 256 != 0 {
-            return Err(format!("cols {cols} not divisible by 256"));
-        }
-        let func = {
-            let mut slot = self.gate_up_fn.lock().map_err(|_| "gemv gate_up cache poisoned".to_string())?;
-            if let Some(f) = *slot {
-                f
-            } else {
-                let src = ptx_gemv_q4k_gate_up_glu();
-                let f = load_entry(&self.api, &src, "gemv_gate_up_glu")?;
-                *slot = Some(f);
-                f
+        let func = match ty {
+            GgmlType::Q4K => {
+                if cols % 256 != 0 {
+                    return Err(format!("cols {cols} not divisible by 256"));
+                }
+                let mut slot = self.gate_up_fn.lock().map_err(|_| "gemv gate_up cache poisoned".to_string())?;
+                if let Some(f) = *slot {
+                    f
+                } else {
+                    let src = ptx_gemv_q4k_gate_up_glu();
+                    let f = load_entry(&self.api, &src, "gemv_gate_up_glu")?;
+                    *slot = Some(f);
+                    f
+                }
             }
+            GgmlType::Q8_0 => {
+                if cols % 32 != 0 {
+                    return Err(format!("cols {cols} not divisible by 32"));
+                }
+                let mut slot = self.gate_up_q8_fn.lock().map_err(|_| "gemv q8_0 gate_up cache poisoned".to_string())?;
+                if let Some(f) = *slot {
+                    f
+                } else {
+                    let src = ptx_gemv_q8_0_gate_up_glu();
+                    let f = load_entry(&self.api, &src, "gemv_q8_0_gate_up_glu")?;
+                    *slot = Some(f);
+                    f
+                }
+            }
+            _ => return Err(format!("no fused gate_up_glu kernel for {ty:?}")),
         };
         let (mut wg, mut wu, mut xp, mut op) = (w_gate, w_up, x, out);
         let (mut rows_u, mut cols_u, mut gelu_u) = (rows as u32, cols as u32, u32::from(gelu));
@@ -1396,22 +1767,36 @@ impl GemvFast {
         if gx == 0 {
             return Ok(());
         }
-        if ty != GgmlType::Q4K {
-            return Err(format!("no fused qkv kernel for {ty:?}"));
-        }
-        if cols % 256 != 0 {
-            return Err(format!("cols {cols} not divisible by 256"));
-        }
-        let func = {
-            let mut slot = self.qkv_fn.lock().map_err(|_| "gemv qkv cache poisoned".to_string())?;
-            if let Some(f) = *slot {
-                f
-            } else {
-                let src = ptx_gemv_q4k_qkv();
-                let f = load_entry(&self.api, &src, "gemv_qkv")?;
-                *slot = Some(f);
-                f
+        let func = match ty {
+            GgmlType::Q4K => {
+                if cols % 256 != 0 {
+                    return Err(format!("cols {cols} not divisible by 256"));
+                }
+                let mut slot = self.qkv_fn.lock().map_err(|_| "gemv qkv cache poisoned".to_string())?;
+                if let Some(f) = *slot {
+                    f
+                } else {
+                    let src = ptx_gemv_q4k_qkv();
+                    let f = load_entry(&self.api, &src, "gemv_qkv")?;
+                    *slot = Some(f);
+                    f
+                }
             }
+            GgmlType::Q8_0 => {
+                if cols % 32 != 0 {
+                    return Err(format!("cols {cols} not divisible by 32"));
+                }
+                let mut slot = self.qkv_q8_fn.lock().map_err(|_| "gemv q8_0 qkv cache poisoned".to_string())?;
+                if let Some(f) = *slot {
+                    f
+                } else {
+                    let src = ptx_gemv_q8_0_qkv();
+                    let f = load_entry(&self.api, &src, "gemv_q8_0_qkv")?;
+                    *slot = Some(f);
+                    f
+                }
+            }
+            _ => return Err(format!("no fused qkv kernel for {ty:?}")),
         };
         let (mut wqp, mut wkp, mut wvp, mut xp) = (wq, wk, wv, x);
         let (mut qp, mut kp, mut vp) = (q, k, v);
@@ -1482,6 +1867,8 @@ mod tests {
         }
         check_ptx_src("Q4K_gate_up_glu", "gemv_gate_up_glu", &ptx_gemv_q4k_gate_up_glu());
         check_ptx_src("Q4K_qkv", "gemv_qkv", &ptx_gemv_q4k_qkv());
+        check_ptx_src("Q8_0_gate_up_glu", "gemv_q8_0_gate_up_glu", &ptx_gemv_q8_0_gate_up_glu());
+        check_ptx_src("Q8_0_qkv", "gemv_q8_0_qkv", &ptx_gemv_q8_0_qkv());
     }
 
     fn lcg(seed: &mut u64) -> u32 {
@@ -1827,6 +2214,175 @@ mod tests {
                     let fused_gbs = (tot_w as f64 / 1e9) / (fused_ms / 1000.0);
                     eprintln!(
                         "bench Q4K qkv 2048+512+512x2048: 3x_gemv {sep_ms:.4} ms -> fused {fused_ms:.4} ms ({fused_gbs:.1} GB/s, {:.2}x)",
+                        sep_ms / fused_ms
+                    );
+                    pool.reset();
+                }
+
+                // 4) Correctness + micro-bench for fused Q8_0 gate_up_glu (SiLU/GeLU) and qkv (odd cols=480 = 15 blocks).
+                {
+                    let ty = GgmlType::Q8_0;
+                    let k = ptx::kernel(ty).unwrap();
+                    let (rows, cols) = (37usize, 480usize);
+                    let rb = cols / k.be * k.bs;
+                    let mk_q8 = |r_cnt: usize, seed: &mut u64| -> Vec<u8> {
+                        let mut w: Vec<u8> = (0..r_cnt * rb).map(|_| lcg(seed) as u8).collect();
+                        for r in 0..r_cnt {
+                            for b in 0..cols / k.be {
+                                let h = 0x3400u16 + (lcg(seed) % 0x0400) as u16;
+                                let at = r * rb + b * k.bs;
+                                w[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                        w
+                    };
+                    let wg = mk_q8(rows, &mut seed);
+                    let wu = mk_q8(rows, &mut seed);
+                    let x: Vec<f32> = (0..cols).map(|_| (lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).collect();
+                    let dwg = pool.alloc(wg.len()).unwrap();
+                    let dwu = pool.alloc(wu.len()).unwrap();
+                    let dx = pool.alloc(x.len() * 4).unwrap();
+                    let dout = pool.alloc(rows * 4).unwrap();
+                    stream.htod_async(dwg, &wg).unwrap();
+                    stream.htod_async(dwu, &wu).unwrap();
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                    let mut wf = vec![0f32; cols];
+                    for gelu in [false, true] {
+                        gemv.launch_gate_up_glu(&stream, ty, dwg, dwu, dx, dout, rows, cols, gelu).unwrap();
+                        let mut got = vec![0f32; rows];
+                        stream.dtoh_async(f32_bytes_mut(&mut got), dout).unwrap();
+                        stream.sync().unwrap();
+                        for r in 0..rows {
+                            dequantize_row(ty, &wg[r * rb..(r + 1) * rb], &mut wf);
+                            let g_val: f64 = wf.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+                            dequantize_row(ty, &wu[r * rb..(r + 1) * rb], &mut wf);
+                            let u_val: f64 = wf.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+                            let act = if gelu {
+                                let c = (2.0_f64 / std::f64::consts::PI).sqrt();
+                                0.5 * g_val * (1.0 + (c * (g_val + 0.044_715 * g_val.powi(3))).tanh())
+                            } else {
+                                g_val / (1.0 + (-g_val).exp())
+                            };
+                            let want = act * u_val;
+                            let g = got[r] as f64;
+                            let tol = 1e-4 * (1.0 + want.abs());
+                            assert!((g - want).abs() < tol, "q8_0 gate_up_glu gelu={gelu} r={r}: gpu {g} cpu {want}");
+                        }
+                    }
+                    pool.reset();
+
+                    let (nq, nk, nv) = (37usize, 13usize, 17usize);
+                    let wq = mk_q8(nq, &mut seed);
+                    let wk = mk_q8(nk, &mut seed);
+                    let wv = mk_q8(nv, &mut seed);
+                    let dwq = pool.alloc(wq.len()).unwrap();
+                    let dwk = pool.alloc(wk.len()).unwrap();
+                    let dwv = pool.alloc(wv.len()).unwrap();
+                    let dx = pool.alloc(x.len() * 4).unwrap();
+                    let dq = pool.alloc(nq * 4).unwrap();
+                    let dk = pool.alloc(nk * 4).unwrap();
+                    let dv = pool.alloc(nv * 4).unwrap();
+                    stream.htod_async(dwq, &wq).unwrap();
+                    stream.htod_async(dwk, &wk).unwrap();
+                    stream.htod_async(dwv, &wv).unwrap();
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                    gemv.launch_qkv(&stream, ty, dwq, dwk, dwv, dx, dq, dk, dv, nq, nk, nv, cols).unwrap();
+                    let mut gq = vec![0f32; nq];
+                    let mut gk = vec![0f32; nk];
+                    let mut gv = vec![0f32; nv];
+                    stream.dtoh_async(f32_bytes_mut(&mut gq), dq).unwrap();
+                    stream.dtoh_async(f32_bytes_mut(&mut gk), dk).unwrap();
+                    stream.dtoh_async(f32_bytes_mut(&mut gv), dv).unwrap();
+                    stream.sync().unwrap();
+                    for (name, w, got) in [("q", &wq, &gq), ("k", &wk, &gk), ("v", &wv, &gv)] {
+                        for r in 0..got.len() {
+                            dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut wf);
+                            let want: f64 = wf.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+                            let g = got[r] as f64;
+                            let tol = 1e-4 * (1.0 + want.abs());
+                            assert!((g - want).abs() < tol, "q8_0 qkv {name} r={r}: gpu {g} cpu {want}");
+                        }
+                    }
+                    pool.reset();
+
+                    // Paired micro-bench Q8_0 gate_up_glu (8192x2048) and qkv (2048+512+512x2048).
+                    let cols = 2048usize;
+                    let rb = cols / k.be * k.bs;
+                    let iters = 100usize;
+                    let x = vec![0.1f32; cols];
+                    let rows = 8192usize;
+                    let dwg = pool.alloc(rows * rb).unwrap();
+                    let dwu = pool.alloc(rows * rb).unwrap();
+                    let dx = pool.alloc(cols * 4).unwrap();
+                    let d1 = pool.alloc(rows * 4).unwrap();
+                    let d2 = pool.alloc(rows * 4).unwrap();
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                    for _ in 0..5 {
+                        gemv.launch(&stream, ty, dwg, dx, d1, rows, cols).unwrap();
+                        gemv.launch(&stream, ty, dwu, dx, d2, rows, cols).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        gemv.launch(&stream, ty, dwg, dx, d1, rows, cols).unwrap();
+                        gemv.launch(&stream, ty, dwu, dx, d2, rows, cols).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let sep_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    for _ in 0..5 {
+                        gemv.launch_gate_up_glu(&stream, ty, dwg, dwu, dx, d1, rows, cols, false).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let t1 = Instant::now();
+                    for _ in 0..iters {
+                        gemv.launch_gate_up_glu(&stream, ty, dwg, dwu, dx, d1, rows, cols, false).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let fused_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    let fused_gbs = ((2 * rows * rb) as f64 / 1e9) / (fused_ms / 1000.0);
+                    eprintln!(
+                        "bench Q8_0 gate_up_glu 8192x2048: 2x_gemv {sep_ms:.4} ms -> fused {fused_ms:.4} ms ({fused_gbs:.1} GB/s, {:.2}x)",
+                        sep_ms / fused_ms
+                    );
+                    pool.reset();
+
+                    let (nq, nk, nv) = (2048usize, 512usize, 512usize);
+                    let dwq = pool.alloc(nq * rb).unwrap();
+                    let dwk = pool.alloc(nk * rb).unwrap();
+                    let dwv = pool.alloc(nv * rb).unwrap();
+                    let dx = pool.alloc(cols * 4).unwrap();
+                    let dq = pool.alloc(nq * 4).unwrap();
+                    let dk = pool.alloc(nk * 4).unwrap();
+                    let dv = pool.alloc(nv * 4).unwrap();
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                    for _ in 0..5 {
+                        gemv.launch(&stream, ty, dwq, dx, dq, nq, cols).unwrap();
+                        gemv.launch(&stream, ty, dwk, dx, dk, nk, cols).unwrap();
+                        gemv.launch(&stream, ty, dwv, dx, dv, nv, cols).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        gemv.launch(&stream, ty, dwq, dx, dq, nq, cols).unwrap();
+                        gemv.launch(&stream, ty, dwk, dx, dk, nk, cols).unwrap();
+                        gemv.launch(&stream, ty, dwv, dx, dv, nv, cols).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let sep_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    for _ in 0..5 {
+                        gemv.launch_qkv(&stream, ty, dwq, dwk, dwv, dx, dq, dk, dv, nq, nk, nv, cols).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let t1 = Instant::now();
+                    for _ in 0..iters {
+                        gemv.launch_qkv(&stream, ty, dwq, dwk, dwv, dx, dq, dk, dv, nq, nk, nv, cols).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let fused_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    let tot_w = (nq + nk + nv) * rb;
+                    let fused_gbs = (tot_w as f64 / 1e9) / (fused_ms / 1000.0);
+                    eprintln!(
+                        "bench Q8_0 qkv 2048+512+512x2048: 3x_gemv {sep_ms:.4} ms -> fused {fused_ms:.4} ms ({fused_gbs:.1} GB/s, {:.2}x)",
                         sep_ms / fused_ms
                     );
                     pool.reset();
