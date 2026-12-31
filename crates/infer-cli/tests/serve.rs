@@ -1797,6 +1797,28 @@ fn load_log(mut command: Command) -> String {
     log
 }
 
+// llama-server's -ngl is `auto` when it is left out, and Draggy leaves it out unless the user set a count.
+#[test]
+fn a_server_told_nothing_about_the_gpu_looks_for_one() {
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, model_file()).unwrap();
+    let plain = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+        c.arg("serve").arg("-m").arg(&model).args(["-t", "2", "--port", "0"]).stdin(Stdio::null()).stdout(Stdio::null());
+        c.stderr(Stdio::piped()).env("DRAGGY_ENGINE_HOME", model.with_file_name("home"));
+        c.env_remove("LLAMA_API_KEY").env_remove("DRAGGY_BACKEND");
+        c
+    };
+    // Which backend it is depends on the machine, and one that can't run the whole model says that it is the CPU.
+    let log = load_log(plain());
+    assert!(log.contains("backend: "), "{log}");
+    let mut named = plain();
+    named.env("DRAGGY_BACKEND", "cpu");
+    let log = load_log(named);
+    assert!(!log.contains("backend: ") && !log.contains("offloaded"), "{log}");
+}
+
 #[test]
 fn layers_for_the_gpu_pick_a_backend_and_a_named_one_wins() {
     let dir = Dir::new();

@@ -278,18 +278,36 @@ pub fn open_accel(spec: &str) -> Result<Option<Arc<dyn infer_core::accel::Accel>
     }
 }
 
-static RUNS_ON: std::sync::OnceLock<(String, Option<String>)> = std::sync::OnceLock::new();
+static RUNS_ON: std::sync::Mutex<Option<(String, Option<String>)>> = std::sync::Mutex::new(None);
 
 /// The backend that runs the loaded model, and for one that only takes over work, how much of the model it has.
-pub fn runs_on() -> Option<&'static (String, Option<String>)> {
-    RUNS_ON.get()
+pub fn runs_on() -> Option<(String, Option<String>)> {
+    RUNS_ON.lock().unwrap().clone()
 }
 
-/// Set when `--backend auto` found no GPU, so that the model and its cache are in this computer's memory.
+fn now_runs_on(name: String, offload: Option<String>) {
+    *RUNS_ON.lock().unwrap() = Some((name, offload));
+}
+
+/// Set when `--backend auto` found no GPU or gave it up, so that the model and its cache are in this computer's memory.
 static NO_GPU: AtomicBool = AtomicBool::new(false);
 
 pub fn no_gpu() -> bool {
     NO_GPU.load(Ordering::Relaxed)
+}
+
+/// Set for a `serve` that got neither -ngl nor a backend, which means `auto` to llama-server. The GPU is then only
+/// used for a whole model, as taking over part of the work can be slower than the CPU.
+static GPU_BY_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+pub fn gpu_by_default() -> bool {
+    GPU_BY_DEFAULT.load(Ordering::Relaxed)
+}
+
+/// Moves a `serve` that chose the GPU by itself to the CPU for the next load. False when the caller chose the backend,
+/// or the model is on the CPU already.
+pub fn leave_gpu() -> bool {
+    gpu_by_default() && !NO_GPU.swap(true, Ordering::Relaxed)
 }
 
 pub fn load_model(p: &std::path::Path) -> Result<Arc<Model>> {
@@ -312,7 +330,7 @@ fn try_graph_backend(kind: &str, no_cuda_graph: bool) -> bool {
 }
 
 fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
-    let spec = BACKEND.get().map(|s| s.as_str()).unwrap_or("cpu");
+    let spec = if no_gpu() { "cpu" } else { BACKEND.get().map(|s| s.as_str()).unwrap_or("cpu") };
     let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
     let try_graph = try_graph_backend(kind, std::env::var_os("DRAGGY_NO_CUDA_GRAPH").is_some());
     if try_graph {
@@ -324,7 +342,7 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
             Ok(name) => {
                 let tag = if kind == "vulkan-graph" { " (vulkan-graph)" } else { "" };
                 STDERR.say(format_args!("backend: {name}{tag}"));
-                let _ = RUNS_ON.set((format!("{name}{tag}"), None));
+                now_runs_on(format!("{name}{tag}"), None);
                 return Ok(Arc::new(m));
             }
             Err(LoadError::Unsupported(e)) if kind == "vulkan-graph" => {
@@ -339,10 +357,11 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
             }
         }
     }
-    let acc = open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })?;
+    let acc = if gpu_by_default() { None } else { open_accel(if kind == "vulkan-graph" { "vulkan" } else { spec })? };
     if acc.is_none() && kind == "auto" {
         NO_GPU.store(true, Ordering::Relaxed);
-        STDERR.say(format_args!("backend: cpu, as no GPU could be opened"));
+        let why = if gpu_by_default() { "no GPU runs this whole model" } else { "no GPU could be opened" };
+        STDERR.say(format_args!("backend: cpu, as {why}"));
     }
     let model = match acc {
         Some(a) => {
@@ -353,12 +372,12 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
             if model.is_ok() {
                 let summary = counted.summary();
                 STDERR.say(format_args!("backend: {summary}"));
-                let _ = RUNS_ON.set((name, Some(summary)));
+                now_runs_on(name, Some(summary));
             }
             model
         }
         None => {
-            let _ = RUNS_ON.set(("cpu".into(), None));
+            now_runs_on("cpu".into(), None);
             Model::load_for_cpu(p)
         }
     };
@@ -492,7 +511,9 @@ fn run() -> Result<()> {
         (None, Cmd::Chat { .. }) => Some(config::Config::load()?.default_backend),
         (given, _) => given,
     };
-    let backend = chosen_backend(given, ngl);
+    let by_default = given.is_none() && matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.is_none() && !a.embedding);
+    GPU_BY_DEFAULT.store(by_default, Ordering::Relaxed);
+    let backend = chosen_backend(given, if by_default { Some("auto") } else { ngl });
     let on_cpu = matches!(backend.as_str(), "" | "cpu");
     let _ = BACKEND.set(if on_cpu { "cpu".into() } else { backend });
     match cli.cmd {
