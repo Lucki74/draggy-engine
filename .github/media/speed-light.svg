@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 478" width="720" height="478" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif"><title id="t">Reads faster, writes at the same speed</title><desc id="d">Tokens per second on a Ryzen 9 PRO 8945HS. Reading: engine 1,072, llama.cpp at its fastest setting 888, by default 652. Writing: 63.0, 62.4 and 59.6.</desc><text x="0.0" y="22.0" font-size="20" fill="#1f2328" font-weight="600" text-anchor="start">Reads faster, writes at the same speed</text>
+<text x="0.0" y="46.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start">Tokens per second on the CPU, more is better. Llama 3.2 1B Q4_K_M,</text>
+<text x="0.0" y="66.0" font-size="14" fill="#59636e" font-weight="400" text-anchor="start">Ryzen 9 PRO 8945HS, 8 threads.</text>
+<text x="0.0" y="102.0" font-size="15" fill="#1f2328" font-weight="600" text-anchor="start">Reading a prompt of 512 tokens</text>
+<line x1="212.0" y1="116.0" x2="212.0" y2="226.0" stroke="#b7bfc8" stroke-width="1"/>
+<text x="212.0" y="244.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">0</text>
+<line x1="319.5" y1="116.0" x2="319.5" y2="226.0" stroke="#e4e8ec" stroke-width="1"/>
+<text x="319.5" y="244.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">300</text>
+<line x1="427.0" y1="116.0" x2="427.0" y2="226.0" stroke="#e4e8ec" stroke-width="1"/>
+<text x="427.0" y="244.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">600</text>
+<line x1="534.5" y1="116.0" x2="534.5" y2="226.0" stroke="#e4e8ec" stroke-width="1"/>
+<text x="534.5" y="244.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">900</text>
+<line x1="642.0" y1="116.0" x2="642.0" y2="226.0" stroke="#e4e8ec" stroke-width="1"/>
+<text x="642.0" y="244.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">1,200</text>
+<path d="M212.0 124.0h380.1a4 4 0 0 1 4 4v14.0a4 4 0 0 1 -4 4h-380.1z" fill="#257de0"/>
+<line x1="592.2" y1="135.0" x2="596.5" y2="135.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="592.2" y1="131.0" x2="592.2" y2="139.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="596.5" y1="131.0" x2="596.5" y2="139.0" stroke="#1f2328" stroke-width="1.5"/>
+<text x="200.0" y="140.0" font-size="14" fill="#1f2328" font-weight="400" text-anchor="end">draggy-engine</text>
+<text x="606.5" y="140.0" font-size="15" fill="#1f2328" font-weight="600" text-anchor="start">1,072</text>
+<path d="M212.0 158.0h314.2a4 4 0 0 1 4 4v14.0a4 4 0 0 1 -4 4h-314.2z" fill="#8c959f"/>
+<line x1="526.6" y1="169.0" x2="553.5" y2="169.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="526.6" y1="165.0" x2="526.6" y2="173.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="553.5" y1="165.0" x2="553.5" y2="173.0" stroke="#1f2328" stroke-width="1.5"/>
+<text x="200.0" y="174.0" font-size="14" fill="#1f2328" font-weight="400" text-anchor="end">llama.cpp, fastest setting</text>
+<text x="563.5" y="174.0" font-size="15" fill="#1f2328" font-weight="600" text-anchor="start">888</text>
+<path d="M212.0 192.0h229.6a4 4 0 0 1 4 4v14.0a4 4 0 0 1 -4 4h-229.6z" fill="#8c959f"/>
+<line x1="442.8" y1="203.0" x2="451.0" y2="203.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="442.8" y1="199.0" x2="442.8" y2="207.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="451.0" y1="199.0" x2="451.0" y2="207.0" stroke="#1f2328" stroke-width="1.5"/>
+<text x="200.0" y="208.0" font-size="14" fill="#1f2328" font-weight="400" text-anchor="end">llama.cpp, default</text>
+<text x="461.0" y="208.0" font-size="15" fill="#1f2328" font-weight="600" text-anchor="start">652</text>
+<text x="0.0" y="278.0" font-size="15" fill="#1f2328" font-weight="600" text-anchor="start">Writing the answer</text>
+<line x1="212.0" y1="292.0" x2="212.0" y2="402.0" stroke="#b7bfc8" stroke-width="1"/>
+<text x="212.0" y="420.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">0</text>
+<line x1="331.4" y1="292.0" x2="331.4" y2="402.0" stroke="#e4e8ec" stroke-width="1"/>
+<text x="331.4" y="420.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">20</text>
+<line x1="450.9" y1="292.0" x2="450.9" y2="402.0" stroke="#e4e8ec" stroke-width="1"/>
+<text x="450.9" y="420.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">40</text>
+<line x1="570.3" y1="292.0" x2="570.3" y2="402.0" stroke="#e4e8ec" stroke-width="1"/>
+<text x="570.3" y="420.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="middle">60</text>
+<path d="M212.0 300.0h372.2a4 4 0 0 1 4 4v14.0a4 4 0 0 1 -4 4h-372.2z" fill="#257de0"/>
+<line x1="582.9" y1="311.0" x2="594.2" y2="311.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="582.9" y1="307.0" x2="582.9" y2="315.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="594.2" y1="307.0" x2="594.2" y2="315.0" stroke="#1f2328" stroke-width="1.5"/>
+<text x="200.0" y="316.0" font-size="14" fill="#1f2328" font-weight="400" text-anchor="end">draggy-engine</text>
+<text x="604.2" y="316.0" font-size="15" fill="#1f2328" font-weight="600" text-anchor="start">63.0</text>
+<path d="M212.0 334.0h368.7a4 4 0 0 1 4 4v14.0a4 4 0 0 1 -4 4h-368.7z" fill="#8c959f"/>
+<line x1="506.4" y1="345.0" x2="590.0" y2="345.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="506.4" y1="341.0" x2="506.4" y2="349.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="590.0" y1="341.0" x2="590.0" y2="349.0" stroke="#1f2328" stroke-width="1.5"/>
+<text x="200.0" y="350.0" font-size="14" fill="#1f2328" font-weight="400" text-anchor="end">llama.cpp, fastest setting</text>
+<text x="600.0" y="350.0" font-size="15" fill="#1f2328" font-weight="600" text-anchor="start">62.4</text>
+<path d="M212.0 368.0h351.9a4 4 0 0 1 4 4v14.0a4 4 0 0 1 -4 4h-351.9z" fill="#8c959f"/>
+<line x1="545.8" y1="379.0" x2="584.1" y2="379.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="545.8" y1="375.0" x2="545.8" y2="383.0" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="584.1" y1="375.0" x2="584.1" y2="383.0" stroke="#1f2328" stroke-width="1.5"/>
+<text x="200.0" y="384.0" font-size="14" fill="#1f2328" font-weight="400" text-anchor="end">llama.cpp, default</text>
+<text x="594.1" y="384.0" font-size="15" fill="#1f2328" font-weight="600" text-anchor="start">59.6</text>
+<text x="0.0" y="450.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="start">Bars are medians and thin lines are the ranges. The writing ranges overlap, so I call that a tie.</text>
+<text x="0.0" y="469.0" font-size="13" fill="#59636e" font-weight="400" text-anchor="start">llama.cpp&#x27;s fastest setting here is --repack 0.</text></svg>
