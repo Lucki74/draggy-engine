@@ -606,7 +606,7 @@ impl ModelHandle {
                 captured_htod: false,
                 captured_dtoh: false,
                 decode_warmed: false,
-                capture_disabled: q8_ok,
+                capture_disabled: false,
                 use_polling,
                 timer: None,
                 done_event,
@@ -779,7 +779,33 @@ impl GraphSession for CudaGraphSession {
                             }
                             let view = &m.views[l.view];
                             let (kc, vc) = kv.layer(li).ok_or("missing KV cache layer")?;
-                            if m.use_fused_rope {
+                            if kv.is_q8_0() {
+                                m.ops.launch_rope_dpos(
+                                    stream,
+                                    q,
+                                    view.inv_freq,
+                                    m.n_head as u32,
+                                    m.head_dim as u32,
+                                    view.n_rot as u32,
+                                    d_pos_ptr,
+                                    view.rope_mscale,
+                                    m.halves,
+                                    1,
+                                )?;
+                                m.ops.launch_rope_dpos(
+                                    stream,
+                                    k,
+                                    view.inv_freq,
+                                    m.n_head_kv as u32,
+                                    m.head_dim as u32,
+                                    view.n_rot as u32,
+                                    d_pos_ptr,
+                                    view.rope_mscale,
+                                    m.halves,
+                                    1,
+                                )?;
+                                m.attn.launch_kv_write_q8_0_dpos(stream, k, v, kc, vc, kvd as u32, d_pos_ptr, 1, kv.n_ctx() as u32)?;
+                            } else if m.use_fused_rope {
                                 m.attn.launch_rope_qkv_kv_write_dpos_with(
                                     stream,
                                     q,
@@ -827,27 +853,23 @@ impl GraphSession for CudaGraphSession {
                                     kv.is_f16(),
                                 )?;
                             }
-                            m.attn.launch_gqa_dpos_with(
-                                stream,
-                                q,
-                                kc,
-                                vc,
-                                attn_out,
-                                d_pos_ptr,
-                                AttnParams {
-                                    n_head: m.n_head as u32,
-                                    n_head_kv: m.n_head_kv as u32,
-                                    head_dim: m.head_dim as u32,
-                                    pos0: 0,
-                                    n: 1,
-                                    n_ctx: kv.n_ctx() as u32,
-                                    attn_scale: m.attn_scale,
-                                    attn_softcap: m.attn_softcap,
-                                    window: view.window,
-                                    gated: false,
-                                },
-                                kv.is_f16(),
-                            )?;
+                            let attn_params = AttnParams {
+                                n_head: m.n_head as u32,
+                                n_head_kv: m.n_head_kv as u32,
+                                head_dim: m.head_dim as u32,
+                                pos0: 0,
+                                n: 1,
+                                n_ctx: kv.n_ctx() as u32,
+                                attn_scale: m.attn_scale,
+                                attn_softcap: m.attn_softcap,
+                                window: view.window,
+                                gated: false,
+                            };
+                            if kv.is_q8_0() {
+                                m.attn.launch_causal_gqa_q8_0_dpos(stream, q, kc, vc, attn_out, d_pos_ptr, attn_params)?;
+                            } else {
+                                m.attn.launch_gqa_dpos_with(stream, q, kc, vc, attn_out, d_pos_ptr, attn_params, kv.is_f16())?;
+                            }
                             let wo_add = m.use_gemv_add
                                 && l.attn_post_norm.is_none()
                                 && gemv::supports(l.wo.ty)
