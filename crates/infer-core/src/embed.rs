@@ -130,7 +130,7 @@ impl Embedder {
         let more: &[&str] = match &arch[..] {
             NOMIC => &[],
             modern_bert::ARCH => &modern_bert::SETTINGS,
-            _ => return Err(Error::new(Code::UnsupportedArch, format!("'{arch}' is not a supported type of embedding model"))),
+            _ => return Err(Error::new(Code::UnsupportedArch, format!("unsupported embedding model architecture: '{arch}'"))),
         };
         known::settings(&g, &arch, &[&SETTINGS, more].concat())?;
         known::plain_weights(&g)?;

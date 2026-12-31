@@ -766,7 +766,7 @@ impl Meta {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "cohere2" | "minicpm" | "muse-glimmer" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
             | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
-            other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
+            other => return Err(Error::new(Code::UnsupportedArch, format!("unknown model architecture: '{other}'"))),
         };
         known::plain_weights(g)?;
         let k = |s: &str| format!("{arch}.{s}");
@@ -986,7 +986,7 @@ impl Meta {
         let model_type = cfg.get("model_type").and_then(|v| v.as_str()).ok_or_else(|| bad("model_type missing"))?;
         let arch = match model_type {
             "llama" | "mistral" | "qwen2" | "qwen3" => model_type,
-            other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported for safetensors"))),
+            other => return Err(Error::new(Code::UnsupportedArch, format!("unknown model architecture: '{other}' for safetensors"))),
         };
         let n_embd = u("hidden_size")?.ok_or_else(|| bad("hidden_size missing"))?;
         let n_head = u("num_attention_heads")?.ok_or_else(|| bad("num_attention_heads missing"))?;
