@@ -1895,7 +1895,10 @@ impl Session {
 
     fn build(model: Arc<Model>, n_ctx: usize, kv: KvType, whole: bool, f16_kv: Option<bool>) -> Session {
         let hp = &model.hp;
-        let kv = model.kv_type(kv);
+        let wanted = kv;
+        let kv = model.kv_type(wanted);
+        // The plan counts f16 for a model that can't have q8_0, and a card would take twice that by default.
+        let f16_kv = if kv == wanted { f16_kv } else { Some(true) };
         let graph = model.graph.as_ref().map(|g| {
             if matches!(kv, KvType::Q8_0) && f16_kv.is_none() {
                 g.session_with_q8_kv(n_ctx)

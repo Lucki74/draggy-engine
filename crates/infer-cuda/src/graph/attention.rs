@@ -1178,6 +1178,7 @@ DOT_SKIP_{b}:"
     div.rn.f32 %f6, %f5, %f1;
     mul.f32 %f6, %f6, 0f40000000;
     mul.f32 %f6, %f6, {log2e};
+    min.f32 %f6, %f6, 0f42800000; // 2^128 is infinite, and the division would give NaN.
     ex2.approx.f32 %f6, %f6;
     sub.f32 %f7, %f6, 0f3F800000;
     add.f32 %f8, %f6, 0f3F800000;
@@ -1490,6 +1491,7 @@ DOT_DONE:
     div.rn.f32 %f6, %f5, %f1;
     mul.f32 %f6, %f6, 0f40000000;
     mul.f32 %f6, %f6, {log2e};
+    min.f32 %f6, %f6, 0f42800000; // 2^128 is infinite, and the division would give NaN.
     ex2.approx.f32 %f6, %f6;
     sub.f32 %f7, %f6, 0f3F800000;
     add.f32 %f8, %f6, 0f3F800000;
@@ -5406,6 +5408,44 @@ mod tests {
                     stream.sync().unwrap();
                     for (i, &val) in out.iter().enumerate() {
                         assert!(val.is_finite() && val == 0.0, "zero kv i={i}: {val}");
+                    }
+                    pool.reset();
+                }
+
+                // A score far above the soft cap counts as the cap, so equal tokens share the weight and give the value back.
+                {
+                    let (n_ctx, head_dim) = (2usize, 32usize);
+                    let large = vec![100f32; n_ctx * head_dim];
+                    let ones = vec![1f32; n_ctx * head_dim];
+                    let [dq, dv, dout] = [(); 3].map(|()| pool.alloc(large.len() * 4).unwrap());
+                    let [kc, vc] = [(); 2].map(|()| pool.alloc(kv_layer_bytes_q8_0(n_ctx, 1, head_dim).unwrap()).unwrap());
+                    let d_pos = pool.alloc(4).unwrap();
+                    stream.htod_async(dq, as_bytes(&large)).unwrap();
+                    stream.htod_async(dv, as_bytes(&ones)).unwrap();
+                    stream.htod_async(d_pos, &1u32.to_le_bytes()).unwrap();
+                    ops.launch_kv_write_q8_0(&stream, dq, dv, kc, vc, head_dim as u32, 0, 2, 2).unwrap();
+                    for (kernel, pos0, n) in [("batch", 0, 2), ("one token", 1, 1), ("captured", 1, 1)] {
+                        let p = AttnParams {
+                            n_head: 1,
+                            n_head_kv: 1,
+                            head_dim: head_dim as u32,
+                            pos0,
+                            n,
+                            n_ctx: 2,
+                            attn_scale: 1.0,
+                            attn_softcap: 50.0,
+                            window: 0,
+                            gated: false,
+                        };
+                        if kernel == "captured" {
+                            ops.launch_causal_gqa_q8_0_dpos(&stream, dq, kc, vc, dout, d_pos, p).unwrap();
+                        } else {
+                            ops.launch_causal_gqa_q8_0(&stream, dq, kc, vc, dout, p).unwrap();
+                        }
+                        let mut out = vec![0f32; n as usize * head_dim];
+                        stream.dtoh_async(as_bytes_mut(&mut out), dout).unwrap();
+                        stream.sync().unwrap();
+                        assert!(out.iter().all(|x| (x - 1.0).abs() < 1e-3), "{kernel}: {out:?}");
                     }
                     pool.reset();
                 }

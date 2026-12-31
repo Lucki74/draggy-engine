@@ -546,11 +546,19 @@ impl GraphModel for ModelHandle {
     }
 }
 
+/// Whether the cache is q8_0, and whether it is f16. Where the kernels can't take q8_0, f16 comes closest to the size.
+fn kv_format(head_dim: usize, q8_kv: bool, f16_kv: bool) -> (bool, bool) {
+    let q8_ok = q8_kv && head_dim.is_multiple_of(32) && head_dim <= 256;
+    (q8_ok, !q8_ok && (q8_kv || f16_kv))
+}
+
 impl ModelHandle {
     fn build_session(&self, n_ctx: usize, f16_kv: Option<bool>, q8_kv: bool) -> Result<Box<dyn GraphSession>, String> {
         let m = &self.0;
-        let q8_ok = q8_kv && m.head_dim.is_multiple_of(32) && m.head_dim <= 256;
-        let f16 = !q8_ok && f16_kv.unwrap_or_else(attention::use_f16_kv);
+        let (q8_ok, f16) = kv_format(m.head_dim, q8_kv, f16_kv.unwrap_or_else(attention::use_f16_kv));
+        if q8_kv && !q8_ok {
+            log::warn!("cuda: heads of {} values can't have a q8_0 cache, so it is f16", m.head_dim);
+        }
         let kv_need = if q8_ok {
             attention::kv_total_bytes_q8_0(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)
         } else {
@@ -1479,6 +1487,16 @@ impl GraphSession for CudaGraphSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cache_that_the_kernels_can_not_have_is_f16() {
+        assert_eq!(kv_format(256, true, false), (true, false));
+        assert_eq!(kv_format(256, false, false), (false, false));
+        for head_dim in [48, 288] {
+            assert_eq!(kv_format(head_dim, true, false), (false, true), "{head_dim}");
+            assert_eq!(kv_format(head_dim, false, false), (false, false), "{head_dim}");
+        }
+    }
 
     #[test]
     fn supported_weights_match_mvp_list() {

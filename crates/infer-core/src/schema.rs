@@ -487,7 +487,7 @@ impl<'a> Rules<'a> {
             let branches = branches.iter().map(|b| self.value(b)).collect::<Result<Vec<_>>>()?;
             return Ok(self.rule(&branches.join(" | ")));
         }
-        let kinds = match schema.get("type") {
+        let mut kinds = match schema.get("type") {
             Some(Value::String(kind)) => vec![kind.as_str()],
             // There are seven types.
             Some(Value::Array(kinds)) if (1..=7).contains(&kinds.len()) => {
@@ -502,6 +502,12 @@ impl<'a> Rules<'a> {
             }
         };
         follow(&kinds.iter().flat_map(|k| followed(k)).copied().collect::<Vec<_>>());
+        // An array that must hold items and may hold none can't exist, so only the other types fit.
+        let no_items = schema.get("items") == Some(&Value::Bool(false)) && !schema.contains_key("prefixItems");
+        let needs_items = schema.get("minItems").and_then(Value::as_u64).is_some_and(|least| least > 0);
+        if no_items && needs_items && kinds.iter().any(|kind| *kind != "array") {
+            kinds.retain(|kind| *kind != "array");
+        }
         let names = kinds.into_iter().map(|kind| self.typed(kind, schema)).collect::<Result<Vec<_>>>()?;
         Ok(match names.len() {
             1 => names[0].clone(),
@@ -577,7 +583,7 @@ impl<'a> Rules<'a> {
                         }
                     }
                 }
-                (Some(Value::Array(all)), Value::Array(more)) if word == "required" => all.extend(more.iter().cloned()),
+                (Some(Value::Array(all)), Value::Array(more)) if word == "required" || word == "allOf" => all.extend(more.iter().cloned()),
                 (Some(known), _) if known == value => {}
                 _ => self.lack("allOf")?,
             }
@@ -1061,6 +1067,29 @@ mod tests {
         let parts: Vec<Value> = (0..1000).map(part).collect();
         let g = grammar(&json!({ "allOf": parts })).unwrap();
         assert!(takes(&g, r#"{"a":"xy"}"#) && !takes(&g, r#"{"a":"x"}"#));
+    }
+
+    #[test]
+    fn two_parts_may_each_have_parts() {
+        let part = |name: &str, kind: &str| json!({ "allOf": [{ "properties": { name: { "type": kind } }, "required": [name] }] });
+        let schema = json!({ "allOf": [part("a", "string"), part("b", "null")] });
+        let (g, skipped) = open(&schema);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(grammar(&schema).unwrap(), g);
+        assert!(takes(&g, r#"{"a":"x","b":null}"#));
+        for text in [r#"{"a":"x"}"#, r#"{"b":null}"#, r#"{"a":"x","b":1}"#] {
+            assert!(!takes(&g, text), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_array_that_cannot_be_leaves_the_other_types() {
+        let g = grammar(&json!({ "type": ["array", "null"], "items": false, "minItems": 1 })).unwrap();
+        assert!(takes(&g, "null") && !takes(&g, "[]") && !takes(&g, "[1]"));
+        let g = grammar(&json!({ "type": ["array", "null"], "items": false, "minItems": 0 })).unwrap();
+        assert!(takes(&g, "null") && takes(&g, "[]"));
+        let pair = json!({ "type": ["array", "null"], "prefixItems": [{ "type": "null" }], "items": false, "minItems": 1 });
+        assert!(takes(&grammar(&pair).unwrap(), "[null]"));
     }
 
     #[test]

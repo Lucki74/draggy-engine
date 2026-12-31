@@ -188,9 +188,6 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
     if args.cache_type_k == NO_CACHE_OF {
         say(format_args!("there is no q4_0 cache, so it is q8_0, which takes almost twice the memory"));
     }
-    if matches!(kv, KvType::Q8_0) && crate::runs_on().is_some_and(|(name, offload)| name.starts_with("cuda") && offload.is_none()) {
-        say(format_args!("CUDA graph keeps its default KV precision for q8_0; use -ctk f16 for f16 KV"));
-    }
     if args.parallel > 1 && !args.embedding {
         return Err(Error::new(Code::Unsupported, "one reply is written at a time: use --parallel 1"));
     }
@@ -285,6 +282,13 @@ fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available:
         return Err(no_room(cache, free));
     }
     Ok(n_ctx)
+}
+
+/// What to say when the model can't have the cache that was asked for.
+fn cache_line(model: &Model, kv: KvType) -> Option<String> {
+    let line =
+        || format!("the heads of this model hold {} values and a q8_0 cache needs a multiple of 32, so it is f16", model.hp.head_dim);
+    (model.kv_type(kv) != kv).then(line)
 }
 
 /// llama-server's report of the layers on the GPU, which Draggy reads. llama.cpp counts the output layer as one more.
@@ -388,6 +392,9 @@ impl Server {
     fn work(&self, args: &ServeArgs, kv: KvType, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<()> {
         let start = Instant::now();
         let model = load(&args.model)?;
+        if let Some(line) = cache_line(&model, kv) {
+            say(format_args!("{line}"));
+        }
         let defaults = defaults(args, &model);
         // A graph backend keeps the model and its cache on the card, so free RAM says nothing about the context.
         let on_card = crate::runs_on().is_some_and(|(name, offload)| name != "cpu" && offload.is_none());
@@ -1045,6 +1052,8 @@ mod tests {
             let room = model.memory_bytes() + model.kv_bytes_per_token() * 64;
             assert_eq!(context(&args, &model, KvType::F16, true, room).unwrap(), 64);
             assert_eq!(context(&args, &model, KvType::Q8_0, true, room - 1).is_ok(), smaller, "{}", sizes.head_dim);
+            assert_eq!(cache_line(&model, KvType::Q8_0).is_none(), smaller, "{}", sizes.head_dim);
+            assert_eq!(cache_line(&model, KvType::F16), None);
         }
     }
 
@@ -1637,6 +1646,16 @@ mod tests {
         let _ = worker::session(&model, 16, KvType::F16).unwrap();
         let _ = worker::session(&model, 16, KvType::Q8_0).unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![Some(true)]);
+        assert_eq!(*seen_q8.lock().unwrap(), 1);
+
+        // Heads of 48 cannot have q8_0. The card then keeps f16 too, and not its larger default.
+        let sizes = made_up::Sizes { head_dim: 48, ..made_up::split() };
+        std::fs::write(&path, made_up::model(&sizes).bytes()).unwrap();
+        let mut model = Model::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        model.use_graph(&CaptureKv(seen.clone(), seen_q8.clone())).unwrap();
+        let _ = worker::session(&Arc::new(model), 16, KvType::Q8_0).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![Some(true), Some(true)]);
         assert_eq!(*seen_q8.lock().unwrap(), 1);
     }
 }
