@@ -169,7 +169,7 @@ impl MatmulOps {
         if rows == 0 || cols == 0 || n == 0 {
             return Ok(());
         }
-        let slab_only = !matmul_f16_mma::supports(ty) && matmul_f16_slab::supports(ty);
+        let slab_only = !matmul_f16_mma::supports_64(ty) && matmul_f16_slab::supports(ty);
         let use_slab = (matches!(ty, GgmlType::Q6K) && n >= SLAB_Q6K_MIN_N)
             || (matches!(ty, GgmlType::Q8_0) && n >= SLAB_Q8_0_MIN_N)
             || (slab_only && n >= SLAB_Q8_0_MIN_N);
@@ -208,7 +208,7 @@ impl MatmulOps {
         }
         if self.will_use_f16_mma(ty, cols, n) {
             self.cast_f16(stream, x, f16_scratch, cols, n)?;
-            if !matmul_f16_mma::supports(ty) || (matmul_f16_mma::supports(ty) && cols % 256 != 0) {
+            if !matmul_f16_mma::supports_64(ty) || (matmul_f16_mma::supports(ty) && cols % 256 != 0) {
                 if self.f16_slab.try_gemm_f16(stream, ty, w, f16_scratch, y, rows, cols, n)? {
                     return Ok(());
                 }
