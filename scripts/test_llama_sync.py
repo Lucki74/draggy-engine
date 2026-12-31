@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -109,6 +110,54 @@ class LlamaSyncTests(unittest.TestCase):
         self.assertEqual(failed, ["a" * 40])
         report = llama_sync.render_report("a" * 40, "b" * 40, commits, summaries, failed_count=len(failed))
         self.assertIn("Summaries: **0** | failed: **1**.", report)
+
+    def test_prompt_carries_capped_message_and_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            def git(*args: str) -> str:
+                cmd = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.com", *args]
+                return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q")
+            (repo / "src" / "models").mkdir(parents=True)
+            (repo / "src" / "models" / "big.cpp").write_text("int big;\n" * 50_000, encoding="utf-8")
+            (repo / "src" / "models" / "small.cpp").write_text("int small_marker;\n", encoding="utf-8")
+            git("add", ".")
+            (repo / "message.txt").write_text("model: add big\n\nBody marker. " + "x" * 50_000, encoding="utf-8")
+            git("commit", "-q", "-F", "message.txt")
+            files = ("src/models/big.cpp", "src/models/small.cpp")
+            commit = llama_sync.UpstreamCommit(git("rev-parse", "HEAD"), "model: add big", files)
+            prompts: list[str] = []
+
+            def fake_post(_url: str, payload: dict, _key: str) -> dict:
+                prompts.append(payload["messages"][0]["content"])
+                return {"choices": [{"message": {"content": "ok"}}], "usage": {"cost": 0.001}}
+
+            budget = llama_sync.BudgetTracker(0.05)
+            llama_sync.triage_commits(
+                [commit], "test-key", budget, post_json=fake_post, change=lambda c: llama_sync.load_change(repo, c)
+            )
+        self.assertIn("Body marker.", prompts[0])
+        self.assertIn("+int big;", prompts[0])
+        self.assertIn("+int small_marker;", prompts[0])
+        self.assertLess(len(prompts[0]), 16_000)
+
+    def test_no_call_that_could_pass_the_cap(self) -> None:
+        commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
+
+        def fake_post(_url: str, _payload: dict, _key: str) -> dict:
+            raise AssertionError("must not call LLM")
+
+        budget = llama_sync.BudgetTracker(0.0001)
+        self.assertEqual(llama_sync.triage_commits(commits, "test-key", budget, post_json=fake_post), ({}, True))
+
+    def test_report_cannot_ping_or_link(self) -> None:
+        commits = [llama_sync.UpstreamCommit("a" * 40, "model: ping @someone #12", ("src/models/bar.cpp",))]
+        summaries = {"a" * 40: "`@team`\nsee https://example.com and o/r#3"}
+        report = llama_sync.render_report("a" * 40, "b" * 40, commits, summaries)
+        self.assertIn("`model: ping @someone #12`", report)
+        self.assertIn("  - `'@team' see https://example.com and o/r#3`", report)
 
 
 if __name__ == "__main__":
