@@ -99,7 +99,7 @@ fn pre_patterns(pre: &str) -> Result<Vec<String>> {
         // llama.cpp's DEFAULT pattern set
         "default" | "" => vec![r"[\r\n]", r"\s?\p{L}+", r"\s?\p{P}+", "[一-龥ࠀ-一가-퟿]+", r"\p{N}"],
         other => {
-            return Err(Error::new(Code::MissingTokenizer, format!("pre-tokenizer '{other}' is not supported")));
+            return Err(Error::new(Code::MissingTokenizer, format!("unknown pre-tokenizer type: '{other}'")));
         }
     };
     Ok(v.into_iter().map(String::from).collect())
@@ -987,6 +987,12 @@ impl Detok {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_pre_tokenizer_is_reported_in_llama_cpps_words() {
+        // Draggy tells the user why a model doesn't load by looking for these words.
+        assert_eq!(pre_patterns("tiktoken9").unwrap_err().message, "unknown pre-tokenizer type: 'tiktoken9'");
+    }
 
     #[test]
     fn byte_table_is_bijective() {

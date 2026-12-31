@@ -12,7 +12,7 @@ mod serve;
 mod store;
 mod tui;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use infer_core::config;
 use infer_core::embed::Embedder;
 use infer_core::generate::generate;
@@ -24,6 +24,7 @@ use infer_core::threads::both;
 use infer_core::tokenizer::Detok;
 use infer_core::{Code, Error, Result};
 use progress::STDERR;
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +32,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "draggy-engine", version, about = "Local LLM inference engine")]
+#[command(name = "draggy-engine", about = "Local LLM inference engine")]
 struct Cli {
     /// Compute backend: cpu, cuda, vulkan (metal on macOS), cuda:N or vulkan:N (device index), or auto.
     /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest. It takes a number
@@ -154,7 +155,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0.02)]
         max_kl: f64,
     },
-    /// Chat with a model (full-screen UI, or line mode with --plain)
+    /// Chat with a model in a full-screen UI, or line by line
     Chat {
         /// Model file (default: the first one in the library)
         model: Option<PathBuf>,
@@ -207,6 +208,37 @@ enum DataCmd {
         #[arg(long)]
         yes: bool,
     },
+}
+
+/// The command line. Draggy reads `--help` and `--version` as llama-server's.
+fn command() -> clap::Command {
+    // It only passes the options that it finds in the help.
+    let serve = clap::Command::new("serve").disable_help_flag(true).help_template("{options}");
+    let options = serve::ServeArgs::augment_args(serve).render_help();
+    let build = option_env!("DRAGGY_BUILD").unwrap_or("0");
+    let version = format!("version: {} (build {build})", env!("CARGO_PKG_VERSION"));
+    Cli::command().version(&*version.leak()).after_help(format!("Options of serve, which also work without naming it:\n{options}"))
+}
+
+/// llama-server has no subcommands, so a command line that begins with an option means `serve`.
+fn with_serve(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let mut args: Vec<_> = args.collect();
+    let mut at = 1;
+    // Only `--backend` may come before a subcommand.
+    while let Some(word) = args.get(at).map(|word| word.as_encoded_bytes()) {
+        match word {
+            b"--backend" => at += 2,
+            _ if word.starts_with(b"--backend=") => at += 1,
+            b"-h" | b"--help" | b"-V" | b"--version" => break,
+            _ => {
+                if word.starts_with(b"-") {
+                    args.insert(at, "serve".into());
+                }
+                break;
+            }
+        }
+    }
+    args
 }
 
 fn setup_threads(n: Option<usize>) {
@@ -436,7 +468,8 @@ fn run() -> Result<()> {
     since_start();
     config::init_logging();
     mark("the log is open");
-    let cli = Cli::parse_from(serve::long_names(std::env::args_os()));
+    let matches = command().get_matches_from(serve::long_names(with_serve(std::env::args_os()).into_iter()));
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     // Only chat reads the settings, so that a broken config.json stops no other command.
     let backend = match (cli.backend, &cli.cmd) {
         (Some(b), _) => b,
@@ -783,6 +816,49 @@ mod tests {
             assert_eq!(parse(&format!("{parity}{right}")), Ok(()), "{right}");
         }
         assert_eq!(parse("draggy-engine bench m.gguf --prompt-len 0"), Err(clap::error::ErrorKind::ValueValidation));
+    }
+
+    #[test]
+    fn a_command_line_of_options_alone_means_serve() {
+        let spelled = |line: &str| with_serve(line.split(' ').map(OsString::from)).join(" ".as_ref()).into_string().unwrap();
+        for (line, meant) in [
+            ("x -m a.gguf --port 1", "x serve -m a.gguf --port 1"),
+            ("x --backend cuda -ngl 9 -m a.gguf", "x --backend cuda serve -ngl 9 -m a.gguf"),
+            ("x --backend=cuda --model=a.gguf", "x --backend=cuda serve --model=a.gguf"),
+        ] {
+            assert_eq!(spelled(line), meant);
+        }
+        for line in ["x", "x --help", "x -V", "x --version", "x chat --plain", "x --backend cuda chat", "x --backend=cpu serve -m a"] {
+            assert_eq!(spelled(line), line);
+        }
+    }
+
+    #[test]
+    fn draggy_reads_the_help_and_the_version_as_llama_servers() {
+        let help = command().render_help().to_string();
+        // Draggy takes every word like this for an option, and ignores a help with fewer than 21 of them.
+        let named: std::collections::BTreeSet<&str> = help
+            .split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+            .filter_map(|word| word.strip_prefix("--"))
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert!(named.len() >= 21, "{named:?}");
+        let served = command();
+        let known: Vec<&str> = served
+            .find_subcommand("serve")
+            .unwrap()
+            .get_arguments()
+            .chain(served.get_arguments())
+            .flat_map(|arg| arg.get_long().into_iter().chain(arg.get_all_aliases().into_iter().flatten()))
+            .chain(["help", "version"])
+            .collect();
+        let unknown: Vec<_> = named.iter().filter(|name| !known.contains(name)).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        for asked in ["model", "cache-reuse", "jinja", "min-p", "threads-batch", "ubatch-size", "embedding"] {
+            assert!(named.contains(asked), "{asked}");
+        }
+        let version = command().render_version();
+        assert!(version.contains("version: ") && version.contains("(build "), "{version}");
     }
 
     #[test]

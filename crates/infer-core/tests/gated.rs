@@ -373,6 +373,14 @@ fn refusal(g: &Gguf, what: &str) -> Error {
 const TYPES: [Named; 3] = [("minicpm5_moe.", minicpm5), ("lfm3.", lfm3), ("muse-glimmer.", muse)];
 
 #[test]
+fn an_unknown_architecture_is_reported_in_llama_cpps_words() {
+    let mut g = lfm3();
+    g.set("general.architecture", Meta::Str("mamba9".into()));
+    // Draggy tells the user why a model doesn't load by looking for these words.
+    assert_eq!(refusal(&g, "mamba9").message, "unknown model architecture: 'mamba9'");
+}
+
+#[test]
 fn unknown_settings_and_weights_are_refused() {
     for (arch, whole) in TYPES {
         for (key, v) in [

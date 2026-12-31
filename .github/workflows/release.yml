@@ -30,7 +30,9 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       # No build cache here, so that a release is built from the sources alone.
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p infer-cli
+      # `--version` prints the number of the tag, b-12 as build 12.
+      - run: DRAGGY_BUILD="${GITHUB_REF_NAME#b-}" cargo build --release --locked --target ${{ matrix.target }} -p infer-cli
+        shell: bash
       - name: Package
         shell: bash
         run: |

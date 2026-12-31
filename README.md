@@ -59,6 +59,8 @@ There's also a server for your own programs. It speaks the same format as llama.
 ./target/release/draggy-engine serve -m model.gguf --port 8080 -c 4096
 ```
 
+The word `serve` can be left out, so a program that starts `llama-server` with options can start the engine the same way.
+
 With a Nomic Embed or ModernBERT embedding model and `--embedding`, the server turns texts into vectors for search by meaning.
 
 The engine has no `q4_0` cache. If you start the server with `--cache-type-k q4_0 --cache-type-v q4_0`, it uses `q8_0`, which takes almost twice the memory, so you may get a smaller context than you asked for.
