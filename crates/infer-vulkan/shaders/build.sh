@@ -49,7 +49,7 @@ kv="-DDRAGGY_KV_STORE=1 -DD_TYPE=float16_t"
             c mat_vec_f32$w$d mul_mat_vec.comp $mv -DDATA_A_F32=1 $b32 $to
         done
     done
-    for t in q4_k q6_k; do
+    for t in q4_k q6_k q8_0 q5_k; do
         T=$(echo $t | tr a-z A-Z)
         for s in "" _half; do
             a="$cm2 -DDATA_A_$T=1 -DACC_TYPE=float -DACC_TYPEV2=vec2 -DACC_TYPE_VEC4=vec4"
