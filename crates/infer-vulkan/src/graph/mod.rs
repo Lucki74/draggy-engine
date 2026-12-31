@@ -738,7 +738,7 @@ impl Net {
         t.float_matrix &= attention_bytes(d.head_dim as u32, !t.direct_reads) <= t.shared_bytes;
         // Without float matrices attention works in pieces of 32.
         let shape_ok = d.head_dim % if t.float_matrix { 16 } else { 32 } == 0
-            && (32..=128).contains(&d.head_dim)
+            && (32..=256).contains(&d.head_dim)
             && d.n_head % d.n_head_kv == 0
             && (2..=16).contains(&(d.n_head / d.n_head_kv));
         if !shape_ok {
