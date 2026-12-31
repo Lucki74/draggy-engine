@@ -187,6 +187,9 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
     if args.cache_type_k == NO_CACHE_OF {
         say(format_args!("there is no q4_0 cache, so it is q8_0, which takes almost twice the memory"));
     }
+    if matches!(kv, KvType::Q8_0) && crate::runs_on().is_some_and(|(name, offload)| name.starts_with("cuda") && offload.is_none()) {
+        say(format_args!("CUDA graph keeps its default KV precision for q8_0; use -ctk f16 for f16 KV"));
+    }
     if args.parallel > 1 && !args.embedding {
         return Err(Error::new(Code::Unsupported, "one reply is written at a time: use --parallel 1"));
     }
@@ -212,6 +215,8 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
     let s = server.clone();
     std::thread::Builder::new().name("accept".into()).spawn(move || s.accept(listener))?;
     say(format_args!("listening on http://{}", server.address));
+    // Draggy follows the load by llama-server's lines, so this one and the ones after it are worded like them.
+    say(format_args!("srv    load_model: loading model '{}'", server.path));
     let end = match &server.embeddings {
         Some(embeddings) => embeddings.work(&args),
         None => server.work(&args, kv, on_cpu, load),
@@ -396,7 +401,12 @@ impl Server {
         // One model marks its reasoning in one way, whichever template a request uses.
         let marks = [&renderer, &tool_renderer].into_iter().flatten().find_map(|r| Marks::of(r.template().source())).unwrap_or(&MARKS[0]);
         let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, tool_renderer, format: format.clone() };
-        say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
+        if on_card {
+            // llama.cpp counts the output layer as one more.
+            let layers = model.hp.n_layer + 1;
+            say(format_args!("load_tensors: offloaded {layers}/{layers} layers to GPU"));
+        }
+        say(format_args!("srv    load_model: model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
         worker::run(model, sess, kv, format.as_deref(), marks, args.draft.unwrap_or_else(draft_setting), &self.queue)
     }
@@ -1547,5 +1557,62 @@ mod tests {
         assert!(answer.join().is_err());
         let end = client.read(&mut [0]).or_else(|e| if e.kind() == io::ErrorKind::ConnectionReset { Ok(0) } else { Err(e) });
         assert_eq!(end.expect("the server closes the connection"), 0);
+    }
+
+    #[test]
+    fn ctk_f16_forwards_f16_kv_hint_without_env() {
+        #[derive(Clone)]
+        struct CaptureKv(Arc<Mutex<Vec<Option<bool>>>>);
+        struct DummySession;
+        impl GraphSession for DummySession {
+            fn max_batch(&self, _: bool) -> usize {
+                64
+            }
+            fn input(&mut self, _: usize) -> &mut [f32] {
+                &mut []
+            }
+            fn forward(&mut self, _: usize, _: usize, _: bool, _: &mut Vec<f32>, _: &mut Experts) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn stats(&self) -> GraphStats {
+                GraphStats::default()
+            }
+            fn set_timing(&mut self, _: Timing) {}
+            fn take_times(&mut self) -> Vec<StepTime> {
+                Vec::new()
+            }
+        }
+        impl GraphDevice for CaptureKv {
+            fn load(&self, _: &Decoder) -> std::result::Result<Arc<dyn GraphModel>, LoadError> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        impl GraphModel for CaptureKv {
+            fn name(&self) -> String {
+                "capture-kv".into()
+            }
+            fn session(&self, _: usize) -> std::result::Result<Box<dyn GraphSession>, String> {
+                self.session_with_f16_kv(0, None)
+            }
+            fn session_with_f16_kv(&self, _: usize, f16_kv: Option<bool>) -> std::result::Result<Box<dyn GraphSession>, String> {
+                self.0.lock().unwrap().push(f16_kv);
+                Ok(Box::new(DummySession))
+            }
+            fn measure_kernels(&self) -> std::result::Result<Vec<StepTime>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let name = format!("draggy-engine-ctk-{}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, tiny::model_file()).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut model = Model::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        model.use_graph(&CaptureKv(seen.clone())).unwrap();
+        let model = Arc::new(model);
+        let _ = worker::session(&model, 16, KvType::F16).unwrap();
+        let _ = worker::session(&model, 16, KvType::Q8_0).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![Some(true), None]);
     }
 }

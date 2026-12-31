@@ -539,7 +539,7 @@ fn cards_from_nvidia_use_the_usual_kernels_for_other_types() {
     if no_gpu() {
         return;
     }
-    let file = TestModel::new("usual", Shape { types: [[Q8_0; 7], [F32; 7]], output: Some(BF16), ..SHAPE });
+    let file = TestModel::new("usual", Shape { types: [[F32; 7], [BF16; 7]], output: Some(BF16), ..SHAPE });
     let mut m = Model::load(&file.0).unwrap();
     let name = m.use_graph(open(Without { nv_hardware: true, background: true, ..Without::default() }).unwrap().as_ref()).unwrap();
     assert!(!name.contains("workgroup matrices"), "{name}");

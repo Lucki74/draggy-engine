@@ -766,7 +766,7 @@ impl Meta {
             "llama" | "mistral" | "mistral3" | "granite" | "granitemoe" | "cohere2" | "minicpm" | "muse-glimmer" => RopeStyle::Norm,
             "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp" | "gemma2" | "gemma3" | "gemma4" | "phi3"
             | "minicpm5_moe" | "lfm3" | "nemochonk" => RopeStyle::Neox,
-            other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported"))),
+            other => return Err(Error::new(Code::UnsupportedArch, format!("unknown model architecture: '{other}'"))),
         };
         known::plain_weights(g)?;
         let k = |s: &str| format!("{arch}.{s}");
@@ -986,7 +986,7 @@ impl Meta {
         let model_type = cfg.get("model_type").and_then(|v| v.as_str()).ok_or_else(|| bad("model_type missing"))?;
         let arch = match model_type {
             "llama" | "mistral" | "qwen2" | "qwen3" => model_type,
-            other => return Err(Error::new(Code::UnsupportedArch, format!("architecture '{other}' is not supported for safetensors"))),
+            other => return Err(Error::new(Code::UnsupportedArch, format!("unknown model architecture: '{other}' for safetensors"))),
         };
         let n_embd = u("hidden_size")?.ok_or_else(|| bad("hidden_size missing"))?;
         let n_head = u("num_attention_heads")?.ok_or_else(|| bad("num_attention_heads missing"))?;
@@ -1879,19 +1879,24 @@ impl Session {
 
     /// Like `new` with a chosen cache type, if the model can have it.
     pub fn with_kv(model: Arc<Model>, n_ctx: usize, kv: KvType) -> Session {
-        Session::build(model, n_ctx, kv, false)
+        Session::build(model, n_ctx, kv, false, None)
+    }
+
+    /// Like `with_kv` while forwarding an explicit `f16` KV cache override to whole-token graph backends.
+    pub fn with_f16_kv(model: Arc<Model>, n_ctx: usize, kv: KvType, f16_kv: Option<bool>) -> Session {
+        Session::build(model, n_ctx, kv, false, f16_kv)
     }
 
     /// Like `new` for a text that is evaluated in long batches, and that `truncate` can cut anywhere. Other sessions keep
     /// only the last tokens in the layers of Gemma 4 with a window, and take batches of up to 512 tokens there.
     pub fn whole(model: Arc<Model>, n_ctx: usize) -> Session {
-        Session::build(model, n_ctx, KvType::from_env(), true)
+        Session::build(model, n_ctx, KvType::from_env(), true, None)
     }
 
-    fn build(model: Arc<Model>, n_ctx: usize, kv: KvType, whole: bool) -> Session {
+    fn build(model: Arc<Model>, n_ctx: usize, kv: KvType, whole: bool, f16_kv: Option<bool>) -> Session {
         let hp = &model.hp;
         let kv = model.kv_type(kv);
-        let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
+        let graph = model.graph.as_ref().map(|g| g.session_with_f16_kv(n_ctx, f16_kv));
         let on_card = graph.is_some();
         let windows = model.gemma4.as_ref().filter(|_| !on_card && !whole).and_then(|g| g.windows(n_ctx));
         let rows = |cached: bool| if cached && !on_card { n_ctx } else { 0 };

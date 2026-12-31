@@ -829,7 +829,7 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/spv");
         let files = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
         let kernels: Vec<_> = files.filter(|p| p.file_stem().unwrap().to_str().unwrap().starts_with("mat_nv")).collect();
-        assert_eq!(kernels.len(), 12);
+        assert_eq!(kernels.len(), 24);
         for p in kernels {
             let whole = words(&std::fs::read(&p).unwrap());
             let plain = without_decode_vector(&whole);

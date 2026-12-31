@@ -148,18 +148,18 @@ struct Tiles {
 
 impl Tiles {
     /// Compiles the tiles for weights of these types.
-    fn new(gpu: &Arc<Gpu>, t: &Traits, types: &[GgmlType], threads: usize, stop: &AtomicBool) -> Result<Tiles, String> {
+    fn new(gpu: &Arc<Gpu>, t: &Traits, types: &[GgmlType], q8_nv: bool, threads: usize, stop: &AtomicBool) -> Result<Tiles, String> {
         let list = List::new(gpu, t);
-        let tiles = Tiles::listed(&list, types)?;
+        let tiles = Tiles::listed(&list, types, q8_nv)?;
         // The largest tiles first, as they take longest to compile.
         list.kernels.borrow_mut().sort_by_key(|(k, _)| std::cmp::Reverse(k.consts[1] * k.consts[2]));
         list.compile(threads, stop)?;
         Ok(tiles)
     }
 
-    fn listed(list: &List, types: &[GgmlType]) -> Result<Tiles, String> {
+    fn listed(list: &List, types: &[GgmlType], q8_nv: bool) -> Result<Tiles, String> {
         let make: &Make = &|spv, bindings, push, subgroup, consts| list.add(spv, bindings, push, subgroup, consts);
-        let by_type = types.iter().map(|ty| Ok((*ty, Kernels::tiles(list.t, *ty, make)?))).collect::<Result<_, String>>()?;
+        let by_type = types.iter().map(|ty| Ok((*ty, Kernels::tiles(list.t, *ty, q8_nv, make)?))).collect::<Result<_, String>>()?;
         Ok(Tiles { traits: list.t.clone(), by_type })
     }
 
@@ -259,7 +259,12 @@ fn vector_kind(t: &Traits, ty: GgmlType, rows: usize, cols: usize) -> VectorKind
 
 /// Whether there are `mat_nv` kernels for weights of this type.
 fn has_nv_tiles(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
+}
+
+/// Whether `ty` uses `mat_nv` for the current model (`Q8_0` stays on non-NV tiles for hyper-connections and linear attention).
+fn uses_nv_tiles(ty: GgmlType, q8_nv: bool) -> bool {
+    has_nv_tiles(ty) && (ty != GgmlType::Q8_0 || q8_nv)
 }
 
 /// The kernels of a kind for `n` tokens: a product, and one that goes to the cache.
@@ -393,7 +398,7 @@ impl Kernels {
             glu: make(if extras.gelu { spv!("geglu") } else { spv!("swiglu") }, 3, 27, 0, &[])?,
             ngrams: if extras.ngrams { Some(ngrams::Kernels::new(make)?) } else { None },
             add: make(spv!("add"), 3, 29, 0, &[1])?,
-            tiles: Tiles::listed(&list, &types(mats))?,
+            tiles: Tiles::listed(&list, &types(mats), extras.streams <= 1 && extras.linear.is_none())?,
             vectors,
         };
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -403,11 +408,16 @@ impl Kernels {
 
     /// The tiles of `mat_nv` kernels, with llama.cpp's sizes.
     fn nv_tiles(t: &Traits, ty: GgmlType, make: &Make) -> Result<Vec<Tile>, String> {
-        let [mul, mul_add, mul_kv] = match (ty == GgmlType::Q6K, t.half_sums) {
-            (false, true) => [spv!("mat_nv_q4_k_half"), spv!("mat_nv_q4_k_half_add"), spv!("mat_nv_q4_k_half_kv")],
-            (true, true) => [spv!("mat_nv_q6_k_half"), spv!("mat_nv_q6_k_half_add"), spv!("mat_nv_q6_k_half_kv")],
-            (false, false) => [spv!("mat_nv_q4_k"), spv!("mat_nv_q4_k_add"), spv!("mat_nv_q4_k_kv")],
-            (true, false) => [spv!("mat_nv_q6_k"), spv!("mat_nv_q6_k_add"), spv!("mat_nv_q6_k_kv")],
+        let [mul, mul_add, mul_kv] = match (ty, t.half_sums) {
+            (GgmlType::Q4K, true) => [spv!("mat_nv_q4_k_half"), spv!("mat_nv_q4_k_half_add"), spv!("mat_nv_q4_k_half_kv")],
+            (GgmlType::Q5K, true) => [spv!("mat_nv_q5_k_half"), spv!("mat_nv_q5_k_half_add"), spv!("mat_nv_q5_k_half_kv")],
+            (GgmlType::Q6K, true) => [spv!("mat_nv_q6_k_half"), spv!("mat_nv_q6_k_half_add"), spv!("mat_nv_q6_k_half_kv")],
+            (GgmlType::Q8_0, true) => [spv!("mat_nv_q8_0_half"), spv!("mat_nv_q8_0_half_add"), spv!("mat_nv_q8_0_half_kv")],
+            (GgmlType::Q4K, false) => [spv!("mat_nv_q4_k"), spv!("mat_nv_q4_k_add"), spv!("mat_nv_q4_k_kv")],
+            (GgmlType::Q5K, false) => [spv!("mat_nv_q5_k"), spv!("mat_nv_q5_k_add"), spv!("mat_nv_q5_k_kv")],
+            (GgmlType::Q6K, false) => [spv!("mat_nv_q6_k"), spv!("mat_nv_q6_k_add"), spv!("mat_nv_q6_k_kv")],
+            (GgmlType::Q8_0, false) => [spv!("mat_nv_q8_0"), spv!("mat_nv_q8_0_add"), spv!("mat_nv_q8_0_kv")],
+            (o, _) => return Err(format!("the whole-token graph has no mat_nv kernels for {} weights", o.name())),
         };
         // Invocations, rows, tokens, depth, and whether a last column of few tokens uses smaller matrices. After those,
         // the activations are aligned to 16 bytes, and the subgroup size.
@@ -428,8 +438,8 @@ impl Kernels {
             .collect()
     }
 
-    fn tiles(t: &Traits, ty: GgmlType, make: &Make) -> Result<Vec<Tile>, String> {
-        if t.nv_matrix && has_nv_tiles(ty) {
+    fn tiles(t: &Traits, ty: GgmlType, q8_nv: bool, make: &Make) -> Result<Vec<Tile>, String> {
+        if t.nv_matrix && uses_nv_tiles(ty, q8_nv) {
             return Kernels::nv_tiles(t, ty, make);
         }
         let floats = matches!(ty, GgmlType::F32 | GgmlType::Bf16);
@@ -738,7 +748,7 @@ impl Net {
         t.float_matrix &= attention_bytes(d.head_dim as u32, !t.direct_reads) <= t.shared_bytes;
         // Without float matrices attention works in pieces of 32.
         let shape_ok = d.head_dim % if t.float_matrix { 16 } else { 32 } == 0
-            && (32..=128).contains(&d.head_dim)
+            && (32..=256).contains(&d.head_dim)
             && d.n_head % d.n_head_kv == 0
             && (2..=16).contains(&(d.n_head / d.n_head_kv));
         if !shape_ok {
@@ -792,11 +802,13 @@ impl Net {
             ngrams: d.layers.iter().any(|l| matches!(&l.mixer, DecoderMixer::Linear(l) if l.ngrams.is_some())),
         };
         let start = Instant::now();
-        let special =
-            (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| has_nv_tiles(m.0))).then(|| Traits { nv_matrix: true, ..t.clone() });
+        // Q8_0 mat_nv rounds weights to f16 (hurting hyper-connections) and caps small vector passes at 4 (linear tests 5).
+        let q8_nv = extras.streams <= 1 && extras.linear.is_none();
+        let special = (std::mem::take(&mut t.nv_matrix) && mats.iter().any(|m| uses_nv_tiles(m.0, q8_nv)))
+            .then(|| Traits { nv_matrix: true, ..t.clone() });
         let kernels = Kernels::new(gpu, &t, d.head_dim as u32, share, extras, &d.views, &mats)?;
         log::debug!("kernels: {} ms to compile with {}", start.elapsed().as_millis(), t.matrices());
-        let late = special.map(|t| Late::start(gpu, &t, types(&mats))).transpose()?;
+        let late = special.map(|t| Late::start(gpu, &t, types(&mats), q8_nv)).transpose()?;
 
         let mut p = Packer { gpu, left: 0, buf: None, weights: Vec::new() };
         let sizes = d.layers.iter().flat_map(|l| {
@@ -1681,7 +1693,7 @@ mod tests {
         let tiles = |ty, long_tiles, shared_bytes, invocations| {
             let t = Traits { nv_matrix: false, int_matrix: true, long_tiles, shared_bytes, invocations, ..gpu.traits.clone() };
             let list = List::new(&gpu, &t);
-            let sizes = Tiles::listed(&list, &[ty])?.by_type[&ty].iter().map(|t| (t.rows, t.tokens)).collect::<Vec<_>>();
+            let sizes = Tiles::listed(&list, &[ty], true)?.by_type[&ty].iter().map(|t| (t.rows, t.tokens)).collect::<Vec<_>>();
             let short = list.kernels.borrow().iter().filter(|(k, _)| k.name.contains("_short")).count();
             Ok::<_, String>((sizes, short))
         };
@@ -1753,5 +1765,16 @@ mod tests {
         assert!(count.iter().all(|c| c.load(Ordering::Relaxed) == 1));
         let broken = |stop: &AtomicBool| share_out(100, stop, || (), |(), i| if i == 7 { Err("cannot read".into()) } else { Ok(()) });
         assert_eq!(copy_beside_check(broken, || Ok(())), Err("cannot read".into()));
+    }
+
+    #[test]
+    fn q8_nv_gate_excludes_only_q8_0() {
+        assert!(!uses_nv_tiles(GgmlType::Q8_0, false));
+        assert!(uses_nv_tiles(GgmlType::Q8_0, true));
+        assert!(uses_nv_tiles(GgmlType::Q4K, false));
+        assert!(uses_nv_tiles(GgmlType::Q5K, false));
+        assert!(uses_nv_tiles(GgmlType::Q6K, false));
+        assert!(!uses_nv_tiles(GgmlType::Bf16, true));
+        assert!(!uses_nv_tiles(GgmlType::F32, true));
     }
 }

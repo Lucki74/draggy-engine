@@ -3,8 +3,8 @@
 //!
 //! Geometry (fits in `< 48 KiB` dynamic shared memory with zero `cuFuncSetAttribute`):
 //! - `4` warps (`128` threads/CTA), `Br = 64` rows/CTA (`16` Q-rows/warp).
-//! - Packs `G = n_head / n_head_kv` GQA heads into `Br` when `G <= 16` and `64 % G == 0`
-//!   (Llama 3.2 1B `G=4` -> `16` query tokens x `4` heads share one `K/V` tile).
+//! - Packs `G = n_head / n_head_kv` GQA heads into `Br` for any `G` in `1..=16`
+//!   (Llama 3.2 1B `G=4` -> `16` tokens x `4` heads; SmolLM2 `G=3` -> `21` tokens x `3` heads).
 //! - `head_dim = 64`: `Bc = 64`, `Q` in registers (`16` `.b32`), `K/V` in smem (`18 KiB`, 2-stage `cp.async` `36 KiB` for `f16`).
 //! - `head_dim = 128`: `Bc = 32`, `Q/K/V` in smem (`34 KiB`, 2-stage `cp.async` `48 KiB` for `f16`).
 //! - `head_dim = 256`: `Bc = 16`, `Q/K/V` in smem (`48 KiB`, exact fit with zero `cuFuncSetAttribute`).
@@ -48,7 +48,7 @@ pub fn supports(p: &AttnParams) -> bool {
         return false;
     }
     let g = p.n_head / p.n_head_kv;
-    g <= 16 && BR.is_multiple_of(g)
+    (1..=16).contains(&g)
 }
 
 /// Queries the compute capability (`major * 10 + minor`) of the current CUDA context's device.
@@ -338,10 +338,10 @@ pub fn ptx_fa2(f16_kv: bool, head_dim: u32) -> String {
     shr.u32 %r12, %r11, 2;        // gid (0..7)
     and.b32 %r13, %r11, 3;        // tid_g (0..3)
 
-    div.u32 %r14, %r1, %r2;       // G (power of 2 in 1..16)
-    sub.u32 %r15, %r14, 1;        // g_mask = G - 1
-    // q_per_cta = 64 / G
+    div.u32 %r14, %r1, %r2;       // G (any integer in 1..=16)
+    // q_per_cta = 64 / G; active_rows = q_per_cta * G (guards tail rows when 64 % G != 0).
     div.u32 %r16, 64, %r14;
+    mul.lo.u32 %r15, %r16, %r14;  // active_rows (<= 64)
     mul.lo.u32 %r17, %r7, %r16;   // q_tok_min for this CTA
     add.u32 %r18, %r17, %r16;
     sub.u32 %r18, %r18, 1;
@@ -364,14 +364,14 @@ pub fn ptx_fa2(f16_kv: bool, head_dim: u32) -> String {
     div.u32 %r26, %r25, %r14;     // q_tok_local0
     add.u32 %r26, %r17, %r26;     // q_tok0
     add.u32 %r27, %r3, %r26;      // q_pos0
-    and.b32 %r28, %r25, %r15;     // g0
+    rem.u32 %r28, %r25, %r14;     // g0
     add.u32 %r28, %r22, %r28;     // h0
 
     add.u32 %r29, %r25, 8;        // local_r1
     div.u32 %r30, %r29, %r14;     // q_tok_local1
     add.u32 %r30, %r17, %r30;     // q_tok1
     add.u32 %r31, %r3, %r30;      // q_pos1
-    and.b32 %r32, %r29, %r15;     // g1
+    rem.u32 %r32, %r29, %r14;     // g1
     add.u32 %r32, %r22, %r32;     // h1
 
     // k_start = (window > 0 && q_min_pos + 1 > window) ? ((q_min_pos + 1 - window) & ~(Bc-1)) : 0
@@ -406,14 +406,16 @@ KSTART_DONE:
     shl.b32 %r37, %r37, 3;\n\
     div.u32 %r38, %r36, %r14;\n\
     add.u32 %r38, %r17, %r38;\n\
-    and.b32 %r39, %r36, %r15;\n\
+    rem.u32 %r39, %r36, %r14;\n\
     add.u32 %r39, %r22, %r39;\n\
     mul.lo.u32 %r40, %r36, {stride_b};\n\
     shl.b32 %r41, %r37, 1;\n\
     add.u32 %r40, %r40, %r41;\n\
     cvt.u64.u32 %rd5, %r40;\n\
     add.u64 %rd5, %rd20, %rd5;\n\
-    setp.lt.u32 %p1, %r38, %r6;\n\
+    setp.lt.u32 %p1, %r36, %r15;\n\
+    setp.lt.u32 %p10, %r38, %r6;\n\
+    and.pred %p1, %p1, %p10;\n\
     @!%p1 bra Q_ZERO_{it};\n\
     mad.lo.u32 %r40, %r38, %r1, %r39;\n\
     shl.b32 %r40, %r40, {d_shift};\n\
@@ -845,7 +847,9 @@ K_DONE:\n\
     rcp.rn.f32 %f{f_a1}, %f{f_a1};\n\
     @!%p5 mov.f32 %f{f_a1}, 0f00000000;\n\
 \n\
-    setp.lt.u32 %p6, %r26, %r6;\n\
+    setp.lt.u32 %p6, %r25, %r15;\n\
+    setp.lt.u32 %p10, %r26, %r6;\n\
+    and.pred %p6, %p6, %p10;\n\
     @!%p6 bra ST_R1;\n\
     mad.lo.u32 %r40, %r26, %r1, %r28;\n\
     shl.b32 %r40, %r40, {d_shift};\n\
@@ -869,7 +873,9 @@ K_DONE:\n\
     let _ = writeln!(
         s,
         "ST_R1:\n\
-    setp.lt.u32 %p7, %r30, %r6;\n\
+    setp.lt.u32 %p7, %r29, %r15;\n\
+    setp.lt.u32 %p10, %r30, %r6;\n\
+    and.pred %p7, %p7, %p10;\n\
     @!%p7 bra DONE;\n\
     mad.lo.u32 %r40, %r30, %r1, %r32;\n\
     shl.b32 %r40, %r40, {d_shift};\n\
@@ -927,6 +933,10 @@ mod tests {
         assert!(supports(&AttnParams { head_dim: 256, ..base }));
         assert!(supports(&AttnParams { n_head: 8, n_head_kv: 8, ..base })); // G=1
         assert!(supports(&AttnParams { n_head: 16, n_head_kv: 2, ..base })); // G=8
+        assert!(supports(&AttnParams { n_head: 9, n_head_kv: 3, ..base })); // G=3 (SmolLM2)
+        assert!(supports(&AttnParams { n_head: 15, n_head_kv: 3, ..base })); // G=5
+        assert!(supports(&AttnParams { n_head: 12, n_head_kv: 2, ..base })); // G=6
+        assert!(supports(&AttnParams { n_head: 14, n_head_kv: 2, ..base })); // G=7
         assert!(!supports(&AttnParams { n: 15, ..base }));
         assert!(!supports(&AttnParams { gated: true, ..base }));
         assert!(!supports(&AttnParams { attn_softcap: 30.0, ..base }));
@@ -1020,6 +1030,11 @@ mod tests {
                     (true, 256, 4, 1, 0, 64, 128, 0),
                     (false, 256, 4, 1, 17, 129, 192, 64),
                     (true, 256, 4, 1, 0, 512, 512, 0),
+                    (false, 64, 3, 3, 0, 64, 128, 0),
+                    (true, 64, 3, 3, 17, 129, 256, 0),
+                    (false, 64, 5, 2, 0, 65, 128, 0),
+                    (true, 128, 6, 2, 0, 33, 64, 0),
+                    (false, 128, 7, 1, 9, 45, 64, 0),
                 ] {
                     let n_head = n_head_kv * g;
                     let qd = n_head * d;

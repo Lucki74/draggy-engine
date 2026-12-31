@@ -123,7 +123,7 @@ fn files_that_dont_belong_together_are_refused() {
     std::fs::remove_file(&files[1]).unwrap();
     let e = refusal(&first);
     assert_eq!(e.code, Code::NotFound);
-    assert!(e.to_string().contains("file 2 of 3 of the model (m-00002-of-00003.gguf)"), "{e}");
+    assert!(e.to_string().contains("shard 2 of 3 of the model (m-00002-of-00003.gguf): file not found"), "{e}");
 }
 
 #[test]

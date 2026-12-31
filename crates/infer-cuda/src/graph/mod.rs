@@ -14,7 +14,7 @@ pub mod ops;
 pub mod timing;
 
 use crate::ptx;
-use attention::{kv_total_bytes, AttentionOps, AttnParams, KvCache};
+use attention::{kv_total_bytes_for, AttentionOps, AttnParams, KvCache};
 use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, DoneEvent, GraphApi, PinnedBuf, Stream, ALIGN};
 use capture::{CapturedDecode, DeviceScalarU32, GraphCaptureApi};
 use infer_core::graph::{
@@ -289,6 +289,7 @@ struct LoadedModel {
     gemv_fused: gemv::GemvFast,
     use_fused_gemv: bool,
     use_gemv_add: bool,
+    use_fused_add_norm: bool,
     use_fused_prefill_glu: bool,
     use_fused_rope: bool,
     n_embd: usize,
@@ -456,6 +457,7 @@ impl GraphDevice for CudaGraphDevice {
             let gemv_fused = gemv::GemvFast::new(self.api.clone());
             let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
             let use_gemv_add = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_GEMV_ADD").is_none();
+            let use_fused_add_norm = use_gemv_add && dec.n_embd % 4 == 0 && std::env::var_os("DRAGGY_CUDA_NO_FUSED_ADD_NORM").is_none();
             let use_fused_prefill_glu = f16_mma_glu.is_available() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_PREFILL_GLU").is_none();
             let use_fused_rope = std::env::var_os("DRAGGY_CUDA_NO_FUSED_ROPE").is_none();
             let capture_api = if std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
@@ -494,6 +496,7 @@ impl GraphDevice for CudaGraphDevice {
                 gemv_fused,
                 use_fused_gemv,
                 use_gemv_add,
+                use_fused_add_norm,
                 use_fused_prefill_glu,
                 use_fused_rope,
                 n_embd: dec.n_embd,
@@ -526,8 +529,13 @@ impl GraphModel for ModelHandle {
     }
 
     fn session(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String> {
+        self.session_with_f16_kv(n_ctx, None)
+    }
+
+    fn session_with_f16_kv(&self, n_ctx: usize, f16_kv: Option<bool>) -> Result<Box<dyn GraphSession>, String> {
         let m = &self.0;
-        let kv_need = kv_total_bytes(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim).ok_or("KV cache size overflow")?;
+        let f16 = f16_kv.unwrap_or_else(attention::use_f16_kv);
+        let kv_need = kv_total_bytes_for(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16).ok_or("KV cache size overflow")?;
         let qd = m.n_head * m.head_dim;
         let kvd = m.n_head_kv * m.head_dim;
         let ov = std::env::var("DRAGGY_CUDA_MAX_BATCH").ok();
@@ -538,9 +546,9 @@ impl GraphModel for ModelHandle {
             if (m.api.ctx_set_current)(m.ctx.raw) != 0 {
                 return Err("cuCtxSetCurrent failed".into());
             }
-            let mut pool = DevPool::new(m.api.clone(), m.ctx.raw, need)?;
+            let mut pool = DevPool::new(m.api.clone(), m.ctx.raw, need + 512)?;
             let stream = Stream::new(m.api.clone(), m.ctx.raw)?;
-            let kv = KvCache::new(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)?;
+            let kv = KvCache::new_with_dtype(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16)?;
             let alloc = |p: &mut DevPool, b: usize| p.alloc(b).ok_or_else(|| "out of VRAM allocating scratch".to_string());
             let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, logits, q8, x_f16) = (
                 alloc(&mut pool, scratch[0])?,
@@ -557,6 +565,10 @@ impl GraphModel for ModelHandle {
                 alloc(&mut pool, scratch[11])?,
                 alloc(&mut pool, scratch[12])?,
             );
+            let norm_ctr = alloc(&mut pool, 4)?;
+            let norm_ss = alloc(&mut pool, 4)?;
+            stream.htod_async(norm_ctr, &0u32.to_le_bytes())?;
+            stream.htod_async(norm_ss, &0f32.to_le_bytes())?;
             let d_pos = DeviceScalarU32::new(&mut pool).ok_or_else(|| "out of VRAM allocating d_pos".to_string())?;
             let use_polling = std::env::var_os("DRAGGY_CUDA_NO_POLLING").is_none();
             let done_event = if use_polling { DoneEvent::new(m.api.clone(), m.ctx.raw) } else { None };
@@ -594,6 +606,8 @@ impl GraphModel for ModelHandle {
                 logits,
                 q8,
                 x_f16,
+                norm_ctr,
+                norm_ss,
                 max_batch,
                 host_in,
                 stats: GraphStats::default(),
@@ -642,6 +656,8 @@ struct CudaGraphSession {
     logits: DevPtr,
     q8: DevPtr,
     x_f16: DevPtr,
+    norm_ctr: DevPtr,
+    norm_ss: DevPtr,
     max_batch: usize,
     host_in: Vec<f32>,
     stats: GraphStats,
@@ -700,6 +716,7 @@ impl GraphSession for CudaGraphSession {
                 let d_pos_ptr = self.d_pos.ptr();
                 let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, q8) =
                     (self.x, self.norm, self.q, self.k, self.v, self.attn_out, self.proj, self.gate, self.up, self.ffn_mid, self.q8);
+                let (norm_ctr, norm_ss) = (self.norm_ctr, self.norm_ss);
                 let pin_logits = self.pinned_logits.as_mut().map(|p| p.as_mut_slice());
                 let want_cap_dtoh = pin_logits.is_some();
                 let want_cap_htod =
@@ -742,7 +759,7 @@ impl GraphSession for CudaGraphSession {
                             let view = &m.views[l.view];
                             let (kc, vc) = kv.layer(li).ok_or("missing KV cache layer")?;
                             if m.use_fused_rope {
-                                m.attn.launch_rope_qkv_kv_write_dpos(
+                                m.attn.launch_rope_qkv_kv_write_dpos_with(
                                     stream,
                                     q,
                                     k,
@@ -757,6 +774,7 @@ impl GraphSession for CudaGraphSession {
                                     d_pos_ptr,
                                     view.rope_mscale,
                                     m.halves,
+                                    kv.is_f16(),
                                 )?;
                             } else {
                                 m.ops.launch_rope_dpos(
@@ -771,7 +789,7 @@ impl GraphSession for CudaGraphSession {
                                     m.halves,
                                     1,
                                 )?;
-                                m.attn.launch_rope_kv_write_dpos(
+                                m.attn.launch_rope_kv_write_dpos_with(
                                     stream,
                                     k,
                                     v,
@@ -785,9 +803,10 @@ impl GraphSession for CudaGraphSession {
                                     view.rope_mscale,
                                     m.halves,
                                     1,
+                                    kv.is_f16(),
                                 )?;
                             }
-                            m.attn.launch_gqa_dpos(
+                            m.attn.launch_gqa_dpos_with(
                                 stream,
                                 q,
                                 kc,
@@ -806,12 +825,18 @@ impl GraphSession for CudaGraphSession {
                                     window: view.window,
                                     gated: false,
                                 },
+                                kv.is_f16(),
                             )?;
                             let wo_add = m.use_gemv_add
                                 && l.attn_post_norm.is_none()
                                 && gemv::supports(l.wo.ty)
                                 && ptx::kernel(l.wo.ty).is_some_and(|k| l.wo.cols % k.be == 0);
-                            if wo_add {
+                            if wo_add && m.use_fused_add_norm {
+                                m.gemv_fused.launch_add_rmsnorm(
+                                    stream, l.wo.ty, l.wo.ptr, attn_out, x, l.wo.rows, l.wo.cols, l.ffn_norm, norm, norm_ctr, norm_ss,
+                                    m.eps,
+                                )?;
+                            } else if wo_add {
                                 m.gemv_fused.launch_add(stream, l.wo.ty, l.wo.ptr, attn_out, x, l.wo.rows, l.wo.cols)?;
                                 m.ops.launch_rmsnorm(stream, x, l.ffn_norm, norm, d as u32, m.eps, 1)?;
                             } else {
@@ -849,7 +874,22 @@ impl GraphSession for CudaGraphSession {
                                 && l.ffn_post_norm.is_none()
                                 && gemv::supports(l.down.ty)
                                 && ptx::kernel(l.down.ty).is_some_and(|k| l.down.cols % k.be == 0);
-                            if down_add {
+                            if down_add && m.use_fused_add_norm {
+                                m.gemv_fused.launch_add_rmsnorm(
+                                    stream,
+                                    l.down.ty,
+                                    l.down.ptr,
+                                    ffn_mid,
+                                    x,
+                                    l.down.rows,
+                                    l.down.cols,
+                                    next_norm,
+                                    norm,
+                                    norm_ctr,
+                                    norm_ss,
+                                    m.eps,
+                                )?;
+                            } else if down_add {
                                 m.gemv_fused.launch_add(stream, l.down.ty, l.down.ptr, ffn_mid, x, l.down.rows, l.down.cols)?;
                                 m.ops.launch_rmsnorm(stream, x, next_norm, norm, d as u32, m.eps, 1)?;
                             } else {
@@ -991,9 +1031,10 @@ impl GraphSession for CudaGraphSession {
                 }
                 let view = &m.views[l.view];
                 let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
+                let kv_f16 = self.kv.is_f16();
                 if m.use_fused_rope {
                     time_op(timer, stream, times, "rope_qkv_kv_write", || {
-                        m.attn.launch_rope_qkv_kv_write(
+                        m.attn.launch_rope_qkv_kv_write_with(
                             stream,
                             self.q,
                             self.k,
@@ -1009,6 +1050,7 @@ impl GraphSession for CudaGraphSession {
                             view.rope_mscale,
                             m.halves,
                             n as u32,
+                            kv_f16,
                         )
                     })?;
                     if let Some(qg) = m.query_growth {
@@ -1039,7 +1081,7 @@ impl GraphSession for CudaGraphSession {
                         }
                     }
                     time_op(timer, stream, times, "rope_kv_write", || {
-                        m.attn.launch_rope_kv_write(
+                        m.attn.launch_rope_kv_write_with(
                             stream,
                             self.k,
                             self.v,
@@ -1054,11 +1096,12 @@ impl GraphSession for CudaGraphSession {
                             m.halves,
                             n as u32,
                             self.kv.n_ctx() as u32,
+                            kv_f16,
                         )
                     })?;
                 }
                 time_op(timer, stream, times, "gqa", || {
-                    m.attn.launch_gqa(
+                    m.attn.launch_gqa_with(
                         stream,
                         self.q,
                         kc,
@@ -1076,6 +1119,7 @@ impl GraphSession for CudaGraphSession {
                             window: view.window,
                             gated: false,
                         },
+                        kv_f16,
                     )
                 })?;
                 let wo_fused_add = n == 1
@@ -1085,7 +1129,24 @@ impl GraphSession for CudaGraphSession {
                     && ptx::kernel(l.wo.ty).is_some_and(|k| l.wo.cols % k.be == 0);
                 let gate_up_shared_f16 =
                     m.matmul.will_use_f16_mma(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_f16_mma(l.up.ty, l.up.cols, n);
-                if wo_fused_add {
+                if wo_fused_add && m.use_fused_add_norm {
+                    time_op(timer, stream, times, "wo_add_norm", || {
+                        m.gemv_fused.launch_add_rmsnorm(
+                            stream,
+                            l.wo.ty,
+                            l.wo.ptr,
+                            self.attn_out,
+                            self.x,
+                            l.wo.rows,
+                            l.wo.cols,
+                            l.ffn_norm,
+                            self.norm,
+                            self.norm_ctr,
+                            self.norm_ss,
+                            m.eps,
+                        )
+                    })?;
+                } else if wo_fused_add {
                     time_op(timer, stream, times, "wo_add", || {
                         m.gemv_fused.launch_add(stream, l.wo.ty, l.wo.ptr, self.attn_out, self.x, l.wo.rows, l.wo.cols)
                     })?;
@@ -1214,7 +1275,25 @@ impl GraphSession for CudaGraphSession {
                     && l.ffn_post_norm.is_none()
                     && gemv::supports(l.down.ty)
                     && ptx::kernel(l.down.ty).is_some_and(|k| l.down.cols % k.be == 0);
-                if down_fused_add {
+                if down_fused_add && m.use_fused_add_norm {
+                    let label = if li + 1 == m.layers.len() { "out_add_norm" } else { "down_add_norm" };
+                    time_op(timer, stream, times, label, || {
+                        m.gemv_fused.launch_add_rmsnorm(
+                            stream,
+                            l.down.ty,
+                            l.down.ptr,
+                            self.ffn_mid,
+                            self.x,
+                            l.down.rows,
+                            l.down.cols,
+                            next_norm,
+                            self.norm,
+                            self.norm_ctr,
+                            self.norm_ss,
+                            m.eps,
+                        )
+                    })?;
+                } else if down_fused_add {
                     time_op(timer, stream, times, "down_add", || {
                         m.gemv_fused.launch_add(stream, l.down.ty, l.down.ptr, self.ffn_mid, self.x, l.down.rows, l.down.cols)
                     })?;

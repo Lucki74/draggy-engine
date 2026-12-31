@@ -48,12 +48,12 @@ class ModelTier:
     reasoning_effort: str | None = None
 
 
-# Verified live OpenRouter slugs (pricing USD per 1M tokens).
+# Prices are list USD per 1M tokens, used when a reply names no cost.
+# The `:floor` suffix sends each call to the cheapest provider of that model.
 TIERS: tuple[ModelTier, ...] = (
-    ModelTier("free-triage", "z-ai/glm-5.3:free", 0.0, 0.0, "low"),
-    ModelTier("paid-triage", "upstage/solar-mini-4-5", 0.03, 0.12),
-    ModelTier("simple-port", "deepseek/deepseek-v4.1-flash", 0.05, 0.24, "none"),
-    ModelTier("escalation", "qwen/qwen4-35b-a3b", 0.06, 0.36, "none"),
+    ModelTier("primary", "deepseek/deepseek-v4.1-flash-1214:floor", 0.15, 0.60, "none"),
+    ModelTier("fallback", "moonshotai/kimi-k3.2-flash:floor", 0.30, 1.20, "low"),
+    ModelTier("last-resort", "anthropic/claude-haiku-5.5:floor", 0.10, 0.50, "none"),
 )
 
 
@@ -244,11 +244,11 @@ def triage_commits(
             f"SHA: {c.sha[:9]}\nSubject: {c.subject}\nFiles: {', '.join(c.matched_files[:10])}"
         )
         for tier in tiers:
-            if tier.prompt_usd_per_m > 0 and budget.exhausted:
+            if budget.exhausted:
                 return summaries, True
             payload = {
                 "model": tier.model,
-                "max_tokens": 120,
+                "max_tokens": 1000,
                 "messages": [{"role": "user", "content": prompt}],
             }
             if tier.reasoning_effort:

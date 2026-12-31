@@ -71,6 +71,7 @@ fn vectors_come_as_from_llama_server() {
         }
     }
     assert!(!s.log().contains("failed"), "{}", s.log());
+    assert!(s.log().contains("srv    load_model: model loaded in "), "{}", s.log());
 }
 
 #[test]
@@ -181,7 +182,7 @@ fn says_why_it_cannot_start_with_a_model() {
         assert!(!out.status.success());
         String::from_utf8(out.stderr).unwrap()
     };
-    assert!(fails(&text, &["--embedding"]).contains("not a supported type of embedding model"));
+    assert!(fails(&text, &["--embedding"]).contains("unsupported embedding model architecture"));
     assert!(fails(&vectors, &[]).contains("nomic-bert"));
     assert!(fails(&vectors, &["--embedding", "--pooling", "mean"]).contains("cls pooling"));
     assert!(fails(&text, &["--pooling", "mean"]).contains("--embedding"));
