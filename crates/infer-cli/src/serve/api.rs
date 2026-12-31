@@ -204,10 +204,14 @@ fn sampling(body: &Map<String, Value>, defaults: &SamplerParams) -> Answer<Sampl
         p.penalty_last_n = usize::try_from(n).map_err(|_| invalid("field 'repeat_last_n' must not be negative"))?;
     }
     if let Some(seed) = whole(body, "seed")? {
-        // Both mean "pick one" to llama-server.
-        p.seed = u64::try_from(seed).ok().filter(|s| *s != u32::MAX as u64);
+        p.seed = self::seed(seed);
     }
     Ok(p)
+}
+
+/// llama-server takes -1 and the largest number of 32 bits to mean "pick one".
+pub fn seed(n: i64) -> Option<u64> {
+    u64::try_from(n).ok().filter(|s| *s != u32::MAX as u64)
 }
 
 fn stops(body: &Map<String, Value>) -> Answer<Vec<String>> {
@@ -426,7 +430,7 @@ impl Loaded {
         let renderer = self.tool_renderer.as_ref().filter(|_| tools).or(self.renderer.as_ref());
         let renderer = renderer.ok_or_else(|| Error::new(Code::Template, "this model has no chat template"))?;
         let template = renderer.template();
-        let mut prompt = render(renderer, body)?;
+        let mut prompt = render(renderer, body, &self.kwargs)?;
         // The tokenizer adds the first token itself.
         if self.model.tok.add_bos && !template.bos_token.is_empty() {
             if let Some(rest) = prompt.text.strip_prefix(&template.bos_token) {
@@ -547,7 +551,7 @@ fn spacing<'a>(history: &'a str, marks: &Marks) -> Option<[&'a str; 3]> {
     space.iter().all(|s| s.trim().is_empty()).then_some(space)
 }
 
-fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
+fn render(renderer: &Renderer, body: &Map<String, Value>, kwargs: &Map<String, Value>) -> Answer<Prompt> {
     let messages = field(body, "messages").ok_or_else(|| invalid("field 'messages' is required"))?;
     let messages = messages.as_array().ok_or_else(|| invalid("field 'messages' must be a list"))?;
     if messages.is_empty() {
@@ -567,7 +571,12 @@ fn render(renderer: &Renderer, body: &Map<String, Value>) -> Answer<Prompt> {
         }
     }
 
-    let mut vars = typed(body, "chat_template_kwargs", "an object", Value::as_object)?.cloned().unwrap_or_default();
+    // The server's own variables, then the request's, name by name as in llama-server.
+    let mut vars = kwargs.clone();
+    if field(body, "reasoning_effort").is_some() {
+        vars.retain(|name, _| !matches!(&**name, "enable_thinking" | "reasoning_effort" | "reasoning_strength"));
+    }
+    vars.extend(typed(body, "chat_template_kwargs", "an object", Value::as_object)?.cloned().unwrap_or_default());
     let mut thinking = flag(&vars, "enable_thinking")?;
     if let Some(effort) = text(body, "reasoning_effort")? {
         thinking = thinking.or((effort == "none").then_some(false));

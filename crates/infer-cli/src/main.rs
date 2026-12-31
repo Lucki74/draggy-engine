@@ -170,7 +170,7 @@ enum Cmd {
         resume: bool,
     },
     /// Answer requests over HTTP on this computer, the way llama-server does for Draggy
-    Serve(serve::ServeArgs),
+    Serve(Box<serve::ServeArgs>),
     /// Manage stored data
     Data {
         #[command(subcommand)]
@@ -519,7 +519,7 @@ fn run() -> Result<()> {
     match cli.cmd {
         Cmd::Serve(args) => {
             setup_threads(args.threads);
-            if let Err(e) = serve::run(args, on_cpu, load_model) {
+            if let Err(e) = serve::run(*args, on_cpu, load_model) {
                 // Draggy shows the lines with this word when the server does not start.
                 eprintln!("error: {}", e.logged());
                 std::process::exit(1);

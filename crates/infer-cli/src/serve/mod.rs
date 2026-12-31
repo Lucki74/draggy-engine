@@ -26,7 +26,7 @@ use infer_core::sampler::SamplerParams;
 use infer_core::{Code, Error, Result};
 use lobby::{Guest, Lobby};
 use room::Room;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::ffi::OsString;
 use std::fmt::Arguments;
 use std::io::{self, Read, Write};
@@ -55,6 +55,7 @@ const STOP_TIME: Duration = Duration::from_secs(2);
 
 /// The arguments Draggy starts llama-server with, under the same names.
 #[derive(Args, Clone)]
+#[command(args_override_self = true)]
 pub struct ServeArgs {
     /// Path to a .gguf model
     #[arg(short, long)]
@@ -86,8 +87,26 @@ pub struct ServeArgs {
     #[arg(short, long)]
     pub threads: Option<usize>,
     /// Default min-p for requests that name none
-    #[arg(long)]
+    #[arg(long, value_parser = finite)]
     min_p: Option<f32>,
+    /// Default temperature for requests that name none, as are the next four
+    #[arg(long, alias = "temperature", value_parser = finite, allow_hyphen_values = true)]
+    temp: Option<f32>,
+    /// Default top-k
+    #[arg(long, allow_hyphen_values = true)]
+    top_k: Option<i64>,
+    /// Default top-p
+    #[arg(long, value_parser = finite)]
+    top_p: Option<f32>,
+    /// Default repeat penalty, from 0.01 to 100
+    #[arg(long, value_parser = penalty)]
+    repeat_penalty: Option<f32>,
+    /// Default seed. -1 picks one for every reply
+    #[arg(short, long, allow_hyphen_values = true)]
+    seed: Option<i64>,
+    /// Variables for the chat template, as a JSON object. Those of a request come first
+    #[arg(long, value_parser = object)]
+    chat_template_kwargs: Option<Map<String, Value>>,
     /// Serve an embedding model, which only answers /v1/embeddings. It runs on the CPU
     #[arg(long, visible_alias = "embeddings")]
     pub embedding: bool,
@@ -116,6 +135,48 @@ pub struct ServeArgs {
     /// Has no effect on models that can't take back a wrong guess. Without this, the number in DRAGGY_DRAFT counts
     #[arg(long)]
     draft: Option<usize>,
+    #[command(flatten)]
+    ignored: Ignored,
+}
+
+/// llama-server's options that only change its speed, its memory use or what it prints. They are taken without effect,
+/// so that a command line written for llama-server starts this server too. The help leaves them out.
+#[derive(clap::Args, Clone)]
+struct Ignored {
+    #[arg(long, hide = true)]
+    mmap: bool,
+    #[arg(long, hide = true)]
+    no_mmap: bool,
+    #[arg(long, hide = true)]
+    mlock: bool,
+    #[arg(long, hide = true, num_args = 0..=1)]
+    flash_attn: Option<Option<String>>,
+    #[arg(long, hide = true)]
+    warmup: bool,
+    #[arg(long, hide = true)]
+    no_warmup: bool,
+    #[arg(long, hide = true)]
+    no_webui: bool,
+    #[arg(long, hide = true)]
+    cont_batching: bool,
+    #[arg(long, hide = true)]
+    no_cont_batching: bool,
+    #[arg(long, hide = true, allow_hyphen_values = true)]
+    cache_ram: Option<i64>,
+    #[arg(short, long, hide = true)]
+    verbose: bool,
+}
+
+fn finite(value: &str) -> std::result::Result<f32, String> {
+    value.parse().ok().filter(|n: &f32| n.is_finite()).ok_or_else(|| "not a number".into())
+}
+
+fn penalty(value: &str) -> std::result::Result<f32, String> {
+    finite(value).ok().filter(|n| api::REPEAT_PENALTIES.contains(n)).ok_or_else(|| "must be between 0.01 and 100".into())
+}
+
+fn object(value: &str) -> std::result::Result<Map<String, Value>, String> {
+    serde_json::from_str(value).map_err(|e| format!("not a JSON object: {e}"))
 }
 
 /// Spells out llama-server's short options of several letters, which clap cannot name.
@@ -130,6 +191,9 @@ pub fn long_names(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ff
                 Some("-np") => "--parallel",
                 Some("-ub") => "--ubatch-size",
                 Some("-tb") => "--threads-batch",
+                Some("-fa") => "--flash-attn",
+                Some("-cb") => "--cont-batching",
+                Some("-nocb") => "--no-cont-batching",
                 _ => continue,
             };
             *a = long.into();
@@ -147,6 +211,8 @@ struct Loaded {
     model: Arc<Model>,
     n_ctx: usize,
     defaults: SamplerParams,
+    /// The template variables from the command line.
+    kwargs: Map<String, Value>,
     renderer: Option<Renderer>,
     tool_renderer: Option<Renderer>,
     /// How the model writes tool calls.
@@ -261,6 +327,11 @@ fn defaults(args: &ServeArgs, model: &Model) -> SamplerParams {
     p.top_k = whole("top_k").map_or(p.top_k, |k| k.clamp(0, u32::MAX as i64) as u32);
     p.penalty_last_n = whole("penalty_last_n").map_or(p.penalty_last_n, |n| usize::try_from(n).unwrap_or(usize::MAX));
     p.min_p = args.min_p.unwrap_or(p.min_p);
+    p.temperature = args.temp.unwrap_or(p.temperature);
+    p.top_k = args.top_k.map_or(p.top_k, |k| k.clamp(0, u32::MAX as i64) as u32);
+    p.top_p = args.top_p.unwrap_or(p.top_p);
+    p.repeat_penalty = args.repeat_penalty.unwrap_or(p.repeat_penalty);
+    p.seed = args.seed.and_then(api::seed);
     p
 }
 
@@ -435,7 +506,8 @@ impl Server {
         });
         // One model marks its reasoning in one way, whichever template a request uses.
         let marks = [&renderer, &tool_renderer].into_iter().flatten().find_map(|r| Marks::of(r.template().source())).unwrap_or(&MARKS[0]);
-        let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, tool_renderer, format: format.clone() };
+        let kwargs = args.chat_template_kwargs.clone().unwrap_or_default();
+        let loaded = Loaded { model: model.clone(), n_ctx, defaults, kwargs, renderer, tool_renderer, format: format.clone() };
         let no_gpu = crate::runs_on().is_some_and(|(name, _)| name == "cpu");
         let asked = crate::gpu_by_default() || crate::wants_gpu(args.n_gpu_layers.as_deref());
         if let Some(line) = offload_line(model.hp.n_layer, on_card, no_gpu && asked) {
@@ -1574,6 +1646,7 @@ mod tests {
             model: Arc::new(model.unwrap()),
             n_ctx: 256,
             defaults: SamplerParams::greedy(),
+            kwargs: Default::default(),
             renderer: None,
             tool_renderer: None,
             format: None,
