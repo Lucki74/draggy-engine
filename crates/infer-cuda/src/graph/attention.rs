@@ -628,6 +628,444 @@ const FAST_WARPS: u32 = 8;
 const PREFILL_WARPS: u32 = 8;
 const PREFILL_BK: u32 = 32;
 const LOG2E_HEX: &str = "0f3FB8AA3B";
+const DECODE_WARPS: u32 = 4;
+const DECODE_SPLIT_K: u32 = 8;
+
+fn use_gqa_pack_decode() -> bool {
+    std::env::var_os("DRAGGY_CUDA_NO_GQA_PACK").is_none()
+}
+
+fn uses_gqa_pack_decode(p: &AttnParams) -> bool {
+    p.n == 1
+        && !p.gated
+        && p.attn_softcap == 0.0
+        && (p.head_dim == 64 || p.head_dim == 128)
+        && p.n_head_kv > 0
+        && p.n_head.is_multiple_of(p.n_head_kv)
+        && (p.n_head / p.n_head_kv).is_multiple_of(4)
+}
+
+/// Emits an `sm_52`-safe GQA-packed + split-K `n=1` decode kernel (`4` warps/CTA,
+/// `4` GQA heads sharing every `K`/`V` load, `SPLIT_K = 8` CTAs per KV head).
+fn gqa_decode_split_ptx(f16: bool, dpos: bool, head_dim: u32) -> String {
+    use std::fmt::Write as _;
+    debug_assert!(head_dim == 64 || head_dim == 128);
+    let elems = (head_dim / 32) as usize;
+    let rec_f32 = head_dim + 2;
+    let rec_bytes = rec_f32 * 4;
+    let kv_shift = if f16 { 1 } else { 2 };
+    let d_shift = if head_dim == 64 { 6 } else { 7 };
+    let entry = format!("gqa_decode_split_{}_{}_d{}", if f16 { "f16" } else { "f32" }, if dpos { "dpos" } else { "pos" }, head_dim);
+    let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
+    let pos_load = if dpos { "ld.param.u64 %rd10, [pdpos];\n    ld.global.u32 %r4, [%rd10];" } else { "ld.param.u32 %r4, [ppos0];" };
+
+    let q_base = 1usize;
+    let o_base = q_base + 4 * elems;
+    let m_base = o_base + 4 * elems;
+    let l_base = m_base + 4;
+    let k_base = l_base + 4;
+    let v_base = k_base + elems;
+    let t_scale = v_base + elems;
+    let t_acc = t_scale + 1;
+    let t_mnew = t_acc + 1;
+    let t_diff = t_mnew + 1;
+    let t_alpha = t_diff + 1;
+    let t_p = t_alpha + 1;
+    let f_count = t_p + 2;
+
+    let mut s = String::with_capacity(14_336);
+    let _ = writeln!(
+        s,
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.extern .shared .align 16 .b8 smem[];
+
+.visible .entry {entry}(
+    .param .u64 pq,
+    .param .u64 pk_cache,
+    .param .u64 pv_cache,
+    .param .u64 ppartial,
+    .param .u32 pn_head,
+    .param .u32 pn_head_kv,
+    {pos_param},
+    .param .f32 pscale,
+    .param .u32 pwindow
+)
+{{
+    .reg .pred %p<6>;
+    .reg .b16 %h<3>;
+    .reg .b32 %r<36>;
+    .reg .b64 %rd<22>;
+    .reg .f32 %f<{f_count}>;
+
+    cvta.shared.u64 %rd20, smem;
+
+    ld.param.u64 %rd1, [pq];
+    ld.param.u64 %rd2, [pk_cache];
+    ld.param.u64 %rd3, [pv_cache];
+    ld.param.u64 %rd4, [ppartial];
+    ld.param.u32 %r1, [pn_head];
+    ld.param.u32 %r2, [pn_head_kv];
+    {pos_load}
+    ld.param.f32 %f{t_scale}, [pscale];
+    ld.param.u32 %r5, [pwindow];
+
+    mov.u32 %r6, %ctaid.x;        // kv_head
+    mov.u32 %r7, %ctaid.y;        // split_id (0..SPLIT_K-1)
+    mov.u32 %r8, %tid.x;          // 0..127
+    shr.u32 %r9, %r8, 5;          // warp_id (0..3)
+    and.b32 %r10, %r8, 31;        // lane (0..31)
+
+    div.u32 %r11, %r1, %r2;       // G = n_head / n_head_kv (multiple of 4)
+    mul.lo.u32 %r12, %r6, %r11;   // h_base = kv_head * G
+    shl.b32 %r13, %r2, {d_shift}; // kv_stride_elems = n_head_kv * head_dim
+
+    // kv_len = pos + 1; k_start = (window > 0 && kv_len > window) ? kv_len - window : 0
+    add.u32 %r14, %r4, 1;         // kv_len
+    mov.u32 %r15, 0;              // k_start
+    setp.eq.u32 %p1, %r5, 0;
+    @%p1 bra KSTART_OK;
+    setp.gt.u32 %p1, %r14, %r5;
+    @%p1 sub.u32 %r15, %r14, %r5;
+KSTART_OK:
+    sub.u32 %r16, %r14, %r15;     // span
+    add.u32 %r17, %r16, {};       // span + SPLIT_K - 1
+    shr.u32 %r17, %r17, 3;        // chunk = ceil(span / 8)
+    mul.lo.u32 %r18, %r7, %r17;
+    add.u32 %r18, %r15, %r18;     // s_lo
+    add.u32 %r19, %r18, %r17;
+    min.u32 %r19, %r19, %r14;     // s_hi
+
+    // Precompute kv_head element offset.
+    shl.b32 %r20, %r6, {d_shift};
+    add.u32 %r20, %r20, %r10;     // kv_head * D + lane
+
+    mov.u32 %r21, 0;              // gb = 0, 4, ..., G - 4
+GB_LOOP:
+    setp.ge.u32 %p1, %r21, %r11;
+    @%p1 bra ALL_DONE;
+"#,
+        DECODE_SPLIT_K - 1
+    );
+
+    // Initialize O=0, m=-FLT_MAX, l=0, load Q[4][elems].
+    for hi in 0..4usize {
+        let _ = writeln!(s, "    mov.f32 %f{}, 0fFF7FFFFF;\n    mov.f32 %f{}, 0f00000000;", m_base + hi, l_base + hi);
+        for e in 0..elems {
+            let _ = writeln!(s, "    mov.f32 %f{}, 0f00000000;", o_base + hi * elems + e);
+        }
+        let _ = writeln!(
+            s,
+            "    add.u32 %r22, %r12, %r21;\n\
+    add.u32 %r22, %r22, {hi};\n\
+    shl.b32 %r22, %r22, {d_shift};\n\
+    add.u32 %r22, %r22, %r10;\n\
+    cvt.u64.u32 %rd5, %r22;\n\
+    shl.b64 %rd5, %rd5, 2;\n\
+    add.u64 %rd5, %rd1, %rd5;"
+        );
+        for e in 0..elems {
+            let off = e * 32 * 4;
+            let _ = writeln!(s, "    ld.global.f32 %f{}, [%rd5+{off}];", q_base + hi * elems + e);
+        }
+    }
+
+    let _ = writeln!(
+        s,
+        "\n    add.u32 %r23, %r18, %r9;\n\
+K_LOOP:\n\
+    setp.ge.u32 %p1, %r23, %r19;\n\
+    @%p1 bra K_DONE;\n\
+    mad.lo.u32 %r24, %r23, %r13, %r20;\n\
+    cvt.u64.u32 %rd6, %r24;\n\
+    shl.b64 %rd6, %rd6, {kv_shift};\n\
+    add.u64 %rd7, %rd2, %rd6;\n\
+    add.u64 %rd8, %rd3, %rd6;"
+    );
+
+    // Load K and V ONCE for all 4 GQA heads.
+    for e in 0..elems {
+        let off = e * 32 * (if f16 { 2 } else { 4 });
+        if f16 {
+            let _ = writeln!(
+                s,
+                "    ld.global.u16 %h1, [%rd7+{off}];\n\
+    cvt.f32.f16 %f{}, %h1;\n\
+    ld.global.u16 %h2, [%rd8+{off}];\n\
+    cvt.f32.f16 %f{}, %h2;",
+                k_base + e,
+                v_base + e
+            );
+        } else {
+            let _ = writeln!(s, "    ld.global.f32 %f{}, [%rd7+{off}];\n    ld.global.f32 %f{}, [%rd8+{off}];", k_base + e, v_base + e);
+        }
+    }
+
+    // Update all 4 GQA heads in registers.
+    for hi in 0..4usize {
+        let q0 = q_base + hi * elems;
+        let o0 = o_base + hi * elems;
+        let mf = m_base + hi;
+        let lf = l_base + hi;
+        let _ = writeln!(s, "    mul.f32 %f{t_acc}, %f{q0}, %f{k_base};");
+        for e in 1..elems {
+            let _ = writeln!(s, "    fma.rn.f32 %f{t_acc}, %f{}, %f{}, %f{t_acc};", q0 + e, k_base + e);
+        }
+        for mask in [16u32, 8, 4, 2, 1] {
+            let _ = writeln!(
+                s,
+                "    mov.b32 %r25, %f{t_acc};\n\
+    shfl.sync.bfly.b32 %r26, %r25, {mask}, 31, -1;\n\
+    mov.b32 %f{t_diff}, %r26;\n\
+    add.f32 %f{t_acc}, %f{t_acc}, %f{t_diff};"
+            );
+        }
+        let _ = writeln!(
+            s,
+            "    mul.f32 %f{t_acc}, %f{t_acc}, %f{t_scale};\n\
+    max.f32 %f{t_mnew}, %f{mf}, %f{t_acc};\n\
+    sub.f32 %f{t_diff}, %f{mf}, %f{t_mnew};\n\
+    mul.f32 %f{t_diff}, %f{t_diff}, {LOG2E_HEX};\n\
+    ex2.approx.f32 %f{t_alpha}, %f{t_diff};\n\
+    sub.f32 %f{t_diff}, %f{t_acc}, %f{t_mnew};\n\
+    mul.f32 %f{t_diff}, %f{t_diff}, {LOG2E_HEX};\n\
+    ex2.approx.f32 %f{t_p}, %f{t_diff};\n\
+    fma.rn.f32 %f{lf}, %f{lf}, %f{t_alpha}, %f{t_p};"
+        );
+        for e in 0..elems {
+            let _ = writeln!(
+                s,
+                "    mul.f32 %f{t_diff}, %f{}, %f{t_alpha};\n\
+    fma.rn.f32 %f{}, %f{t_p}, %f{}, %f{t_diff};",
+                o0 + e,
+                o0 + e,
+                v_base + e
+            );
+        }
+        let _ = writeln!(s, "    mov.f32 %f{mf}, %f{t_mnew};");
+    }
+
+    s.push_str(
+        r#"    add.u32 %r23, %r23, 4;
+    bra K_LOOP;
+K_DONE:
+"#,
+    );
+
+    // Store each warp's partial (m, l, O[d_e]) into smem[(hi * 4 + warp_id) * rec_f32].
+    for hi in 0..4usize {
+        let base_slot = (hi * 4) as u32;
+        let o0 = o_base + hi * elems;
+        let mf = m_base + hi;
+        let lf = l_base + hi;
+        let _ = writeln!(
+            s,
+            "    add.u32 %r27, %r9, {base_slot};\n\
+    mul.lo.u32 %r27, %r27, {rec_bytes};\n\
+    cvt.u64.u32 %rd11, %r27;\n\
+    add.u64 %rd11, %rd20, %rd11;\n\
+    setp.eq.u32 %p2, %r10, 0;\n\
+    @%p2 st.f32 [%rd11], %f{mf};\n\
+    @%p2 st.f32 [%rd11+4], %f{lf};\n\
+    shl.b32 %r28, %r10, 2;\n\
+    add.u32 %r28, %r28, 8;\n\
+    cvt.u64.u32 %rd12, %r28;\n\
+    add.u64 %rd11, %rd11, %rd12;"
+        );
+        for e in 0..elems {
+            let off = e * 32 * 4;
+            let _ = writeln!(s, "    st.f32 [%rd11+{off}], %f{};", o0 + e);
+        }
+    }
+
+    s.push_str(
+        r#"    bar.sync 0;
+
+    setp.eq.u32 %p2, %r9, 0;
+    @!%p2 bra REDUCE_DONE;
+"#,
+    );
+
+    // Warp 0 combines the 4 warps' partials for each of the 4 heads and writes to global partial[].
+    for hi in 0..4usize {
+        let slot0 = (hi * 4) as u32 * rec_bytes;
+        let _ = writeln!(
+            s,
+            "    ld.f32 %f{t_mnew}, [%rd20+{slot0}];\n\
+    ld.f32 %f{t_acc}, [%rd20+{}];\n\
+    max.f32 %f{t_mnew}, %f{t_mnew}, %f{t_acc};\n\
+    ld.f32 %f{t_acc}, [%rd20+{}];\n\
+    max.f32 %f{t_mnew}, %f{t_mnew}, %f{t_acc};\n\
+    ld.f32 %f{t_acc}, [%rd20+{}];\n\
+    max.f32 %f{t_mnew}, %f{t_mnew}, %f{t_acc};\n\
+    // Combine l and O across w = 0..3\n\
+    mov.f32 %f{t_p}, 0f00000000;",
+            slot0 + rec_bytes,
+            slot0 + 2 * rec_bytes,
+            slot0 + 3 * rec_bytes
+        );
+        for e in 0..elems {
+            let _ = writeln!(s, "    mov.f32 %f{}, 0f00000000;", o_base + e);
+        }
+        let _ = writeln!(s, "    shl.b32 %r29, %r10, 2;\n    add.u32 %r29, %r29, 8;\n    cvt.u64.u32 %rd13, %r29;");
+        for w in 0..4u32 {
+            let w_off = slot0 + w * rec_bytes;
+            let _ = writeln!(
+                s,
+                "    ld.f32 %f{t_acc}, [%rd20+{w_off}];\n\
+    setp.gt.f32 %p3, %f{t_acc}, 0fF149F2CA;\n\
+    sub.f32 %f{t_diff}, %f{t_acc}, %f{t_mnew};\n\
+    mul.f32 %f{t_diff}, %f{t_diff}, {LOG2E_HEX};\n\
+    ex2.approx.f32 %f{t_alpha}, %f{t_diff};\n\
+    selp.f32 %f{t_alpha}, %f{t_alpha}, 0f00000000, %p3;\n\
+    ld.f32 %f{t_acc}, [%rd20+{}];\n\
+    fma.rn.f32 %f{t_p}, %f{t_acc}, %f{t_alpha}, %f{t_p};\n\
+    add.u64 %rd14, %rd20, %rd13;",
+                w_off + 4
+            );
+            for e in 0..elems {
+                let off = w_off + (e as u32) * 32 * 4;
+                let _ = writeln!(
+                    s,
+                    "    ld.f32 %f{t_acc}, [%rd14+{off}];\n    fma.rn.f32 %f{}, %f{t_acc}, %f{t_alpha}, %f{};",
+                    o_base + e,
+                    o_base + e
+                );
+            }
+        }
+        let _ = writeln!(
+            s,
+            "    add.u32 %r30, %r12, %r21;\n\
+    add.u32 %r30, %r30, {hi};\n\
+    shl.b32 %r30, %r30, 3;\n\
+    add.u32 %r30, %r30, %r7;\n\
+    mul.wide.u32 %rd15, %r30, {rec_bytes};\n\
+    add.u64 %rd15, %rd4, %rd15;\n\
+    setp.eq.u32 %p3, %r10, 0;\n\
+    @%p3 st.global.f32 [%rd15], %f{t_mnew};\n\
+    @%p3 st.global.f32 [%rd15+4], %f{t_p};\n\
+    add.u64 %rd15, %rd15, %rd13;"
+        );
+        for e in 0..elems {
+            let off = e * 32 * 4;
+            let _ = writeln!(s, "    st.global.f32 [%rd15+{off}], %f{};", o_base + e);
+        }
+    }
+
+    s.push_str(
+        r#"REDUCE_DONE:
+    bar.sync 0;
+    add.u32 %r21, %r21, 4;
+    bra GB_LOOP;
+ALL_DONE:
+    ret;
+}
+"#,
+    );
+    s
+}
+
+/// Reduces `SPLIT_K = 8` partial `(m, l, O)` records per head into `out[n_head * head_dim]`.
+fn gqa_decode_reduce_ptx(head_dim: u32) -> String {
+    use std::fmt::Write as _;
+    let elems = (head_dim / 32) as usize;
+    let rec_bytes = (head_dim + 2) * 4;
+    let d_shift = if head_dim == 64 { 6 } else { 7 };
+    let entry = format!("gqa_decode_reduce_d{head_dim}");
+    let o_base = 1usize;
+    let f_mmax = o_base + elems;
+    let f_l = f_mmax + 1;
+    let f_acc = f_l + 1;
+    let f_diff = f_acc + 1;
+    let f_alpha = f_diff + 1;
+    let f_count = f_alpha + 2;
+
+    let mut s = String::with_capacity(4096);
+    let _ = writeln!(
+        s,
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry {entry}(
+    .param .u64 ppartial,
+    .param .u64 pout
+)
+{{
+    .reg .pred %p<4>;
+    .reg .b32 %r<10>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<{f_count}>;
+
+    ld.param.u64 %rd1, [ppartial];
+    ld.param.u64 %rd2, [pout];
+    mov.u32 %r1, %ctaid.x;        // head
+    mov.u32 %r2, %tid.x;          // lane (0..31)
+
+    shl.b32 %r3, %r1, 3;          // head * SPLIT_K
+    mul.wide.u32 %rd3, %r3, {rec_bytes};
+    add.u64 %rd3, %rd1, %rd3;     // partial base for head
+
+    shl.b32 %r4, %r2, 2;
+    add.u32 %r4, %r4, 8;
+    cvt.u64.u32 %rd4, %r4;
+    add.u64 %rd4, %rd3, %rd4;     // partial O base for lane
+
+    mov.f32 %f{f_mmax}, 0fFF7FFFFF;
+    mov.f32 %f{f_l}, 0f00000000;"#
+    );
+    for e in 0..elems {
+        let _ = writeln!(s, "    mov.f32 %f{}, 0f00000000;", o_base + e);
+    }
+    for sp in 0..DECODE_SPLIT_K {
+        let off = sp * rec_bytes;
+        let _ = writeln!(s, "    ld.global.f32 %f{f_acc}, [%rd3+{off}];\n    max.f32 %f{f_mmax}, %f{f_mmax}, %f{f_acc};");
+    }
+    for sp in 0..DECODE_SPLIT_K {
+        let off = sp * rec_bytes;
+        let _ = writeln!(
+            s,
+            "    ld.global.f32 %f{f_acc}, [%rd3+{off}];\n\
+    setp.gt.f32 %p1, %f{f_acc}, 0fF149F2CA;\n\
+    sub.f32 %f{f_diff}, %f{f_acc}, %f{f_mmax};\n\
+    mul.f32 %f{f_diff}, %f{f_diff}, {LOG2E_HEX};\n\
+    ex2.approx.f32 %f{f_alpha}, %f{f_diff};\n\
+    selp.f32 %f{f_alpha}, %f{f_alpha}, 0f00000000, %p1;\n\
+    ld.global.f32 %f{f_acc}, [%rd3+{}];\n\
+    fma.rn.f32 %f{f_l}, %f{f_acc}, %f{f_alpha}, %f{f_l};",
+            off + 4
+        );
+        for e in 0..elems {
+            let o_off = off + (e as u32) * 32 * 4;
+            let _ = writeln!(
+                s,
+                "    ld.global.f32 %f{f_acc}, [%rd4+{o_off}];\n    fma.rn.f32 %f{}, %f{f_acc}, %f{f_alpha}, %f{};",
+                o_base + e,
+                o_base + e
+            );
+        }
+    }
+    let _ = writeln!(
+        s,
+        "    setp.gt.f32 %p2, %f{f_l}, 0f00000000;\n\
+    selp.f32 %f{f_alpha}, %f{f_l}, 0f3F800000, %p2;\n\
+    rcp.rn.f32 %f{f_alpha}, %f{f_alpha};\n\
+    @!%p2 mov.f32 %f{f_alpha}, 0f00000000;\n\
+    shl.b32 %r5, %r1, {d_shift};\n\
+    add.u32 %r5, %r5, %r2;\n\
+    cvt.u64.u32 %rd5, %r5;\n\
+    shl.b64 %rd5, %rd5, 2;\n\
+    add.u64 %rd5, %rd2, %rd5;"
+    );
+    for e in 0..elems {
+        let off = e * 32 * 4;
+        let _ = writeln!(s, "    mul.f32 %f{f_diff}, %f{}, %f{f_alpha};\n    st.global.f32 [%rd5+{off}], %f{f_diff};", o_base + e);
+    }
+    s.push_str("    ret;\n}\n");
+    s
+}
 
 fn use_gqa_prefill() -> bool {
     std::env::var_os("DRAGGY_CUDA_NO_GQA_PREFILL").is_none()
@@ -1515,6 +1953,8 @@ pub struct AttentionOps {
     api: Arc<GraphApi>,
     f16: bool,
     use_prefill: bool,
+    use_gqa_pack: bool,
+    decode_scratch: std::sync::Mutex<Option<(DevPtr, usize)>>,
     kv_write: *mut c_void,
     kv_write_f16: *mut c_void,
     kv_write_dpos: *mut c_void,
@@ -1535,7 +1975,30 @@ pub struct AttentionOps {
     causal_gqa_prefill_f16_d64: *mut c_void,
     causal_gqa_prefill_f32_d128: *mut c_void,
     causal_gqa_prefill_f16_d128: *mut c_void,
+    gqa_dec_f32_pos_d64: *mut c_void,
+    gqa_dec_f16_pos_d64: *mut c_void,
+    gqa_dec_f32_dpos_d64: *mut c_void,
+    gqa_dec_f16_dpos_d64: *mut c_void,
+    gqa_dec_f32_pos_d128: *mut c_void,
+    gqa_dec_f16_pos_d128: *mut c_void,
+    gqa_dec_f32_dpos_d128: *mut c_void,
+    gqa_dec_f16_dpos_d128: *mut c_void,
+    gqa_dec_reduce_d64: *mut c_void,
+    gqa_dec_reduce_d128: *mut c_void,
     fa2: Option<attention_fa2::Fa2Kernels>,
+}
+
+impl Drop for AttentionOps {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.decode_scratch.lock() {
+            if let Some((ptr, _)) = g.take() {
+                // SAFETY: `ptr` was allocated on this context by `ensure_decode_scratch`.
+                unsafe {
+                    let _ = (self.api.mem_free)(ptr);
+                }
+            }
+        }
+    }
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -1565,6 +2028,8 @@ impl AttentionOps {
         Ok(AttentionOps {
             f16: use_f16_kv(),
             use_prefill: use_gqa_prefill(),
+            use_gqa_pack: use_gqa_pack_decode(),
+            decode_scratch: std::sync::Mutex::new(None),
             kv_write: compile(&api, &ptx_kv_write(), "kv_write")?,
             kv_write_f16: compile(&api, &ptx_kv_write_f16(), "kv_write_f16")?,
             kv_write_dpos: compile(&api, &kv_write_ptx(false, true), "kv_write_dpos")?,
@@ -1585,9 +2050,104 @@ impl AttentionOps {
             causal_gqa_prefill_f16_d64: compile(&api, &causal_gqa_prefill_ptx(true, 64), "causal_gqa_prefill_f16_d64")?,
             causal_gqa_prefill_f32_d128: compile(&api, &causal_gqa_prefill_ptx(false, 128), "causal_gqa_prefill_f32_d128")?,
             causal_gqa_prefill_f16_d128: compile(&api, &causal_gqa_prefill_ptx(true, 128), "causal_gqa_prefill_f16_d128")?,
+            gqa_dec_f32_pos_d64: compile(&api, &gqa_decode_split_ptx(false, false, 64), "gqa_decode_split_f32_pos_d64")?,
+            gqa_dec_f16_pos_d64: compile(&api, &gqa_decode_split_ptx(true, false, 64), "gqa_decode_split_f16_pos_d64")?,
+            gqa_dec_f32_dpos_d64: compile(&api, &gqa_decode_split_ptx(false, true, 64), "gqa_decode_split_f32_dpos_d64")?,
+            gqa_dec_f16_dpos_d64: compile(&api, &gqa_decode_split_ptx(true, true, 64), "gqa_decode_split_f16_dpos_d64")?,
+            gqa_dec_f32_pos_d128: compile(&api, &gqa_decode_split_ptx(false, false, 128), "gqa_decode_split_f32_pos_d128")?,
+            gqa_dec_f16_pos_d128: compile(&api, &gqa_decode_split_ptx(true, false, 128), "gqa_decode_split_f16_pos_d128")?,
+            gqa_dec_f32_dpos_d128: compile(&api, &gqa_decode_split_ptx(false, true, 128), "gqa_decode_split_f32_dpos_d128")?,
+            gqa_dec_f16_dpos_d128: compile(&api, &gqa_decode_split_ptx(true, true, 128), "gqa_decode_split_f16_dpos_d128")?,
+            gqa_dec_reduce_d64: compile(&api, &gqa_decode_reduce_ptx(64), "gqa_decode_reduce_d64")?,
+            gqa_dec_reduce_d128: compile(&api, &gqa_decode_reduce_ptx(128), "gqa_decode_reduce_d128")?,
             fa2: attention_fa2::Fa2Kernels::try_new(&api)?,
             api,
         })
+    }
+
+    unsafe fn ensure_decode_scratch(&self, bytes: usize) -> Result<DevPtr, String> {
+        let mut g = self.decode_scratch.lock().map_err(|_| "decode scratch poisoned".to_string())?;
+        if let Some((ptr, cap)) = *g {
+            if cap >= bytes {
+                return Ok(ptr);
+            }
+            let _ = (self.api.mem_free)(ptr);
+            *g = None;
+        }
+        let mut ptr: DevPtr = 0;
+        if (self.api.mem_alloc)(&mut ptr, bytes) != 0 {
+            return Err("cuMemAlloc failed for gqa decode split-K scratch".into());
+        }
+        *g = Some((ptr, bytes));
+        Ok(ptr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_gqa_decode_pack(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        pos_or_dpos: u64,
+        dpos: bool,
+        p: AttnParams,
+        f16: bool,
+    ) -> Result<(), String> {
+        let rec_bytes = (p.head_dim as usize + 2) * 4;
+        let need = (p.n_head as usize).saturating_mul(DECODE_SPLIT_K as usize).saturating_mul(rec_bytes);
+        let partial = self.ensure_decode_scratch(need)?;
+        let (mut q, mut kc, mut vc, mut pt) = (q, k_cache, v_cache, partial);
+        let (mut nh, mut nhkv, mut sc, mut win) = (p.n_head, p.n_head_kv, p.attn_scale, p.window);
+        let mut pos_u32 = pos_or_dpos as u32;
+        let mut dpos_u64 = pos_or_dpos;
+        let pos_ptr: *mut c_void = if dpos { std::ptr::from_mut(&mut dpos_u64).cast() } else { std::ptr::from_mut(&mut pos_u32).cast() };
+        let mut params: [*mut c_void; 9] = [
+            std::ptr::from_mut(&mut q).cast(),
+            std::ptr::from_mut(&mut kc).cast(),
+            std::ptr::from_mut(&mut vc).cast(),
+            std::ptr::from_mut(&mut pt).cast(),
+            std::ptr::from_mut(&mut nh).cast(),
+            std::ptr::from_mut(&mut nhkv).cast(),
+            pos_ptr,
+            std::ptr::from_mut(&mut sc).cast(),
+            std::ptr::from_mut(&mut win).cast(),
+        ];
+        let (f_split, f_red) = match (f16, dpos, p.head_dim) {
+            (false, false, 64) => (self.gqa_dec_f32_pos_d64, self.gqa_dec_reduce_d64),
+            (true, false, 64) => (self.gqa_dec_f16_pos_d64, self.gqa_dec_reduce_d64),
+            (false, true, 64) => (self.gqa_dec_f32_dpos_d64, self.gqa_dec_reduce_d64),
+            (true, true, 64) => (self.gqa_dec_f16_dpos_d64, self.gqa_dec_reduce_d64),
+            (false, false, 128) => (self.gqa_dec_f32_pos_d128, self.gqa_dec_reduce_d128),
+            (true, false, 128) => (self.gqa_dec_f16_pos_d128, self.gqa_dec_reduce_d128),
+            (false, true, 128) => (self.gqa_dec_f32_dpos_d128, self.gqa_dec_reduce_d128),
+            (true, true, 128) => (self.gqa_dec_f16_dpos_d128, self.gqa_dec_reduce_d128),
+            _ => return Err(format!("unsupported head_dim {} for gqa_decode_pack", p.head_dim)),
+        };
+        let smem = 4 * 4 * rec_bytes as u32;
+        if (self.api.launch)(
+            f_split,
+            p.n_head_kv,
+            DECODE_SPLIT_K,
+            1,
+            DECODE_WARPS * 32,
+            1,
+            1,
+            smem,
+            stream.raw(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return Err("gqa_decode_split launch failed".into());
+        }
+        let mut out_p = out;
+        let mut rparams: [*mut c_void; 2] = [std::ptr::from_mut(&mut pt).cast(), std::ptr::from_mut(&mut out_p).cast()];
+        if (self.api.launch)(f_red, p.n_head, 1, 1, 32, 1, 1, 0, stream.raw(), rparams.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("gqa_decode_reduce launch failed".into());
+        }
+        Ok(())
     }
 
     /// Fuses RoPE on `k_src` directly into writing K and V into the cache (honors `DRAGGY_KV_F16`).
@@ -1844,6 +2404,9 @@ impl AttentionOps {
         if p.n == 0 || p.n_head == 0 || p.n_head_kv == 0 || p.head_dim == 0 || p.n_head % p.n_head_kv != 0 {
             return Err("invalid attention dimensions".into());
         }
+        if self.use_gqa_pack && uses_gqa_pack_decode(&p) {
+            return self.launch_gqa_decode_pack(stream, q, k_cache, v_cache, out, d_pos, true, p, self.f16);
+        }
         let (mut q, mut k_cache, mut v_cache, mut out) = (q, k_cache, v_cache, out);
         let (mut n_head, mut n_head_kv, mut head_dim, mut d_pos, mut n_ctx) = (p.n_head, p.n_head_kv, p.head_dim, d_pos, p.n_ctx);
         let (mut scale, mut softcap, mut window) = (p.attn_scale, p.attn_softcap, p.window);
@@ -1913,6 +2476,9 @@ impl AttentionOps {
         }
         if p.pos0.saturating_add(p.n) > p.n_ctx {
             return Err("attention position exceeds n_ctx".into());
+        }
+        if self.use_gqa_pack && uses_gqa_pack_decode(&p) {
+            return self.launch_gqa_decode_pack(stream, q, k_cache, v_cache, out, p.pos0 as u64, false, p, f16);
         }
         if let Some(fa2) = self.fa2.as_ref().filter(|_| attention_fa2::supports(&p)) {
             return fa2.launch(&self.api, stream, q, k_cache, v_cache, out, p, f16);
@@ -2643,6 +3209,211 @@ mod tests {
                     for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
                         assert!((g - w).abs() <= tol, "f16={f16} hd={head_dim} n={n} pos0={pos0} win={window} i={i}: prefill={g} ref={w}");
                     }
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn gqa_decode_pack_ptx_is_well_formed() {
+        for (f16, dpos, hd) in [
+            (false, false, 64),
+            (true, false, 64),
+            (false, true, 64),
+            (true, true, 64),
+            (false, false, 128),
+            (true, false, 128),
+            (false, true, 128),
+            (true, true, 128),
+        ] {
+            let entry = format!("gqa_decode_split_{}_{}_d{}", if f16 { "f16" } else { "f32" }, if dpos { "dpos" } else { "pos" }, hd);
+            check_ptx(&entry, &gqa_decode_split_ptx(f16, dpos, hd));
+        }
+        for hd in [64, 128] {
+            check_ptx(&format!("gqa_decode_reduce_d{hd}"), &gqa_decode_reduce_ptx(hd));
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_gqa_decode_pack_matches_and_benches() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 128 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = AttentionOps::new(api.clone()).unwrap();
+                let mut seed = 9001u64;
+                let mut rnd = || {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
+                };
+                for &(f16, d, g, n_head_kv, pos, window) in &[
+                    (false, 64usize, 4usize, 8usize, 1usize, 0u32),
+                    (true, 64, 4, 8, 33, 0),
+                    (false, 64, 4, 8, 512, 0),
+                    (true, 64, 8, 2, 1025, 128),
+                    (false, 128, 4, 2, 33, 0),
+                    (true, 128, 4, 2, 512, 64),
+                ] {
+                    let n_head = n_head_kv * g;
+                    let (qd, kvd) = (n_head * d, n_head_kv * d);
+                    let kv_len = pos + 1;
+                    let n_ctx = kv_len + 16;
+                    let q_h: Vec<f32> = (0..qd).map(|_| rnd() * 0.5).collect();
+                    let k_h: Vec<f32> = (0..kv_len * kvd).map(|_| rnd() * 0.5).collect();
+                    let v_h: Vec<f32> = (0..kv_len * kvd).map(|_| rnd() * 0.5).collect();
+                    let dq = pool.alloc(q_h.len() * 4).unwrap();
+                    let dk = pool.alloc(k_h.len() * 4).unwrap();
+                    let dv = pool.alloc(v_h.len() * 4).unwrap();
+                    let d_out = pool.alloc(qd * 4).unwrap();
+                    let d_ref = pool.alloc(qd * 4).unwrap();
+                    let kc = pool.alloc(kv_layer_bytes_for(n_ctx, n_head_kv, d, f16).unwrap()).unwrap();
+                    let vc = pool.alloc(kv_layer_bytes_for(n_ctx, n_head_kv, d, f16).unwrap()).unwrap();
+                    stream.htod_async(dq, as_bytes(&q_h)).unwrap();
+                    stream.htod_async(dk, as_bytes(&k_h)).unwrap();
+                    stream.htod_async(dv, as_bytes(&v_h)).unwrap();
+                    ops.launch_kv_write_with(&stream, dk, dv, kc, vc, kvd as u32, 0, kv_len as u32, n_ctx as u32, f16).unwrap();
+                    let params = AttnParams {
+                        n_head: n_head as u32,
+                        n_head_kv: n_head_kv as u32,
+                        head_dim: d as u32,
+                        pos0: pos as u32,
+                        n: 1,
+                        n_ctx: n_ctx as u32,
+                        attn_scale: (d as f32).powf(-0.5),
+                        attn_softcap: 0.0,
+                        window,
+                        gated: false,
+                    };
+                    ops.launch_gqa_decode_pack(&stream, dq, kc, vc, d_out, pos as u64, false, params, f16).unwrap();
+                    ops.launch_gqa_scalar_ref(&stream, dq, kc, vc, d_ref, params, f16).unwrap();
+                    let mut got = vec![0f32; qd];
+                    let mut want = vec![0f32; qd];
+                    stream.dtoh_async(as_bytes_mut(&mut got), d_out).unwrap();
+                    stream.dtoh_async(as_bytes_mut(&mut want), d_ref).unwrap();
+                    stream.sync().unwrap();
+                    let max_err = got.iter().zip(&want).fold(0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                    let tol = if f16 { 2e-3 } else { 5e-4 };
+                    assert!(max_err < tol, "decode_pack f16={f16} d={d} g={g} pos={pos} win={window}: max_err={max_err} (tol={tol})");
+                    pool.reset();
+                }
+
+                // Micro-bench vs causal_gqa_fast (n=1, Llama 3.2 1B shape, 16x layers).
+                for (f16, kv_len) in
+                    [(false, 128usize), (true, 128), (false, 512), (true, 512), (false, 1024), (true, 1024), (false, 2048), (true, 2048)]
+                {
+                    let (n_head, n_head_kv, d) = (32usize, 8usize, 64usize);
+                    let qd = n_head * d;
+                    let dq = pool.alloc(qd * 4).unwrap();
+                    let d_out = pool.alloc(qd * 4).unwrap();
+                    let kc = pool.alloc(kv_layer_bytes_for(kv_len, n_head_kv, d, f16).unwrap()).unwrap();
+                    let vc = pool.alloc(kv_layer_bytes_for(kv_len, n_head_kv, d, f16).unwrap()).unwrap();
+                    let params = AttnParams {
+                        n_head: n_head as u32,
+                        n_head_kv: n_head_kv as u32,
+                        head_dim: d as u32,
+                        pos0: (kv_len - 1) as u32,
+                        n: 1,
+                        n_ctx: kv_len as u32,
+                        attn_scale: (d as f32).powf(-0.5),
+                        attn_softcap: 0.0,
+                        window: 0,
+                        gated: false,
+                    };
+                    let (mut qp, mut kcp, mut vcp, mut op) = (dq, kc, vc, d_out);
+                    let (mut nh, mut nhkv, mut hd, mut p0, mut nc) =
+                        (params.n_head, params.n_head_kv, params.head_dim, params.pos0, params.n_ctx);
+                    let (mut sc, mut cap, mut win, mut gat) = (params.attn_scale, 0f32, 0u32, 0u32);
+                    let mut prm: [*mut c_void; 13] = [
+                        std::ptr::from_mut(&mut qp).cast(),
+                        std::ptr::from_mut(&mut kcp).cast(),
+                        std::ptr::from_mut(&mut vcp).cast(),
+                        std::ptr::from_mut(&mut op).cast(),
+                        std::ptr::from_mut(&mut nh).cast(),
+                        std::ptr::from_mut(&mut nhkv).cast(),
+                        std::ptr::from_mut(&mut hd).cast(),
+                        std::ptr::from_mut(&mut p0).cast(),
+                        std::ptr::from_mut(&mut nc).cast(),
+                        std::ptr::from_mut(&mut sc).cast(),
+                        std::ptr::from_mut(&mut cap).cast(),
+                        std::ptr::from_mut(&mut win).cast(),
+                        std::ptr::from_mut(&mut gat).cast(),
+                    ];
+                    let f_ref = if f16 { ops.causal_gqa_fast_f16 } else { ops.causal_gqa_fast };
+                    let smem = FAST_WARPS * (params.head_dim + 4) * 4;
+                    let iters = 100;
+                    for _ in 0..5 {
+                        assert_eq!(
+                            (api.launch)(
+                                f_ref,
+                                params.n_head,
+                                1,
+                                1,
+                                FAST_WARPS * 32,
+                                1,
+                                1,
+                                smem,
+                                stream.raw(),
+                                prm.as_mut_ptr(),
+                                std::ptr::null_mut()
+                            ),
+                            0
+                        );
+                    }
+                    stream.sync().unwrap();
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        assert_eq!(
+                            (api.launch)(
+                                f_ref,
+                                params.n_head,
+                                1,
+                                1,
+                                FAST_WARPS * 32,
+                                1,
+                                1,
+                                smem,
+                                stream.raw(),
+                                prm.as_mut_ptr(),
+                                std::ptr::null_mut()
+                            ),
+                            0
+                        );
+                    }
+                    stream.sync().unwrap();
+                    let base_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    for _ in 0..5 {
+                        ops.launch_gqa_decode_pack(&stream, dq, kc, vc, d_out, params.pos0 as u64, false, params, f16).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let t1 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        ops.launch_gqa_decode_pack(&stream, dq, kc, vc, d_out, params.pos0 as u64, false, params, f16).unwrap();
+                    }
+                    stream.sync().unwrap();
+                    let pack_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    eprintln!(
+                        "bench decode gqa f16={f16} kv={kv_len} (16x): fast {:.3} ms -> pack+splitK {:.3} ms ({:.2}x)",
+                        base_ms * 16.0,
+                        pack_ms * 16.0,
+                        base_ms / pack_ms
+                    );
                     pool.reset();
                 }
             }
