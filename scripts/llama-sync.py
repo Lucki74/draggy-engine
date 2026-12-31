@@ -50,7 +50,6 @@ class ModelTier:
 
 # Verified live OpenRouter slugs (pricing USD per 1M tokens).
 TIERS: tuple[ModelTier, ...] = (
-    ModelTier("free-triage", "z-ai/glm-5.3:free", 0.0, 0.0, "low"),
     ModelTier("paid-triage", "upstage/solar-mini-4-5", 0.03, 0.12),
     ModelTier("simple-port", "deepseek/deepseek-v4.1-flash", 0.05, 0.24, "none"),
     ModelTier("escalation", "qwen/qwen4-35b-a3b", 0.06, 0.36, "none"),
@@ -244,7 +243,7 @@ def triage_commits(
             f"SHA: {c.sha[:9]}\nSubject: {c.subject}\nFiles: {', '.join(c.matched_files[:10])}"
         )
         for tier in tiers:
-            if tier.prompt_usd_per_m > 0 and budget.exhausted:
+            if budget.exhausted:
                 return summaries, True
             payload = {
                 "model": tier.model,
