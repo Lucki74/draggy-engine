@@ -452,6 +452,13 @@ per_level! {
 
 #[inline(always)]
 fn add_scaled_body<const F: bool>(x: &mut [f32], y: &[f32], s: f32) {
+    // Skip multiplying by 1.0 (matches llama.cpp 358311e5f for Granite residual_scale = 1.0).
+    if s == 1.0 {
+        for (a, b) in x.iter_mut().zip(y) {
+            *a += *b;
+        }
+        return;
+    }
     for (a, b) in x.iter_mut().zip(y) {
         *a = fma::<F>(*b, s, *a);
     }
@@ -702,6 +709,23 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn add_scaled_skips_unit_scale() {
+        let base = [0.0f32, -0.0, 1.5, -2.25, 1e-40, 3.0];
+        let y = [1.0f32, -0.0, -0.5, 4.75, 1e-40, -3.0];
+        let cpu = Cpu::all()[0];
+        let mut got = base;
+        add_scaled(cpu, &mut got, &y, 1.0);
+        for (i, ((&g, &a), &b)) in got.iter().zip(&base).zip(&y).enumerate() {
+            assert_eq!(g.to_bits(), (a + b).to_bits(), "unit scale i={i}");
+        }
+        let mut scaled = base;
+        add_scaled(cpu, &mut scaled, &y, 0.5);
+        for (i, ((&g, &a), &b)) in scaled.iter().zip(&base).zip(&y).enumerate() {
+            assert_eq!(g.to_bits(), (b * 0.5 + a).to_bits(), "scaled i={i}");
         }
     }
 }
