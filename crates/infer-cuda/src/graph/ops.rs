@@ -415,8 +415,12 @@ pub fn ptx_rope_dpos() -> String {
 }
 
 fn rope_ptx(dpos: bool) -> String {
-    let inv_2pi = format!("0d{:016X}", (1.0f64 / std::f64::consts::TAU).to_bits());
-    let neg_2pi = format!("0d{:016X}", (-std::f64::consts::TAU).to_bits());
+    let cw_inv_2pi = f32_hex(1.0f32 / std::f32::consts::TAU);
+    let neg_tau = -std::f64::consts::TAU;
+    let neg_tau_hi = neg_tau as f32;
+    let neg_tau_lo = (neg_tau - neg_tau_hi as f64) as f32;
+    let cw_neg_2pi_hi = f32_hex(neg_tau_hi);
+    let cw_neg_2pi_lo = f32_hex(neg_tau_lo);
     let entry = if dpos { "rope_dpos" } else { "rope" };
     let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
     let pos_load = if dpos { "ld.param.u64 %rd8, [pdpos];\n    ld.global.u32 %r4, [%rd8];" } else { "ld.param.u32 %r4, [ppos0];" };
@@ -439,8 +443,7 @@ fn rope_ptx(dpos: bool) -> String {
     .reg .pred %p<4>;
     .reg .b32 %r<14>;
     .reg .b64 %rd<10>;
-    .reg .f32 %f<14>;
-    .reg .f64 %fd<4>;
+    .reg .f32 %f<16>;
 
     ld.param.u64 %rd1, [px];
     ld.param.u64 %rd2, [pinv];
@@ -455,7 +458,7 @@ fn rope_ptx(dpos: bool) -> String {
     mov.u32 %r7, %tid.x;
     div.u32 %r8, %r6, %r1;
     add.u32 %r8, %r8, %r4;
-    cvt.rn.f64.u32 %fd1, %r8;
+    cvt.rn.f32.u32 %f2, %r8;
     shr.u32 %r9, %r3, 1;
     setp.ne.u32 %p2, %r5, 0;
 
@@ -470,12 +473,18 @@ LOOP:
     mul.wide.u32 %rd4, %r10, 4;
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f3, [%rd5];
-    cvt.f64.f32 %fd2, %f3;
-    mul.f64 %fd2, %fd1, %fd2;
-    mul.f64 %fd3, %fd2, {inv_2pi};
-    cvt.rni.f64.f64 %fd3, %fd3;
-    fma.rn.f64 %fd2, %fd3, {neg_2pi}, %fd2;
-    cvt.rn.f32.f64 %f4, %fd2;
+    mul.f32 %f4, %f2, %f3;
+    abs.f32 %f13, %f4;
+    setp.le.f32 %p3, %f13, 0f42800000;
+    @%p3 bra ANGLE_OK;
+    neg.f32 %f15, %f4;
+    fma.rn.f32 %f15, %f2, %f3, %f15;
+    mul.f32 %f14, %f4, {cw_inv_2pi};
+    cvt.rni.f32.f32 %f14, %f14;
+    fma.rn.f32 %f4, %f14, {cw_neg_2pi_hi}, %f4;
+    fma.rn.f32 %f4, %f14, {cw_neg_2pi_lo}, %f4;
+    add.f32 %f4, %f4, %f15;
+ANGLE_OK:
     cos.approx.f32 %f5, %f4;
     sin.approx.f32 %f6, %f4;
     mul.f32 %f5, %f5, %f1;
