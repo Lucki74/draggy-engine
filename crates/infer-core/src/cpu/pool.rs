@@ -120,6 +120,8 @@ pub struct Pool {
 impl Pool {
     /// A pool that runs jobs on `threads` threads, the calling one included.
     pub fn new(threads: usize) -> Pool {
+        #[cfg(windows)]
+        power::ask_for_full_speed();
         let shared = Arc::new(Shared {
             state: AtomicUsize::new(0),
             job: UnsafeCell::new(None),
@@ -228,9 +230,66 @@ impl Drop for Pool {
     }
 }
 
+/// Windows guesses how much speed a program needs from its window. A server has none, so its threads can end up on slow
+/// cores at a low clock while nobody else needs the fast ones.
+#[cfg(windows)]
+mod power {
+    use std::ffi::c_void;
+
+    /// `ProcessPowerThrottling` in PROCESS_INFORMATION_CLASS.
+    const POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 1;
+
+    /// PROCESS_POWER_THROTTLING_STATE.
+    #[repr(C)]
+    #[derive(Debug, Default, PartialEq)]
+    pub struct Throttling {
+        version: u32,
+        /// What the program decides itself instead of Windows.
+        control: u32,
+        /// Which of those are slowed down.
+        slowed: u32,
+    }
+
+    pub const FULL_SPEED: Throttling = Throttling { version: 1, control: EXECUTION_SPEED, slowed: 0 };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessInformation(process: *mut c_void, class: i32, information: *const c_void, size: u32) -> i32;
+        #[cfg(test)]
+        fn GetProcessInformation(process: *mut c_void, class: i32, information: *mut c_void, size: u32) -> i32;
+    }
+
+    /// Asks for the speed a program in the foreground gets. An old Windows refuses, and then all stays as it was.
+    pub fn ask_for_full_speed() {
+        let size = std::mem::size_of::<Throttling>() as u32;
+        // SAFETY: the structure is laid out as Windows wants it and `size` is its size. The handle of the own process is
+        // always valid.
+        unsafe { SetProcessInformation(GetCurrentProcess(), POWER_THROTTLING, std::ptr::from_ref(&FULL_SPEED).cast(), size) };
+    }
+
+    #[cfg(test)]
+    pub fn throttling() -> Throttling {
+        let mut state = Throttling { version: 1, ..Throttling::default() };
+        let size = std::mem::size_of::<Throttling>() as u32;
+        // SAFETY: as above, and `state` may be written to.
+        let done = unsafe { GetProcessInformation(GetCurrentProcess(), POWER_THROTTLING, std::ptr::from_mut(&mut state).cast(), size) };
+        assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
+        state
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn a_pool_runs_at_full_speed_without_a_window() {
+        let _pool = Pool::new(1);
+        assert_eq!(power::throttling(), power::FULL_SPEED);
+    }
 
     #[test]
     fn every_task_runs_once_awake_or_asleep() {

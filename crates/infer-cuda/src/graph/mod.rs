@@ -14,7 +14,7 @@ pub mod ops;
 pub mod timing;
 
 use crate::ptx;
-use attention::{kv_total_bytes, AttentionOps, AttnParams, KvCache};
+use attention::{kv_total_bytes_for, AttentionOps, AttnParams, KvCache};
 use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, DoneEvent, GraphApi, PinnedBuf, Stream, ALIGN};
 use capture::{CapturedDecode, DeviceScalarU32, GraphCaptureApi};
 use infer_core::graph::{
@@ -529,8 +529,13 @@ impl GraphModel for ModelHandle {
     }
 
     fn session(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String> {
+        self.session_with_f16_kv(n_ctx, None)
+    }
+
+    fn session_with_f16_kv(&self, n_ctx: usize, f16_kv: Option<bool>) -> Result<Box<dyn GraphSession>, String> {
         let m = &self.0;
-        let kv_need = kv_total_bytes(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim).ok_or("KV cache size overflow")?;
+        let f16 = f16_kv.unwrap_or_else(attention::use_f16_kv);
+        let kv_need = kv_total_bytes_for(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16).ok_or("KV cache size overflow")?;
         let qd = m.n_head * m.head_dim;
         let kvd = m.n_head_kv * m.head_dim;
         let ov = std::env::var("DRAGGY_CUDA_MAX_BATCH").ok();
@@ -543,7 +548,7 @@ impl GraphModel for ModelHandle {
             }
             let mut pool = DevPool::new(m.api.clone(), m.ctx.raw, need + 512)?;
             let stream = Stream::new(m.api.clone(), m.ctx.raw)?;
-            let kv = KvCache::new(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)?;
+            let kv = KvCache::new_with_dtype(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16)?;
             let alloc = |p: &mut DevPool, b: usize| p.alloc(b).ok_or_else(|| "out of VRAM allocating scratch".to_string());
             let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, logits, q8, x_f16) = (
                 alloc(&mut pool, scratch[0])?,
@@ -754,7 +759,7 @@ impl GraphSession for CudaGraphSession {
                             let view = &m.views[l.view];
                             let (kc, vc) = kv.layer(li).ok_or("missing KV cache layer")?;
                             if m.use_fused_rope {
-                                m.attn.launch_rope_qkv_kv_write_dpos(
+                                m.attn.launch_rope_qkv_kv_write_dpos_with(
                                     stream,
                                     q,
                                     k,
@@ -769,6 +774,7 @@ impl GraphSession for CudaGraphSession {
                                     d_pos_ptr,
                                     view.rope_mscale,
                                     m.halves,
+                                    kv.is_f16(),
                                 )?;
                             } else {
                                 m.ops.launch_rope_dpos(
@@ -783,7 +789,7 @@ impl GraphSession for CudaGraphSession {
                                     m.halves,
                                     1,
                                 )?;
-                                m.attn.launch_rope_kv_write_dpos(
+                                m.attn.launch_rope_kv_write_dpos_with(
                                     stream,
                                     k,
                                     v,
@@ -797,9 +803,10 @@ impl GraphSession for CudaGraphSession {
                                     view.rope_mscale,
                                     m.halves,
                                     1,
+                                    kv.is_f16(),
                                 )?;
                             }
-                            m.attn.launch_gqa_dpos(
+                            m.attn.launch_gqa_dpos_with(
                                 stream,
                                 q,
                                 kc,
@@ -818,6 +825,7 @@ impl GraphSession for CudaGraphSession {
                                     window: view.window,
                                     gated: false,
                                 },
+                                kv.is_f16(),
                             )?;
                             let wo_add = m.use_gemv_add
                                 && l.attn_post_norm.is_none()
@@ -1023,9 +1031,10 @@ impl GraphSession for CudaGraphSession {
                 }
                 let view = &m.views[l.view];
                 let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
+                let kv_f16 = self.kv.is_f16();
                 if m.use_fused_rope {
                     time_op(timer, stream, times, "rope_qkv_kv_write", || {
-                        m.attn.launch_rope_qkv_kv_write(
+                        m.attn.launch_rope_qkv_kv_write_with(
                             stream,
                             self.q,
                             self.k,
@@ -1041,6 +1050,7 @@ impl GraphSession for CudaGraphSession {
                             view.rope_mscale,
                             m.halves,
                             n as u32,
+                            kv_f16,
                         )
                     })?;
                     if let Some(qg) = m.query_growth {
@@ -1071,7 +1081,7 @@ impl GraphSession for CudaGraphSession {
                         }
                     }
                     time_op(timer, stream, times, "rope_kv_write", || {
-                        m.attn.launch_rope_kv_write(
+                        m.attn.launch_rope_kv_write_with(
                             stream,
                             self.k,
                             self.v,
@@ -1086,11 +1096,12 @@ impl GraphSession for CudaGraphSession {
                             m.halves,
                             n as u32,
                             self.kv.n_ctx() as u32,
+                            kv_f16,
                         )
                     })?;
                 }
                 time_op(timer, stream, times, "gqa", || {
-                    m.attn.launch_gqa(
+                    m.attn.launch_gqa_with(
                         stream,
                         self.q,
                         kc,
@@ -1108,6 +1119,7 @@ impl GraphSession for CudaGraphSession {
                             window: view.window,
                             gated: false,
                         },
+                        kv_f16,
                     )
                 })?;
                 let wo_fused_add = n == 1
