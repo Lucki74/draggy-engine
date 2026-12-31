@@ -1636,8 +1636,28 @@ fn says_why_it_cannot_start() {
     let port = taken.local_addr().unwrap().port().to_string();
     assert!(fails(&["--port", &port]).contains("couldn't bind HTTP server socket"));
     assert!(fails(&["--port", "0", "--host", "0.0.0.0"]).contains("E7006"));
-    assert!(fails(&["--port", "0", "-ctk", "q4_0", "-ctv", "q4_0"]).contains("E7003"));
+    assert!(fails(&["--port", "0", "-ctk", "q5_0", "-ctv", "q5_0"]).contains("E7003"));
+    assert!(fails(&["--port", "0", "-ctk", "q4_0", "-ctv", "q8_0"]).contains("E7003"));
     assert!(fails(&["--port", "0", "--mmproj", "x"]).contains("--mmproj"));
+}
+
+#[test]
+fn starts_with_the_cache_type_draggy_asks_for_on_a_small_card() {
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, model_file()).unwrap();
+    let mut child = command(&model, &["--port", "0", "-c", "256", "-ctk", "q4_0", "-ctv", "q4_0"]).spawn().unwrap();
+    let lines = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
+    let mut said = String::new();
+    for line in lines {
+        said.push_str(&(line.clone() + "\n"));
+        if line.starts_with("listening on") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(said.contains("there is no q4_0 cache") && said.contains("listening on"), "{said}");
 }
 
 #[cfg(unix)]

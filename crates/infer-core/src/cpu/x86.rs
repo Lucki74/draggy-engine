@@ -79,7 +79,7 @@ pub unsafe fn dot_4bit(table: &[i8; 16], w: *const u8, a: *const u8, nb: usize) 
 
 /// 2^(e-128) as an f32, the E8M0 scale halved (matches `quant::e8m0_half`).
 #[inline(always)]
-fn e8m0_half(e: u8) -> f32 {
+pub fn e8m0_half(e: u8) -> f32 {
     let bits: u32 = if e < 2 { 0x0020_0000u32 << e } else { ((e as u32) - 1) << 23 };
     f32::from_bits(bits)
 }
@@ -360,7 +360,7 @@ pub unsafe fn unpack_q2k(w: *const u8, b: &mut Block) {
 
 #[inline]
 #[target_feature(enable = "f16c")]
-unsafe fn half_at(w: *const u8) -> f32 {
+pub unsafe fn half_at(w: *const u8) -> f32 {
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from((w as *const u16).read_unaligned()))))
 }
 
@@ -672,28 +672,40 @@ dot_512!(dot_iq2s_512, unpack_iq2s, 82);
 pub unsafe fn interleave(rows: &[Block; PANEL], out: &mut Panel) {
     for half in 0..2 {
         for part in 0..8 {
-            // An 8 x 8 transpose of 32-bit groups.
-            let r = |i: usize| _mm256_load_si256((rows[half * 8 + i].q.0.as_ptr() as *const __m256i).add(part));
-            let lo = |a, b| _mm256_unpacklo_epi32(a, b);
-            let hi = |a, b| _mm256_unpackhi_epi32(a, b);
-            let (a0, a1, a2, a3) = (lo(r(0), r(1)), hi(r(0), r(1)), lo(r(2), r(3)), hi(r(2), r(3)));
-            let (a4, a5, a6, a7) = (lo(r(4), r(5)), hi(r(4), r(5)), lo(r(6), r(7)), hi(r(6), r(7)));
-            let l = |a, b| _mm256_unpacklo_epi64(a, b);
-            let h = |a, b| _mm256_unpackhi_epi64(a, b);
-            let top = [l(a0, a2), h(a0, a2), l(a1, a3), h(a1, a3)];
-            let low = [l(a4, a6), h(a4, a6), l(a5, a7), h(a5, a7)];
+            let part_of = |i: usize| _mm256_load_si256(rows[half * 8 + i].q.0.as_ptr().cast::<__m256i>().add(part));
+            let groups = transpose([0, 1, 2, 3, 4, 5, 6, 7].map(part_of));
             let q = out.q.0.as_mut_ptr() as *mut __m256i;
-            for k in 0..4 {
-                _mm256_store_si256(q.add((part * 8 + k) * 2 + half), _mm256_permute2x128_si256::<0x20>(top[k], low[k]));
-                _mm256_store_si256(q.add((part * 8 + k + 4) * 2 + half), _mm256_permute2x128_si256::<0x31>(top[k], low[k]));
+            for (k, group) in groups.into_iter().enumerate() {
+                _mm256_store_si256(q.add((part * 8 + k) * 2 + half), group);
             }
         }
     }
 }
 
+/// An 8 x 8 transpose of 32-bit groups.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub unsafe fn transpose(r: [__m256i; 8]) -> [__m256i; 8] {
+    let lo = |a, b| _mm256_unpacklo_epi32(a, b);
+    let hi = |a, b| _mm256_unpackhi_epi32(a, b);
+    let (a0, a1, a2, a3) = (lo(r[0], r[1]), hi(r[0], r[1]), lo(r[2], r[3]), hi(r[2], r[3]));
+    let (a4, a5, a6, a7) = (lo(r[4], r[5]), hi(r[4], r[5]), lo(r[6], r[7]), hi(r[6], r[7]));
+    let l = |a, b| _mm256_unpacklo_epi64(a, b);
+    let h = |a, b| _mm256_unpackhi_epi64(a, b);
+    let top = [l(a0, a2), h(a0, a2), l(a1, a3), h(a1, a3)];
+    let low = [l(a4, a6), h(a4, a6), l(a5, a7), h(a5, a7)];
+    std::array::from_fn(|k| {
+        if k < 4 {
+            _mm256_permute2x128_si256::<0x20>(top[k], low[k])
+        } else {
+            _mm256_permute2x128_si256::<0x31>(top[k - 4], low[k - 4])
+        }
+    })
+}
+
 /// Reads the four activations of one group, or two neighbouring sums, as one number.
 #[inline(always)]
-unsafe fn four(a: *const u8, at: usize) -> i32 {
+pub unsafe fn four(a: *const u8, at: usize) -> i32 {
     (a.add(at) as *const i32).read_unaligned()
 }
 

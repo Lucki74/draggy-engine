@@ -2,6 +2,8 @@
 //! at the start of a feed-forward layer, or those of any set of experts.
 
 use super::kquant::{Kernel, Panel, PANEL, STRIP};
+#[cfg(target_arch = "x86_64")]
+use super::packed32::{self, Packed32};
 use super::{Cpu, Level, Parts, Pool};
 use crate::iq_tables::KVALUES_IQ4NL;
 use crate::quant::{act_format, vec_dot, GgmlType};
@@ -273,6 +275,9 @@ struct Cut<'a> {
     /// Number of the first task.
     first: usize,
     four_rows: Option<FourRows>,
+    /// The kernel for blocks of 32 weights that unpacks them into panels, when the product uses it.
+    #[cfg(target_arch = "x86_64")]
+    packed32: Option<Packed32>,
 }
 
 /// Computes all products on the threads of `pool`.
@@ -300,13 +305,18 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
     assert!(p.weights.len() == rows * row_bytes && p.act.len() == n * act_bytes && p.out.len() == n * rows);
     let kernel = Kernel::new(cpu, p.ty);
     let panels = n >= PACK_FROM && kernel.is_some_and(|k| k.packs());
-    let step = if panels {
-        let panel = p.cols / 256 * std::mem::size_of::<Panel>();
-        // Small enough that a fast core has more to take while a slow one is still at its first task.
-        let share = rows / (threads * 4) / PANEL * PANEL;
-        share.clamp(PANEL, (PANEL_BYTES / panel * PANEL).clamp(PANEL, PANEL_ROWS))
-    } else {
-        (rows / (threads * 4)).clamp(8, 64)
+    #[cfg(target_arch = "x86_64")]
+    let packed32 = Packed32::new(cpu, p.ty);
+    let panel = if panels { p.cols / 256 * std::mem::size_of::<Panel>() } else { 0 };
+    #[cfg(target_arch = "x86_64")]
+    let panel = if packed32.is_some() && n >= PACK_FROM { p.cols / 32 * std::mem::size_of::<packed32::Panel>() } else { panel };
+    let step = match PANEL_BYTES.checked_div(panel) {
+        Some(panels) => {
+            // Small enough that a fast core has more to take while a slow one is still at its first task.
+            let share = rows / (threads * 4) / PANEL * PANEL;
+            share.clamp(PANEL, (panels * PANEL).clamp(PANEL, PANEL_ROWS))
+        }
+        None => (rows / (threads * 4)).clamp(8, 64),
     };
     let first = *tasks;
     *tasks += rows.div_ceil(step);
@@ -326,6 +336,8 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
         out: Parts::new(p.out),
         first,
         four_rows: FourRows::new(cpu, p.ty),
+        #[cfg(target_arch = "x86_64")]
+        packed32,
     }
 }
 
@@ -333,8 +345,23 @@ thread_local! {
     static PANELS: RefCell<Vec<Panel>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    static PANELS_32: RefCell<(Vec<packed32::Panel>, Vec<packed32::Head>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
 impl Cut<'_> {
     fn run(&self, from: usize, to: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(kernel) = self.packed32 {
+            return PANELS_32.with_borrow_mut(|(panels, heads)| {
+                if self.act.len() / self.act_bytes < PACK_FROM {
+                    self.run_rows32(kernel, heads, from, to)
+                } else {
+                    self.run_packed32(kernel, panels, heads, from, to)
+                }
+            });
+        }
         match self.kernel {
             Some(k) if self.panels => PANELS.with_borrow_mut(|p| self.run_panels(k, p, from, to)),
             _ => {
@@ -416,6 +443,48 @@ impl Cut<'_> {
                     // SAFETY: only the task that has these rows writes to them.
                     let to = unsafe { self.out.slice((s * STRIP + t) * self.rows + r, rows) };
                     to.copy_from_slice(&o[..rows]);
+                }
+            }
+        }
+    }
+
+    /// For so few activation rows that packing the weights would take longer than it saves.
+    #[cfg(target_arch = "x86_64")]
+    fn run_rows32(&self, kernel: Packed32, heads: &mut Vec<packed32::Head>, from: usize, to: usize) {
+        for (t, act) in self.act.chunks_exact(self.act_bytes).enumerate() {
+            kernel.heads(act, heads);
+            for first in (from..to).step_by(4) {
+                let count = 4.min(to - first);
+                let products = kernel.rows(std::array::from_fn(|i| self.row(first + i.min(count - 1))), act, heads);
+                // SAFETY: only the task that has these rows writes to them.
+                unsafe { self.out.slice(t * self.rows + first, count) }.copy_from_slice(&products[..count]);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn run_packed32(&self, kernel: Packed32, panels: &mut Vec<packed32::Panel>, heads: &mut Vec<packed32::Head>, from: usize, to: usize) {
+        let blocks = self.cols / 32;
+        let count = (to - from).div_ceil(PANEL);
+        if panels.len() < count * blocks {
+            panels.resize(count * blocks, packed32::Panel::ZERO);
+        }
+        for (i, panel) in panels.chunks_exact_mut(blocks).take(count).enumerate() {
+            let first = from + i * PANEL;
+            kernel.pack(&self.weights[first * self.row_bytes..(first + PANEL).min(to) * self.row_bytes], self.row_bytes, panel);
+        }
+        for (i, act) in self.act.chunks(STRIP * self.act_bytes).enumerate() {
+            kernel.heads(act, heads);
+            let mut results = [[0f32; PANEL]; STRIP];
+            let results = &mut results[..act.len() / self.act_bytes];
+            for (j, panel) in panels.chunks_exact(blocks).take(count).enumerate() {
+                kernel.strip(panel, act, heads, results);
+                let first = from + j * PANEL;
+                let rows = PANEL.min(to - first);
+                for (k, result) in results.iter().enumerate() {
+                    // SAFETY: only the task that has these rows writes to them.
+                    let out = unsafe { self.out.slice((i * STRIP + k) * self.rows + first, rows) };
+                    out.copy_from_slice(&result[..rows]);
                 }
             }
         }
@@ -510,7 +579,7 @@ mod tests {
         let pool = Pool::new(2);
         for ty in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Iq4Nl, GgmlType::Mxfp4, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1] {
             // 32 weights to a block, and activation rows that do and don't fill groups of four.
-            for (rows, cols, n) in [(1, 32, 4), (9, 96, 5), (20, 288, 7), (3, 64, 3), (11, 2048, 13)] {
+            for (rows, cols, n) in [(1, 32, 4), (9, 96, 5), (20, 288, 7), (3, 64, 3), (11, 2048, 13), (45, 96, 15)] {
                 let (mut w, x) = data(ty, rows, cols, n);
                 // A first row of the largest weights.
                 for b in w[..ty.row_bytes(cols)].chunks_exact_mut(ty.type_size()) {
@@ -563,6 +632,17 @@ mod tests {
             assert!(many.1 >= 4 * 24, "{} tasks", many.1);
         }
         assert!(one.2 == few.2 && one.2 == many.2);
+    }
+
+    /// A processor with AVX-VNNI would pass the tests above without the panels too.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx_vnni_packs_blocks_of_32_weights() {
+        for cpu in Cpu::all() {
+            for ty in [GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Iq4Nl, GgmlType::Mxfp4] {
+                assert_eq!(Packed32::new(cpu, ty).is_some(), cpu.level() == Level::AvxVnni, "{} {}", cpu.name(), ty.name());
+            }
+        }
     }
 
     /// The largest products of every type, where a 16-bit sum would overflow first.

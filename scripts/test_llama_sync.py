@@ -93,6 +93,23 @@ class LlamaSyncTests(unittest.TestCase):
         self.assertEqual(seen_models, ["z-ai/glm-5.3:free", "upstage/solar-mini-4-5"])
         self.assertIn("[paid-triage]", summaries["a" * 40])
 
+    def test_empty_reply_tries_next_tier_and_counts_failure(self) -> None:
+        commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
+        seen_models: list[str] = []
+
+        def fake_post(_url: str, payload: dict, _key: str) -> dict:
+            seen_models.append(payload["model"])
+            return {"choices": [{"message": {"content": None}, "finish_reason": "length"}]}
+
+        failed: list[str] = []
+        budget = llama_sync.BudgetTracker(0.05)
+        summaries, stopped = llama_sync.triage_commits(commits, "test-key", budget, post_json=fake_post, failed=failed)
+        self.assertEqual((summaries, stopped), ({}, False))
+        self.assertEqual(seen_models, [tier.model for tier in llama_sync.TIERS])
+        self.assertEqual(failed, ["a" * 40])
+        report = llama_sync.render_report("a" * 40, "b" * 40, commits, summaries, failed_count=len(failed))
+        self.assertIn("Summaries: **0** | failed: **1**.", report)
+
 
 if __name__ == "__main__":
     unittest.main()
