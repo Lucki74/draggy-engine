@@ -848,7 +848,8 @@ impl F16SlabMatmul {
                 return Ok(false);
             }
         };
-        let (gemm_fn, smem_bytes, tile_n) = if matches!(ty, GgmlType::Q4K) {
+        let use_64 = matches!(ty, GgmlType::Q4K) || (matches!(ty, GgmlType::Q8_0) && n < 256);
+        let (gemm_fn, smem_bytes, tile_n) = if use_64 {
             match self.ensure_gemm_64() {
                 Ok(f) => (f, SMEM_BYTES_64, 64usize),
                 Err(_) => {
