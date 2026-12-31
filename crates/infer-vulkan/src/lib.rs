@@ -507,6 +507,12 @@ mod tests {
         (*s >> 33) as u32
     }
 
+    /// CI sets `DRAGGY_TEST_GPU` where there is a GPU, so that losing it fails instead of skipping.
+    fn skip_gpu_test(error: &str) {
+        assert!(std::env::var_os("DRAGGY_TEST_GPU").is_none(), "{error}");
+        eprintln!("skipped: {error}");
+    }
+
     #[test]
     fn auto_never_takes_a_software_adapter() {
         use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
@@ -522,8 +528,7 @@ mod tests {
     fn what_the_device_holds_is_counted() {
         let mut all = adapters();
         if all.is_empty() {
-            eprintln!("no Vulkan adapter, skipping");
-            return;
+            return skip_gpu_test("no GPU adapter found");
         }
         let vk = Vulkan::new(all.swap_remove(0)).unwrap();
         let held = || vk.state.lock().unwrap().held.bytes();
@@ -548,9 +553,9 @@ mod tests {
     /// Every supported type must match the CPU dequantizer on random blocks.
     #[test]
     fn kernels_match_cpu_dequant() {
-        let Ok(acc) = open("") else {
-            eprintln!("no Vulkan adapter, skipping");
-            return;
+        let acc = match open("") {
+            Ok(acc) => acc,
+            Err(error) => return skip_gpu_test(&error),
         };
         // (type, offsets of f16 scale fields inside a block)
         let cases: [(GgmlType, &[usize]); 23] = [
@@ -646,9 +651,9 @@ mod tests {
     /// Products that share activations, that need more than one batch and that can't run, in one call.
     #[test]
     fn products_together_match_products_alone() {
-        let Ok(acc) = open("") else {
-            eprintln!("no Vulkan adapter, skipping");
-            return;
+        let acc = match open("") {
+            Ok(acc) => acc,
+            Err(error) => return skip_gpu_test(&error),
         };
         let (rows, cols, n) = (48usize, 67usize, 3usize);
         let mut seed = 11u64;

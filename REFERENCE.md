@@ -13,7 +13,7 @@ Commands, supported models, backends, settings, the HTTP server and the comparis
 | **NVIDIA and Vulkan GPUs** | Llama and Qwen 3 models in common formats such as Q4_K_M can run on the GPU as a whole, with `cuda` on NVIDIA cards or with `vulkan-graph`, which also takes Qwen 3.5. Both are new and off by default. Otherwise only the matrix products run on the GPU |
 | **Windows and Linux on x86-64** | Built and tested in CI |
 | **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
-| **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
+| **macOS** | Not supported. CI builds and tests the Metal code, but only on a virtual Mac |
 
 The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server).
 
