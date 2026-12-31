@@ -34,10 +34,15 @@ pub fn kv_layer_bytes(n_ctx: usize, n_head_kv: usize, head_dim: usize) -> Option
     kv_layer_bytes_for(n_ctx, n_head_kv, head_dim, use_f16_kv())
 }
 
+/// Total aligned bytes required in [`DevPool`] for K and V caches across all layers with explicit dtype.
+pub fn kv_total_bytes_for(n_layer: usize, n_ctx: usize, n_head_kv: usize, head_dim: usize, f16: bool) -> Option<usize> {
+    let plane = align_up(kv_layer_bytes_for(n_ctx, n_head_kv, head_dim, f16)?.max(1), ALIGN)?;
+    n_layer.checked_mul(2)?.checked_mul(plane)
+}
+
 /// Total aligned bytes required in [`DevPool`] for K and V caches across all layers (honors `DRAGGY_KV_F16`).
 pub fn kv_total_bytes(n_layer: usize, n_ctx: usize, n_head_kv: usize, head_dim: usize) -> Option<usize> {
-    let plane = align_up(kv_layer_bytes(n_ctx, n_head_kv, head_dim)?.max(1), ALIGN)?;
-    n_layer.checked_mul(2)?.checked_mul(plane)
+    kv_total_bytes_for(n_layer, n_ctx, n_head_kv, head_dim, use_f16_kv())
 }
 
 /// Device-resident fp32 or fp16 KV cache: `[n_layer][n_ctx][n_head_kv * head_dim]`.
@@ -2713,6 +2718,33 @@ impl AttentionOps {
         halves: bool,
         n: u32,
     ) -> Result<(), String> {
+        self.launch_rope_kv_write_dpos_with(
+            stream, k_src, v_src, k_cache, v_cache, inv_freq, n_head_kv, head_dim, n_rot, d_pos, mscale, halves, n, self.f16,
+        )
+    }
+
+    /// Fuses RoPE on `k_src` directly into writing K and V reading `pos0` from `d_pos`, with explicit KV dtype.
+    ///
+    /// # Safety
+    /// `d_pos` must point to a valid 4-byte `u32` in device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rope_kv_write_dpos_with(
+        &self,
+        stream: &Stream,
+        k_src: DevPtr,
+        v_src: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        inv_freq: DevPtr,
+        n_head_kv: u32,
+        head_dim: u32,
+        n_rot: u32,
+        d_pos: DevPtr,
+        mscale: f32,
+        halves: bool,
+        n: u32,
+        f16: bool,
+    ) -> Result<(), String> {
         if n == 0 || n_head_kv == 0 || head_dim == 0 {
             return Ok(());
         }
@@ -2733,7 +2765,7 @@ impl AttentionOps {
             std::ptr::from_mut(&mut halves_u).cast(),
         ];
         let grid = n.saturating_mul(n_head_kv);
-        let func = if self.f16 { self.rope_kv_write_f16_dpos } else { self.rope_kv_write_dpos };
+        let func = if f16 { self.rope_kv_write_f16_dpos } else { self.rope_kv_write_dpos };
         if (self.api.launch)(func, grid, 1, 1, 128, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("rope_kv_write_dpos launch failed".into());
         }
@@ -2843,6 +2875,34 @@ impl AttentionOps {
         mscale: f32,
         halves: bool,
     ) -> Result<(), String> {
+        self.launch_rope_qkv_kv_write_dpos_with(
+            stream, q, k_src, v_src, k_cache, v_cache, inv_freq, n_head, n_head_kv, head_dim, n_rot, d_pos, mscale, halves, self.f16,
+        )
+    }
+
+    /// Fuses Q-RoPE + K-RoPE + KV-cache write for `n == 1`, reading `pos0` from `d_pos`, with explicit KV dtype.
+    ///
+    /// # Safety
+    /// `d_pos` must point to a valid 4-byte `u32` in device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rope_qkv_kv_write_dpos_with(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_src: DevPtr,
+        v_src: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        inv_freq: DevPtr,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        n_rot: u32,
+        d_pos: DevPtr,
+        mscale: f32,
+        halves: bool,
+        f16: bool,
+    ) -> Result<(), String> {
         if (n_head == 0 && n_head_kv == 0) || head_dim == 0 {
             return Ok(());
         }
@@ -2866,7 +2926,7 @@ impl AttentionOps {
             std::ptr::from_mut(&mut halves_u).cast(),
         ];
         let grid = n_head.saturating_add(n_head_kv);
-        let func = if self.f16 { self.rope_qkv_kv_write_f16_dpos } else { self.rope_qkv_kv_write_dpos };
+        let func = if f16 { self.rope_qkv_kv_write_f16_dpos } else { self.rope_qkv_kv_write_dpos };
         if (self.api.launch)(func, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("rope_qkv_kv_write_dpos launch failed".into());
         }
@@ -2994,11 +3054,30 @@ impl AttentionOps {
         d_pos: DevPtr,
         p: AttnParams,
     ) -> Result<(), String> {
+        self.launch_gqa_dpos_with(stream, q, k_cache, v_cache, out, d_pos, p, self.f16)
+    }
+
+    /// Launches causal GQA attention reading `pos0` from device scalar `d_pos`, with explicit KV dtype.
+    ///
+    /// # Safety
+    /// `d_pos` must point to a valid 4-byte `u32` in device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gqa_dpos_with(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        d_pos: DevPtr,
+        p: AttnParams,
+        f16: bool,
+    ) -> Result<(), String> {
         if p.n == 0 || p.n_head == 0 || p.n_head_kv == 0 || p.head_dim == 0 || p.n_head % p.n_head_kv != 0 {
             return Err("invalid attention dimensions".into());
         }
         if self.use_gqa_pack && uses_gqa_pack_decode(&p) {
-            return self.launch_gqa_decode_pack(stream, q, k_cache, v_cache, out, d_pos, true, p, self.f16);
+            return self.launch_gqa_decode_pack(stream, q, k_cache, v_cache, out, d_pos, true, p, f16);
         }
         let (mut q, mut k_cache, mut v_cache, mut out) = (q, k_cache, v_cache, out);
         let (mut n_head, mut n_head_kv, mut head_dim, mut d_pos, mut n_ctx) = (p.n_head, p.n_head_kv, p.head_dim, d_pos, p.n_ctx);
@@ -3021,10 +3100,10 @@ impl AttentionOps {
         ];
         let grid = p.n.saturating_mul(p.n_head);
         let (func, block_x, smem) = if uses_fast_gqa(p.head_dim) {
-            let f = if self.f16 { self.causal_gqa_fast_f16_dpos } else { self.causal_gqa_fast_dpos };
+            let f = if f16 { self.causal_gqa_fast_f16_dpos } else { self.causal_gqa_fast_dpos };
             (f, FAST_WARPS * 32, FAST_WARPS.saturating_mul(p.head_dim.saturating_add(4)).saturating_mul(4))
         } else {
-            let f = if self.f16 { self.causal_gqa_f16_dpos } else { self.causal_gqa_dpos };
+            let f = if f16 { self.causal_gqa_f16_dpos } else { self.causal_gqa_dpos };
             (f, 32, p.head_dim.saturating_mul(4))
         };
         if (self.api.launch)(func, grid, 1, 1, block_x, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
