@@ -287,6 +287,7 @@ struct LoadedModel {
     matmul: MatmulOps,
     gemv_fused: gemv::GemvFast,
     use_fused_gemv: bool,
+    use_fused_rope: bool,
     n_embd: usize,
     n_ff: usize,
     n_head: usize,
@@ -450,6 +451,7 @@ impl GraphDevice for CudaGraphDevice {
             let matmul = MatmulOps::with_mma(self.api.clone(), self.cc, self.use_dp4a);
             let gemv_fused = gemv::GemvFast::new(self.api.clone());
             let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
+            let use_fused_rope = std::env::var_os("DRAGGY_CUDA_NO_FUSED_ROPE").is_none();
             let capture_api = if std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
                 GraphCaptureApi::load().map(Arc::new)
             } else {
@@ -484,6 +486,7 @@ impl GraphDevice for CudaGraphDevice {
                 matmul,
                 gemv_fused,
                 use_fused_gemv,
+                use_fused_rope,
                 n_embd: dec.n_embd,
                 n_ff: dec.n_ff,
                 n_head: dec.n_head,
@@ -680,34 +683,53 @@ impl GraphSession for CudaGraphSession {
                                 m.ops.launch_rmsnorm(stream, k, kn, k, m.head_dim as u32, m.eps, m.n_head_kv as u32)?;
                             }
                             let view = &m.views[l.view];
-                            m.ops.launch_rope_dpos(
-                                stream,
-                                q,
-                                view.inv_freq,
-                                m.n_head as u32,
-                                m.head_dim as u32,
-                                view.n_rot as u32,
-                                d_pos_ptr,
-                                view.rope_mscale,
-                                m.halves,
-                                1,
-                            )?;
                             let (kc, vc) = kv.layer(li).ok_or("missing KV cache layer")?;
-                            m.attn.launch_rope_kv_write_dpos(
-                                stream,
-                                k,
-                                v,
-                                kc,
-                                vc,
-                                view.inv_freq,
-                                m.n_head_kv as u32,
-                                m.head_dim as u32,
-                                view.n_rot as u32,
-                                d_pos_ptr,
-                                view.rope_mscale,
-                                m.halves,
-                                1,
-                            )?;
+                            if m.use_fused_rope {
+                                m.attn.launch_rope_qkv_kv_write_dpos(
+                                    stream,
+                                    q,
+                                    k,
+                                    v,
+                                    kc,
+                                    vc,
+                                    view.inv_freq,
+                                    m.n_head as u32,
+                                    m.n_head_kv as u32,
+                                    m.head_dim as u32,
+                                    view.n_rot as u32,
+                                    d_pos_ptr,
+                                    view.rope_mscale,
+                                    m.halves,
+                                )?;
+                            } else {
+                                m.ops.launch_rope_dpos(
+                                    stream,
+                                    q,
+                                    view.inv_freq,
+                                    m.n_head as u32,
+                                    m.head_dim as u32,
+                                    view.n_rot as u32,
+                                    d_pos_ptr,
+                                    view.rope_mscale,
+                                    m.halves,
+                                    1,
+                                )?;
+                                m.attn.launch_rope_kv_write_dpos(
+                                    stream,
+                                    k,
+                                    v,
+                                    kc,
+                                    vc,
+                                    view.inv_freq,
+                                    m.n_head_kv as u32,
+                                    m.head_dim as u32,
+                                    view.n_rot as u32,
+                                    d_pos_ptr,
+                                    view.rope_mscale,
+                                    m.halves,
+                                    1,
+                                )?;
+                            }
                             m.attn.launch_gqa_dpos(
                                 stream,
                                 q,
@@ -853,45 +875,73 @@ impl GraphSession for CudaGraphSession {
                     })?;
                 }
                 let view = &m.views[l.view];
-                time_op(timer, stream, times, "rope", || {
-                    m.ops.launch_rope(
-                        stream,
-                        self.q,
-                        view.inv_freq,
-                        m.n_head as u32,
-                        m.head_dim as u32,
-                        view.n_rot as u32,
-                        pos as u32,
-                        view.rope_mscale,
-                        m.halves,
-                        n as u32,
-                    )
-                })?;
-                if let Some(qg) = m.query_growth {
-                    let f = qg.at(pos);
-                    if (f - 1.0).abs() > f32::EPSILON {
-                        m.ops.launch_scale(stream, self.q, self.q, f, (n * qd) as u32)?;
-                    }
-                }
                 let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
-                time_op(timer, stream, times, "rope_kv_write", || {
-                    m.attn.launch_rope_kv_write(
-                        stream,
-                        self.k,
-                        self.v,
-                        kc,
-                        vc,
-                        view.inv_freq,
-                        m.n_head_kv as u32,
-                        m.head_dim as u32,
-                        view.n_rot as u32,
-                        pos as u32,
-                        view.rope_mscale,
-                        m.halves,
-                        n as u32,
-                        self.kv.n_ctx() as u32,
-                    )
-                })?;
+                if m.use_fused_rope {
+                    time_op(timer, stream, times, "rope_qkv_kv_write", || {
+                        m.attn.launch_rope_qkv_kv_write(
+                            stream,
+                            self.q,
+                            self.k,
+                            self.v,
+                            kc,
+                            vc,
+                            view.inv_freq,
+                            m.n_head as u32,
+                            m.n_head_kv as u32,
+                            m.head_dim as u32,
+                            view.n_rot as u32,
+                            pos as u32,
+                            view.rope_mscale,
+                            m.halves,
+                            n as u32,
+                        )
+                    })?;
+                    if let Some(qg) = m.query_growth {
+                        let f = qg.at(pos);
+                        if (f - 1.0).abs() > f32::EPSILON {
+                            m.ops.launch_scale(stream, self.q, self.q, f, (n * qd) as u32)?;
+                        }
+                    }
+                } else {
+                    time_op(timer, stream, times, "rope", || {
+                        m.ops.launch_rope(
+                            stream,
+                            self.q,
+                            view.inv_freq,
+                            m.n_head as u32,
+                            m.head_dim as u32,
+                            view.n_rot as u32,
+                            pos as u32,
+                            view.rope_mscale,
+                            m.halves,
+                            n as u32,
+                        )
+                    })?;
+                    if let Some(qg) = m.query_growth {
+                        let f = qg.at(pos);
+                        if (f - 1.0).abs() > f32::EPSILON {
+                            m.ops.launch_scale(stream, self.q, self.q, f, (n * qd) as u32)?;
+                        }
+                    }
+                    time_op(timer, stream, times, "rope_kv_write", || {
+                        m.attn.launch_rope_kv_write(
+                            stream,
+                            self.k,
+                            self.v,
+                            kc,
+                            vc,
+                            view.inv_freq,
+                            m.n_head_kv as u32,
+                            m.head_dim as u32,
+                            view.n_rot as u32,
+                            pos as u32,
+                            view.rope_mscale,
+                            m.halves,
+                            n as u32,
+                            self.kv.n_ctx() as u32,
+                        )
+                    })?;
+                }
                 time_op(timer, stream, times, "gqa", || {
                     m.attn.launch_gqa(
                         stream,

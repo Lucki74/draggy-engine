@@ -98,8 +98,12 @@ impl KvCache {
 }
 
 fn rope_kv_write_ptx(f16: bool, dpos: bool) -> String {
-    let inv_2pi = format!("0d{:016X}", (1.0f64 / std::f64::consts::TAU).to_bits());
-    let neg_2pi = format!("0d{:016X}", (-std::f64::consts::TAU).to_bits());
+    let cw_inv_2pi = f32_hex(1.0f32 / std::f32::consts::TAU);
+    let neg_tau = -std::f64::consts::TAU;
+    let neg_tau_hi = neg_tau as f32;
+    let neg_tau_lo = (neg_tau - neg_tau_hi as f64) as f32;
+    let cw_neg_2pi_hi = f32_hex(neg_tau_hi);
+    let cw_neg_2pi_lo = f32_hex(neg_tau_lo);
     let entry = match (f16, dpos) {
         (false, false) => "rope_kv_write",
         (true, false) => "rope_kv_write_f16",
@@ -136,8 +140,7 @@ fn rope_kv_write_ptx(f16: bool, dpos: bool) -> String {
     .reg .pred %p<4>;
     .reg .b32 %r<14>;
     .reg .b64 %rd<14>;
-    .reg .f32 %f<14>;
-    .reg .f64 %fd<4>;{h_decl}
+    .reg .f32 %f<16>;{h_decl}
 
     ld.param.u64 %rd1, [pk_src];
     ld.param.u64 %rd2, [pv_src];
@@ -156,7 +159,6 @@ fn rope_kv_write_ptx(f16: bool, dpos: bool) -> String {
     div.u32 %r8, %r6, %r1;
     add.u32 %r8, %r8, %r4;
     cvt.rn.f32.u32 %f2, %r8;
-    cvt.rn.f64.u32 %fd1, %r8;
     shr.u32 %r9, %r3, 1;
     setp.ne.u32 %p2, %r5, 0;
 
@@ -190,12 +192,13 @@ ROPE_LOOP:
     abs.f32 %f13, %f4;
     setp.le.f32 %p3, %f13, 0f42800000;
     @%p3 bra ANGLE_OK;
-    cvt.f64.f32 %fd2, %f3;
-    mul.f64 %fd2, %fd1, %fd2;
-    mul.f64 %fd3, %fd2, {inv_2pi};
-    cvt.rni.f64.f64 %fd3, %fd3;
-    fma.rn.f64 %fd2, %fd3, {neg_2pi}, %fd2;
-    cvt.rn.f32.f64 %f4, %fd2;
+    neg.f32 %f15, %f4;
+    fma.rn.f32 %f15, %f2, %f3, %f15;
+    mul.f32 %f14, %f4, {cw_inv_2pi};
+    cvt.rni.f32.f32 %f14, %f14;
+    fma.rn.f32 %f4, %f14, {cw_neg_2pi_hi}, %f4;
+    fma.rn.f32 %f4, %f14, {cw_neg_2pi_lo}, %f4;
+    add.f32 %f4, %f4, %f15;
 ANGLE_OK:
     cos.approx.f32 %f5, %f4;
     sin.approx.f32 %f6, %f4;
@@ -261,6 +264,241 @@ V_LOOP:
     {store_v}
     add.u32 %r10, %r10, 64;
     bra V_LOOP;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+/// Fused Q-RoPE (in-place) + K-RoPE + KV-cache write in a single launch (`n * (n_head + n_head_kv)` CTAs x `32` threads).
+/// Uses 2-float Cody-Waite `f32` angle reduction (`0` `f64` ops, `sm_52`-safe).
+/// When `dpos == true`, assumes `n == 1` and skips integer division.
+pub fn rope_qkv_kv_write_ptx(f16: bool, dpos: bool) -> String {
+    let cw_inv_2pi = f32_hex(1.0f32 / std::f32::consts::TAU);
+    let neg_tau = -std::f64::consts::TAU;
+    let neg_tau_hi = neg_tau as f32;
+    let neg_tau_lo = (neg_tau - neg_tau_hi as f64) as f32;
+    let cw_neg_2pi_hi = f32_hex(neg_tau_hi);
+    let cw_neg_2pi_lo = f32_hex(neg_tau_lo);
+    let entry = match (f16, dpos) {
+        (false, false) => "rope_qkv_kv_write",
+        (true, false) => "rope_qkv_kv_write_f16",
+        (false, true) => "rope_qkv_kv_write_dpos",
+        (true, true) => "rope_qkv_kv_write_f16_dpos",
+    };
+    let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
+    let pos_load = if dpos { "ld.param.u64 %rd10, [pdpos];\n    ld.global.u32 %r4, [%rd10];" } else { "ld.param.u32 %r4, [ppos0];" };
+    let idx_compute = if dpos {
+        "    mov.u32 %r14, 0;\n    mov.u32 %r15, %r6;\n    mov.u32 %r8, %r4;".to_string()
+    } else {
+        "    add.u32 %r16, %r1, %r17;\n    div.u32 %r14, %r6, %r16;\n    mul.lo.u32 %r15, %r14, %r16;\n    sub.u32 %r15, %r6, %r15;\n    add.u32 %r8, %r14, %r4;".to_string()
+    };
+    let dst_shift = if f16 { 1 } else { 2 };
+    let h_decl = if f16 { "\n    .reg .b16 %h<3>;" } else { "" };
+    let store_k0 = if f16 { "cvt.rn.f16.f32 %h1, %f11;\n    st.global.u16 [%rd11], %h1;" } else { "st.global.f32 [%rd11], %f11;" };
+    let store_k1 = if f16 { "cvt.rn.f16.f32 %h2, %f12;\n    st.global.u16 [%rd12], %h2;" } else { "st.global.f32 [%rd12], %f12;" };
+    let store_kt = if f16 { "cvt.rn.f16.f32 %h1, %f7;\n    st.global.u16 [%rd11], %h1;" } else { "st.global.f32 [%rd11], %f7;" };
+    let store_v = if f16 { "cvt.rn.f16.f32 %h2, %f8;\n    st.global.u16 [%rd12], %h2;" } else { "st.global.f32 [%rd12], %f8;" };
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry {entry}(
+    .param .u64 pq,
+    .param .u64 pk_src,
+    .param .u64 pv_src,
+    .param .u64 pk_dst,
+    .param .u64 pv_dst,
+    .param .u64 pinv,
+    .param .u32 pn_head,
+    .param .u32 pn_head_kv,
+    .param .u32 phead_dim,
+    .param .u32 pn_rot,
+    {pos_param},
+    .param .f32 pmscale,
+    .param .u32 phalves
+)
+{{
+    .reg .pred %p<4>;
+    .reg .b32 %r<18>;
+    .reg .b64 %rd<15>;
+    .reg .f32 %f<16>;{h_decl}
+
+    ld.param.u64 %rd14, [pq];
+    ld.param.u64 %rd1, [pk_src];
+    ld.param.u64 %rd2, [pv_src];
+    ld.param.u64 %rd3, [pk_dst];
+    ld.param.u64 %rd4, [pv_dst];
+    ld.param.u64 %rd5, [pinv];
+    ld.param.u32 %r1, [pn_head];
+    ld.param.u32 %r17, [pn_head_kv];
+    ld.param.u32 %r2, [phead_dim];
+    ld.param.u32 %r3, [pn_rot];
+    {pos_load}
+    ld.param.f32 %f1, [pmscale];
+    ld.param.u32 %r5, [phalves];
+
+    mov.u32 %r6, %ctaid.x;
+    mov.u32 %r7, %tid.x;
+{idx_compute}
+    cvt.rn.f32.u32 %f2, %r8;
+    shr.u32 %r9, %r3, 1;
+    setp.ne.u32 %p2, %r5, 0;
+
+    setp.lt.u32 %p1, %r15, %r1;
+    @%p1 bra DO_Q;
+
+    // KV head: kvh = %r15 - n_head
+    sub.u32 %r15, %r15, %r1;
+    mad.lo.u32 %r16, %r14, %r17, %r15;
+    mul.wide.u32 %rd6, %r16, %r2;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd7, %rd2, %rd6;
+    add.u64 %rd6, %rd1, %rd6;
+
+    mad.lo.u32 %r16, %r8, %r17, %r15;
+    mul.wide.u32 %rd8, %r16, %r2;
+    shl.b64 %rd8, %rd8, {dst_shift};
+    add.u64 %rd9, %rd4, %rd8;
+    add.u64 %rd8, %rd3, %rd8;
+
+    mov.u32 %r10, %r7;
+K_ROPE_LOOP:
+    setp.ge.u32 %p1, %r10, %r9;
+    @%p1 bra K_TAIL_INIT;
+    mul.wide.u32 %rd10, %r10, 4;
+    add.u64 %rd10, %rd5, %rd10;
+    ld.global.f32 %f3, [%rd10];
+    mul.f32 %f4, %f2, %f3;
+    abs.f32 %f13, %f4;
+    setp.le.f32 %p3, %f13, 0f42800000;
+    @%p3 bra K_ANGLE_OK;
+    neg.f32 %f15, %f4;
+    fma.rn.f32 %f15, %f2, %f3, %f15;
+    mul.f32 %f14, %f4, {cw_inv_2pi};
+    cvt.rni.f32.f32 %f14, %f14;
+    fma.rn.f32 %f4, %f14, {cw_neg_2pi_hi}, %f4;
+    fma.rn.f32 %f4, %f14, {cw_neg_2pi_lo}, %f4;
+    add.f32 %f4, %f4, %f15;
+K_ANGLE_OK:
+    cos.approx.f32 %f5, %f4;
+    sin.approx.f32 %f6, %f4;
+    mul.f32 %f5, %f5, %f1;
+    mul.f32 %f6, %f6, %f1;
+
+    shl.b32 %r11, %r10, 1;
+    add.u32 %r12, %r11, 1;
+    add.u32 %r13, %r10, %r9;
+    selp.u32 %r11, %r10, %r11, %p2;
+    selp.u32 %r12, %r13, %r12, %p2;
+
+    mul.wide.u32 %rd10, %r11, 4;
+    add.u64 %rd11, %rd6, %rd10;
+    ld.global.f32 %f7, [%rd11];
+    mul.wide.u32 %rd10, %r12, 4;
+    add.u64 %rd12, %rd6, %rd10;
+    ld.global.f32 %f8, [%rd12];
+    mul.f32 %f9, %f7, %f5;
+    mul.f32 %f10, %f8, %f6;
+    sub.f32 %f11, %f9, %f10;
+    mul.f32 %f9, %f7, %f6;
+    mul.f32 %f10, %f8, %f5;
+    add.f32 %f12, %f9, %f10;
+
+    mul.wide.u32 %rd10, %r11, 1;
+    shl.b64 %rd10, %rd10, {dst_shift};
+    add.u64 %rd11, %rd8, %rd10;
+    {store_k0}
+    mul.wide.u32 %rd10, %r12, 1;
+    shl.b64 %rd10, %rd10, {dst_shift};
+    add.u64 %rd12, %rd8, %rd10;
+    {store_k1}
+    add.u32 %r10, %r10, 32;
+    bra K_ROPE_LOOP;
+K_TAIL_INIT:
+    add.u32 %r10, %r7, %r3;
+K_TAIL_LOOP:
+    setp.ge.u32 %p1, %r10, %r2;
+    @%p1 bra V_INIT;
+    mul.wide.u32 %rd10, %r10, 4;
+    add.u64 %rd11, %rd6, %rd10;
+    ld.global.f32 %f7, [%rd11];
+    mul.wide.u32 %rd10, %r10, 1;
+    shl.b64 %rd10, %rd10, {dst_shift};
+    add.u64 %rd11, %rd8, %rd10;
+    {store_kt}
+    add.u32 %r10, %r10, 32;
+    bra K_TAIL_LOOP;
+V_INIT:
+    mov.u32 %r10, %r7;
+V_LOOP:
+    setp.ge.u32 %p1, %r10, %r2;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd10, %r10, 4;
+    add.u64 %rd12, %rd7, %rd10;
+    ld.global.f32 %f8, [%rd12];
+    mul.wide.u32 %rd10, %r10, 1;
+    shl.b64 %rd10, %rd10, {dst_shift};
+    add.u64 %rd12, %rd9, %rd10;
+    {store_v}
+    add.u32 %r10, %r10, 32;
+    bra V_LOOP;
+
+DO_Q:
+    mad.lo.u32 %r16, %r14, %r1, %r15;
+    mul.wide.u32 %rd6, %r16, %r2;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd6, %rd14, %rd6;
+
+    mov.u32 %r10, %r7;
+Q_ROPE_LOOP:
+    setp.ge.u32 %p1, %r10, %r9;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd10, %r10, 4;
+    add.u64 %rd10, %rd5, %rd10;
+    ld.global.f32 %f3, [%rd10];
+    mul.f32 %f4, %f2, %f3;
+    abs.f32 %f13, %f4;
+    setp.le.f32 %p3, %f13, 0f42800000;
+    @%p3 bra Q_ANGLE_OK;
+    neg.f32 %f15, %f4;
+    fma.rn.f32 %f15, %f2, %f3, %f15;
+    mul.f32 %f14, %f4, {cw_inv_2pi};
+    cvt.rni.f32.f32 %f14, %f14;
+    fma.rn.f32 %f4, %f14, {cw_neg_2pi_hi}, %f4;
+    fma.rn.f32 %f4, %f14, {cw_neg_2pi_lo}, %f4;
+    add.f32 %f4, %f4, %f15;
+Q_ANGLE_OK:
+    cos.approx.f32 %f5, %f4;
+    sin.approx.f32 %f6, %f4;
+    mul.f32 %f5, %f5, %f1;
+    mul.f32 %f6, %f6, %f1;
+
+    shl.b32 %r11, %r10, 1;
+    add.u32 %r12, %r11, 1;
+    add.u32 %r13, %r10, %r9;
+    selp.u32 %r11, %r10, %r11, %p2;
+    selp.u32 %r12, %r13, %r12, %p2;
+
+    mul.wide.u32 %rd10, %r11, 4;
+    add.u64 %rd11, %rd6, %rd10;
+    ld.global.f32 %f7, [%rd11];
+    mul.wide.u32 %rd10, %r12, 4;
+    add.u64 %rd12, %rd6, %rd10;
+    ld.global.f32 %f8, [%rd12];
+    mul.f32 %f9, %f7, %f5;
+    mul.f32 %f10, %f8, %f6;
+    sub.f32 %f11, %f9, %f10;
+    mul.f32 %f9, %f7, %f6;
+    mul.f32 %f10, %f8, %f5;
+    add.f32 %f12, %f9, %f10;
+
+    st.global.f32 [%rd11], %f11;
+    st.global.f32 [%rd12], %f12;
+    add.u32 %r10, %r10, 32;
+    bra Q_ROPE_LOOP;
 DONE:
     ret;
 }}
@@ -1975,6 +2213,10 @@ pub struct AttentionOps {
     rope_kv_write_f16: *mut c_void,
     rope_kv_write_dpos: *mut c_void,
     rope_kv_write_f16_dpos: *mut c_void,
+    rope_qkv_kv_write: *mut c_void,
+    rope_qkv_kv_write_f16: *mut c_void,
+    rope_qkv_kv_write_dpos: *mut c_void,
+    rope_qkv_kv_write_f16_dpos: *mut c_void,
     causal_gqa: *mut c_void,
     causal_gqa_f16: *mut c_void,
     causal_gqa_dpos: *mut c_void,
@@ -2057,6 +2299,10 @@ impl AttentionOps {
             rope_kv_write_f16: compile(&api, &ptx_rope_kv_write_f16(), "rope_kv_write_f16")?,
             rope_kv_write_dpos: compile(&api, &rope_kv_write_ptx(false, true), "rope_kv_write_dpos")?,
             rope_kv_write_f16_dpos: compile(&api, &rope_kv_write_ptx(true, true), "rope_kv_write_f16_dpos")?,
+            rope_qkv_kv_write: compile(&api, &rope_qkv_kv_write_ptx(false, false), "rope_qkv_kv_write")?,
+            rope_qkv_kv_write_f16: compile(&api, &rope_qkv_kv_write_ptx(true, false), "rope_qkv_kv_write_f16")?,
+            rope_qkv_kv_write_dpos: compile(&api, &rope_qkv_kv_write_ptx(false, true), "rope_qkv_kv_write_dpos")?,
+            rope_qkv_kv_write_f16_dpos: compile(&api, &rope_qkv_kv_write_ptx(true, true), "rope_qkv_kv_write_f16_dpos")?,
             causal_gqa: compile(&api, &ptx_causal_gqa(), "causal_gqa")?,
             causal_gqa_f16: compile(&api, &ptx_causal_gqa_f16(), "causal_gqa_f16")?,
             causal_gqa_dpos: compile(&api, &causal_gqa_ptx(false, true), "causal_gqa_dpos")?,
@@ -2306,6 +2552,139 @@ impl AttentionOps {
         let func = if self.f16 { self.rope_kv_write_f16_dpos } else { self.rope_kv_write_dpos };
         if (self.api.launch)(func, grid, 1, 1, 128, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("rope_kv_write_dpos launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Fuses Q-RoPE (in-place) + K-RoPE + KV-cache write into one launch (`n * (n_head + n_head_kv)` CTAs x `32` threads).
+    ///
+    /// # Safety
+    /// Buffers must be valid and properly sized for `n` tokens at `pos0`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rope_qkv_kv_write(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_src: DevPtr,
+        v_src: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        inv_freq: DevPtr,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        n_rot: u32,
+        pos0: u32,
+        mscale: f32,
+        halves: bool,
+        n: u32,
+    ) -> Result<(), String> {
+        self.launch_rope_qkv_kv_write_with(
+            stream, q, k_src, v_src, k_cache, v_cache, inv_freq, n_head, n_head_kv, head_dim, n_rot, pos0, mscale, halves, n, self.f16,
+        )
+    }
+
+    /// Same as [`Self::launch_rope_qkv_kv_write`] with explicit KV dtype.
+    ///
+    /// # Safety
+    /// Buffers must be valid and properly sized for `n` tokens at `pos0`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rope_qkv_kv_write_with(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_src: DevPtr,
+        v_src: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        inv_freq: DevPtr,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        n_rot: u32,
+        pos0: u32,
+        mscale: f32,
+        halves: bool,
+        n: u32,
+        f16: bool,
+    ) -> Result<(), String> {
+        if n == 0 || (n_head == 0 && n_head_kv == 0) || head_dim == 0 {
+            return Ok(());
+        }
+        let (mut q, mut k_src, mut v_src, mut k_cache, mut v_cache, mut inv_freq) = (q, k_src, v_src, k_cache, v_cache, inv_freq);
+        let (mut n_head, mut n_head_kv, mut head_dim, mut n_rot, mut pos0, mut mscale) = (n_head, n_head_kv, head_dim, n_rot, pos0, mscale);
+        let mut halves_u: u32 = if halves { 1 } else { 0 };
+        let mut params: [*mut c_void; 13] = [
+            std::ptr::from_mut(&mut q).cast(),
+            std::ptr::from_mut(&mut k_src).cast(),
+            std::ptr::from_mut(&mut v_src).cast(),
+            std::ptr::from_mut(&mut k_cache).cast(),
+            std::ptr::from_mut(&mut v_cache).cast(),
+            std::ptr::from_mut(&mut inv_freq).cast(),
+            std::ptr::from_mut(&mut n_head).cast(),
+            std::ptr::from_mut(&mut n_head_kv).cast(),
+            std::ptr::from_mut(&mut head_dim).cast(),
+            std::ptr::from_mut(&mut n_rot).cast(),
+            std::ptr::from_mut(&mut pos0).cast(),
+            std::ptr::from_mut(&mut mscale).cast(),
+            std::ptr::from_mut(&mut halves_u).cast(),
+        ];
+        let grid = n.saturating_mul(n_head.saturating_add(n_head_kv));
+        let func = if f16 { self.rope_qkv_kv_write_f16 } else { self.rope_qkv_kv_write };
+        if (self.api.launch)(func, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("rope_qkv_kv_write launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Fuses Q-RoPE + K-RoPE + KV-cache write for `n == 1`, reading `pos0` from device scalar `d_pos`.
+    ///
+    /// # Safety
+    /// `d_pos` must point to a valid 4-byte `u32` in device memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rope_qkv_kv_write_dpos(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_src: DevPtr,
+        v_src: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        inv_freq: DevPtr,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        n_rot: u32,
+        d_pos: DevPtr,
+        mscale: f32,
+        halves: bool,
+    ) -> Result<(), String> {
+        if (n_head == 0 && n_head_kv == 0) || head_dim == 0 {
+            return Ok(());
+        }
+        let (mut q, mut k_src, mut v_src, mut k_cache, mut v_cache, mut inv_freq) = (q, k_src, v_src, k_cache, v_cache, inv_freq);
+        let (mut n_head, mut n_head_kv, mut head_dim, mut n_rot, mut d_pos, mut mscale) =
+            (n_head, n_head_kv, head_dim, n_rot, d_pos, mscale);
+        let mut halves_u: u32 = if halves { 1 } else { 0 };
+        let mut params: [*mut c_void; 13] = [
+            std::ptr::from_mut(&mut q).cast(),
+            std::ptr::from_mut(&mut k_src).cast(),
+            std::ptr::from_mut(&mut v_src).cast(),
+            std::ptr::from_mut(&mut k_cache).cast(),
+            std::ptr::from_mut(&mut v_cache).cast(),
+            std::ptr::from_mut(&mut inv_freq).cast(),
+            std::ptr::from_mut(&mut n_head).cast(),
+            std::ptr::from_mut(&mut n_head_kv).cast(),
+            std::ptr::from_mut(&mut head_dim).cast(),
+            std::ptr::from_mut(&mut n_rot).cast(),
+            std::ptr::from_mut(&mut d_pos).cast(),
+            std::ptr::from_mut(&mut mscale).cast(),
+            std::ptr::from_mut(&mut halves_u).cast(),
+        ];
+        let grid = n_head.saturating_add(n_head_kv);
+        let func = if self.f16 { self.rope_qkv_kv_write_f16_dpos } else { self.rope_qkv_kv_write_dpos };
+        if (self.api.launch)(func, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("rope_qkv_kv_write_dpos launch failed".into());
         }
         Ok(())
     }
@@ -2986,13 +3365,16 @@ mod tests {
     #[test]
     fn rope_kv_write_ptx_is_well_formed() {
         for (f16, dpos) in [(false, false), (true, false), (false, true), (true, true)] {
-            let src = rope_kv_write_ptx(f16, dpos);
-            assert!(src.contains(".version 7.0"));
-            assert!(src.contains(".target sm_52"));
-            assert!(src.contains("cvt.rni.f64.f64"), "missing f64 RoPE reduction");
-            assert!(!src.contains("{{"));
-            assert!(!src.contains("}}"));
-            assert_eq!(src.bytes().filter(|&b| b == b'{').count(), src.bytes().filter(|&b| b == b'}').count());
+            for src in [rope_kv_write_ptx(f16, dpos), rope_qkv_kv_write_ptx(f16, dpos)] {
+                assert!(src.contains(".version 7.0"));
+                assert!(src.contains(".target sm_52"));
+                assert!(src.contains("cvt.rni.f32.f32"), "missing Cody-Waite f32 RoPE reduction");
+                assert!(src.contains("fma.rn.f32"), "missing Cody-Waite fma.rn.f32");
+                assert!(!src.contains(".f64"), "unexpected f64 op in RoPE kernel");
+                assert!(!src.contains("{{"));
+                assert!(!src.contains("}}"));
+                assert_eq!(src.bytes().filter(|&b| b == b'{').count(), src.bytes().filter(|&b| b == b'}').count());
+            }
         }
     }
 
@@ -3485,7 +3867,7 @@ mod tests {
             let mut ctx = std::ptr::null_mut();
             assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
             {
-                let mut pool = DevPool::new(api.clone(), ctx, 64 << 20).unwrap();
+                let mut pool = DevPool::new(api.clone(), ctx, 640 << 20).unwrap();
                 let stream = Stream::new(api.clone(), ctx).unwrap();
                 let ops = AttentionOps::new(api.clone()).unwrap();
                 let mut seed = 256_001u64;
@@ -3583,6 +3965,164 @@ mod tests {
                     stream.sync().unwrap();
                     for (i, (&r, &g)) in ref_out.iter().zip(&got_out).enumerate() {
                         assert!((r - g).abs() < 1e-3, "d256 prefill f16={f16} i={i}: got {g} ref {r}");
+                    }
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_rope_qkv_kv_write_and_cw_parity() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 640 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let attn = AttentionOps::new(api.clone()).unwrap();
+                let mut seed = 313u64;
+
+                let cpu_rope = |x: &mut [f32],
+                                inv: &[f32],
+                                n_head: usize,
+                                hd: usize,
+                                n_rot: usize,
+                                pos0: usize,
+                                n: usize,
+                                mscale: f32,
+                                halves: bool| {
+                    let half = n_rot / 2;
+                    for t in 0..n {
+                        let p = (pos0 + t) as f64;
+                        for h in 0..n_head {
+                            let base = (t * n_head + h) * hd;
+                            for (i, &freq) in inv.iter().enumerate().take(half) {
+                                let ang = p * (freq as f64);
+                                let c = (ang.cos() as f32) * mscale;
+                                let s = (ang.sin() as f32) * mscale;
+                                let (i0, i1) = if halves { (i, i + half) } else { (i * 2, i * 2 + 1) };
+                                let x0 = x[base + i0];
+                                let x1 = x[base + i1];
+                                x[base + i0] = x0 * c - x1 * s;
+                                x[base + i1] = x0 * s + x1 * c;
+                            }
+                        }
+                    }
+                };
+
+                for head_dim in [64usize, 128, 256] {
+                    let n_rot = if head_dim == 128 { 96 } else { head_dim };
+                    let (n_head, n_head_kv, n) = (8usize, 2usize, 3usize);
+                    let inv: Vec<f32> = (0..n_rot / 2).map(|i| 10000.0f32.powf(-(2.0 * i as f32) / n_rot as f32)).collect();
+                    let dinv = pool.alloc(inv.len() * 4).unwrap();
+                    stream.htod_async(dinv, as_bytes(&inv)).unwrap();
+                    for f16 in [false, true] {
+                        for halves in [false, true] {
+                            for pos0 in [0usize, 512, 4096, 32768, 131072] {
+                                let n_ctx = pos0 + n + 4;
+                                let q_in: Vec<f32> = (0..n * n_head * head_dim).map(|_| lcg(&mut seed)).collect();
+                                let k_in: Vec<f32> = (0..n * n_head_kv * head_dim).map(|_| lcg(&mut seed)).collect();
+                                let v_in: Vec<f32> = (0..n * n_head_kv * head_dim).map(|_| lcg(&mut seed)).collect();
+                                let dq = pool.alloc(q_in.len() * 4).unwrap();
+                                let dk = pool.alloc(k_in.len() * 4).unwrap();
+                                let dv = pool.alloc(v_in.len() * 4).unwrap();
+                                let elem_b = if f16 { 2 } else { 4 };
+                                let kc = pool.alloc(n_ctx * n_head_kv * head_dim * elem_b).unwrap();
+                                let vc = pool.alloc(n_ctx * n_head_kv * head_dim * elem_b).unwrap();
+                                stream.htod_async(dq, as_bytes(&q_in)).unwrap();
+                                stream.htod_async(dk, as_bytes(&k_in)).unwrap();
+                                stream.htod_async(dv, as_bytes(&v_in)).unwrap();
+                                attn.launch_rope_qkv_kv_write_with(
+                                    &stream,
+                                    dq,
+                                    dk,
+                                    dv,
+                                    kc,
+                                    vc,
+                                    dinv,
+                                    n_head as u32,
+                                    n_head_kv as u32,
+                                    head_dim as u32,
+                                    n_rot as u32,
+                                    pos0 as u32,
+                                    1.0,
+                                    halves,
+                                    n as u32,
+                                    f16,
+                                )
+                                .unwrap();
+                                let mut got_q = vec![0f32; q_in.len()];
+                                stream.dtoh_async(as_bytes_mut(&mut got_q), dq).unwrap();
+                                let plane = n * n_head_kv * head_dim;
+                                let off_b = (pos0 * n_head_kv * head_dim * elem_b) as u64;
+                                let mut raw_k = vec![0u8; plane * elem_b];
+                                let mut raw_v = vec![0u8; plane * elem_b];
+                                stream.dtoh_async(&mut raw_k, kc + off_b).unwrap();
+                                stream.dtoh_async(&mut raw_v, vc + off_b).unwrap();
+                                stream.sync().unwrap();
+
+                                let mut want_q = q_in.clone();
+                                let mut want_k = k_in.clone();
+                                cpu_rope(&mut want_q, &inv, n_head, head_dim, n_rot, pos0, n, 1.0, halves);
+                                cpu_rope(&mut want_k, &inv, n_head_kv, head_dim, n_rot, pos0, n, 1.0, halves);
+
+                                let mut max_q = 0.0f32;
+                                for (&g, &w) in got_q.iter().zip(&want_q) {
+                                    max_q = max_q.max((g - w).abs());
+                                }
+                                assert!(max_q < 5e-5, "cw Q hd={head_dim} f16={f16} halves={halves} pos0={pos0}: max_err={max_q}");
+                                let tol_kv = if f16 { 2e-3 } else { 5e-5 };
+                                let decode = |bytes: &[u8], i: usize| -> f32 {
+                                    if f16 {
+                                        let h = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+                                        let hs = ((h >> 15) as u32) << 31;
+                                        let he = ((h >> 10) & 0x1F) as i32;
+                                        let hm = (h & 0x3FF) as u32;
+                                        if he == 0 {
+                                            f32::from_bits(hs)
+                                        } else {
+                                            f32::from_bits(hs | (((he + 112) as u32) << 23) | (hm << 13))
+                                        }
+                                    } else {
+                                        f32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])
+                                    }
+                                };
+                                for i in 0..plane {
+                                    let gk = decode(&raw_k, i);
+                                    let gv = decode(&raw_v, i);
+                                    assert!(
+                                        (gk - want_k[i]).abs() < tol_kv * (1.0 + want_k[i].abs()),
+                                        "cw K hd={head_dim} f16={f16} halves={halves} pos0={pos0} i={i}: {gk} vs {}",
+                                        want_k[i]
+                                    );
+                                    assert!(
+                                        (gv - v_in[i]).abs() < tol_kv * (1.0 + v_in[i].abs()),
+                                        "cw V hd={head_dim} f16={f16} halves={halves} pos0={pos0} i={i}: {gv} vs {}",
+                                        v_in[i]
+                                    );
+                                }
+                                // Keep pool aligned & compact across iterations.
+                                pool.reset();
+                                let dinv_re = pool.alloc(inv.len() * 4).unwrap();
+                                assert_eq!(dinv_re, dinv);
+                                stream.htod_async(dinv_re, as_bytes(&inv)).unwrap();
+                            }
+                        }
                     }
                     pool.reset();
                 }
