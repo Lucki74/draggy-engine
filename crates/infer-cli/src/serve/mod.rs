@@ -304,6 +304,15 @@ fn largest<T>(most: usize, make: impl Fn(usize) -> Result<T>) -> Result<(usize, 
     Ok((fits, make(fits)?))
 }
 
+fn refused(e: Error, n_ctx: usize) -> Error {
+    if e.code != Code::Backend {
+        return e;
+    }
+    // The console and `/status` show the message alone, so the GPU's reason has to be in it.
+    let message = format!("{} with a context of {n_ctx} tokens: {}", e.message, e.detail);
+    Error::new(e.code, message).with_detail(e.detail)
+}
+
 fn no_room(need: u64, free: u64) -> Error {
     let message = format!(
         "not enough memory: {} MiB needed and {} MiB free. Choose a smaller context or model, or close other programs",
@@ -356,11 +365,15 @@ impl Server {
         let start = Instant::now();
         let model = load(&args.model)?;
         let defaults = defaults(args, &model);
-        let most = context(args, &model, kv, on_cpu || crate::no_gpu(), hardware::ram_available())?;
+        // A graph backend keeps the model and its cache on the card, so free RAM says nothing about the context.
+        let on_card = crate::runs_on().is_some_and(|(name, offload)| name != "cpu" && offload.is_none());
+        let ram = if on_card { u64::MAX } else { hardware::ram_available() };
+        let most = context(args, &model, kv, on_cpu || crate::no_gpu(), ram)?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
         let make = |n| worker::session(&model, n, kv);
-        // The plan counts RAM and not what the card has left, so a context nobody asked for may have to be smaller.
-        let (n_ctx, sess) = if args.ctx_size == 0 { largest(most, make)? } else { (most, make(most)?) };
+        // The plan doesn't count what the card has left, so a context nobody asked for may have to be smaller.
+        let made = if args.ctx_size == 0 { largest(most, make) } else { make(most).map(|sess| (most, sess)) };
+        let (n_ctx, sess) = made.map_err(|e| refused(e, most))?;
         if n_ctx < most {
             say(format_args!("there is no room for a context of {most} tokens, so it is {n_ctx}"));
         }
@@ -962,6 +975,15 @@ mod tests {
         assert_eq!(most(model.file_bytes, least), 0);
         assert!(context(&args, &model, KvType::F16, true, least).unwrap() > 0);
         assert_eq!(context(&args, &model, KvType::F16, true, least - 5000).unwrap_err().code, Code::OutOfMemory);
+        // With the model on the card, free RAM doesn't limit the context.
+        assert_eq!(context(&args, &model, KvType::F16, false, u64::MAX).unwrap(), model.hp.n_ctx_train);
+    }
+
+    #[test]
+    fn a_refusal_of_the_gpu_says_why() {
+        let e = Error::new(Code::Backend, "the GPU cannot run this conversation").with_detail("out of VRAM");
+        assert_eq!(refused(e, 512).message, "the GPU cannot run this conversation with a context of 512 tokens: out of VRAM");
+        assert_eq!(refused(Error::new(Code::OutOfMemory, "no RAM"), 512).message, "no RAM");
     }
 
     #[test]
@@ -1380,7 +1402,7 @@ mod tests {
                 if let Some(mut client) = client {
                     let mut got = String::new();
                     client.read_to_string(&mut got).unwrap();
-                    let rest = got.strip_prefix("3\r\n:\n\n\r\n").expect("a comment");
+                    let rest = got.strip_prefix(&"3\r\n:\n\n\r\n".repeat(2)).expect("two comments");
                     assert!(!rest.contains("\n:") && rest.contains("made up") && rest.ends_with("\r\n0\r\n\r\n"), "{got}");
                 }
             });

@@ -1,318 +1,84 @@
-<div align="center">
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/media/mark-dark.svg">
-  <img src=".github/media/mark-light.svg" width="96" alt="The Draggy dragon">
+  <img src=".github/media/mark-light.svg" width="72" alt="The Draggy dragon">
 </picture>
 
 # draggy-engine
 
-A local LLM engine written in Rust from scratch. It loads GGUF and safetensors models, runs them on your own hardware, and comes with a chat for the terminal. It is in beta, so expect bugs and changes.
+I make [Draggy](https://github.com/Lucki74/draggy), a desktop app that runs AI models on your own computer. The part that does the running is llama.cpp. This repository is my attempt at an engine of our own, written in Rust, that Draggy could use for text models.
 
-[Quick start](#quick-start) · [What it runs](#what-it-runs) · [Commands](#commands) · [Correctness](#how-correctness-is-checked) · [Contributing](CONTRIBUTING.md)
+It isn't there yet. Draggy still uses llama.cpp, and this is a beta you have to build yourself. It does work, though. You can chat with it in a terminal today:
 
+<p>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/media/chat-dark.png">
   <img src=".github/media/chat-light.png" width="720" alt="The terminal chat with Llama 3.2 1B Instruct answering a request for a haiku">
 </picture>
+</p>
 
-<sub>The terminal chat, running Llama 3.2 1B Instruct on a CPU</sub>
+## Why bother, when llama.cpp exists
 
-</div>
+llama.cpp is very good, and I'm not going to beat it everywhere. When a model fits in memory, the speed of that memory decides how fast it writes. On the one machine where I looked into this, llama.cpp already uses about 90% of what the memory can deliver. That leaves 10% to fight over.
 
-## Status
+Models that don't fit are another matter. A mixture of experts only uses a few of its parts for each token, so the busy parts could sit on the graphics card and the rest in RAM, or on the SSD if RAM is full too. That's where I think an engine could be clearly faster. My target is Qwen4-35B-A3B on my own PC, which has a card with 8 GB and 32 GB of RAM.
 
-> [!NOTE]
-> This project is in beta. There are no release builds yet, so you build it from source, and flags or behavior may change.
+I haven't proven any of that. Today the engine runs that model on the CPU only, and I've never measured its speed there. `vulkan-graph` can already leave the experts of a model to the CPU while the card does the rest, but not for Qwen4.
 
-| | Today |
-| --- | --- |
-| **CPU** | Works, and is the default |
-| **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama, Qwen 3 and Qwen 3.5 models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
-| **Windows and Linux on x86-64** | Built and tested in CI |
-| **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
-| **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
+There are smaller things to win on the way: a faster start, faster prompt reading and less memory.
 
-The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server). [PLAN.md](PLAN.md) has the full scope.
+## How I decide if it's good enough
 
-The goal is to run text models inside the [Draggy](https://github.com/Lucki74/draggy) desktop app. Draggy doesn't use it yet.
+llama.cpp is also the judge. The engine has a `parity` command that runs the same model in both and compares what they predict, token by token. It gives a number called KL divergence, where 0 means the two agree completely. I accept 0.02 at most.
 
-## Quick start
+Llama 3.2 1B in Q4_K_M gets 0.0013. LFM3 1.7B gets 0.0035. My first try with the big Qwen4 got 0.025, so that one hasn't passed. For a few other models, such as NemoChonk and Muse Glimmer, only tiny made-up versions have run, because nobody has tried the real files yet.
 
-You need a stable [Rust](https://rustup.rs) toolchain, 1.95 or newer, and a C compiler, which builds the bundled SQLite. On Windows that is the C++ workload of Visual Studio or its Build Tools, and rustup [offers to install it](https://rust-lang.github.io/rustup/installation/windows-msvc.html).
+Before the engine replaces llama.cpp for a model, it needs to be about as fast, use less memory and give the first word sooner. That's checked per model and per kind of hardware. Even then, llama.cpp only leaves Draggy if everyone involved agrees.
+
+On my numbers so far, reading a prompt goes faster than llama.cpp at its best setting there, and writing is a tie. [REFERENCE.md](REFERENCE.md#graphics-card-speed) has the graphics card results.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/speed-dark.svg">
+  <img src=".github/media/speed-light.svg" width="720" alt="Bar charts of tokens per second on a Ryzen 9 PRO 8945HS. Reading a prompt: draggy-engine 1,072, llama.cpp at its fastest setting 888, llama.cpp by default 652. Writing: 63.0, 62.4 and 59.6.">
+</picture>
+
+## Try it
+
+You need [Rust](https://rustup.rs) 1.95 or newer and a C compiler, on Windows or Linux.
 
 ```bash
 cargo build --release -j 4
-./target/release/draggy-engine chat path/to/model.gguf
-```
-
-With `-j 4` the first build took 1 minute 44 seconds on Linux with an AMD Ryzen 9 PRO 8945HS, up to 2.4 GB of memory and 1.1 GB of disk. That doesn't count downloading the dependencies, and nobody has measured it on Windows. `-j` sets how many jobs run at once. A lower number takes longer, but needs less memory and leaves cores free.
-
-If you have no model yet, download one from Hugging Face. This one is about 0.8 GB:
-
-```bash
 ./target/release/draggy-engine models pull bartowski/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf
 ./target/release/draggy-engine chat
 ```
 
-For a model that is split into several files, name the first (`…-00001-of-00003.gguf`), and `pull` fetches them all.
+That model is about 0.8 GB. Most of the well-known families load as GGUF: Llama, Mistral, Qwen, Gemma, Phi-3, Granite, MiniCPM, LFM3 and Command R7B. If yours doesn't, you get error `E2101`.
 
-Without a path, `chat` opens the first chat model in your library. The commands work the same in PowerShell, where the file is `draggy-engine.exe`. With `target/release` on your `PATH`, `draggy-engine` is enough, and the rest of this page writes it that way.
-
-On Windows, `./start.ps1` in PowerShell 7 builds the engine and opens the chat in one step. To limit its build, set `$env:CARGO_BUILD_JOBS = 4` first.
-
-Models, chats and settings are stored in `~/.local/share/draggy-engine` on Linux and `%LOCALAPPDATA%\draggy-engine` on Windows. Set `DRAGGY_ENGINE_HOME` to use another folder.
-
-## What it runs
-
-### Models
-
-| Family | Architecture names | Formats |
-| --- | --- | --- |
-| Llama, and models built like it such as SmolLM2 | `llama` | GGUF, safetensors |
-| Mistral | `mistral`, `mistral3` | GGUF, safetensors (`mistral` only) |
-| Qwen 2 and Qwen 3 | `qwen2`, `qwen3`, `qwen3moe` | GGUF, safetensors (not `qwen3moe`) |
-| Qwen 3.5, text only | `qwen35`, `qwen35moe` | GGUF |
-| Qwen4, text only | `qwen4exp` | GGUF |
-| Gemma 2 and Gemma 3 | `gemma2`, `gemma3` | GGUF |
-| Gemma 4 without experts, text only | `gemma4` | GGUF |
-| MiniCPM 1, 2 and 4 without experts | `minicpm` | GGUF |
-| Command R7B and Command A | `cohere2` | GGUF |
-| MiniCPM5 with experts | `minicpm5_moe` | GGUF |
-| LFM3 | `lfm3` | GGUF |
-| Muse Glimmer, text only | `muse-glimmer` | GGUF |
-| NemoChonk | `nemochonk` | GGUF |
-| Phi-3 | `phi3` | GGUF |
-| Granite | `granite`, `granitemoe` | GGUF |
-| Nomic Embed Text, for `embed` and `serve --embedding` only | `nomic-bert` | GGUF |
-| ModernBERT models such as Bekko Embedding, for the same two only | `modern-bert` | GGUF |
-
-A large model may come in several files, such as `name-00001-of-00002.gguf`. Download all of them into one folder and open the first. `models rm` on the first deletes them all.
-
-`draggy-engine info model.gguf` prints a file's architecture as `general.architecture`. Any other architecture stops with error `E2101`.
-
-Llama 3.2, SmolLM2, Gemma 3, Gemma 4, Qwen 3, Qwen 3.5, Qwen4, LFM3 and MiniCPM4 have recorded [comparisons with llama.cpp](#how-correctness-is-checked) on real models. The code loads the other families and `qwen3moe` too, but this repo has no results with real models for them yet.
-
-The Qwen 3.5 type has been run with Qwen3.5-2B and with the text part of MiniCPM-OCR 1.0, which is built the same way. The version with experts (`qwen35moe`) has only run small made-up models. Qwen4 (`qwen4exp`) has been run with Qwen4-35B-A3B. All three types are tested on the CPU. The `vulkan` and `cuda` backends can take over their matrix products, but nobody has tried that on a GPU. `vulkan-graph` runs Qwen 3.5 without experts. That has only been tested with small made-up models on a Vulkan driver that computes on the CPU, not on a graphics card.
-
-MiniCPM5 with experts (`minicpm5_moe`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of MiniCPM5 15B-A2.5B match too. Nobody has run the 9 GB model itself yet. The engine reads its tool calls.
-
-MiniCPM (`minicpm`) runs on the CPU, and MiniCPM4 0.5B matches llama.cpp there. Files without `logit_scale` are refused, as llama.cpp scales their scores the wrong way round.
-
-LFM3 (`lfm3`) runs on the CPU, and LFM3 1.7B matches llama.cpp there. Most of its layers remember only the last few tokens in place of a cache, so cutting a chat back can mean that some of it is read again. The engine reads its tool calls. `vulkan-graph` doesn't support it, and no other backend has been tried.
-
-Muse Glimmer (`muse-glimmer`) has only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat template of Muse Glimmer 1.5 30B match too. Nobody has run the real model, whose smallest file is over 10 GB. The engine reads its reasoning and its tool calls, which are tested with made-up replies. It can't look at pictures.
-
-Command R7B and Command A (`cohere2`) have only run small made-up models on the CPU, which match llama.cpp. The tokenizer and the chat templates of Command R7B match too. The engine reads its tool calls, but it doesn't let the model write the short plan that usually comes before one. Nobody has run a real one, whose smallest file is 3.1 GB.
-
-ModernBERT (`modern-bert`) runs on the CPU, and two files of Bekko Embedding match llama.cpp there. The tokens are the same, and the vectors are as close as two ways of running llama.cpp are to each other.
-
-NemoChonk (`nemochonk`) has only run small made-up models on the CPU, which match llama.cpp, and its tokenizer matches with the real vocabulary. Nobody has run the real model, whose smallest file is 21.5 GB. In texts of more than 2,048 tokens, an index picks the tokens that some of its layers look at. When several tokens fit equally well, the engine picks the same ones as llama.cpp built with GCC. Another build of llama.cpp may pick others. The prompts from its chat template match llama.cpp, and its tool calls are tested with made-up replies.
-
-The small Gemma 4 models, such as E2B, hold a table with a vector for each token and layer. The engine reads one row of it per token from the file and never loads it as a whole. Most layers of Gemma 4 only look at the last tokens, 512 of them in E2B, so their cache holds little more than that, however long the chat is. When you cut a chat back by more than 512 tokens, the engine may have to read a part of it again. `gemma4` is tested on the CPU only, and `vulkan-graph` doesn't support it.
-
-Qwen4 files hold a table of n-grams that is about half as large as the rest of the model (11.5 GB next to 23.7 GB for Qwen4-35B-A3B in UD-Q4_K_M). It is never loaded as a whole. The engine reads 16 short rows per token from the file, so an SSD helps.
-
-### Weights
-
-| | Types |
-| --- | --- |
-| **Float** | F32, F16, BF16 |
-| **8-bit to 4-bit** | Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, IQ4_NL, IQ4_XS, MXFP4 |
-| **3-bit and smaller** | Q3_K, IQ3_S, IQ3_XXS, Q2_K, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, TQ2_0, TQ1_0 |
-
-These are the tensor types inside a file. Mixes such as Q4_K_M are made of them. Safetensors models have to be F32, F16 or BF16.
-
-### Backends
-
-Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backend` in `config.json` sets it too, and the other two win over it.
-
-| Backend | Weights it takes | Notes |
-| --- | --- | --- |
-| `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2 on x86-64 and NEON, with SDOT if present, on ARM |
-| `cuda` | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 | Loads the NVIDIA driver at run time, so you don't need the CUDA toolkit |
-| `vulkan` | The same, plus BF16 and Q5_0 | Uses Vulkan through [wgpu](https://github.com/gfx-rs/wgpu) |
-| `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K. F16, Q4_1 and Q5_1 take the room of F32 on the card. Q4_0, Q5_0, Q3_K, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0 and TQ2_0 take that of Q8_0. Only Llama, Qwen 3 and Qwen 3.5 models | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
-| `auto` | | Tries CUDA, then Vulkan, then the CPU |
-
-Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`. `vulkan-graph` also takes a part of the card's name, as in `vulkan-graph:4070`.
-
-On an AMD Ryzen 9 PRO 8945HS with 8 threads, the `cpu` backend reads a prompt of 512 tokens at 1,072 tokens per second and generates 63 per second, with Llama 3.2 1B Q4_K_M. llama.cpp's CPU build does 888 and 62 there with `--repack 0`, its fastest setting, and 652 and 60 by default. The answers of the two have a mean KL of 0.0029 over 2,295 tokens. [How correctness is checked](#how-correctness-is-checked) explains that number, and [PLAN.md](PLAN.md) has the ranges.
-
-On an NVIDIA card, `vulkan-graph` reads prompts slower at first. The driver compiles the fastest kernels the first time a model of that kind runs, and the engine switches to them when they are ready. On an RTX 4070 laptop that took about ten seconds. If you quit before that, the engine waits for the kernels it is compiling at that moment, which took about five seconds there.
-
-Every GPU backend except `vulkan-graph` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. Run `bench` with each backend to see what your machine does.
-
-## Commands
-
-| Command | What it does |
-| --- | --- |
-| `chat [model]` | Full-screen chat. `--resume` continues the last one, `--plain` reads lines from stdin |
-| `run <model> -p "text"` | Continues a prompt. `--chat` wraps it in the model's chat template |
-| `models` | `search`, `files`, `pull`, `list` and `rm` for models from Hugging Face |
-| `info <model>` | Metadata, tensor types, and the longest context that fits in free memory |
-| `tokenize <model> "text"` | Token ids for a text |
-| `logits <model> -p "text"` | The most likely next tokens and their scores |
-| `embed <model> "text"...` | One vector per text, for search by meaning. It runs on the CPU |
-| `bench <model>` | Prompt and generation speed on your machine. `--repeat` measures several times in a row |
-| `parity <model>` | Compares the engine with llama.cpp |
-| `serve -m <model>` | Answers HTTP requests from programs on this computer |
-| `probe` | CPU, memory and operating system |
-| `data` | `path`, `export` and `wipe` for everything the engine stores |
-
-Commands that run a model take `--threads 4` to use fewer CPU threads. The default is one per physical core. `draggy-engine help <command>` lists all options. Errors print as `E####: message` and exit with status 1.
-
-<details>
-<summary><b>Keys and commands in the chat</b></summary>
-<br>
-
-| Key | Action |
-| --- | --- |
-| `Ctrl+N` | New chat |
-| `Ctrl+O` | Open a saved chat |
-| `Ctrl+P` | Command palette |
-| `Ctrl+R` | Show or hide the model's reasoning |
-| `Ctrl+T` | Turn thinking on or off, for models whose template has the switch |
-| `Alt+Enter` | New line |
-| `Esc` | Stop the reply |
-| `Ctrl+Q` | Quit |
-
-You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/model`, `/export`, `/reasoning`, `/thinking`, `/help` and `/quit`.
-
-</details>
-
-<details>
-<summary><b>Settings and files</b></summary>
-<br>
-
-`draggy-engine data path` prints the folder with the models, chats, settings and logs, and `config.json` in it holds the chat's settings, such as the context length, the temperature and the keys. The engine goes online only when you run `models search`, `models files` or `models pull`. Downloads can be resumed, and are checked against the SHA-256 that Hugging Face lists.
-
-| Variable | Effect |
-| --- | --- |
-| `DRAGGY_BACKEND` | Same as `--backend` |
-| `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain`. Without it the engine uses the fastest the processor has |
-| `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
-| `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
-| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead, and `vulkan-graph` ignores it |
-| `DRAGGY_DRAFT=4` | Makes `chat`, `run` and `serve` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` also takes `--draft 4`. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
-| `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
-
-</details>
-
-## HTTP server
-
-`serve` answers the requests that Draggy sends to llama.cpp's `llama-server`, in the same format. Start it with a model, then ask it something:
+There's also a server for your own programs. It speaks the same format as llama.cpp's `llama-server`:
 
 ```bash
-draggy-engine serve -m model.gguf --port 8080 -c 4096
-curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Say hi"}]}'
+./target/release/draggy-engine serve -m model.gguf --port 8080 -c 4096
 ```
 
-| Address | What it returns |
-| --- | --- |
-| `GET /health` | 200 when the model is loaded, 503 before that |
-| `GET /status` | What the server is doing now: loading, ready, reading a prompt, writing or failed |
-| `GET /props`, `GET /v1/models` | The model, its context length and the default settings |
-| `GET /models/sse` | How far the model has loaded, then `loaded`, or `unloaded` with the error if it could not be loaded |
-| `POST /v1/chat/completions` | A chat reply, whole or as a stream |
-| `POST /v1/completions` | The continuation of a text |
-| `POST /tokenize`, `POST /apply-template` | The tokens of a text, and the prompt made from a list of messages |
+Everything runs on the CPU unless you say otherwise. `--backend vulkan-graph` moves the whole model to the graphics card for Llama, Qwen 3 and Qwen 3.5. It's new. There are `cuda` and `vulkan` backends too, which only do part of the work on the card and can end up slower than the CPU.
 
-As in llama-server, `/v1/health`, `/models` and `/chat/completions` work too.
+[REFERENCE.md](REFERENCE.md) has every command, model family, backend and setting.
 
-It writes one reply at a time. Up to 32 more requests wait their turn. When a client closes its connection, its reply stops.
+The engine has no telemetry and no accounts. It goes online when you search for or download a model, and at no other time.
 
-`llama-server` has no `/status`. In the engine's answer, `state` is `loading`, `ready`, `processing_prompt`, `generating` or `error`. The answer also names the model, counts the requests that wait (`queued`) and gives the memory the server holds (`memory`), with `device_bytes` for `cuda` and `vulkan-graph`. While the model loads there is `progress`, from 0 to 1, when the engine can tell. Once it has loaded there are `backend` and `n_ctx`, and `offload` when the GPU only takes over part of the work. A reply that is being written adds `task` with its token counts, and `error` says why the last reply failed or why the server can't go on.
+## What I can't do alone
 
-For search by meaning, start a server of its own with an embedding model:
+I don't have a Mac, so macOS isn't supported. The Metal code in the repository isn't built or tested. I also can't test Intel cards or separate AMD cards. What I have is a Windows PC with an RTX 4070 with 8 GB.
 
-```bash
-draggy-engine serve -m nomic-embed-text-v1.5.Q4_K_M.gguf --embedding --port 8081
-curl http://127.0.0.1:8081/v1/embeddings -d '{"input": ["a cat", "a dog"]}'
-```
+If you own something else, run `draggy-engine parity` or `draggy-engine bench` on it and send me what comes out. [CONTRIBUTING.md](CONTRIBUTING.md) covers code changes, and [SECURITY.md](SECURITY.md) covers security problems.
 
-It answers only `GET /health` and `POST /v1/embeddings`, and runs on the CPU. `input` is a text, a list of token ids, or a list of up to 2,048 of these. `encoding_format` can be `float` or `base64`. Vectors from the engine and from llama.cpp differ slightly, so don't mix them in one index.
+## Yes, it's made with AI
 
-The model answers one request at a time, and up to 32 others wait. A streamed chat request with `return_progress` that waits longer than a second gets `prompt_progress` events with an extra field, `waiting`. It says how many requests come first, counting the one that is running, and only goes down. `llama-server` sends nothing during the wait.
+Almost all of the code comes out of Claude 5 and Gemini 4, and so does the documentation. Please don't call it [AI slop](https://en.wikipedia.org/wiki/AI_slop) because of that. People use that name for generated content nobody put effort into, with little quality or meaning, usually pumped out in bulk to get an edge, make money or fool someone.
 
-A request can limit what the model writes with a GBNF `grammar`, a JSON schema or `tools`. The engine then only picks tokens that fit, so a tool call always names a tool you sent and its arguments are valid JSON. As in `llama-server`, a model whose template can write several calls may make several, unless `parallel_tool_calls` is `false`. The formats of Qwen 2.5 to Qwen 4, LFM2 and LFM2.5, Llama 3.1 and later, Gemma 4, and NemoChonk are built in. For other models the server reads the format from the chat template, by letting it write a call. If that shows none, the model still sees the tools, but its calls stay in the text, and a request that demands a call gets `E7003`. If a model has a second chat template named `tool_use`, requests with tools use that one.
+I don't think that fits here. I also think this is a really cool project, but you can build it and judge for yourself.
 
-A schema is followed as far as `llama-server` follows it: types, properties, `required`, `enum`, `const`, `anyOf`, `allOf`, `$ref`, lengths, the limits of whole numbers, and the formats `date`, `time`, `date-time` and `uuid`. Other keywords, such as `multipleOf` and `pattern`, are left out, and the log names them. If the schemas of many tools are too large together, the largest ones aren't checked, and the log says how many.
+## Thanks to llama.cpp
 
-The server only listens on this computer. It refuses requests from web pages and never writes the text of a request to the log. Any program on this computer can use it, unless you set a key with `--api-key` or, better, in the variable `LLAMA_API_KEY`, which other users can't read. Clients then send it as `Authorization: Bearer KEY`. Only `/health` and `/v1/health` answer without it. Images, `logprobs`, `logit_bias` and more than one reply per request aren't supported. A request that asks for one of them gets error `E7003`.
+A lot of this engine is built on what the ggml authors worked out. The quantization formats, the tokenizer patterns and the model graphs follow [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp), and the shaders behind `vulkan-graph` are ported from there. Their code is under the MIT license, and [NOTICE](NOTICE) says what went where.
 
-## How correctness is checked
-
-llama.cpp is the reference. The `parity` command starts its `llama-server` with the same model, compares the tokens, then follows a greedy reply one token at a time. At each step it measures the KL divergence between the two next-token distributions, where 0 means they are identical.
-
-```bash
-draggy-engine parity model.gguf --llama-dir path/to/llama.cpp/bin
-```
-
-With `--text file.txt` it compares the two over pieces of a text instead, using `llama-perplexity` from the same folder.
-
-| Model | Mean KL |
-| --- | --- |
-| SmolLM2-135M F16 | 0.0001 |
-| Llama-3.2-1B Q8_0 | 0.0004 |
-| Llama-3.2-1B Q4_K_M | 0.0013 |
-| MiniCPM-OCR 1.0 Q8_0 (`qwen35`, text only) | 0.0002 |
-| SmolLM2-135M, other quantizations | 0.002 to 0.016 |
-| Gemma 4 E2B, mostly Q4_0 | 0.0018 |
-| LFM3 1.7B Q4_K_M | 0.0035 |
-| MiniCPM4 0.5B Q8_0 | 0.0018 |
-| Qwen4-35B-A3B UD-Q4_K_M | 0.025 |
-
-Gemma 4 E2B ran on the CPU of an AMD Ryzen 9 PRO 8945HS. It chose the same token as llama.cpp in all 16 steps, and also in all 12 steps after a prompt of 1,347 tokens, which is longer than its window of 512. The mean KL there was 0.0024. Over 255 tokens of a text, 97.6% of the top choices were the same and the mean KL was 0.0015.
-
-LFM3 1.7B ran on the same CPU with llama.cpp b13648. It chose the same token in all 16 steps. Over 510 tokens of a text, 98.8% of the top choices were the same when it read them in one batch, and 98.2% one by one. The mean KL was 0.0065 and 0.0070. llama.cpp with and without `--no-repack`, which use different kernels, are 0.0066 apart on the same text.
-
-MiniCPM4 0.5B Q8_0 ran there too and chose the same token in all 16 steps. Over 510 tokens of a text, 99.0% of the top choices were the same with a mean KL of 0.0006, in one batch and one by one. A Q4_0 file of the same model had 99.6% and 0.0015.
-
-The Qwen4 run, on the CPU of a Windows PC, is only a first look, and it is above the limit of 0.02 below. All 8 words were the same as in llama.cpp. Over 255 tokens of a text the mean KL was 0.013 to 0.015, and 95.7% of the top choices were the same. The first two words after a prompt of 2,975 tokens were the same too, with a KL of 0.020 and 0.168. Then the time was up. The PC had less free memory than the model needs, so its speed says nothing. After this run a rounding difference to llama.cpp in Q8_0 was fixed, and the file has not been run again since.
-
-Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX with AVX2 and AVX-VNNI. The engine was a build of 24 December 2026 from before its CPU kernels were rewritten and before the rounding in Q8_0 was fixed. llama.cpp was b13648.
-
-| Model | Same token in 16 steps | Mean KL | Same top choice in a text | Mean KL in the text |
-| --- | --- | --- | --- | --- |
-| Qwen3.5-2B Q4_K_M | 16 | 0.0036 | 93.9% | 0.0041 |
-| Qwen3-4B Q8_0 | 16 | 0.0036 | 99.2% | 0.0006 |
-| Qwen3-4B-Instruct-2507 Q4_K_M | 16 | 0.0012 | 94.5% | 0.0037 |
-| Qwen3-0.6B Q8_0 | 16 | 0.0013 | 98.4% | 0.0016 |
-| Qwen3 0.6B Instruct Q8_0 | 15, and one near tie | 0.0016 | 97.5% | 0.0017 |
-| Gemma 3 270M Q8_0 | 16 | 0.0016 | 96.1% | 0.0028 |
-
-The text columns cover 510 tokens of an earlier version of PLAN.md. Reading them in one batch and one by one gave the same results.
-
-Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS, with the same text and the same llama.cpp. Qwen3-0.6B Q8_0 chose the same token in all 16 steps with a mean KL of 0.0014. In the text, 97.3% of the top choices were the same and the mean KL was 0.0016. Gemma 3 270M Q8_0 chose the same token in 14 steps, and the other two were near ties. Its mean KL was 0.0014. In the text it was 96.3% and 0.0027. The other four haven't been repeated.
-
-A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
-
-CI compares thirty-one small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type, three the LFM3 type, three the Muse Glimmer type, and two are Gemma 4 models. Three are NemoChonk models, one of which has a text long enough for its index. The other eleven are two Gemma 2 models, a Gemma 3, a Granite, a Mistral 3, two MiniCPM models, two Command models and two plain Llama models, one that splits numbers like NemoChonk and one with a SentencePiece vocabulary. The weights are made up, so they show that the math matches and not that the text is good.
-
-A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
-
-The ternary types TQ1_0 and TQ2_0 are only checked on single tensors, because in a small, fully ternary model the rounding differences grow until the comparison means nothing. MXFP4 has unit tests only.
-
-## Tests
-
-```bash
-cargo test --release --workspace -q
-```
-
-Tests that need a model read its path from `DRAGGY_TEST_MODEL` and skip without it. A small GGUF such as SmolLM2-135M Q8_0 is enough. CI runs the tests with that model on Linux, Windows and Linux on ARM. It also fuzzes the GGUF, safetensors, chat template, grammar, tokenizer and HTTP head parsers.
-
-| Crate | Contents |
-| --- | --- |
-| [`infer-core`](crates/infer-core) | File formats, tokenizer, chat templates, model, sampler and the CPU backend |
-| [`infer-cuda`](crates/infer-cuda) | CUDA backend |
-| [`infer-vulkan`](crates/infer-vulkan) | Vulkan backend |
-| [`infer-cli`](crates/infer-cli) | The `draggy-engine` program and its chat |
-
-## Contributing
-
-[CONTRIBUTING.md](CONTRIBUTING.md) says what a change needs before it's merged. Security problems go through [SECURITY.md](SECURITY.md), and [DONATE.md](DONATE.md) lists other ways to help.
-
-## License
-
-Apache 2.0, see [LICENSE](LICENSE). The quantization layouts and lookup tables follow [ggml](https://github.com/ggml-org/ggml), which is MIT licensed. See [NOTICE](NOTICE).
+The engine itself is under [Apache 2.0](LICENSE).

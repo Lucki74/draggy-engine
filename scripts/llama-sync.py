@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Sync helper that scans upstream llama.cpp commits for model-surface changes.
+
+Uses Python 3 stdlib only. Pre-filters commits by path with zero LLM cost,
+routes optional summaries through tiered OpenRouter models under a hard daily
+spend cap, and is a clean no-op (exit 0) when OPENROUTER_API_KEY is unset.
+
+Upstream reference: https://github.com/ggml-org/llama.cpp (MIT License).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_PIN_FILE = Path(".llama-upstream")
+DEFAULT_BUDGET_USD = 0.05
+
+# Zero-LLM path pre-filter for llama.cpp model releases and format changes.
+MODEL_PATH_RE = re.compile(
+    r"^(?:"
+    r"src/models/|"
+    r"src/llama-arch\.(?:h|cpp)$|"
+    r"src/llama-vocab\.(?:h|cpp)$|"
+    r"ggml/src/ggml-quants\.(?:h|c)$|"
+    r"common/chat"
+    r")"
+)
+
+
+@dataclass(frozen=True)
+class ModelTier:
+    name: str
+    model: str
+    prompt_usd_per_m: float
+    completion_usd_per_m: float
+
+
+# Verified live OpenRouter slugs (pricing USD per 1M tokens).
+TIERS: tuple[ModelTier, ...] = (
+    ModelTier("free-triage", "z-ai/glm-5.3:free", 0.0, 0.0),
+    ModelTier("paid-triage", "upstage/solar-mini-4-5", 0.03, 0.12),
+    ModelTier("simple-port", "deepseek/deepseek-v4.1-flash", 0.05, 0.24),
+    ModelTier("escalation", "qwen/qwen4-35b-a3b", 0.06, 0.36),
+)
+
+
+@dataclass(frozen=True)
+class UpstreamCommit:
+    sha: str
+    subject: str
+    files: tuple[str, ...]
+
+    @property
+    def matched_files(self) -> tuple[str, ...]:
+        return tuple(f for f in self.files if is_model_surface(f))
+
+    @property
+    def bucket(self) -> str:
+        return classify_commit(self.subject, self.matched_files)
+
+
+def is_model_surface(path: str) -> bool:
+    """Return True if an upstream llama.cpp path is relevant to model releases."""
+    return bool(MODEL_PATH_RE.match(path.replace("\\", "/")))
+
+
+def classify_commit(subject: str, files: Iterable[str]) -> str:
+    """Bucket a filtered commit into new arch, quant, tokenizer, template, or op tweak."""
+    low = subject.lower()
+    fset = list(files)
+    if any(f.startswith("common/chat") for f in fset) or "template" in low or "chat" in low:
+        return "template"
+    if any(f.startswith("src/llama-vocab") for f in fset) or "vocab" in low or "token" in low:
+        return "tokenizer"
+    if any(f.startswith("ggml/src/ggml-quants") for f in fset) or "quant" in low or "iq" in low:
+        return "quant"
+    if any(k in low for k in ("add ", "support ", "new model", "arch")) and (
+        any(f.startswith("src/models/") for f in fset)
+        or any(f.startswith("src/llama-arch") for f in fset)
+    ):
+        return "new arch"
+    return "op tweak"
+
+
+def filter_commits(commits: Iterable[UpstreamCommit]) -> list[UpstreamCommit]:
+    """Keep only commits touching at least one model-surface path."""
+    return [c for c in commits if c.matched_files]
+
+
+def estimate_cost_usd(tier: ModelTier, prompt_tokens: int, completion_tokens: int) -> float:
+    return (
+        max(prompt_tokens, 0) * tier.prompt_usd_per_m
+        + max(completion_tokens, 0) * tier.completion_usd_per_m
+    ) / 1_000_000.0
+
+
+class BudgetTracker:
+    """Tracks cumulative OpenRouter spend and enforces a hard USD cap."""
+
+    def __init__(self, cap_usd: float = DEFAULT_BUDGET_USD) -> None:
+        self.cap_usd = max(0.0, cap_usd)
+        self.spent_usd = 0.0
+        self.calls = 0
+
+    @property
+    def exhausted(self) -> bool:
+        return self.spent_usd >= self.cap_usd
+
+    def remaining(self) -> float:
+        return max(0.0, self.cap_usd - self.spent_usd)
+
+    def record(self, tier: ModelTier, usage: dict) -> float:
+        if "cost" in usage and isinstance(usage["cost"], (int, float)):
+            cost = max(0.0, float(usage["cost"]))
+        else:
+            cost = estimate_cost_usd(
+                tier,
+                int(usage.get("prompt_tokens", 0) or 0),
+                int(usage.get("completion_tokens", 0) or 0),
+            )
+        self.spent_usd += cost
+        self.calls += 1
+        return cost
+
+
+def read_pin(pin_file: Path = DEFAULT_PIN_FILE) -> str:
+    sha = pin_file.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        raise ValueError(f"invalid upstream commit pin in {pin_file}: {sha!r}")
+    return sha
+
+
+def load_commits_from_git(repo_dir: Path, base: str, head: str = "HEAD") -> list[UpstreamCommit]:
+    """Read commits and changed paths from a local llama.cpp git checkout."""
+    fmt = "--pretty=format:__COMMIT__%x00%H%x00%s"
+    cmd = ["git", "-C", str(repo_dir), "log", "--name-only", fmt, f"{base}..{head}"]
+    proc = subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8")
+    commits: list[UpstreamCommit] = []
+    sha = ""
+    subject = ""
+    files: list[str] = []
+    for raw in proc.stdout.splitlines():
+        if raw.startswith("__COMMIT__\x00"):
+            if sha:
+                commits.append(UpstreamCommit(sha, subject, tuple(files)))
+            _, sha, subject = raw.split("\x00", 2)
+            files = []
+        elif raw.strip():
+            files.append(raw.strip())
+    if sha:
+        commits.append(UpstreamCommit(sha, subject, tuple(files)))
+    return commits
+
+
+def render_report(
+    base_sha: str,
+    head_sha: str,
+    matched: list[UpstreamCommit],
+    summaries: dict[str, str] | None = None,
+    spent_usd: float = 0.0,
+) -> str:
+    lines = [
+        "# Upstream llama.cpp sync report",
+        "",
+        f"Range: `{base_sha[:12]}..{head_sha[:12]}` (MIT License, ggml-org/llama.cpp).",
+        f"Matched commits: **{len(matched)}** | LLM spend: **${spent_usd:.5f}**.",
+        "",
+    ]
+    if not matched:
+        lines.append("No model-surface commits found in this range.")
+        return "\n".join(lines) + "\n"
+
+    buckets: dict[str, list[UpstreamCommit]] = {}
+    for c in matched:
+        buckets.setdefault(c.bucket, []).append(c)
+
+    for bucket in ("new arch", "quant", "tokenizer", "template", "op tweak"):
+        items = buckets.get(bucket, [])
+        if not items:
+            continue
+        lines.append(f"## {bucket} ({len(items)})")
+        for c in items:
+            files_preview = ", ".join(c.matched_files[:3])
+            if len(c.matched_files) > 3:
+                files_preview += f", +{len(c.matched_files) - 3}"
+            lines.append(f"- `{c.sha[:9]}` {c.subject} ({files_preview})")
+            if summaries and c.sha in summaries:
+                lines.append(f"  - {summaries[c.sha]}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def default_post_json(url: str, payload: dict, api_key: str) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/Lucki74/draggy-engine",
+            "X-Title": "draggy-engine llama-sync",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def triage_commits(
+    commits: list[UpstreamCommit],
+    api_key: str,
+    budget: BudgetTracker,
+    post_json: Callable[[str, dict, str], dict] = default_post_json,
+    tiers: tuple[ModelTier, ...] = TIERS,
+) -> tuple[dict[str, str], bool]:
+    """Summarize filtered commits via tiered OpenRouter routing under `budget`.
+
+    Returns `(summaries_by_sha, stopped_on_budget)`.
+    """
+    summaries: dict[str, str] = {}
+    for c in commits:
+        if budget.exhausted:
+            return summaries, True
+        prompt = (
+            "Summarize this ggml-org/llama.cpp commit for porting to Rust in one concise sentence. "
+            f"SHA: {c.sha[:9]}\nSubject: {c.subject}\nFiles: {', '.join(c.matched_files[:10])}"
+        )
+        for tier in tiers:
+            if tier.prompt_usd_per_m > 0 and budget.exhausted:
+                return summaries, True
+            payload = {
+                "model": tier.model,
+                "max_tokens": 120,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            try:
+                resp = post_json(OPENROUTER_URL, payload, api_key)
+                budget.record(tier, resp.get("usage") or {})
+                content = resp["choices"][0]["message"]["content"].strip()
+                summaries[c.sha] = f"[{tier.name}] {content}"
+                break
+            except (urllib.error.URLError, KeyError, IndexError, ValueError):
+                continue
+    return summaries, False
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Scan upstream llama.cpp commits for draggy-engine.")
+    parser.add_argument("--pin-file", type=Path, default=DEFAULT_PIN_FILE)
+    parser.add_argument("--repo", type=Path, default=None, help="Path to local llama.cpp git checkout.")
+    parser.add_argument("--head", default="HEAD", help="Upstream git ref to compare against pin.")
+    parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET_USD, help="Max daily USD spend.")
+    parser.add_argument("--dry-run", action="store_true", help="Write report without LLM calls or mutations.")
+    parser.add_argument("--out", type=Path, default=None, help="Optional markdown output path.")
+    args = parser.parse_args(argv)
+
+    base_sha = read_pin(args.pin_file)
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+
+    if args.repo is not None:
+        raw_commits = load_commits_from_git(args.repo, base_sha, args.head)
+        head_proc = subprocess.run(
+            ["git", "-C", str(args.repo), "rev-parse", args.head],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        head_sha = head_proc.stdout.strip()
+    else:
+        raw_commits = []
+        head_sha = base_sha
+
+    matched = filter_commits(raw_commits)
+
+    if args.dry_run:
+        report = render_report(base_sha, head_sha, matched)
+        if args.out is not None:
+            args.out.write_text(report, encoding="utf-8")
+        else:
+            sys.stdout.write(report)
+        return 0
+
+    if not api_key:
+        sys.stdout.write("OPENROUTER_API_KEY is unset; skipping llama-sync LLM step (no-op).\n")
+        if args.out is not None:
+            args.out.write_text(render_report(base_sha, head_sha, matched), encoding="utf-8")
+        return 0
+
+    budget = BudgetTracker(args.budget)
+    summaries, stopped = triage_commits(matched, api_key, budget)
+    report = render_report(base_sha, head_sha, matched, summaries=summaries, spent_usd=budget.spent_usd)
+    if stopped:
+        report += "\nStopped early: daily spend cap reached.\n"
+    if args.out is not None:
+        args.out.write_text(report, encoding="utf-8")
+    else:
+        sys.stdout.write(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

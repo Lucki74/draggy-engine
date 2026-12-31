@@ -360,11 +360,29 @@ fn continues_a_reply_that_the_client_began() {
     let ask = |last: Value| json!({ "messages": [{ "role": "user", "content": "x" }, last], "temperature": 0, "max_tokens": 1 });
     let prompt = |last: Value| s.post("/apply-template", ask(last)).1["prompt"].as_str().unwrap().to_string();
     let start = "user: x\n";
-    assert_eq!(prompt(json!({ "role": "assistant", "content": "Answer:\n" })), format!("{start}<|x|><think></think>Answer:\n"));
+    // As in llama-server the reply starts with a reasoning block, also an empty one.
+    let answer = json!({ "role": "assistant", "content": "Answer:\n" });
+    assert_eq!(prompt(answer), format!("{start}<|x|><think></think>Answer:\n"));
     let both = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
-    assert_eq!(prompt(both), format!("{start}<|x|><think>\nhm\n</think>\n\nSo"));
+    assert_eq!(prompt(both), format!("{start}<|x|><think>hm</think>So"));
+    assert_eq!(prompt(json!({ "role": "assistant", "content": "" })), start);
     let (_, v) = s.post("/v1/chat/completions", ask(json!({ "role": "assistant", "content": "Go <|hello|>" })));
     assert_eq!(content(&v), "Go <|hello|>Hel");
+}
+
+#[test]
+fn a_continued_reply_is_spaced_as_the_template_spaces_earlier_ones() {
+    let template = "{% for m in messages %}[{{ m.role }}]{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>\
+        {% endif %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}[assistant]{% endif %}";
+    let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+    let prompt = |last: Value| {
+        let body = json!({ "messages": [{ "role": "user", "content": "x" }, last] });
+        s.post("/apply-template", body).1["prompt"].as_str().unwrap().to_string()
+    };
+    let answer = json!({ "role": "assistant", "content": "A" });
+    assert_eq!(prompt(answer), "[user]x[assistant]<think></think>A");
+    let both = json!({ "role": "assistant", "content": "A", "reasoning_content": "hm" });
+    assert_eq!(prompt(both), "[user]x[assistant]<think>hm</think>A");
 }
 
 #[test]
@@ -639,6 +657,35 @@ fn a_template_gets_tools_as_llama_server_writes_them() {
 }
 
 #[test]
+fn template_switches_are_set_as_llama_server_sets_them() {
+    let switches = "{% if enable_thinking %}think{% else %}plain{% endif %} {{ add_generation_prompt is defined }}";
+    let prompt = |template: &str, more: Value| {
+        let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+        let mut body = json!({ "messages": [{ "role": "user", "content": "x" }] });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.post("/apply-template", body).1["prompt"].as_str().unwrap().to_string()
+    };
+    assert_eq!(prompt(switches, json!({})), "plain True");
+    assert_eq!(prompt(switches, json!({ "chat_template_kwargs": { "enable_thinking": true } })), "think True");
+    assert_eq!(prompt(switches, json!({ "add_generation_prompt": false })), "plain False");
+    let marked = format!("{switches}{{% if false %}}</think>{{% endif %}}");
+    assert_eq!(prompt(&marked, json!({})), "think True");
+}
+
+#[test]
+fn a_system_message_the_template_cannot_take_joins_the_next_one() {
+    let turns = "{% for m in messages %}{{ m.role }}: {{ m.content }}|{% endfor %}";
+    let refuses = format!("{{% if messages[0].role == 'system' %}}{{{{ raise_exception('no system') }}}}{{% endif %}}{turns}");
+    let drops = "{% for m in messages %}{% if m.role != 'system' %}{{ m.role }}: {{ m.content }}|{% endif %}{% endfor %}";
+    let system = json!({ "role": "system", "content": "Be brief." });
+    for template in [&*refuses, drops] {
+        let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+        let prompt = |messages: Value| s.post("/apply-template", json!({ "messages": messages })).1["prompt"].clone();
+        assert_eq!(prompt(json!([system, { "role": "user", "content": "Hi" }])), "user: Be brief.\nHi|");
+    }
+}
+
+#[test]
 fn a_template_gets_messages_the_way_it_reads_them() {
     let start = |template: &str| Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
     let prompt = |s: &Server, messages: Value| {
@@ -776,10 +823,11 @@ fn a_template_with_long_steps_is_stopped() {
         to.write_all(&(text.len() as u64).to_le_bytes()).unwrap();
         to.write_all(text.as_bytes()).unwrap();
     };
-    // Nothing here is a filter or writes, and those are where a template looks at the time itself.
-    let search = "{% for i in range(100000) %}{% for j in range(100000) %}{% if 'y' in long %}{% endif %}{% endfor %}{% endfor %}";
-    send(json!([search, "", ""]));
-    send(json!({ "messages": [], "long": "x".repeat(1_000_000) }));
+    // Nothing here is a filter or writes, and those are where a template looks at the time itself. Comparing two long
+    // texts also costs no steps for their length.
+    let compare = "{% for i in range(100000) %}{% for j in range(100000) %}{% if a == b %}{% endif %}{% endfor %}{% endfor %}";
+    send(json!([compare, "", ""]));
+    send(json!({ "messages": [], "a": "x".repeat(1_000_000), "b": "x".repeat(1_000_000) }));
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(20));
@@ -1090,10 +1138,35 @@ fn reads_the_messages_and_the_calls_of_muse_glimmer() {
     assert_eq!(begun(json!({ "reasoning_content": "hm" })), format!("<|start|>user<|message|>x<|eot|><|start|>assistant<|x|>{thought}"));
 }
 
+#[test]
+fn a_reply_continues_in_the_block_the_template_opened() {
+    let start = |template: &str| Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
+    let begun = |s: &Server, more: Value| {
+        let mut begun = json!({ "role": "assistant" });
+        begun.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let body = json!({ "messages": [{ "role": "user", "content": "x" }, begun] });
+        s.post("/apply-template", body).1["prompt"].as_str().unwrap().to_string()
+    };
+    let both = json!({ "content": "So", "reasoning_content": "hm" });
+    // A template without thinking marks cannot take reasoning, and llama-server leaves it out.
+    let s = start("{% for m in messages %}{{ m.content }};{% endfor %}{% if add_generation_prompt %}>{% endif %}");
+    assert_eq!(begun(&s, both.clone()), "x;>So");
+    assert_eq!(begun(&s, json!({ "content": "", "reasoning_content": "hm" })), "x;>");
+    // One that opens the block itself, and one that reads an unset switch as on.
+    for (template, start_of) in [
+        ("{% for m in messages %}{{ m.content }};{% endfor %}{% if add_generation_prompt %}><think>\n{% endif %}{% if false %}</think>{% endif %}", "x;>"),
+        ("{% if add_generation_prompt is not defined %}{% set add_generation_prompt = true %}{% endif %}{% for m in messages %}{{ m.content }};{% endfor %}{% if add_generation_prompt %}>{% endif %}{% if false %}</think>{% endif %}", "x;>"),
+    ] {
+        let s = start(template);
+        assert_eq!(begun(&s, both.clone()), format!("{start_of}<think>hm</think>So"));
+        assert_eq!(begun(&s, json!({ "content": "", "reasoning_content": "hm" })), format!("{start_of}<think>hm"));
+    }
+}
+
 /// `none` asks for no reasoning, also where a template only knows other words.
 #[test]
 fn a_template_may_not_know_an_effort_of_none() {
-    let template = "{% if reasoning_effort | default('high') not in ['low', 'high'] %}{{ raise_exception('low or high') }}{% endif %}{{ enable_thinking }}";
+    let template = "{% if reasoning_effort | default('high') not in ['low', 'high'] %}{{ raise_exception('low or high') }}{% endif %}{{ enable_thinking }}{% if false %}</think>{% endif %}";
     let s = Server::start_model(256, &model_with(template), "127.0.0.1", |c| c);
     let ask =
         |effort: &str| s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }], "reasoning_effort": effort }));
@@ -1143,7 +1216,7 @@ fn reads_the_reasoning_and_the_calls_of_gemma() {
     }
     let begun = json!({ "role": "assistant", "content": "So", "reasoning_content": "hm" });
     let (_, v) = s.post("/apply-template", json!({ "messages": [{ "role": "user", "content": "x" }, begun] }));
-    assert_eq!(v["prompt"], "user: x\n<|x|><|channel>thought\nhm\n<channel|>So");
+    assert_eq!(v["prompt"], "user: x\n<|x|><|channel>thought\nhm<channel|>So");
 }
 
 /// Gemma 4's template leaves the start of the reply out after the result of a tool.

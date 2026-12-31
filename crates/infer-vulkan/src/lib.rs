@@ -6,6 +6,7 @@ pub mod graph;
 mod kernels;
 
 use infer_core::accel::{Accel, Product};
+use infer_core::hardware::DeviceHeld;
 use infer_core::quant::GgmlType;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,6 +107,8 @@ struct State {
     /// The buffers of a product, for each tensor used since the scratch buffers were made.
     binds: HashMap<usize, wgpu::BindGroup>,
     used: u64,
+    /// Weights, the lookup table and the scratch buffers that stay on the device.
+    held: DeviceHeld,
 }
 
 pub struct Vulkan {
@@ -321,7 +324,11 @@ impl Vulkan {
         if st.scratch.as_ref().is_some_and(|s| s.cap_x >= x && s.cap_y >= y) {
             return Some(());
         }
-        let old = st.scratch.take().map_or((1 << 16, 1 << 16), |s| (s.cap_x, s.cap_y));
+        let old = st.scratch.take().map(|s| (s.cap_x, s.cap_y));
+        if let Some((x, y)) = old {
+            st.held.gave(x + y);
+        }
+        let old = old.unwrap_or((1 << 16, 1 << 16));
         st.binds.clear();
         let grown = |need: u64, old: u64| need.next_power_of_two().min(self.max_bind).max(need).max(old);
         let (cap_x, cap_y) = (grown(x, old.0), grown(y, old.1));
@@ -332,6 +339,7 @@ impl Vulkan {
             cap_x,
             cap_y,
         });
+        st.held.took(cap_x + cap_y);
         Some(())
     }
 
@@ -346,6 +354,7 @@ impl Vulkan {
             let buf = self.buffer(bytes.len() as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)?;
             self.queue.write_buffer(&buf, 0, &bytes);
             st.lut = Some(buf);
+            st.held.took(bytes.len() as u64);
         }
         let sc = st.scratch.as_ref()?;
         let slot = wgpu::BufferBinding { buffer: &self.ubuf, offset: 0, size: std::num::NonZeroU64::new(PARAM_BYTES) };
@@ -459,6 +468,7 @@ impl Accel for Vulkan {
             self.queue.write_buffer(&buf, whole as u64, &tail);
         }
         st.used += size;
+        st.held.took(size);
         st.tensors.push(Tensor { buf, ty, rows, cols, row_bytes: cols / k.be * k.bs });
         Some(st.tensors.len() as u64 - 1)
     }
@@ -506,6 +516,33 @@ mod tests {
         assert_eq!(pick(&[Cpu, IntegratedGpu], false), Some(1));
         assert_eq!(pick(&[IntegratedGpu, Cpu, DiscreteGpu], true), Some(2));
         assert_eq!(pick(&[], false), None);
+    }
+
+    #[test]
+    fn what_the_device_holds_is_counted() {
+        let mut all = adapters();
+        if all.is_empty() {
+            eprintln!("no Vulkan adapter, skipping");
+            return;
+        }
+        let vk = Vulkan::new(all.swap_remove(0)).unwrap();
+        let held = || vk.state.lock().unwrap().held.bytes();
+        let cols = 32;
+        let id = vk.upload(GgmlType::F32, 1, cols, &vec![0; cols * 4]).unwrap();
+        assert_eq!(held(), cols as u64 * 4);
+        let mut out = [1.0];
+        assert!(vk.matmul(id, 0, 1, &vec![1.0; cols], 1, &mut out));
+        let first = held();
+        assert!(first > cols as u64 * 4, "the scratch buffers count");
+        // Larger buffers replace the old ones, which don't count any more.
+        let n = 40_000;
+        assert!(vk.matmul(id, 0, 1, &vec![1.0; cols * n], n, &mut vec![0.0; n]));
+        let scratch = {
+            let st = vk.state.lock().unwrap();
+            let s = st.scratch.as_ref().unwrap();
+            s.cap_x + s.cap_y
+        };
+        assert_eq!(held(), cols as u64 * 4 + scratch);
     }
 
     /// Every supported type must match the CPU dequantizer on random blocks.

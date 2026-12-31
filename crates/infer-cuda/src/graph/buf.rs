@@ -8,6 +8,8 @@ pub type Res = c_int;
 pub type DevPtr = u64;
 
 pub const ALIGN: usize = 256;
+pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
+pub const CU_ERROR_NOT_READY: Res = 600;
 
 /// CUDA driver entry points needed by the graph backend.
 pub struct GraphApi {
@@ -23,6 +25,12 @@ pub struct GraphApi {
     pub mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> Res,
     pub mem_alloc: unsafe extern "C" fn(*mut DevPtr, usize) -> Res,
     pub mem_free: unsafe extern "C" fn(DevPtr) -> Res,
+    pub mem_host_alloc: Option<unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> Res>,
+    pub mem_free_host: Option<unsafe extern "C" fn(*mut c_void) -> Res>,
+    pub event_create: Option<unsafe extern "C" fn(*mut *mut c_void, c_uint) -> Res>,
+    pub event_destroy: Option<unsafe extern "C" fn(*mut c_void) -> Res>,
+    pub event_record: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> Res>,
+    pub event_query: Option<unsafe extern "C" fn(*mut c_void) -> Res>,
     pub htod: unsafe extern "C" fn(DevPtr, *const c_void, usize) -> Res,
     pub dtoh: unsafe extern "C" fn(*mut c_void, DevPtr, usize) -> Res,
     pub htod_async: unsafe extern "C" fn(DevPtr, *const c_void, usize, *mut c_void) -> Res,
@@ -32,6 +40,7 @@ pub struct GraphApi {
     pub stream_sync: unsafe extern "C" fn(*mut c_void) -> Res,
     pub module_load: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> Res,
     pub module_get_function: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> Res,
+    pub func_set_attr: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> Res,
     pub launch: unsafe extern "C" fn(
         *mut c_void,
         c_uint,
@@ -73,6 +82,12 @@ impl GraphApi {
                 mem_get_info: sym!(lib, b"cuMemGetInfo_v2\0"),
                 mem_alloc: sym!(lib, b"cuMemAlloc_v2\0"),
                 mem_free: sym!(lib, b"cuMemFree_v2\0"),
+                mem_host_alloc: lib.get(b"cuMemHostAlloc\0").ok().map(|s| *s),
+                mem_free_host: lib.get(b"cuMemFreeHost\0").ok().map(|s| *s),
+                event_create: lib.get(b"cuEventCreate\0").ok().map(|s| *s),
+                event_destroy: lib.get(b"cuEventDestroy_v2\0").ok().map(|s| *s),
+                event_record: lib.get(b"cuEventRecord\0").ok().map(|s| *s),
+                event_query: lib.get(b"cuEventQuery\0").ok().map(|s| *s),
                 htod: sym!(lib, b"cuMemcpyHtoD_v2\0"),
                 dtoh: sym!(lib, b"cuMemcpyDtoH_v2\0"),
                 htod_async: sym!(lib, b"cuMemcpyHtoDAsync_v2\0"),
@@ -82,6 +97,7 @@ impl GraphApi {
                 stream_sync: sym!(lib, b"cuStreamSynchronize\0"),
                 module_load: sym!(lib, b"cuModuleLoadData\0"),
                 module_get_function: sym!(lib, b"cuModuleGetFunction\0"),
+                func_set_attr: sym!(lib, b"cuFuncSetAttribute\0"),
                 launch: sym!(lib, b"cuLaunchKernel\0"),
                 _lib: lib,
             })
@@ -256,6 +272,135 @@ impl Drop for Stream {
                 let _ = (self.api.ctx_set_current)(self.ctx);
                 let _ = (self.api.stream_sync)(self.raw);
                 let _ = (self.api.stream_destroy)(self.raw);
+            }
+        }
+    }
+}
+
+/// Page-locked host buffer allocated via `cuMemHostAlloc` (enables zero-staging async DMA).
+pub struct PinnedBuf<T> {
+    api: std::sync::Arc<GraphApi>,
+    ctx: *mut c_void,
+    ptr: *mut T,
+    len: usize,
+}
+
+// SAFETY: driver pinned host memory is ordinary host RAM owned uniquely by `PinnedBuf`.
+unsafe impl<T: Send> Send for PinnedBuf<T> {}
+
+impl<T: Copy> PinnedBuf<T> {
+    /// Allocates a zero-initialized page-locked buffer of `len` elements, or `None` if unsupported/OOM.
+    ///
+    /// # Safety
+    /// `ctx` must be valid and current on the calling thread.
+    pub unsafe fn new(api: std::sync::Arc<GraphApi>, ctx: *mut c_void, len: usize) -> Option<PinnedBuf<T>> {
+        let alloc = api.mem_host_alloc?;
+        let _ = api.mem_free_host?;
+        if len == 0 {
+            return None;
+        }
+        let bytes = len.checked_mul(size_of::<T>())?;
+        let mut raw = std::mem::MaybeUninit::<*mut c_void>::uninit();
+        if alloc(raw.as_mut_ptr(), bytes, 0) != 0 {
+            return None;
+        }
+        let ptr = std::ptr::NonNull::new(raw.assume_init().cast::<u8>())?;
+        std::slice::from_raw_parts_mut(ptr.as_ptr(), bytes).fill(0);
+        Some(PinnedBuf { api, ctx, ptr: ptr.as_ptr().cast(), len })
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: `self.ptr` is initialized for `self.len` elements and valid until `Drop`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: unique `&mut self` and `self.ptr` is initialized for `self.len` elements.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl<T> Drop for PinnedBuf<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            if let Some(free) = self.api.mem_free_host {
+                // SAFETY: `self.ptr` came from `cuMemHostAlloc` on `self.ctx`.
+                unsafe {
+                    let _ = (self.api.ctx_set_current)(self.ctx);
+                    let _ = free(self.ptr.cast());
+                }
+            }
+        }
+    }
+}
+
+/// Non-timing CUDA event used for low-latency `cuEventQuery` spin-polling on Windows WDDM.
+pub struct DoneEvent {
+    api: std::sync::Arc<GraphApi>,
+    ctx: *mut c_void,
+    raw: *mut c_void,
+}
+
+// SAFETY: opaque CUDA event handle owned uniquely by `DoneEvent`.
+unsafe impl Send for DoneEvent {}
+
+impl DoneEvent {
+    /// Creates a `CU_EVENT_DISABLE_TIMING` event on `ctx`, or `None` if event symbols are absent.
+    ///
+    /// # Safety
+    /// `ctx` must be valid and current on the calling thread.
+    pub unsafe fn new(api: std::sync::Arc<GraphApi>, ctx: *mut c_void) -> Option<DoneEvent> {
+        let create = api.event_create?;
+        let _ = api.event_destroy?;
+        let _ = api.event_record?;
+        let _ = api.event_query?;
+        let mut raw = std::ptr::null_mut();
+        if create(&mut raw, CU_EVENT_DISABLE_TIMING) != 0 || raw.is_null() {
+            return None;
+        }
+        Some(DoneEvent { api, ctx, raw })
+    }
+
+    /// Records completion of all prior work on `stream`.
+    ///
+    /// # Safety
+    /// `self.ctx` must be current on the calling thread.
+    pub unsafe fn record(&self, stream: &Stream) -> Result<(), String> {
+        let record = self.api.event_record.ok_or("cuEventRecord unavailable")?;
+        if record(self.raw, stream.raw()) != 0 {
+            return Err("cuEventRecord failed".into());
+        }
+        Ok(())
+    }
+
+    /// Spin-polls `cuEventQuery` until the recorded event completes.
+    ///
+    /// # Safety
+    /// `self.ctx` must be current on the calling thread and `record` must have been called.
+    pub unsafe fn wait_poll(&self) -> Result<(), String> {
+        let query = self.api.event_query.ok_or("cuEventQuery unavailable")?;
+        loop {
+            let r = query(self.raw);
+            if r == 0 {
+                return Ok(());
+            }
+            if r != CU_ERROR_NOT_READY {
+                return Err(format!("cuEventQuery failed ({r})"));
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for DoneEvent {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            if let Some(destroy) = self.api.event_destroy {
+                // SAFETY: event belongs to `self.ctx`.
+                unsafe {
+                    let _ = (self.api.ctx_set_current)(self.ctx);
+                    let _ = destroy(self.raw);
+                }
             }
         }
     }

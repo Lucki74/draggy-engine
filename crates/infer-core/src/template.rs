@@ -24,9 +24,10 @@ impl Message {
     }
 }
 
-/// Steps a template may take, so that one with an endless loop ends after some seconds. The heaviest template measured
-/// takes 29 million for a chat of 2,000 messages.
-const MAX_STEPS: u64 = 500_000_000;
+/// Steps a template may take, so that one with an endless loop ends after some seconds. minijinja also counts a step
+/// for every 64 bytes that a template makes, so this caps those at about 4 GB. The heaviest template measured takes 29
+/// million for a chat of 2,000 messages.
+const MAX_STEPS: u64 = 64_000_000;
 /// One step can sort a long list, so the time counts too. It is looked at before each filter and each piece of output.
 const MAX_TIME: Duration = Duration::from_secs(20);
 /// Bytes of a prompt. The largest request has 16 MiB.
@@ -36,6 +37,8 @@ const MAX_SOURCE: usize = 128 << 10;
 /// Names, values and signs in one tag. minijinja looks at everything before an operator again for each operator, so
 /// the time to read a tag grows with the square of its parts. The longest tag of 108 templates has 57 parts.
 const MAX_PARTS: usize = 500;
+/// All of a tag, with the items of its lists. Translategemma lists some 500 languages in one.
+const MAX_TAG: usize = 8192;
 /// Stack for each byte of a template while it is parsed. The parser goes one step deeper with each part of a long
 /// expression, and the most that a byte was seen to take is 411 bytes.
 const STACK_PER_BYTE: usize = 2 << 10;
@@ -238,12 +241,34 @@ fn without_generation_blocks(src: &str) -> String {
 /// reads, and a list times a number has no useful limit there. A filter is no constant, so `* 1 | int *` puts the product off
 /// until the template runs, where time and memory are limited.
 fn prepared(src: &str, syntax: SyntaxConfig) -> Option<String> {
-    let (mut out, mut copied, mut parts) = (String::new(), 0, 0);
+    let (mut out, mut copied, mut parts, mut all) = (String::new(), 0, 0, 0);
+    // For each open bracket, the parts before its items and the most that one of them reached.
+    let mut open: Vec<(usize, usize)> = Vec::new();
     let mut before = Token::Comma;
     // The parser refuses a template at the first text that is not a token.
     for (token, span) in tokenize(src, false, syntax).map_while(std::result::Result::ok) {
-        parts = if matches!(token, Token::VariableStart | Token::BlockStart | Token::TemplateData(_)) { 0 } else { parts + 1 };
-        if parts > MAX_PARTS {
+        all += 1;
+        match token {
+            Token::VariableStart | Token::BlockStart | Token::TemplateData(_) => {
+                (parts, all) = (0, 0);
+                open.clear();
+            }
+            Token::ParenOpen | Token::BracketOpen | Token::BraceOpen => {
+                parts += 1;
+                open.push((parts, parts));
+            }
+            Token::ParenClose | Token::BracketClose | Token::BraceClose => {
+                parts = open.pop().map_or(parts, |(_, most)| most.max(parts)) + 1;
+            }
+            // The items of a list stand side by side, so the parser goes no deeper from one to the next.
+            Token::Comma if !open.is_empty() => {
+                let (start, most) = open.last_mut().expect("a bracket is open");
+                *most = (*most).max(parts);
+                parts = *start;
+            }
+            _ => parts += 1,
+        }
+        if parts > MAX_PARTS || all > MAX_TAG {
             return None;
         }
         // In `f(*list)` the star is no product.
@@ -283,7 +308,13 @@ impl ChatTemplate {
         let syntax = syntax.expect("the delimiters are those of Jinja");
         env.set_syntax(syntax.clone());
         env.set_fuel(Some(self.max_steps));
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_unknown_method_callback(|state, value, method, args| {
+            // The only method that pads without looking at the steps left. A column can take 4 bytes.
+            if let (Some(format), "format") = (value.as_str(), method) {
+                state.consume_fuel(padded_to(format) / 16)?;
+            }
+            minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
+        });
         env.set_formatter(|out, state, value| match float_of(value) {
             Some(text) => Ok(out.write_str(&text)?),
             None => minijinja::escape_formatter(out, state, value),
@@ -292,12 +323,13 @@ impl ChatTemplate {
             Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_function("strftime_now", |fmt: String| -> String { strftime(&fmt) });
+        // llama-server gives every template the date under these names. Llama 3 writes it into its system prompt.
+        env.add_global("date_string", strftime("%d %b %Y"));
+        env.add_global("datetime", strftime("%b %d %Y"));
         // Those whose work grows with the value they get.
+        // The built-in `dictsort`, `groupby`, `indent`, `items`, `replace` and `reverse` stay as they are: only they count
+        // their steps, and the public functions of those names don't.
         for (name, filter) in [
-            ("dictsort", JVal::from_function(filters::dictsort)),
-            ("groupby", JVal::from_function(filters::groupby)),
-            ("indent", JVal::from_function(filters::indent)),
-            ("items", JVal::from_function(filters::items)),
             ("join", JVal::from_function(filters::join)),
             ("list", JVal::from_function(filters::list)),
             ("lower", JVal::from_function(filters::lower)),
@@ -306,8 +338,6 @@ impl ChatTemplate {
             ("min", JVal::from_function(filters::min)),
             ("reject", JVal::from_function(filters::reject)),
             ("rejectattr", JVal::from_function(filters::rejectattr)),
-            ("replace", JVal::from_function(filters::replace)),
-            ("reverse", JVal::from_function(filters::reverse)),
             ("select", JVal::from_function(filters::select)),
             ("selectattr", JVal::from_function(filters::selectattr)),
             ("sort", JVal::from_function(filters::sort)),
@@ -376,6 +406,25 @@ impl ChatTemplate {
         })?;
         Ok(String::from_utf8(page.text).expect("minijinja writes text"))
     }
+}
+
+/// The columns that the fields of a `str.format` string pad to. A field ends in a width, then maybe `,` or `_`, a
+/// precision and a type.
+fn padded_to(format: &str) -> u64 {
+    let digits = |s: &str| s.len() - s.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let mut columns: u64 = 0;
+    for field in format.split_inclusive('}').filter_map(|part| part.strip_suffix('}')) {
+        let mut field = field.strip_suffix(|c| "bdoxXeEfFgGcs".contains(c)).unwrap_or(field);
+        if let Some(rest) = field[..field.len() - digits(field)].strip_suffix('.') {
+            field = rest;
+        }
+        let field = field.strip_suffix([',', '_']).unwrap_or(field);
+        let width = &field[field.len() - digits(field)..];
+        if !width.is_empty() {
+            columns = columns.saturating_add(width.parse().unwrap_or(u64::MAX));
+        }
+    }
+    columns
 }
 
 /// The output of a template, which ends at a size and at a time.
@@ -501,6 +550,12 @@ mod tests {
             assert!(ChatTemplate::new(&fits.repeat(20), "", "").is_ok(), "{part}");
         }
         assert!(ChatTemplate::new(&"{% raw %}{{ a }}{% endraw %}".repeat(MAX_PARTS), "", "").is_ok());
+        // A long list is no long expression, but what follows a bracket still counts what was in it.
+        let list = |items: usize| format!("{{% set a = {{{}}} %}}", "'k': 'v' ~ 'w', ".repeat(items));
+        assert!(ChatTemplate::new(&list(1000), "", "").is_ok());
+        assert!(detail(&list(2000)).contains("more than 500 parts"));
+        let chain = "+1".repeat(MAX_PARTS / 2);
+        assert!(detail(&format!("{{{{ ((1{chain}){chain}){chain} }}}}")).contains("more than 500 parts"));
         assert!(detail(&format!("{{% if a{} %}}{{% endif %}}", "+1".repeat(MAX_PARTS))).contains("more than 500 parts"));
     }
 
@@ -513,6 +568,15 @@ mod tests {
         let src = "{{ 7 * 3 / 2*4 ** 2 }} {{ 'ab'*2 }} {{ '-' * -1 }}{{ 2 * [1, 'é'] }} {{ 1.5*3 * -2 }} {{ dict(a=2)['a'] * 2 }}";
         let text = ChatTemplate::new(src, "", "").unwrap().render(&[], false, None).unwrap();
         assert_eq!(text, "168.0 abab [1, 'é', 1, 'é'] -9.0 4");
+    }
+
+    #[test]
+    fn knows_the_date_as_llama_server_tells_it() {
+        let t = ChatTemplate::new("{{ date_string }}|{{ datetime }}", "", "").unwrap();
+        let now = [strftime("%d %b %Y"), strftime("%b %d %Y")].join("|");
+        assert_eq!(t.render(&[], false, None).unwrap(), now);
+        // A request can name its own.
+        assert_eq!(t.render_with(context! { date_string => "a", datetime => "b" }).unwrap(), "a|b");
     }
 
     #[test]
@@ -562,6 +626,126 @@ mod tests {
         let src = format!("{{% for i in range(100000) %}}{}{{% endfor %}}", "x".repeat(10_000));
         let e = ChatTemplate::new(&src, "", "").unwrap().render(&[], false, None).unwrap_err();
         assert!(e.code == Code::Template && e.message.contains("too much text"), "{e}");
+    }
+
+    #[test]
+    fn no_step_can_take_all_the_memory() {
+        for src in [
+            "{{ 'x' | indent(1000000000000) }}",
+            "{{ 'x\\ny' | indent(1000000000000) }}",
+            "{{ '{:>1000000000000}'.format(1) }}",
+            "{{ '{:}>1000000000000,}'.format(1) }}",
+            "{{ '{0:{<999999999999999999999.2f}'.format(1) }}",
+            "{{ '{:600000000}{:600000000}'.format(1, 2) }}",
+            "{{ '%01000000000000d' | format(1) }}",
+            "{{ 'x' * 1000000000000 }}",
+        ] {
+            let e = ChatTemplate::new(src, "", "").unwrap().render(&[], false, None).unwrap_err();
+            assert_eq!(e.code, Code::Template, "{src}: {e}");
+        }
+        let fits = "{{ '{:>6}|{:.3f}|{}'.format('ab', 1, 'ref 5551234567') }}|{{ 'a\\nb' | indent(2) }}";
+        let t = ChatTemplate::new(fits, "", "").unwrap();
+        assert_eq!(t.render(&[], false, None).unwrap(), "    ab|1.000|ref 5551234567|a\n  b");
+    }
+
+    #[test]
+    fn a_growing_value_is_stopped() {
+        for grow in ["n.s ~ n.s", "n.s + n.s", "n.s | replace('a', 'aaaa')", "n.s.replace('a', 'aaaa')"] {
+            let src = format!("{{% set n = namespace(s='a') %}}{{% for i in range(100) %}}{{% set n.s = {grow} %}}{{% endfor %}}");
+            let mut t = ChatTemplate::new(&src, "", "").unwrap();
+            t.max_steps = 100_000;
+            let e = t.render(&[], false, None).unwrap_err();
+            assert!(e.code == Code::Template && e.message.contains("too long"), "{grow}: {e}");
+        }
+    }
+
+    /// Templates put together from pieces of the language and extreme numbers must end in text or an error.
+    #[test]
+    fn damaged_templates_end_in_a_result() {
+        const SEEDS: [&str; 4] = [
+            CHATML,
+            "{% set n = namespace(s='ab') %}{% for i in range(9) %}{% set n.s = n.s ~ i %}{% endfor %}{{ n.s[::-1] }}",
+            "{% for m in messages %}{{ m.content.split('a')[-1].strip() | indent(2) }}{% endfor %}",
+            "{{ '{:>8}{}'.format(1, messages) }}{{ '%5.2f' | format(1.5) }}{{ messages | tojson(indent=2) }}",
+        ];
+        const PIECES: [&str; 40] = [
+            "{{",
+            "}}",
+            "{%",
+            "%}",
+            "(",
+            ")",
+            "[",
+            "]",
+            "'",
+            "\"",
+            "~",
+            "+",
+            "-",
+            "*",
+            "**",
+            "//",
+            "%",
+            ":",
+            ".",
+            "|",
+            ",",
+            "=",
+            "0",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "999999999999",
+            "1e308",
+            "messages",
+            " for x in ",
+            " endfor ",
+            "range(",
+            "|indent(",
+            "|replace(",
+            ".format(",
+            "|batch(",
+            "|slice(",
+            "|round(",
+            "{:>",
+            "[::",
+            "é🙂",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let messages = [Message::new("user", "a\nb a")];
+        for _ in 0..1000 {
+            let mut src: Vec<char> = SEEDS[below(SEEDS.len())].chars().collect();
+            for _ in 0..1 + below(6) {
+                let at = below(src.len() + 1);
+                let end = (at + 1 + below(20)).min(src.len());
+                match below(3) {
+                    0 => drop(src.splice(at..at, PIECES[below(PIECES.len())].chars())),
+                    1 => drop(src.drain(at..end)),
+                    _ => {
+                        let copy = src[at..end].to_vec();
+                        let to = below(src.len() + 1);
+                        drop(src.splice(to..to, copy));
+                    }
+                }
+            }
+            let src: String = src.into_iter().collect();
+            let Ok(mut t) = ChatTemplate::new(&src, "<s>", "</s>") else { continue };
+            t.max_steps = 100_000;
+            if let Err(e) = t.render(&messages, true, None) {
+                assert_eq!(e.code, Code::Template, "{src}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn replace_takes_a_count() {
+        let t = ChatTemplate::new("{{ 'aaa' | replace('a', 'b', 1) }} {{ 'aaa' | replace('a', 'b', count=2) }}", "", "").unwrap();
+        assert_eq!(t.render(&[], false, None).unwrap(), "baa bba");
     }
 
     #[test]

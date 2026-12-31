@@ -95,17 +95,43 @@ fn within_limit(free: u64, total: u64, limit: Option<(u64, u64)>) -> u64 {
 
 static DEVICE: AtomicU64 = AtomicU64::new(0);
 
-/// A graph backend allocated `bytes` on its device.
+/// A backend allocated `bytes` on its device.
 pub fn device_took(bytes: u64) {
     DEVICE.fetch_add(bytes, Relaxed);
 }
 
-/// A graph backend freed `bytes` again.
+/// A backend freed `bytes` again.
 pub fn device_gave(bytes: u64) {
     DEVICE.fetch_sub(bytes, Relaxed);
 }
 
-/// Bytes that the graph backends hold on their devices. 0 when none runs the model: offloading backends don't count.
+/// What an offloading backend holds on its device. It gives all of it back when it goes.
+#[derive(Default)]
+pub struct DeviceHeld(u64);
+
+impl DeviceHeld {
+    pub fn took(&mut self, bytes: u64) {
+        self.0 += bytes;
+        device_took(bytes);
+    }
+
+    pub fn gave(&mut self, bytes: u64) {
+        self.0 -= bytes;
+        device_gave(bytes);
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for DeviceHeld {
+    fn drop(&mut self) {
+        device_gave(self.0);
+    }
+}
+
+/// Bytes that the backends hold on their devices. 0 when none runs the model.
 pub fn device_memory() -> u64 {
     DEVICE.load(Relaxed)
 }

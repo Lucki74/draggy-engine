@@ -256,7 +256,14 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
     let id = |text: &str| ids.get(text).copied();
     // The last two start the next turn, which only this family uses as an end.
     let texts = &ENDS[..if pre == "flint" { ENDS.len() } else { ENDS.len() - 2 }];
-    let mut ends: HashSet<u32> = texts.iter().filter_map(|t| id(t)).collect();
+    // Match llama.cpp f0eb2c123: `</s>` is EOG only when marked as a control token (e.g. PaddleOCR).
+    let mut ends: HashSet<u32> = texts
+        .iter()
+        .filter_map(|t| {
+            let id = id(t)?;
+            (*t != "</s>" || kinds[id as usize] == TokKind::Control).then_some(id)
+        })
+        .collect();
     ends.extend(FIM.iter().zip(fim).filter(|(_, named)| named.is_none()).filter_map(|(texts, _)| texts.iter().find_map(|t| id(t))));
     for end in &ends {
         kinds[*end as usize] = TokKind::Control;
@@ -265,12 +272,10 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
     let has = |text: &str| id(text).is_some_and(|id| ends.contains(&id));
     // Models with channels write this between the parts of one answer.
     let part = (has("<|call|>") || has("<|calls|>")) && (has("<|return|>") || has("<|flush|>"));
-    // Plain text in these families.
-    let text = has("<|tool_response>") || has("<|plamo:eos|>") || id("<rfl:parameter name=\"").is_some();
-    for (applies, token, kind) in [(part, "<|end|>", TokKind::UserDefined), (text, "</s>", TokKind::Normal)] {
-        if let Some(id) = id(token).filter(|id| applies && ends.contains(id)) {
+    if part {
+        if let Some(id) = id("<|end|>").filter(|id| ends.contains(id)) {
             ends.remove(&id);
-            kinds[id as usize] = kind;
+            kinds[id as usize] = TokKind::UserDefined;
         }
     }
     ends
@@ -303,8 +308,11 @@ fn find_specials(specials: &[(String, u32)], text: &str, wanted: impl Fn(u32) ->
 fn occurrences(words: &[(String, u32)], text: &str) -> Vec<(usize, usize)> {
     /// Searching for this many one by one is faster, as most do not occur.
     const FEW: usize = 8;
+    /// Longer ones are not searched one by one, because each place where one starts costs its length again. A word of
+    /// 100,000 bytes and a text that repeats it took 7 minutes per megabyte.
+    const SHORT: usize = 64;
     let len = words[0].0.len();
-    if words.len() <= FEW {
+    if words.len() <= FEW && len <= SHORT {
         let each = words.iter().enumerate().filter(|(_, (word, _))| text.contains(word.as_str()));
         return each.flat_map(|(i, (word, _))| starts(word, text).map(move |start| (i, start))).collect();
     }
@@ -1123,7 +1131,13 @@ mod tests {
             let (found, kinds) = ends(&["<|end|>", rest[0], rest[1]], "", None);
             assert_eq!((found.as_slice(), kinds[0]), (&rest.map(String::from)[..], TokKind::UserDefined));
         }
-        assert_eq!(ends(&["</s>"], "", None).0, ["</s>"]);
+        let (found, kinds) = ends(&["</s>"], "", None);
+        assert!(found.is_empty());
+        assert_eq!(kinds[0], TokKind::Normal);
+        let ids: HashMap<String, u32> = [("</s>".to_string(), 0)].into_iter().collect();
+        let mut ctrl_kinds = vec![TokKind::Control];
+        assert!(end_tokens(&ids, &mut ctrl_kinds, "", &[None], [None; 3]).contains(&0));
+        assert_eq!(ends(&["</s>"], "", Some("</s>")).0, ["</s>"]);
         let (found, kinds) = ends(&["</s>", "<|tool_response>"], "", None);
         assert_eq!((found.as_slice(), kinds[0]), (&["<|tool_response>".to_string()][..], TokKind::Normal));
         assert_eq!(ends(&["</s>", "<rfl:parameter name=\""], "", None).0.len(), 0);
@@ -1203,6 +1217,18 @@ mod tests {
             assert_eq!(tk.encode(&"<7>".repeat(1_000_000), false, true), vec![7; 1_000_000]);
             tk.model = Model::Spm;
             assert!(tk.encode(&"é".repeat(1_000_000), false, false).is_empty());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it ends soon");
+    }
+
+    #[test]
+    fn a_long_special_token_in_a_text_that_repeats_it_takes_little_time() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let word = "a".repeat(100_000);
+            let found = find_specials(&[(word.clone(), 0)], &"a".repeat(1 << 20), |_| true);
+            assert_eq!(found, (0..10).map(|i| (i * word.len(), (i + 1) * word.len(), 0)).collect::<Vec<_>>());
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it ends soon");
