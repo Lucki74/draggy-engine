@@ -256,7 +256,14 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
     let id = |text: &str| ids.get(text).copied();
     // The last two start the next turn, which only this family uses as an end.
     let texts = &ENDS[..if pre == "flint" { ENDS.len() } else { ENDS.len() - 2 }];
-    let mut ends: HashSet<u32> = texts.iter().filter_map(|t| id(t)).collect();
+    // Match llama.cpp f0eb2c123: `</s>` is EOG only when marked as a control token (e.g. PaddleOCR).
+    let mut ends: HashSet<u32> = texts
+        .iter()
+        .filter_map(|t| {
+            let id = id(t)?;
+            (*t != "</s>" || kinds[id as usize] == TokKind::Control).then_some(id)
+        })
+        .collect();
     ends.extend(FIM.iter().zip(fim).filter(|(_, named)| named.is_none()).filter_map(|(texts, _)| texts.iter().find_map(|t| id(t))));
     for end in &ends {
         kinds[*end as usize] = TokKind::Control;
@@ -265,12 +272,10 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
     let has = |text: &str| id(text).is_some_and(|id| ends.contains(&id));
     // Models with channels write this between the parts of one answer.
     let part = (has("<|call|>") || has("<|calls|>")) && (has("<|return|>") || has("<|flush|>"));
-    // Plain text in these families.
-    let text = has("<|tool_response>") || has("<|plamo:eos|>") || id("<rfl:parameter name=\"").is_some();
-    for (applies, token, kind) in [(part, "<|end|>", TokKind::UserDefined), (text, "</s>", TokKind::Normal)] {
-        if let Some(id) = id(token).filter(|id| applies && ends.contains(id)) {
+    if part {
+        if let Some(id) = id("<|end|>").filter(|id| ends.contains(id)) {
             ends.remove(&id);
-            kinds[id as usize] = kind;
+            kinds[id as usize] = TokKind::UserDefined;
         }
     }
     ends
@@ -1126,7 +1131,13 @@ mod tests {
             let (found, kinds) = ends(&["<|end|>", rest[0], rest[1]], "", None);
             assert_eq!((found.as_slice(), kinds[0]), (&rest.map(String::from)[..], TokKind::UserDefined));
         }
-        assert_eq!(ends(&["</s>"], "", None).0, ["</s>"]);
+        let (found, kinds) = ends(&["</s>"], "", None);
+        assert!(found.is_empty());
+        assert_eq!(kinds[0], TokKind::Normal);
+        let ids: HashMap<String, u32> = [("</s>".to_string(), 0)].into_iter().collect();
+        let mut ctrl_kinds = vec![TokKind::Control];
+        assert!(end_tokens(&ids, &mut ctrl_kinds, "", &[None], [None; 3]).contains(&0));
+        assert_eq!(ends(&["</s>"], "", Some("</s>")).0, ["</s>"]);
         let (found, kinds) = ends(&["</s>", "<|tool_response>"], "", None);
         assert_eq!((found.as_slice(), kinds[0]), (&["<|tool_response>".to_string()][..], TokKind::Normal));
         assert_eq!(ends(&["</s>", "<rfl:parameter name=\""], "", None).0.len(), 0);
