@@ -116,14 +116,14 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backe
 | `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2 on x86-64 and NEON, with SDOT if present, on ARM |
 | `cuda` | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 | Loads the NVIDIA driver at run time, so you don't need the CUDA toolkit |
 | `vulkan` | The same, plus BF16 and Q5_0 | Uses Vulkan through [wgpu](https://github.com/gfx-rs/wgpu) |
-| `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K. F16, Q4_1 and Q5_1 take the room of F32 on the card. Q4_0, Q5_0, Q3_K, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0 and TQ2_0 take that of Q8_0. Only Llama, Qwen 3 and Qwen 3.5 models | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
+| `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K. F16, Q4_1 and Q5_1 take the room of F32 on the card. Q4_0, Q5_0, Q3_K, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0 and TQ2_0 take that of Q8_0. Only Llama, Qwen 3, Qwen 3.5 and Gemma 3 models | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
 | `auto` | | Tries CUDA, then Vulkan, then the CPU. Skips Vulkan drivers that compute on the CPU, such as lavapipe |
 
 Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`. `vulkan-graph` also takes a part of the card's name, as in `vulkan-graph:4070`.
 
-On an AMD Ryzen 9 PRO 8945HS with 8 threads, the `cpu` backend reads a prompt of 512 tokens at 1,072 tokens per second and generates 63 per second, with Llama 3.2 1B Q4_K_M. llama.cpp's CPU build does 888 and 62 there with `--repack 0`, its fastest setting, and 652 and 60 by default. The answers of the two have a mean KL of 0.0029 over 2,295 tokens. [How correctness is checked](#how-correctness-is-checked) explains that number.
+On a laptop with an Intel Core i9-14900HX and 24 threads, the `cpu` backend reads a prompt of 512 tokens at 516 tokens per second and generates 57 per second, with Llama 3.2 1B Q4_K_M. llama.cpp b13729 does 466 and 54 there with its default settings, and 381 and 56 with `--repack 0`. Each figure is the median of 10 runs, taken in turns at commit `1d4f131`. Over 2,295 tokens of text, the answers of the engine and llama.cpp have a mean KL of 0.0023. [How correctness is checked](#how-correctness-is-checked) explains that number.
 
-The 95% ranges of those speeds were 1,061-1,073 and 62.1-64.0 for this engine, 878-953 and 49.3-63.3 for llama.cpp with `--repack 0`, and 644-667 and 55.9-62.3 for its default. With AVX2 alone the engine reads at 679 [669-691] and generates at 63.8 [61.0-64.1], and llama.cpp with `--repack 0` does 550 [542-555] and 60.4 [58.9-62.1]. llama.cpp's own AVX2 and Zen 4 builds have a mean KL of 0.0028 between them. Memory speed limits generation in both engines.
+The speeds ranged over 493-525 and 54.3-59.0 for this engine, 441-484 and 48.8-56.8 for llama.cpp by default, and 362-393 and 50.8-58.4 with `--repack 0`. Compared run by run, the engine read 9% faster than llama.cpp's default (95% range 8% to 12%) and generated 3% faster than `--repack 0` (0% to 5%), which I count as a tie. Other programs were using between 9% and 37% of the processor when the runs started.
 
 On an NVIDIA card, `vulkan-graph` reads prompts slower at first. The driver compiles the fastest kernels the first time a model of that kind runs, and the engine switches to them when they are ready. On an RTX 4070 laptop that took about ten seconds. If you quit before that, the engine waits for the kernels it is compiling at that moment, which took about five seconds there.
 
@@ -218,7 +218,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain`. Without it the engine uses the fastest the processor has |
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
 | `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
-| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead. A GPU that runs the whole model ignores all three |
+| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead. `cuda` follows these settings when it runs the whole model, and `vulkan-graph` ignores them then |
 | `DRAGGY_DRAFT=4` | Makes `chat`, `run` and `serve` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` also takes `--draft 4`. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
