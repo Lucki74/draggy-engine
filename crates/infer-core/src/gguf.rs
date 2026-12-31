@@ -321,7 +321,8 @@ impl Gguf {
         })?;
         for (no, file) in files.iter().enumerate().skip(1) {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let which = format!("file {} of {count} of the model ({name})", no + 1);
+            // Draggy names a missing part of a model by llama.cpp's word for it.
+            let which = format!("shard {} of {count} of the model ({name})", no + 1);
             let bytes = Bytes::open(file).map_err(|e| Error { message: format!("{which}: {}", e.message), ..e })?;
             let next = Self::parse(bytes).map_err(|e| Error { message: format!("{which}: {}", e.message), ..e })?;
             if next.get_u64("split.no") != Some(no as u64) || next.get_u64("split.count") != Some(count) {

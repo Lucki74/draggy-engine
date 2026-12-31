@@ -212,7 +212,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user"
 
 `llama-server` has no subcommands, so a command line that starts with an option runs `serve`: `draggy-engine -m model.gguf --port 8080`. Only `--backend` may come before `serve` or another command. `--help` lists the options of `serve` too, and `--version` prints `version: 0.1.0 (build N)`, where N is the number of the release, or 0 if you built the engine yourself. Draggy reads both.
 
-Draggy reads some lines of the log, so they use `llama-server`'s words. They say when the model starts and finishes loading, how many layers are on the GPU (only if the whole model is there), which cached chat a prompt goes on from and how long the prompt took to read. A model or tokenizer the engine doesn't know is reported as an `unknown model architecture` or an `unknown pre-tokenizer type`.
+Draggy reads some lines of the log, so they use `llama-server`'s words. They say when the model starts and finishes loading, how many layers are on the GPU (only if the whole model is there), which cached chat a prompt goes on from and how long the prompt took to read. A model or tokenizer the engine doesn't know is reported as an `unknown model architecture` or an `unknown pre-tokenizer type`. A part of a split model that isn't there is reported as a shard that was not found.
 
 `--cache-type-k` and `--cache-type-v` take `f16` or `q8_0`, the same for both. The engine has no `q4_0` cache. If you ask for one, `serve` uses `q8_0`, which takes almost twice the memory, and makes the context smaller when it doesn't fit.
 
