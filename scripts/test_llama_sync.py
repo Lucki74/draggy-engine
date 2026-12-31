@@ -90,8 +90,8 @@ class LlamaSyncTests(unittest.TestCase):
         budget = llama_sync.BudgetTracker(0.05)
         summaries, stopped = llama_sync.triage_commits(commits, "test-key", budget, post_json=fake_post)
         self.assertFalse(stopped)
-        self.assertEqual(seen_models, ["upstage/solar-mini-4-5", "deepseek/deepseek-v4.1-flash"])
-        self.assertIn("[simple-port]", summaries["a" * 40])
+        self.assertEqual(seen_models, [tier.model for tier in llama_sync.TIERS[:2]])
+        self.assertIn("[fallback]", summaries["a" * 40])
 
     def test_empty_reply_tries_next_tier_and_counts_failure(self) -> None:
         commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
