@@ -1629,7 +1629,7 @@ fn a_connection_without_a_second_handle_starts_no_reply() {
     drop(idle);
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
     s.until("logged", || s.log().matches("generated 5 tokens").count() == 2);
-    assert!(!s.log().contains("cancelled") && s.log().matches("prompt ").count() == 2, "{}", s.log());
+    assert!(!s.log().contains("cancelled") && s.log().matches("from the cache)").count() == 2, "{}", s.log());
 }
 
 #[test]
