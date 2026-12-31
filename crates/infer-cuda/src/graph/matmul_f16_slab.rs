@@ -29,9 +29,43 @@ const STAGE_B_64: usize = 192 * 64; // 12,288 B
 const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 const CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 9;
 
-/// Returns `true` when `ty` has a Pass 1 dequant-to-`f16` kernel.
+fn dequant_launch_dims(ty: GgmlType, slab_r: usize, cols: usize) -> (u32, u32) {
+    match ty {
+        GgmlType::Bf16 => {
+            let chunks = (slab_r * (cols / 8)) as u32;
+            (chunks, chunks.div_ceil(128).max(1))
+        }
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
+            let blks = (slab_r * (cols / 32)) as u32;
+            (blks, blks.div_ceil(32).max(1))
+        }
+        _ => {
+            let sbs = (slab_r * (cols / 256)) as u32;
+            (sbs, sbs.div_ceil(4).max(1))
+        }
+    }
+}
+
+/// Returns `true` when `ty` has a Pass 1 dequant-to-`f16` kernel or zero-copy `F16` path.
 pub fn supports(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0)
+    matches!(
+        ty,
+        GgmlType::Q4K
+            | GgmlType::Q6K
+            | GgmlType::Q8_0
+            | GgmlType::F16
+            | GgmlType::Bf16
+            | GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q5K
+    )
+}
+
+/// Returns whether `ty` requires `cols % 256 == 0` (256-elem super-blocks) vs `cols % 32 == 0`.
+pub fn needs_cols_256(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
 }
 
 /// Returns `true` when pure `f16`-accumulator slab GEMM is enabled (`DRAGGY_CUDA_NO_HALF_SUMS=1` selects `K=256` `f32` fold).
@@ -386,6 +420,386 @@ DONE:
     s
 }
 
+/// Pass 1 PTX: convert `BF16` (`2 B`/elem) -> `f16`. `1` thread = `8` contiguous elems (`16 B`).
+pub fn ptx_dequant_bf16_f16() -> String {
+    r#".version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry dequant_bf16_f16(
+    .param .u64 pw,
+    .param .u64 pdst,
+    .param .u32 ptotal_chunks
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<8>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    ld.param.u32 %r5, [ptotal_chunks];
+    setp.ge.u32 %p1, %r4, %r5;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [pdst];
+    mul.wide.u32 %rd3, %r4, 16;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.v4.b32 {%r6, %r7, %r8, %r9}, [%rd4];
+
+    shl.b32 %r10, %r6, 16;
+    and.b32 %r11, %r6, 0xFFFF0000;
+    mov.b32 %f0, %r10;
+    mov.b32 %f1, %r11;
+    cvt.rn.f16x2.f32 %r6, %f1, %f0;
+
+    shl.b32 %r10, %r7, 16;
+    and.b32 %r11, %r7, 0xFFFF0000;
+    mov.b32 %f2, %r10;
+    mov.b32 %f3, %r11;
+    cvt.rn.f16x2.f32 %r7, %f3, %f2;
+
+    shl.b32 %r10, %r8, 16;
+    and.b32 %r11, %r8, 0xFFFF0000;
+    mov.b32 %f4, %r10;
+    mov.b32 %f5, %r11;
+    cvt.rn.f16x2.f32 %r8, %f5, %f4;
+
+    shl.b32 %r10, %r9, 16;
+    and.b32 %r11, %r9, 0xFFFF0000;
+    mov.b32 %f6, %r10;
+    mov.b32 %f7, %r11;
+    cvt.rn.f16x2.f32 %r9, %f7, %f6;
+
+    st.global.v4.b32 [%rd5], {%r6, %r7, %r8, %r9};
+DONE:
+    ret;
+}
+"#
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dequant_q45_f16(
+    entry: &str,
+    blk_bytes: usize,
+    q_off: usize,
+    has_min: bool,
+    has_qh: bool,
+    qh_off: usize,
+    qh_2b_safe: bool,
+    bias: i32,
+) -> String {
+    let mut s = String::with_capacity(2560);
+    let _ = writeln!(
+        s,
+        r#".version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry {entry}(
+    .param .u64 pw,
+    .param .u64 pdst,
+    .param .u32 ptotal_blk
+)
+{{
+    .reg .pred %p<2>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<26>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    shr.u32 %r5, %r4, 2;           // blk_idx
+    and.b32 %r6, %r4, 3;           // chunk (0..3)
+    ld.param.u32 %r7, [ptotal_blk];
+    setp.ge.u32 %p1, %r5, %r7;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [pdst];
+    mul.wide.u32 %rd3, %r5, {blk_bytes};
+    add.u64 %rd4, %rd1, %rd3;
+
+    ld.global.u16 %h1, [%rd4];
+    cvt.f32.f16 %f1, %h1;"#
+    );
+    if has_min {
+        s.push_str(
+            "    ld.global.u16 %h2, [%rd4+2];\n\
+    cvt.f32.f16 %f2, %h2;\n",
+        );
+    }
+    s.push_str(
+        "    shr.u32 %r8, %r6, 1;           // half (0 or 1)\n\
+    and.b32 %r9, %r6, 1;           // sub (0 or 1)\n\
+    shl.b32 %r10, %r8, 2;          // shift (0 or 4)\n",
+    );
+    if has_qh {
+        if qh_2b_safe {
+            let _ = writeln!(
+                s,
+                "    ld.global.u16 %h3, [%rd4+{qh_off}];\n\
+    ld.global.u16 %r15, [%rd4+{}];\n\
+    cvt.u32.u16 %r14, %h3;\n\
+    bfi.b32 %r14, %r15, %r14, 16, 16;",
+                qh_off + 2
+            );
+        } else {
+            let _ = writeln!(s, "    ld.global.u32 %r14, [%rd4+{qh_off}];");
+        }
+        s.push_str(
+            "    shl.b32 %r15, %r6, 3;          // chunk * 8 (0, 8, 16, 24)\n\
+    shr.u32 %r14, %r14, %r15;\n",
+        );
+    }
+    let _ = writeln!(
+        s,
+        "    shl.b32 %r11, %r9, 3;          // sub * 8\n\
+    add.u32 %r11, %r11, {q_off};\n\
+    cvt.u64.u32 %rd5, %r11;\n\
+    add.u64 %rd5, %rd4, %rd5;"
+    );
+    for i in 0..4usize {
+        let off = i * 2;
+        let out_r = 20 + i;
+        let _ = writeln!(
+            s,
+            "    ld.global.u16 %r12, [%rd5+{off}];\n\
+    shr.u32 %r12, %r12, %r10;\n\
+    and.b32 %r13, %r12, 15;\n\
+    shr.u32 %r12, %r12, 8;\n\
+    and.b32 %r12, %r12, 15;"
+        );
+        if has_qh {
+            let b0 = i * 2;
+            let b1 = i * 2 + 1;
+            let _ = writeln!(
+                s,
+                "    shr.u32 %r16, %r14, {b0};\n\
+    and.b32 %r16, %r16, 1;\n\
+    bfi.b32 %r13, %r16, %r13, 4, 1;\n\
+    shr.u32 %r16, %r14, {b1};\n\
+    and.b32 %r16, %r16, 1;\n\
+    bfi.b32 %r12, %r16, %r12, 4, 1;"
+            );
+        }
+        if bias != 0 {
+            let _ = writeln!(
+                s,
+                "    sub.s32 %r13, %r13, {bias};\n\
+    sub.s32 %r12, %r12, {bias};\n\
+    cvt.rn.f32.s32 %f3, %r13;\n\
+    cvt.rn.f32.s32 %f4, %r12;"
+            );
+        } else {
+            s.push_str(
+                "    cvt.rn.f32.u32 %f3, %r13;\n\
+    cvt.rn.f32.u32 %f4, %r12;\n",
+            );
+        }
+        if has_min {
+            let _ = writeln!(
+                s,
+                "    fma.rn.f32 %f3, %f3, %f1, %f2;\n\
+    fma.rn.f32 %f4, %f4, %f1, %f2;\n\
+    cvt.rn.f16x2.f32 %r{out_r}, %f4, %f3;"
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "    mul.f32 %f3, %f3, %f1;\n\
+    mul.f32 %f4, %f4, %f1;\n\
+    cvt.rn.f16x2.f32 %r{out_r}, %f4, %f3;"
+            );
+        }
+    }
+    s.push_str(
+        r#"    mul.wide.u32 %rd6, %r5, 64;
+    shl.b32 %r17, %r6, 4;
+    cvt.u64.u32 %rd7, %r17;
+    add.u64 %rd8, %rd2, %rd6;
+    add.u64 %rd8, %rd8, %rd7;
+    st.global.v4.b32 [%rd8], {%r20, %r21, %r22, %r23};
+DONE:
+    ret;
+}
+"#,
+    );
+    s
+}
+
+/// Pass 1 PTX: dequantize `Q4_0` (`18 B`, 2B-aligned) -> `f16`.
+pub fn ptx_dequant_q4_0_f16() -> String {
+    emit_dequant_q45_f16("dequant_q4_0_f16", 18, 2, false, false, 0, false, 8)
+}
+
+/// Pass 1 PTX: dequantize `Q4_1` (`20 B`, 4B-aligned) -> `f16`.
+pub fn ptx_dequant_q4_1_f16() -> String {
+    emit_dequant_q45_f16("dequant_q4_1_f16", 20, 4, true, false, 0, false, 0)
+}
+
+/// Pass 1 PTX: dequantize `Q5_0` (`22 B`, 2B-aligned — two `u16` loads for `qh`) -> `f16`.
+pub fn ptx_dequant_q5_0_f16() -> String {
+    emit_dequant_q45_f16("dequant_q5_0_f16", 22, 6, false, true, 2, true, 16)
+}
+
+/// Pass 1 PTX: dequantize `Q5_1` (`24 B`, 4B-aligned) -> `f16`.
+pub fn ptx_dequant_q5_1_f16() -> String {
+    emit_dequant_q45_f16("dequant_q5_1_f16", 24, 8, true, true, 4, false, 0)
+}
+
+/// Pass 1 PTX: dequantize `Q5_K` (`176 B`, 16B-aligned) -> `f16`.
+/// `1` warp (`32` lanes) = `1` 256-elem super-block; `128` thr/CTA = `4` super-blocks/CTA.
+pub fn ptx_dequant_q5k_f16() -> String {
+    r#".version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry dequant_q5k_f16(
+    .param .u64 pw,
+    .param .u64 pdst,
+    .param .u32 ptotal_sb
+)
+{
+    .reg .pred %p<3>;
+    .reg .b16 %h<3>;
+    .reg .b32 %r<38>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    shr.u32 %r3, %r2, 5;           // warp_in_cta (0..3)
+    and.b32 %r4, %r2, 31;          // lane (0..31)
+    shl.b32 %r5, %r1, 2;
+    add.u32 %r5, %r5, %r3;         // sb_idx
+    ld.param.u32 %r6, [ptotal_sb];
+    setp.ge.u32 %p1, %r5, %r6;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [pdst];
+    mul.wide.u32 %rd3, %r5, 176;
+    add.u64 %rd4, %rd1, %rd3;      // sb base ptr
+
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %h2, [%rd4+2];
+    ld.global.b32 %r10, [%rd4+4];
+    ld.global.b32 %r11, [%rd4+8];
+    ld.global.b32 %r12, [%rd4+12];
+    cvt.f32.f16 %f1, %h1;
+    cvt.f32.f16 %f2, %h2;
+
+    shr.u32 %r7, %r4, 2;           // sub = lane >> 2 (0..7)
+    and.b32 %r8, %r4, 3;           // chunk = lane & 3 (0..3)
+    setp.lt.u32 %p2, %r7, 4;
+    @%p2 bra SC_LO;
+    sub.u32 %r13, %r7, 4;
+    shl.b32 %r14, %r13, 3;
+    add.u32 %r15, %r14, 6;
+    shr.u32 %r16, %r12, %r14;
+    shr.u32 %r17, %r10, %r15;
+    shr.u32 %r18, %r11, %r15;
+    and.b32 %r19, %r16, 15;
+    bfi.b32 %r19, %r17, %r19, 4, 2;
+    shr.u32 %r20, %r16, 4;
+    and.b32 %r20, %r20, 15;
+    bfi.b32 %r20, %r18, %r20, 4, 2;
+    bra SC_DONE;
+SC_LO:
+    shl.b32 %r14, %r7, 3;
+    shr.u32 %r19, %r10, %r14;
+    shr.u32 %r20, %r11, %r14;
+    and.b32 %r19, %r19, 63;
+    and.b32 %r20, %r20, 63;
+SC_DONE:
+    cvt.rn.f32.u32 %f3, %r19;
+    mul.f32 %f3, %f1, %f3;
+    cvt.rn.f32.u32 %f4, %r20;
+    mul.f32 %f4, %f2, %f4;
+    neg.f32 %f4, %f4;
+    cvt.rn.f16x2.f32 %r21, %f3, %f3;
+    cvt.rn.f16x2.f32 %r22, %f4, %f4;
+
+    // Load 8 qh bytes at 16 + chunk * 8.
+    shl.b32 %r15, %r8, 3;          // chunk * 8
+    add.u32 %r32, %r15, 16;
+    cvt.u64.u32 %rd5, %r32;
+    add.u64 %rd5, %rd4, %rd5;
+    ld.global.v2.b32 {%r33, %r34}, [%rd5];
+    shr.u32 %r33, %r33, %r7;       // bit `sub` in bit 0 of each byte
+    shr.u32 %r34, %r34, %r7;
+    and.b32 %r33, %r33, 0x01010101;
+    and.b32 %r34, %r34, 0x01010101;
+    shl.b32 %r33, %r33, 4;         // -> bit 4 of each byte
+    shl.b32 %r34, %r34, 4;
+
+    // Load 8 ql bytes at 48 + pair * 32 + chunk * 8.
+    shr.u32 %r13, %r7, 1;          // pair (0..3)
+    shl.b32 %r14, %r13, 5;         // pair * 32
+    add.u32 %r14, %r14, %r15;
+    add.u32 %r14, %r14, 48;
+    cvt.u64.u32 %rd5, %r14;
+    add.u64 %rd5, %rd4, %rd5;
+    ld.global.v2.b32 {%r23, %r24}, [%rd5];
+
+    and.b32 %r16, %r7, 1;          // odd (0 or 1)
+    shl.b32 %r16, %r16, 2;         // shift 0 or 4
+    shr.u32 %r23, %r23, %r16;
+    shr.u32 %r24, %r24, %r16;
+    and.b32 %r23, %r23, 0x0F0F0F0F;
+    and.b32 %r24, %r24, 0x0F0F0F0F;
+    or.b32 %r23, %r23, %r33;       // 5-bit unsigned q in each byte
+    or.b32 %r24, %r24, %r34;
+
+    mov.b32 %r25, 0x64006400;
+
+    and.b32 %r26, %r23, 0x001F001F;
+    shr.u32 %r27, %r23, 8;
+    and.b32 %r27, %r27, 0x001F001F;
+    or.b32 %r26, %r26, %r25;
+    or.b32 %r27, %r27, %r25;
+    sub.rn.f16x2 %r26, %r26, %r25;
+    sub.rn.f16x2 %r27, %r27, %r25;
+    fma.rn.f16x2 %r26, %r26, %r21, %r22;
+    fma.rn.f16x2 %r27, %r27, %r21, %r22;
+    prmt.b32 %r28, %r26, %r27, 0x5410;
+    prmt.b32 %r29, %r26, %r27, 0x7632;
+
+    and.b32 %r26, %r24, 0x001F001F;
+    shr.u32 %r27, %r24, 8;
+    and.b32 %r27, %r27, 0x001F001F;
+    or.b32 %r26, %r26, %r25;
+    or.b32 %r27, %r27, %r25;
+    sub.rn.f16x2 %r26, %r26, %r25;
+    sub.rn.f16x2 %r27, %r27, %r25;
+    fma.rn.f16x2 %r26, %r26, %r21, %r22;
+    fma.rn.f16x2 %r27, %r27, %r21, %r22;
+    prmt.b32 %r30, %r26, %r27, 0x5410;
+    prmt.b32 %r31, %r26, %r27, 0x7632;
+
+    mul.wide.u32 %rd6, %r5, 512;
+    shl.b32 %r17, %r4, 4;
+    cvt.u64.u32 %rd7, %r17;
+    add.u64 %rd8, %rd2, %rd6;
+    add.u64 %rd8, %rd8, %rd7;
+    st.global.v4.b32 [%rd8], {%r28, %r29, %r30, %r31};
+DONE:
+    ret;
+}
+"#
+    .to_string()
+}
+
 fn emit_slab_cpasync_v(s: &mut String, bn128: bool, stage_off: usize, k_off: usize, pred: Option<&str>) {
     let p = pred.map(|n| format!("@{n} ")).unwrap_or_default();
     if bn128 {
@@ -506,7 +920,7 @@ fn emit_slab_mma_v(s: &mut String, n_tiles: usize, stage_off: usize, pure_f16: b
 }
 
 /// Pass 2 PTX: pure `f16 x f16` `128x128x32` 2-stage XOR-swizzled `cp.async` HMMA (`32,768 B` smem).
-/// Zero dequant ALU inside the K-loop. `cols` must be divisible by `256`.
+/// Zero dequant ALU inside the K-loop. `cols` must be divisible by `32`.
 pub fn ptx_gemm_f16_cpasync() -> String {
     build_ptx_gemm_f16_cpasync(true, use_pure_f16())
 }
@@ -726,7 +1140,7 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool, pure_f16: bool) -> String {
     s.push_str(
         "    mov.u32 %r30, 0;\n\
     setp.eq.u32 %p1, %r16, 0;\n\
-    @%p1 bra K_DONE;\n",
+    @%p1 bra TAIL_CHECK;\n",
     );
     emit_slab_cpasync_v(&mut s, bn128, 0, 0, None);
     s.push_str(
@@ -768,7 +1182,7 @@ SUPER_LOOP:\n",
             );
         }
     }
-    s.push_str("    @!%p5 bra K_DONE;\n");
+    s.push_str("    @!%p5 bra TAIL_CHECK;\n");
     if !pure_f16 {
         for i in 1..=n_acc_b32 {
             let _ = writeln!(s, "    mov.b32 %rh{i}, 0;");
@@ -778,7 +1192,45 @@ SUPER_LOOP:\n",
         "    cp.async.wait_group 0;\n\
     bar.sync 0;\n\
     bra SUPER_LOOP;\n\
-K_DONE:\n\
+TAIL_CHECK:\n\
+    and.b32 %r30, %r2, 224;\n\
+    shr.u32 %r30, %r30, 5;\n\
+    setp.eq.u32 %p5, %r30, 0;\n\
+    @%p5 bra K_DONE;\n\
+TAIL_LOOP:\n",
+    );
+    emit_slab_cpasync_v(&mut s, bn128, 0, 0, None);
+    s.push_str(
+        "    cp.async.wait_group 0;\n\
+    bar.sync 0;\n",
+    );
+    emit_slab_mma_v(&mut s, n_tiles, 0, pure_f16);
+    s.push_str(
+        "    add.u64 %rd4, %rd4, 64;\n\
+    add.u64 %rd5, %rd5, 64;\n\
+    sub.u32 %r30, %r30, 1;\n\
+    setp.ne.u32 %p5, %r30, 0;\n\
+    @%p5 bar.sync 0;\n\
+    @%p5 bra TAIL_LOOP;\n",
+    );
+    if !pure_f16 {
+        let tf0 = n_acc + 1;
+        let tf1 = n_acc + 2;
+        for i in 1..=n_acc_b32 {
+            let f0 = i * 2 - 1;
+            let f1 = i * 2;
+            let _ = writeln!(
+                s,
+                "    mov.b32 {{%h2, %h3}}, %rh{i};\n\
+    cvt.f32.f16 %f{tf0}, %h2;\n\
+    cvt.f32.f16 %f{tf1}, %h3;\n\
+    add.f32 %f{f0}, %f{f0}, %f{tf0};\n\
+    add.f32 %f{f1}, %f{f1}, %f{tf1};"
+            );
+        }
+    }
+    s.push_str(
+        "K_DONE:\n\
     shl.b32 %r42, %r10, 1;\n\
     add.u32 %r42, %r42, %r26;\n\
     add.u32 %r42, %r12, %r42;\n",
@@ -940,13 +1392,55 @@ impl F16SlabMatmul {
         cols: usize,
         n: usize,
     ) -> Result<bool, String> {
-        if !self.is_available() || !supports(ty) || slab_rows(rows, cols) == 0 {
+        if !self.is_available() || !supports(ty) {
             return Ok(false);
         }
         let k = match ptx::kernel(ty) {
-            Some(k) if cols % k.be == 0 && cols % 256 == 0 => k,
+            Some(k) if cols > 0 && cols % 32 == 0 && cols % k.be == 0 && (!needs_cols_256(ty) || cols % 256 == 0) => k,
             _ => return Ok(false),
         };
+        let use_64 = matches!(ty, GgmlType::Q4K) || (matches!(ty, GgmlType::Q8_0) && n < 256) || n < 128;
+        // Zero-Pass-1 fast path for F16 weights: feed `w` straight into Pass 2 without touching the slab.
+        if matches!(ty, GgmlType::F16) {
+            let (gemm_fn, smem_bytes, tile_n) = if use_64 {
+                match self.ensure_gemm_64() {
+                    Ok(f) => (f, SMEM_BYTES_64, 64usize),
+                    Err(_) => {
+                        self.disabled.store(true, Ordering::Relaxed);
+                        return Ok(false);
+                    }
+                }
+            } else {
+                match self.ensure_gemm_128() {
+                    Ok(f) => (f, SMEM_BYTES, 128usize),
+                    Err(_) => {
+                        self.disabled.store(true, Ordering::Relaxed);
+                        return Ok(false);
+                    }
+                }
+            };
+            let (mut ap, mut bp, mut yp) = (w, x_f16, y);
+            let (mut rows_u, mut cols_u, mut n_u, mut ldy_u) = (rows as u32, cols as u32, n as u32, rows as u32);
+            let mut mm_params: [*mut c_void; 7] = [
+                std::ptr::from_mut(&mut ap).cast(),
+                std::ptr::from_mut(&mut bp).cast(),
+                std::ptr::from_mut(&mut yp).cast(),
+                std::ptr::from_mut(&mut rows_u).cast(),
+                std::ptr::from_mut(&mut cols_u).cast(),
+                std::ptr::from_mut(&mut n_u).cast(),
+                std::ptr::from_mut(&mut ldy_u).cast(),
+            ];
+            let gx = rows.div_ceil(128) as u32;
+            let gy = n.div_ceil(tile_n) as u32;
+            if (self.api.launch)(gemm_fn, gx, gy, 1, 256, 1, 1, smem_bytes, stream.raw(), mm_params.as_mut_ptr(), std::ptr::null_mut()) != 0
+            {
+                return Err("gemm_f16_cpasync F16 launch failed".into());
+            }
+            return Ok(true);
+        }
+        if slab_rows(rows, cols) == 0 {
+            return Ok(false);
+        }
         let (slab, dq_fn, gemm_fn) = match self.ensure_ready(ty) {
             Ok(ready) => ready,
             Err(_) => {
@@ -954,7 +1448,6 @@ impl F16SlabMatmul {
                 return Ok(false);
             }
         };
-        let use_64 = matches!(ty, GgmlType::Q4K) || (matches!(ty, GgmlType::Q8_0) && n < 256);
         let (gemm_fn, smem_bytes, tile_n) = if use_64 {
             match self.ensure_gemm_64() {
                 Ok(f) => (f, SMEM_BYTES_64, 64usize),
@@ -968,6 +1461,20 @@ impl F16SlabMatmul {
         };
         self.launch_slabs(stream, ty, k, slab, dq_fn, gemm_fn, smem_bytes, tile_n, w, x_f16, y, rows, cols, n)?;
         Ok(true)
+    }
+
+    unsafe fn ensure_gemm_128(&self) -> Result<*mut c_void, String> {
+        let mut st = self.cache.lock().map_err(|_| "f16 slab cache poisoned".to_string())?;
+        if let Some(f) = st.gemm_fn {
+            return Ok(f);
+        }
+        let f = load_entry(&self.api, &ptx_gemm_f16_cpasync(), "gemm_f16_cpasync")?;
+        if (self.api.func_set_attr)(f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, SMEM_BYTES as i32) != 0 {
+            return Err(format!("cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES={SMEM_BYTES}) failed for gemm_f16_cpasync"));
+        }
+        let _ = (self.api.func_set_attr)(f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
+        st.gemm_fn = Some(f);
+        Ok(f)
     }
 
     unsafe fn ensure_ready(&self, ty: GgmlType) -> Result<(DevPtr, *mut c_void, *mut c_void), String> {
@@ -988,8 +1495,14 @@ impl F16SlabMatmul {
         } else {
             let (src, entry) = match ty {
                 GgmlType::Q4K => (ptx_dequant_q4k_f16(), "dequant_q4k_f16"),
+                GgmlType::Q5K => (ptx_dequant_q5k_f16(), "dequant_q5k_f16"),
                 GgmlType::Q6K => (ptx_dequant_q6k_f16(), "dequant_q6k_f16"),
                 GgmlType::Q8_0 => (ptx_dequant_q8_0_f16(), "dequant_q8_0_f16"),
+                GgmlType::Q4_0 => (ptx_dequant_q4_0_f16(), "dequant_q4_0_f16"),
+                GgmlType::Q4_1 => (ptx_dequant_q4_1_f16(), "dequant_q4_1_f16"),
+                GgmlType::Q5_0 => (ptx_dequant_q5_0_f16(), "dequant_q5_0_f16"),
+                GgmlType::Q5_1 => (ptx_dequant_q5_1_f16(), "dequant_q5_1_f16"),
+                GgmlType::Bf16 => (ptx_dequant_bf16_f16(), "dequant_bf16_f16"),
                 _ => return Err(format!("no f16 slab dequant kernel for {ty:?}")),
             };
             let f = load_entry(&self.api, &src, entry)?;
@@ -1064,13 +1577,7 @@ impl F16SlabMatmul {
     #[cfg(test)]
     pub unsafe fn dequant_slab(&self, stream: &Stream, ty: GgmlType, w_slab: DevPtr, slab_r: usize, cols: usize) -> Result<DevPtr, String> {
         let (slab, dq_fn, _) = self.ensure_ready(ty)?;
-        let (total_units, grid) = if matches!(ty, GgmlType::Q8_0) {
-            let blks = (slab_r * (cols / 32)) as u32;
-            (blks, blks.div_ceil(32).max(1))
-        } else {
-            let sbs = (slab_r * (cols / 256)) as u32;
-            (sbs, sbs.div_ceil(4).max(1))
-        };
+        let (total_units, grid) = dequant_launch_dims(ty, slab_r, cols);
         let (mut wp, mut dp, mut sb_u) = (w_slab, slab, total_units);
         let mut params: [*mut c_void; 3] =
             [std::ptr::from_mut(&mut wp).cast(), std::ptr::from_mut(&mut dp).cast(), std::ptr::from_mut(&mut sb_u).cast()];
@@ -1144,8 +1651,12 @@ impl F16SlabMatmul {
         if !supports(ty) {
             return Err(format!("no sm_80 f16 slab kernel for {ty:?}"));
         }
-        if cols % k.be != 0 || cols % 256 != 0 {
+        if cols % k.be != 0 || cols % 32 != 0 || (needs_cols_256(ty) && cols % 256 != 0) {
             return Err(format!("cols {cols} not divisible by block size {}", k.be));
+        }
+        if matches!(ty, GgmlType::F16) {
+            let _ = self.try_gemm_f16(stream, ty, w, x_f16, y, rows, cols, n)?;
+            return Ok(());
         }
         let (slab, dq_fn, gemm_fn) = self.ensure_ready(ty)?;
         let (gemm_fn, smem_bytes, tile_n) =
@@ -1180,13 +1691,7 @@ impl F16SlabMatmul {
         while row0 < rows {
             let slab_r = (rows - row0).min(m_slab);
             let w_ptr = w + (row0 * row_bytes) as u64;
-            let (total_units, dq_grid) = if matches!(ty, GgmlType::Q8_0) {
-                let blks = (slab_r * (cols / 32)) as u32;
-                (blks, blks.div_ceil(32).max(1))
-            } else {
-                let sbs = (slab_r * (cols / 256)) as u32;
-                (sbs, sbs.div_ceil(4).max(1))
-            };
+            let (total_units, dq_grid) = dequant_launch_dims(ty, slab_r, cols);
             let (mut wp, mut dp, mut sb_u) = (w_ptr, slab, total_units);
             let mut dq_params: [*mut c_void; 3] =
                 [std::ptr::from_mut(&mut wp).cast(), std::ptr::from_mut(&mut dp).cast(), std::ptr::from_mut(&mut sb_u).cast()];
@@ -1237,8 +1742,19 @@ mod tests {
             assert!(SMEM_BYTES == 32_768);
             assert!(SMEM_BYTES_64 == 24_576);
         }
-        for src in [ptx_dequant_q4k_f16(), ptx_dequant_q6k_f16(), ptx_dequant_q8_0_f16(), ptx_gemm_f16_cpasync(), ptx_gemm_f16_cpasync_64()]
-        {
+        for src in [
+            ptx_dequant_q4k_f16(),
+            ptx_dequant_q5k_f16(),
+            ptx_dequant_q6k_f16(),
+            ptx_dequant_q8_0_f16(),
+            ptx_dequant_q4_0_f16(),
+            ptx_dequant_q4_1_f16(),
+            ptx_dequant_q5_0_f16(),
+            ptx_dequant_q5_1_f16(),
+            ptx_dequant_bf16_f16(),
+            ptx_gemm_f16_cpasync(),
+            ptx_gemm_f16_cpasync_64(),
+        ] {
             assert!(src.contains(".version 7.0"));
             assert!(src.contains(".target sm_80"));
             assert!(!src.contains("{{"));
@@ -1523,6 +2039,116 @@ mod tests {
                             flops / (p12_ms * 1e9),
                             fused_ms / p12_ms,
                         );
+                        pool.reset();
+                    }
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_f16_slab_multi_quant_k32_matches_cpu() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0; pool/stream/slab dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let (mut major, mut minor) = (0, 0);
+            if (api.device_get_attribute)(&mut major, 75, dev) != 0 || (api.device_get_attribute)(&mut minor, 76, dev) != 0 {
+                return;
+            }
+            let cc = (major as u32) * 10 + (minor as u32);
+            if !is_available(cc) {
+                eprintln!("compute capability {cc} < 80, skipping multi-quant slab test");
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 512 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let slabm = F16SlabMatmul::new(api.clone(), cc);
+                let fused = F16MmaMatmul::new(api.clone(), cc);
+                let mut seed = 0xCAFE_BABEu64;
+                for ty in [GgmlType::Q5_0, GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::Q5K, GgmlType::F16, GgmlType::Bf16] {
+                    let k = ptx::kernel(ty).unwrap();
+                    let cols_list: &[usize] = if needs_cols_256(ty) { &[256, 2048] } else { &[256, 576, 2048] };
+                    for &cols in cols_list {
+                        let (rows, n) = (133usize, 65usize);
+                        let rb = cols / k.be * k.bs;
+                        let mut w: Vec<u8> = (0..rows * rb).map(|_| lcg(&mut seed) as u8).collect();
+                        for r in 0..rows {
+                            match ty {
+                                GgmlType::F16 => {
+                                    for c in 0..cols {
+                                        let h = 0x2800u16 + (lcg(&mut seed) % 0x0A00) as u16;
+                                        let sgn = ((lcg(&mut seed) & 1) as u16) << 15;
+                                        let at = r * rb + c * 2;
+                                        w[at..at + 2].copy_from_slice(&(h | sgn).to_le_bytes());
+                                    }
+                                }
+                                GgmlType::Bf16 => {
+                                    for c in 0..cols {
+                                        let bf = 0x3C00u16 + (lcg(&mut seed) % 0x0400) as u16;
+                                        let sgn = ((lcg(&mut seed) & 1) as u16) << 15;
+                                        let at = r * rb + c * 2;
+                                        w[at..at + 2].copy_from_slice(&(bf | sgn).to_le_bytes());
+                                    }
+                                }
+                                _ => {
+                                    let offs: &[usize] = match ty {
+                                        GgmlType::Q4_0 | GgmlType::Q5_0 => &[0],
+                                        GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q5K => &[0, 2],
+                                        _ => &[],
+                                    };
+                                    for b in 0..cols / k.be {
+                                        for &o in offs {
+                                            let h = 0x2800u16 + (lcg(&mut seed) % 0x0600) as u16;
+                                            let at = r * rb + b * k.bs + o;
+                                            w[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let x: Vec<f32> = (0..n * cols).map(|_| (lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0).collect();
+                        let dw = pool.alloc(w.len()).unwrap();
+                        let dx = pool.alloc(x.len() * 4).unwrap();
+                        let dx16 = pool.alloc(x.len() * 2).unwrap();
+                        let dy = pool.alloc(n * rows * 4).unwrap();
+                        stream.htod_async(dw, &w).unwrap();
+                        stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                        fused.cast_f32_to_f16(&stream, dx, dx16, n * cols).unwrap();
+                        let ran = slabm.try_gemm_f16(&stream, ty, dw, dx16, dy, rows, cols, n).unwrap();
+                        assert!(ran, "{ty:?} cols={cols} should run via slab/F16");
+                        let mut got = vec![0f32; n * rows];
+                        stream.dtoh_async(f32_bytes_mut(&mut got), dy).unwrap();
+                        stream.sync().unwrap();
+
+                        let mut wf = vec![0f32; cols];
+                        for t in [0usize, n / 2, n - 1] {
+                            for r in [0usize, 15, 63, 127, 128, rows - 1] {
+                                dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut wf);
+                                let want: f64 =
+                                    wf.iter().zip(&x[t * cols..]).map(|(a, b)| f16_round(*a) as f64 * f16_round(*b) as f64).sum();
+                                let abs_sum: f64 = wf.iter().zip(&x[t * cols..]).map(|(a, b)| a.abs() as f64 * b.abs() as f64).sum();
+                                let g = got[t * rows + r] as f64;
+                                assert!(
+                                    (g - want).abs() < 2e-3 * (1.0 + abs_sum),
+                                    "multi-slab {ty:?} cols={cols} t={t} r={r}: gpu {g} ref {want} abs_sum {abs_sum}"
+                                );
+                            }
+                        }
                         pool.reset();
                     }
                 }
