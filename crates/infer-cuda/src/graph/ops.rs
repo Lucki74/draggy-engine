@@ -107,156 +107,81 @@ DONE:
 
 /// PTX for fused in-place residual add + RMSNorm: `x[i] += delta[i]; out[i] = rmsnorm(x, w, eps)`.
 /// Grid is `n` blocks of 256 threads (8 warps per row of length `dim`, 32 bytes dynamic shared memory).
+/// Uses a `v4.f32` register-cached fast path when `dim % 4 == 0 && dim <= 2048` (eliminates pass-2
+/// global re-read of `x`) with a scalar fallback for arbitrary `dim`.
 pub fn ptx_add_rmsnorm() -> String {
-    r#".version 7.0
-.target sm_52
-.address_size 64
-
-.extern .shared .align 16 .b8 smem[];
-
-.visible .entry add_rmsnorm(
-    .param .u64 px,
-    .param .u64 pdelta,
-    .param .u64 pw,
-    .param .u64 pout,
-    .param .u32 pdim,
-    .param .f32 peps
-)
-{
-    .reg .pred %p<4>;
-    .reg .b32 %r<10>;
-    .reg .b64 %rd<13>;
-    .reg .f32 %f<10>;
-
-    ld.param.u64 %rd1, [px];
-    ld.param.u64 %rd10, [pdelta];
-    ld.param.u64 %rd2, [pw];
-    ld.param.u64 %rd3, [pout];
-    ld.param.u32 %r1, [pdim];
-    ld.param.f32 %f1, [peps];
-    mov.u32 %r2, %ctaid.x;
-    mov.u32 %r3, %tid.x;
-    shr.u32 %r7, %r3, 5;
-    and.b32 %r8, %r3, 31;
-    mul.wide.u32 %rd4, %r2, %r1;
-    shl.b64 %rd4, %rd4, 2;
-    add.u64 %rd5, %rd1, %rd4;
-    add.u64 %rd11, %rd10, %rd4;
-    add.u64 %rd6, %rd3, %rd4;
-
-    mov.f32 %f2, 0f00000000;
-    mov.u32 %r4, %r3;
-SUM_LOOP:
-    setp.ge.u32 %p1, %r4, %r1;
-    @%p1 bra SUM_DONE;
-    mul.wide.u32 %rd7, %r4, 4;
-    add.u64 %rd8, %rd5, %rd7;
-    add.u64 %rd9, %rd11, %rd7;
-    ld.global.f32 %f3, [%rd8];
-    ld.global.f32 %f8, [%rd9];
-    add.f32 %f3, %f3, %f8;
-    st.global.f32 [%rd8], %f3;
-    fma.rn.f32 %f2, %f3, %f3, %f2;
-    add.u32 %r4, %r4, 256;
-    bra SUM_LOOP;
-SUM_DONE:
-    mov.b32 %r5, %f2;
-    shfl.sync.down.b32 %r6, %r5, 16, 31, -1;
-    mov.b32 %f3, %r6;
-    add.f32 %f2, %f2, %f3;
-    mov.b32 %r5, %f2;
-    shfl.sync.down.b32 %r6, %r5, 8, 31, -1;
-    mov.b32 %f3, %r6;
-    add.f32 %f2, %f2, %f3;
-    mov.b32 %r5, %f2;
-    shfl.sync.down.b32 %r6, %r5, 4, 31, -1;
-    mov.b32 %f3, %r6;
-    add.f32 %f2, %f2, %f3;
-    mov.b32 %r5, %f2;
-    shfl.sync.down.b32 %r6, %r5, 2, 31, -1;
-    mov.b32 %f3, %r6;
-    add.f32 %f2, %f2, %f3;
-    mov.b32 %r5, %f2;
-    shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
-    mov.b32 %f3, %r6;
-    add.f32 %f2, %f2, %f3;
-
-    cvta.shared.u64 %rd12, smem;
-    setp.eq.u32 %p1, %r8, 0;
-    @!%p1 bra SKIP_SMEM_ST;
-    mul.wide.u32 %rd7, %r7, 4;
-    add.u64 %rd8, %rd12, %rd7;
-    st.f32 [%rd8], %f2;
-SKIP_SMEM_ST:
-    bar.sync 0;
-
-    setp.eq.u32 %p1, %r7, 0;
-    @!%p1 bra SKIP_REDUCE;
-    setp.lt.u32 %p2, %r8, 8;
-    mov.f32 %f2, 0f00000000;
-    @!%p2 bra SKIP_SMEM_LD;
-    mul.wide.u32 %rd7, %r8, 4;
-    add.u64 %rd8, %rd12, %rd7;
-    ld.f32 %f2, [%rd8];
-SKIP_SMEM_LD:
-    mov.b32 %r5, %f2;
-    shfl.sync.down.b32 %r6, %r5, 4, 31, -1;
-    mov.b32 %f3, %r6;
-    add.f32 %f2, %f2, %f3;
-    mov.b32 %r5, %f2;
-    shfl.sync.down.b32 %r6, %r5, 2, 31, -1;
-    mov.b32 %f3, %r6;
-    add.f32 %f2, %f2, %f3;
-    mov.b32 %r5, %f2;
-    shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
-    mov.b32 %f3, %r6;
-    add.f32 %f2, %f2, %f3;
-    setp.eq.u32 %p2, %r8, 0;
-    @!%p2 bra SKIP_INV;
-    cvt.rn.f32.u32 %f4, %r1;
-    div.rn.f32 %f4, %f2, %f4;
-    add.f32 %f4, %f4, %f1;
-    sqrt.rn.f32 %f4, %f4;
-    div.rn.f32 %f5, 0f3F800000, %f4;
-    st.f32 [%rd12], %f5;
-SKIP_INV:
-SKIP_REDUCE:
-    bar.sync 0;
-    ld.f32 %f5, [%rd12];
-
-    mov.u32 %r4, %r3;
-OUT_LOOP:
-    setp.ge.u32 %p2, %r4, %r1;
-    @%p2 bra DONE;
-    mul.wide.u32 %rd7, %r4, 4;
-    add.u64 %rd8, %rd5, %rd7;
-    ld.global.f32 %f6, [%rd8];
-    add.u64 %rd9, %rd2, %rd7;
-    ld.global.f32 %f7, [%rd9];
-    mul.f32 %f6, %f6, %f5;
-    mul.f32 %f6, %f6, %f7;
-    add.u64 %rd8, %rd6, %rd7;
-    st.global.f32 [%rd8], %f6;
-    add.u32 %r4, %r4, 256;
-    bra OUT_LOOP;
-DONE:
-    ret;
-}
-"#
-    .to_string()
+    norm_ptx_v4(true, false)
 }
 
-/// PTX for fused `rmsnorm` (optionally with in-place residual `x += delta`) writing both
-/// `f32` `out` and `f16` `out_f16`. Grid is `n` blocks of 256 threads (32 bytes dynamic smem).
-fn norm_f16_ptx(with_add: bool) -> String {
-    let entry = if with_add { "add_rmsnorm_f16" } else { "rmsnorm_f16" };
+/// PTX for fused `rmsnorm` (optionally with in-place residual `x += delta`) writing
+/// `f32` `out` and optionally `f16` `out_f16`. Grid is `n` blocks of 256 threads (32 bytes smem).
+fn norm_ptx_v4(with_add: bool, with_f16: bool) -> String {
+    let entry = match (with_add, with_f16) {
+        (true, false) => "add_rmsnorm",
+        (false, true) => "rmsnorm_f16",
+        (true, true) => "add_rmsnorm_f16",
+        (false, false) => "rmsnorm",
+    };
     let delta_param = if with_add { "\n    .param .u64 pdelta," } else { "" };
+    let f16_param = if with_f16 { "\n    .param .u64 pout_f16," } else { "" };
     let delta_load = if with_add { "    ld.param.u64 %rd10, [pdelta];\n    add.u64 %rd11, %rd10, %rd4;\n" } else { "" };
-    let sum_body = if with_add {
+    let f16_load = if with_f16 {
+        "    ld.param.u64 %rd13, [pout_f16];\n    mul.wide.u32 %rd4, %r2, %r1;\n    shl.b64 %rd4, %rd4, 1;\n    add.u64 %rd13, %rd13, %rd4;\n"
+    } else {
+        ""
+    };
+    let v4_load_add = |off_r: &str, fx: &str, i0: usize, i1: usize, i2: usize, i3: usize| {
+        if with_add {
+            format!(
+                "    add.u64 %rd8, %rd5, {off_r};\n\
+    add.u64 %rd9, %rd11, {off_r};\n\
+    ld.global.v4.f32 {{%{fx}{i0}, %{fx}{i1}, %{fx}{i2}, %{fx}{i3}}}, [%rd8];\n\
+    ld.global.v4.f32 {{%fd0, %fd1, %fd2, %fd3}}, [%rd9];\n\
+    add.f32 %{fx}{i0}, %{fx}{i0}, %fd0;\n\
+    add.f32 %{fx}{i1}, %{fx}{i1}, %fd1;\n\
+    add.f32 %{fx}{i2}, %{fx}{i2}, %fd2;\n\
+    add.f32 %{fx}{i3}, %{fx}{i3}, %fd3;\n\
+    st.global.v4.f32 [%rd8], {{%{fx}{i0}, %{fx}{i1}, %{fx}{i2}, %{fx}{i3}}};"
+            )
+        } else {
+            format!(
+                "    add.u64 %rd8, %rd5, {off_r};\n\
+    ld.global.v4.f32 {{%{fx}{i0}, %{fx}{i1}, %{fx}{i2}, %{fx}{i3}}}, [%rd8];"
+            )
+        }
+    };
+    let v4_store_f16 = |off_idx: &str| {
+        if with_f16 {
+            format!(
+                "    mul.wide.u32 %rd7, {off_idx}, 2;\n\
+    add.u64 %rd8, %rd13, %rd7;\n\
+    cvt.rn.f16.f32 %h0, %fo0;\n\
+    cvt.rn.f16.f32 %h1, %fo1;\n\
+    cvt.rn.f16.f32 %h2, %fo2;\n\
+    cvt.rn.f16.f32 %h3, %fo3;\n\
+    mov.b32 %r9, {{%h0, %h1}};\n\
+    mov.b32 %r6, {{%h2, %h3}};\n\
+    st.global.v2.b32 [%rd8], {{%r9, %r6}};"
+            )
+        } else {
+            String::new()
+        }
+    };
+    let s_sum_body = if with_add {
         "    add.u64 %rd9, %rd11, %rd7;\n    ld.global.f32 %f3, [%rd8];\n    ld.global.f32 %f8, [%rd9];\n    add.f32 %f3, %f3, %f8;\n    st.global.f32 [%rd8], %f3;"
     } else {
         "    ld.global.f32 %f3, [%rd8];"
     };
+    let s_out_f16 = if with_f16 {
+        "    cvt.rn.f16.f32 %h0, %f6;\n    mul.wide.u32 %rd7, %r4, 2;\n    add.u64 %rd8, %rd13, %rd7;\n    st.global.u16 [%rd8], %h0;"
+    } else {
+        ""
+    };
+    let c0_load = v4_load_add("%rd7", "fx", 0, 1, 2, 3);
+    let c1_load = v4_load_add("%rd7", "fx", 4, 5, 6, 7);
+    let c0_f16 = v4_store_f16("%r4");
+    let c1_f16 = v4_store_f16("%r6");
+    let h_decl = if with_f16 { "\n    .reg .b16 %h<4>;" } else { "" };
     format!(
         r#".version 7.0
 .target sm_52
@@ -267,22 +192,19 @@ fn norm_f16_ptx(with_add: bool) -> String {
 .visible .entry {entry}(
     .param .u64 px,{delta_param}
     .param .u64 pw,
-    .param .u64 pout,
-    .param .u64 pout_f16,
+    .param .u64 pout,{f16_param}
     .param .u32 pdim,
     .param .f32 peps
 )
 {{
-    .reg .pred %p<4>;
-    .reg .b16 %h<2>;
+    .reg .pred %p<5>;{h_decl}
     .reg .b32 %r<10>;
     .reg .b64 %rd<14>;
-    .reg .f32 %f<10>;
+    .reg .f32 %f<10>, %fx<8>, %fd<4>, %fw<4>, %fo<4>;
 
     ld.param.u64 %rd1, [px];
     ld.param.u64 %rd2, [pw];
     ld.param.u64 %rd3, [pout];
-    ld.param.u64 %rd13, [pout_f16];
     ld.param.u32 %r1, [pdim];
     ld.param.f32 %f1, [peps];
     mov.u32 %r2, %ctaid.x;
@@ -293,11 +215,37 @@ fn norm_f16_ptx(with_add: bool) -> String {
     shl.b64 %rd4, %rd4, 2;
     add.u64 %rd5, %rd1, %rd4;
     add.u64 %rd6, %rd3, %rd4;
-{delta_load}
-    mul.wide.u32 %rd4, %r2, %r1;
-    shl.b64 %rd4, %rd4, 1;
-    add.u64 %rd13, %rd13, %rd4;
+{delta_load}{f16_load}
+    // Fast path: dim % 4 == 0 && dim <= 2048 -> v4.f32 register-cached (no pass-2 x read).
+    and.b32 %r9, %r1, 3;
+    setp.eq.u32 %p3, %r9, 0;
+    setp.le.u32 %p4, %r1, 2048;
+    and.pred %p3, %p3, %p4;
+    @!%p3 bra SCALAR_SUM;
 
+    mov.f32 %f2, 0f00000000;
+    shl.b32 %r4, %r3, 2;
+    setp.ge.u32 %p1, %r4, %r1;
+    @%p1 bra V4_C1;
+    mul.wide.u32 %rd7, %r4, 4;
+{c0_load}
+    fma.rn.f32 %f2, %fx0, %fx0, %f2;
+    fma.rn.f32 %f2, %fx1, %fx1, %f2;
+    fma.rn.f32 %f2, %fx2, %fx2, %f2;
+    fma.rn.f32 %f2, %fx3, %fx3, %f2;
+V4_C1:
+    add.u32 %r9, %r4, 1024;
+    setp.ge.u32 %p2, %r9, %r1;
+    @%p2 bra SUM_DONE;
+    mul.wide.u32 %rd7, %r9, 4;
+{c1_load}
+    fma.rn.f32 %f2, %fx4, %fx4, %f2;
+    fma.rn.f32 %f2, %fx5, %fx5, %f2;
+    fma.rn.f32 %f2, %fx6, %fx6, %f2;
+    fma.rn.f32 %f2, %fx7, %fx7, %f2;
+    bra SUM_DONE;
+
+SCALAR_SUM:
     mov.f32 %f2, 0f00000000;
     mov.u32 %r4, %r3;
 SUM_LOOP:
@@ -305,10 +253,11 @@ SUM_LOOP:
     @%p1 bra SUM_DONE;
     mul.wide.u32 %rd7, %r4, 4;
     add.u64 %rd8, %rd5, %rd7;
-{sum_body}
+{s_sum_body}
     fma.rn.f32 %f2, %f3, %f3, %f2;
     add.u32 %r4, %r4, 256;
     bra SUM_LOOP;
+
 SUM_DONE:
     mov.b32 %r5, %f2;
     shfl.sync.down.b32 %r6, %r5, 16, 31, -1;
@@ -374,6 +323,44 @@ SKIP_REDUCE:
     bar.sync 0;
     ld.f32 %f5, [%rd12];
 
+    @!%p3 bra SCALAR_OUT;
+    shl.b32 %r4, %r3, 2;
+    setp.ge.u32 %p1, %r4, %r1;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd7, %r4, 4;
+    add.u64 %rd9, %rd2, %rd7;
+    ld.global.v4.f32 {{%fw0, %fw1, %fw2, %fw3}}, [%rd9];
+    mul.f32 %fo0, %fx0, %f5;
+    mul.f32 %fo1, %fx1, %f5;
+    mul.f32 %fo2, %fx2, %f5;
+    mul.f32 %fo3, %fx3, %f5;
+    mul.f32 %fo0, %fo0, %fw0;
+    mul.f32 %fo1, %fo1, %fw1;
+    mul.f32 %fo2, %fo2, %fw2;
+    mul.f32 %fo3, %fo3, %fw3;
+    add.u64 %rd8, %rd6, %rd7;
+    st.global.v4.f32 [%rd8], {{%fo0, %fo1, %fo2, %fo3}};
+{c0_f16}
+    add.u32 %r6, %r4, 1024;
+    setp.ge.u32 %p2, %r6, %r1;
+    @%p2 bra DONE;
+    mul.wide.u32 %rd7, %r6, 4;
+    add.u64 %rd9, %rd2, %rd7;
+    ld.global.v4.f32 {{%fw0, %fw1, %fw2, %fw3}}, [%rd9];
+    mul.f32 %fo0, %fx4, %f5;
+    mul.f32 %fo1, %fx5, %f5;
+    mul.f32 %fo2, %fx6, %f5;
+    mul.f32 %fo3, %fx7, %f5;
+    mul.f32 %fo0, %fo0, %fw0;
+    mul.f32 %fo1, %fo1, %fw1;
+    mul.f32 %fo2, %fo2, %fw2;
+    mul.f32 %fo3, %fo3, %fw3;
+    add.u64 %rd8, %rd6, %rd7;
+    st.global.v4.f32 [%rd8], {{%fo0, %fo1, %fo2, %fo3}};
+{c1_f16}
+    bra DONE;
+
+SCALAR_OUT:
     mov.u32 %r4, %r3;
 OUT_LOOP:
     setp.ge.u32 %p2, %r4, %r1;
@@ -387,10 +374,7 @@ OUT_LOOP:
     mul.f32 %f6, %f6, %f7;
     add.u64 %rd8, %rd6, %rd7;
     st.global.f32 [%rd8], %f6;
-    cvt.rn.f16.f32 %h0, %f6;
-    mul.wide.u32 %rd7, %r4, 2;
-    add.u64 %rd8, %rd13, %rd7;
-    st.global.u16 [%rd8], %h0;
+{s_out_f16}
     add.u32 %r4, %r4, 256;
     bra OUT_LOOP;
 DONE:
@@ -398,6 +382,12 @@ DONE:
 }}
 "#
     )
+}
+
+/// PTX for fused `rmsnorm` (optionally with in-place residual `x += delta`) writing both
+/// `f32` `out` and `f16` `out_f16`. Grid is `n` blocks of 256 threads (32 bytes dynamic smem).
+fn norm_f16_ptx(with_add: bool) -> String {
+    norm_ptx_v4(with_add, true)
 }
 
 /// PTX for fused `rmsnorm` writing both `f32` `out` and `f16` `out_f16`.
@@ -705,8 +695,8 @@ fn glu_f16_ptx(gelu: bool) -> String {
     mul.wide.u32 %rd4, %r1, 4;
     add.u64 %rd5, %rd1, %rd4;
     add.u64 %rd6, %rd2, %rd4;
-    ld.global.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd5];
-    ld.global.v4.f32 {{%fu0, %fu1, %fu2, %fu3}}, [%rd6];
+    ld.global.cs.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd5];
+    ld.global.cs.v4.f32 {{%fu0, %fu1, %fu2, %fu3}}, [%rd6];
 
 {a0}
 {a1}
