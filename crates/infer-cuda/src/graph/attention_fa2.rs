@@ -987,6 +987,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_fa2_matches_scalar_reference() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -1091,6 +1092,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_fa2_micro_bench() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             return;
         };

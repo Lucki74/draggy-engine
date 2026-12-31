@@ -1058,6 +1058,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_mma_matches_cpu_reference() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;

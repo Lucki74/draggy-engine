@@ -287,6 +287,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_graph_capture_replays_with_dpos() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
