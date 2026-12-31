@@ -23,7 +23,7 @@ fn to_rows_per_cta_2(src: &str) -> String {
 
 /// Returns `true` when `ty` has a vectorized multi-row `n = 1` GEMV kernel.
 pub fn supports(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0)
+    matches!(ty, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
 }
 
 /// Branchless `Q4_K` scale/min decode into `(%f4=dl_lo, %f5=ml_lo, %f6=dl_hi, %f7=ml_hi)`.
@@ -682,7 +682,10 @@ DONE:
 /// Returns the `sm_52`-safe PTX 7.0 GEMV kernel source for `ty`, or `None` if unsupported.
 pub fn ptx_module(ty: GgmlType) -> Option<String> {
     match ty {
+        GgmlType::Q4_0 => Some(PTX_GEMV_Q4_0.to_string()),
+        GgmlType::Q5_0 => Some(PTX_GEMV_Q5_0.to_string()),
         GgmlType::Q4K => Some(ptx_gemv_q4k()),
+        GgmlType::Q5K => Some(ptx_gemv_q5k()),
         GgmlType::Q6K => Some(PTX_GEMV_Q6K.to_string()),
         GgmlType::Q8_0 => Some(PTX_GEMV_Q8_0.to_string()),
         _ => None,
@@ -693,7 +696,7 @@ pub fn ptx_module(ty: GgmlType) -> Option<String> {
 pub fn ptx_module_add(ty: GgmlType) -> Option<String> {
     let base = ptx_module(ty)?;
     let (old_entry, new_entry, old_st, new_st) = match ty {
-        GgmlType::Q4K => (
+        GgmlType::Q4K | GgmlType::Q5K => (
             ".visible .entry gemv(",
             ".visible .entry gemv_add(",
             "st.global.f32 [%rd11], %f1;",
@@ -705,7 +708,7 @@ pub fn ptx_module_add(ty: GgmlType) -> Option<String> {
             "st.global.f32 [%rd12], %f1;",
             "ld.global.f32 %f0, [%rd12];\n    add.f32 %f1, %f1, %f0;\n    st.global.f32 [%rd12], %f1;",
         ),
-        GgmlType::Q8_0 => (
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 => (
             ".visible .entry gemv(",
             ".visible .entry gemv_add(",
             "st.global.f32 [%rd9], %f1;",
@@ -715,6 +718,501 @@ pub fn ptx_module_add(ty: GgmlType) -> Option<String> {
     };
     Some(base.replacen(old_entry, new_entry, 1).replacen(old_st, new_st, 1))
 }
+
+/// Returns PTX for multi-row `Q5_K` (176B / 256) GEMV with branchless hoisted `3x ld.global.b32` scales.
+/// Layout: `d`(2) + `dmin`(2) + `scales`(12) + `qh`(32) + `qs`(128) — all 4-byte aligned.
+fn ptx_gemv_q5k() -> String {
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gemv(
+    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols
+)
+{{
+    .reg .pred %p<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<34>;
+    .reg .b64 %rd<13>;
+    .reg .f32 %f<20>;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [px];
+    ld.param.u64 %rd3, [py];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shr.u32 %r5, %r4, 5;          // warp_id (0..3)
+    and.b32 %r6, %r4, 31;         // lane (0..31)
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r7, %r7, %r5;        // row
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra DONE;
+
+    shr.u32 %r8, %r2, 8;          // nblk = cols / 256
+    mul.lo.u32 %r9, %r8, 176;     // row_stride bytes
+    mul.wide.u32 %rd4, %r7, %r9;
+    add.u64 %rd4, %rd1, %rd4;     // w_row
+
+    shr.u32 %r10, %r6, 3;         // c (0..3)
+    and.b32 %r11, %r6, 7;         // u (0..7)
+    shl.b32 %r12, %r6, 2;
+    add.u32 %r12, %r12, 48;       // qs offset: 48 + lane * 4
+    cvt.u64.u32 %rd5, %r12;
+    shl.b32 %r16, %r11, 2;
+    add.u32 %r16, %r16, 16;       // qh offset: 16 + u * 4
+    cvt.u64.u32 %rd12, %r16;
+
+    shl.b32 %r13, %r10, 6;        // c * 64
+    shl.b32 %r14, %r11, 2;        // u * 4
+    add.u32 %r13, %r13, %r14;     // x_lo elem
+    shl.b32 %r13, %r13, 2;        // x_lo byte offset
+    cvt.u64.u32 %rd6, %r13;
+    add.u64 %rd7, %rd2, %rd6;     // x_lo ptr
+
+    and.b32 %r15, %r10, 1;
+    shl.b32 %r15, %r15, 4;        // sh_lo = (c & 1) * 16
+    setp.lt.u32 %p2, %r10, 2;     // c < 2
+    shl.b32 %r32, %r10, 1;        // qh bit shift = 2 * c (0, 2, 4, 6)
+
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r17, 0;
+
+LOOP:
+    setp.ge.u32 %p3, %r17, %r8;
+    @%p3 bra LOOP_DONE;
+
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %h2, [%rd4+2];
+    cvt.f32.f16 %f2, %h1;
+    cvt.f32.f16 %f3, %h2;
+{Q4K_SCALE_BLOCK}
+    add.u64 %rd10, %rd4, %rd5;
+    ld.global.b32 %r19, [%rd10];
+    add.u64 %rd10, %rd4, %rd12;
+    ld.global.b32 %r33, [%rd10];
+    shr.u32 %r33, %r33, %r32;     // align bit 0..3 of each byte to (2*c)
+    ld.global.v4.f32 {{%f8, %f9, %f10, %f11}}, [%rd7];
+    ld.global.v4.f32 {{%f12, %f13, %f14, %f15}}, [%rd7+128];
+
+    // Low nibbles (sub-block 2*c) + high bit (bit 0 of shifted qh byte)
+    and.b32 %r20, %r19, 15;
+    and.b32 %r21, %r33, 1;
+    shl.b32 %r21, %r21, 4;
+    or.b32 %r20, %r20, %r21;
+    cvt.rn.f32.u32 %f16, %r20;
+    mul.f32 %f17, %f16, %f8;
+
+    shr.u32 %r20, %r19, 8;
+    and.b32 %r20, %r20, 15;
+    shr.u32 %r21, %r33, 8;
+    and.b32 %r21, %r21, 1;
+    shl.b32 %r21, %r21, 4;
+    or.b32 %r20, %r20, %r21;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f9, %f17;
+
+    shr.u32 %r20, %r19, 16;
+    and.b32 %r20, %r20, 15;
+    shr.u32 %r21, %r33, 16;
+    and.b32 %r21, %r21, 1;
+    shl.b32 %r21, %r21, 4;
+    or.b32 %r20, %r20, %r21;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f10, %f17;
+
+    shr.u32 %r20, %r19, 24;
+    and.b32 %r20, %r20, 15;
+    shr.u32 %r21, %r33, 24;
+    and.b32 %r21, %r21, 1;
+    shl.b32 %r21, %r21, 4;
+    or.b32 %r20, %r20, %r21;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f11, %f17;
+
+    add.f32 %f18, %f8, %f9;
+    add.f32 %f18, %f18, %f10;
+    add.f32 %f18, %f18, %f11;
+    fma.rn.f32 %f1, %f4, %f17, %f1;
+    neg.f32 %f19, %f5;
+    fma.rn.f32 %f1, %f19, %f18, %f1;
+
+    // High nibbles (sub-block 2*c+1) + high bit (bit 1 of shifted qh byte)
+    shr.u32 %r20, %r19, 4;
+    and.b32 %r20, %r20, 15;
+    shr.u32 %r21, %r33, 1;
+    and.b32 %r21, %r21, 1;
+    shl.b32 %r21, %r21, 4;
+    or.b32 %r20, %r20, %r21;
+    cvt.rn.f32.u32 %f16, %r20;
+    mul.f32 %f17, %f16, %f12;
+
+    shr.u32 %r20, %r19, 12;
+    and.b32 %r20, %r20, 15;
+    shr.u32 %r21, %r33, 9;
+    and.b32 %r21, %r21, 1;
+    shl.b32 %r21, %r21, 4;
+    or.b32 %r20, %r20, %r21;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f13, %f17;
+
+    shr.u32 %r20, %r19, 20;
+    and.b32 %r20, %r20, 15;
+    shr.u32 %r21, %r33, 17;
+    and.b32 %r21, %r21, 1;
+    shl.b32 %r21, %r21, 4;
+    or.b32 %r20, %r20, %r21;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f14, %f17;
+
+    shr.u32 %r20, %r19, 28;
+    shr.u32 %r21, %r33, 25;
+    and.b32 %r21, %r21, 1;
+    shl.b32 %r21, %r21, 4;
+    or.b32 %r20, %r20, %r21;
+    cvt.rn.f32.u32 %f16, %r20;
+    fma.rn.f32 %f17, %f16, %f15, %f17;
+
+    add.f32 %f18, %f12, %f13;
+    add.f32 %f18, %f18, %f14;
+    add.f32 %f18, %f18, %f15;
+    fma.rn.f32 %f1, %f6, %f17, %f1;
+    neg.f32 %f19, %f7;
+    fma.rn.f32 %f1, %f19, %f18, %f1;
+
+    add.u64 %rd4, %rd4, 176;
+    add.u64 %rd7, %rd7, 1024;
+    add.u32 %r17, %r17, 1;
+    bra LOOP;
+
+LOOP_DONE:
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 16, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 8, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 4, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 2, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r18, %f1;
+    shfl.sync.down.b32 %r19, %r18, 1, 31, -1;
+    mov.b32 %f2, %r19;
+    add.f32 %f1, %f1, %f2;
+
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra DONE;
+    mul.wide.u32 %rd11, %r7, 4;
+    add.u64 %rd11, %rd3, %rd11;
+    st.global.f32 [%rd11], %f1;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+/// Multi-row `Q4_0` (18B / 32) GEMV, 2-block unrolled with odd-block tail.
+const PTX_GEMV_Q4_0: &str = r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gemv(
+    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols
+)
+{
+    .reg .pred %p<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<18>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<10>;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [px];
+    ld.param.u64 %rd3, [py];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shr.u32 %r5, %r4, 5;          // warp_id
+    and.b32 %r6, %r4, 31;         // lane (0..31)
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r7, %r7, %r5;        // row
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra DONE;
+
+    shr.u32 %r8, %r2, 5;          // nblk = cols / 32
+    mul.lo.u32 %r9, %r8, 18;      // row_stride
+    mul.wide.u32 %rd4, %r7, %r9;
+    add.u64 %rd4, %rd1, %rd4;     // w_row
+
+    and.b32 %r16, %r6, 15;        // j = lane & 15
+    cvt.u64.u32 %rd5, %r16;
+    shr.u32 %r17, %r6, 4;         // half = lane >> 4
+    shl.b32 %r17, %r17, 2;        // sh = half * 4 (0 or 4)
+    shl.b32 %r10, %r6, 2;         // lane * 4
+    cvt.u64.u32 %rd6, %r10;
+    add.u64 %rd7, %rd2, %rd6;     // x + lane * 4
+
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r11, 0;
+    and.b32 %r12, %r8, 0xFFFFFFFE;
+
+LOOP2:
+    setp.ge.u32 %p2, %r11, %r12;
+    @%p2 bra TAIL;
+
+    add.u64 %rd8, %rd4, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %h2, [%rd4+18];
+    ld.global.u8 %r13, [%rd8+2];
+    ld.global.u8 %r14, [%rd8+20];
+    ld.global.f32 %f4, [%rd7];
+    ld.global.f32 %f5, [%rd7+128];
+
+    shr.u32 %r13, %r13, %r17;
+    and.b32 %r13, %r13, 15;
+    sub.s32 %r13, %r13, 8;
+    shr.u32 %r14, %r14, %r17;
+    and.b32 %r14, %r14, 15;
+    sub.s32 %r14, %r14, 8;
+
+    cvt.f32.f16 %f2, %h1;
+    cvt.f32.f16 %f3, %h2;
+    cvt.rn.f32.s32 %f6, %r13;
+    cvt.rn.f32.s32 %f7, %r14;
+    mul.f32 %f6, %f6, %f4;
+    mul.f32 %f7, %f7, %f5;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+    fma.rn.f32 %f1, %f3, %f7, %f1;
+
+    add.u64 %rd4, %rd4, 36;
+    add.u64 %rd7, %rd7, 256;
+    add.u32 %r11, %r11, 2;
+    bra LOOP2;
+
+TAIL:
+    setp.ge.u32 %p3, %r11, %r8;
+    @%p3 bra REDUCE;
+    add.u64 %rd8, %rd4, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u8 %r13, [%rd8+2];
+    ld.global.f32 %f4, [%rd7];
+    shr.u32 %r13, %r13, %r17;
+    and.b32 %r13, %r13, 15;
+    sub.s32 %r13, %r13, 8;
+    cvt.f32.f16 %f2, %h1;
+    cvt.rn.f32.s32 %f6, %r13;
+    mul.f32 %f6, %f6, %f4;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+
+REDUCE:
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 16, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 8, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 4, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 2, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 1, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra DONE;
+    mul.wide.u32 %rd9, %r7, 4;
+    add.u64 %rd9, %rd3, %rd9;
+    st.global.f32 [%rd9], %f1;
+DONE:
+    ret;
+}
+"#;
+
+/// Multi-row `Q5_0` (22B / 32) GEMV, 2-block unrolled with odd-block tail.
+/// `22` is 2-byte aligned, so `qh` uses two `ld.global.u16` loads.
+const PTX_GEMV_Q5_0: &str = r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gemv(
+    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols
+)
+{
+    .reg .pred %p<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<22>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<10>;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [px];
+    ld.param.u64 %rd3, [py];
+    ld.param.u32 %r1, [prows];
+    ld.param.u32 %r2, [pcols];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shr.u32 %r5, %r4, 5;          // warp_id
+    and.b32 %r6, %r4, 31;         // lane (0..31)
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r7, %r7, %r5;        // row
+    setp.ge.u32 %p1, %r7, %r1;
+    @%p1 bra DONE;
+
+    shr.u32 %r8, %r2, 5;          // nblk = cols / 32
+    mul.lo.u32 %r9, %r8, 22;      // row_stride
+    mul.wide.u32 %rd4, %r7, %r9;
+    add.u64 %rd4, %rd1, %rd4;     // w_row
+
+    and.b32 %r16, %r6, 15;        // j = lane & 15
+    cvt.u64.u32 %rd5, %r16;
+    shr.u32 %r17, %r6, 4;         // half = lane >> 4
+    shl.b32 %r17, %r17, 2;        // sh = half * 4 (0 or 4)
+    shl.b32 %r10, %r6, 2;         // lane * 4
+    cvt.u64.u32 %rd6, %r10;
+    add.u64 %rd7, %rd2, %rd6;     // x + lane * 4
+
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r11, 0;
+    and.b32 %r12, %r8, 0xFFFFFFFE;
+
+LOOP2:
+    setp.ge.u32 %p2, %r11, %r12;
+    @%p2 bra TAIL;
+
+    add.u64 %rd8, %rd4, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %h2, [%rd4+22];
+    ld.global.u16 %r18, [%rd4+2];
+    ld.global.u16 %r19, [%rd4+4];
+    ld.global.u16 %r20, [%rd4+24];
+    ld.global.u16 %r21, [%rd4+26];
+    ld.global.u8 %r13, [%rd8+6];
+    ld.global.u8 %r14, [%rd8+28];
+    ld.global.f32 %f4, [%rd7];
+    ld.global.f32 %f5, [%rd7+128];
+
+    shl.b32 %r19, %r19, 16;
+    or.b32 %r18, %r18, %r19;
+    shr.u32 %r18, %r18, %r6;
+    and.b32 %r18, %r18, 1;
+    shl.b32 %r18, %r18, 4;
+    shr.u32 %r13, %r13, %r17;
+    and.b32 %r13, %r13, 15;
+    or.b32 %r13, %r13, %r18;
+    sub.s32 %r13, %r13, 16;
+
+    shl.b32 %r21, %r21, 16;
+    or.b32 %r20, %r20, %r21;
+    shr.u32 %r20, %r20, %r6;
+    and.b32 %r20, %r20, 1;
+    shl.b32 %r20, %r20, 4;
+    shr.u32 %r14, %r14, %r17;
+    and.b32 %r14, %r14, 15;
+    or.b32 %r14, %r14, %r20;
+    sub.s32 %r14, %r14, 16;
+
+    cvt.f32.f16 %f2, %h1;
+    cvt.f32.f16 %f3, %h2;
+    cvt.rn.f32.s32 %f6, %r13;
+    cvt.rn.f32.s32 %f7, %r14;
+    mul.f32 %f6, %f6, %f4;
+    mul.f32 %f7, %f7, %f5;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+    fma.rn.f32 %f1, %f3, %f7, %f1;
+
+    add.u64 %rd4, %rd4, 44;
+    add.u64 %rd7, %rd7, 256;
+    add.u32 %r11, %r11, 2;
+    bra LOOP2;
+
+TAIL:
+    setp.ge.u32 %p3, %r11, %r8;
+    @%p3 bra REDUCE;
+    add.u64 %rd8, %rd4, %rd5;
+    ld.global.u16 %h1, [%rd4];
+    ld.global.u16 %r18, [%rd4+2];
+    ld.global.u16 %r19, [%rd4+4];
+    ld.global.u8 %r13, [%rd8+6];
+    ld.global.f32 %f4, [%rd7];
+    shl.b32 %r19, %r19, 16;
+    or.b32 %r18, %r18, %r19;
+    shr.u32 %r18, %r18, %r6;
+    and.b32 %r18, %r18, 1;
+    shl.b32 %r18, %r18, 4;
+    shr.u32 %r13, %r13, %r17;
+    and.b32 %r13, %r13, 15;
+    or.b32 %r13, %r13, %r18;
+    sub.s32 %r13, %r13, 16;
+    cvt.f32.f16 %f2, %h1;
+    cvt.rn.f32.s32 %f6, %r13;
+    mul.f32 %f6, %f6, %f4;
+    fma.rn.f32 %f1, %f2, %f6, %f1;
+
+REDUCE:
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 16, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 8, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 4, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 2, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+    mov.b32 %r14, %f1;
+    shfl.sync.down.b32 %r15, %r14, 1, 31, -1;
+    mov.b32 %f2, %r15;
+    add.f32 %f1, %f1, %f2;
+
+    setp.eq.u32 %p1, %r6, 0;
+    @!%p1 bra DONE;
+    mul.wide.u32 %rd9, %r7, 4;
+    add.u64 %rd9, %rd3, %rd9;
+    st.global.f32 [%rd9], %f1;
+DONE:
+    ret;
+}
+"#;
 
 /// Multi-row `Q6_K` (210B / 256) GEMV.
 /// `210` is 2-byte aligned (not 4-byte), so `d`, `ql`, and `qh` use coalesced `ld.global.u16`,
@@ -1955,16 +2453,14 @@ mod tests {
 
     #[test]
     fn gemv_ptx_is_sm52_well_formed() {
-        assert!(supports(GgmlType::Q4K));
-        assert!(supports(GgmlType::Q6K));
-        assert!(supports(GgmlType::Q8_0));
-        assert!(!supports(GgmlType::F32));
-        for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0] {
+        for ty in [GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+            assert!(supports(ty), "{ty:?}");
             let src = ptx_module(ty).unwrap();
             check_ptx_src(&format!("{ty:?}"), "gemv", &src);
             let add_src = ptx_module_add(ty).unwrap();
             check_ptx_src(&format!("{ty:?}_add"), "gemv_add", &add_src);
         }
+        assert!(!supports(GgmlType::F32));
         check_ptx_src("Q4K_gate_up_glu", "gemv_gate_up_glu", &ptx_gemv_q4k_gate_up_glu());
         check_ptx_src("Q4K_qkv", "gemv_qkv", &ptx_gemv_q4k_qkv());
         check_ptx_src("Q8_0_gate_up_glu", "gemv_q8_0_gate_up_glu", &ptx_gemv_q8_0_gate_up_glu());
@@ -2010,10 +2506,15 @@ mod tests {
                 let gemv = GemvFast::new(api.clone());
                 let mut seed = 73u64;
 
-                // 1) Correctness against CPU dequantize_row dot on odd rows=37, cols=512 (and cols=480 for Q8_0 odd blocks).
-                for (ty, cols, scales) in
-                    [(GgmlType::Q4K, 512usize, &[0usize, 2][..]), (GgmlType::Q6K, 512, &[208][..]), (GgmlType::Q8_0, 480, &[0][..])]
-                {
+                // 1) Correctness against CPU dequantize_row dot on odd rows=37 across all 6 GemvFast types (incl. odd blocks).
+                for (ty, cols, scales) in [
+                    (GgmlType::Q4_0, 480usize, &[0usize][..]),
+                    (GgmlType::Q5_0, 480, &[0][..]),
+                    (GgmlType::Q4K, 512, &[0, 2][..]),
+                    (GgmlType::Q5K, 512, &[0, 2][..]),
+                    (GgmlType::Q6K, 512, &[208][..]),
+                    (GgmlType::Q8_0, 480, &[0][..]),
+                ] {
                     let k = ptx::kernel(ty).unwrap();
                     let rows = 37usize;
                     let rb = cols / k.be * k.bs;
