@@ -212,6 +212,8 @@ pub fn run(args: ServeArgs, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Mod
     let s = server.clone();
     std::thread::Builder::new().name("accept".into()).spawn(move || s.accept(listener))?;
     say(format_args!("listening on http://{}", server.address));
+    // Draggy follows the load by llama-server's lines, so this one and the ones after it are worded like them.
+    say(format_args!("srv    load_model: loading model '{}'", server.path));
     let end = match &server.embeddings {
         Some(embeddings) => embeddings.work(&args),
         None => server.work(&args, kv, on_cpu, load),
@@ -396,7 +398,12 @@ impl Server {
         // One model marks its reasoning in one way, whichever template a request uses.
         let marks = [&renderer, &tool_renderer].into_iter().flatten().find_map(|r| Marks::of(r.template().source())).unwrap_or(&MARKS[0]);
         let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, tool_renderer, format: format.clone() };
-        say(format_args!("model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
+        if on_card {
+            // llama.cpp counts the output layer as one more.
+            let layers = model.hp.n_layer + 1;
+            say(format_args!("load_tensors: offloaded {layers}/{layers} layers to GPU"));
+        }
+        say(format_args!("srv    load_model: model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
         worker::run(model, sess, kv, format.as_deref(), marks, args.draft.unwrap_or_else(draft_setting), &self.queue)
     }

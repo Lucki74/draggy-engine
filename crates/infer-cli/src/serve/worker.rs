@@ -427,6 +427,15 @@ fn choose(slots: &mut Vec<Slot>, model: &Arc<Model>, kv: KvType, prompt: &[u32])
     let best = (0..slots.len())
         .filter(|&i| goes_on(&slots[i].sess.tokens, slots[i].asked, prompt))
         .max_by_key(|&i| shared(&slots[i].sess.tokens, prompt));
+    // Worded like llama-server's line, which Draggy reads.
+    match best.map(|i| (shared(&slots[i].sess.tokens, prompt), slots[i].sess.tokens.len())) {
+        Some((kept, held)) if kept > 0 => super::say(format_args!(
+            "slot get_availabl: selected slot by LCP similarity, f_sim_best = {:.3}, f_keep = {:.3}",
+            kept as f64 / prompt.len() as f64,
+            kept as f64 / held as f64
+        )),
+        _ => super::say(format_args!("slot get_availabl: selected slot by LRU")),
+    }
     let slot = match best {
         Some(i) => slots.remove(i),
         None => {
@@ -471,6 +480,12 @@ pub fn run(
             match catch_unwind(AssertUnwindSafe(|| answer(sess, &model, &vocab, format, marks, draft, job, &queue.activity))) {
                 Ok(Ok(Ok(stats))) => {
                     let what = if stats.stop == Stop::Cancelled { "cancelled after" } else { "generated" };
+                    // Draggy reads the speed of a prompt from this line of llama-server's, which leaves the cached tokens out.
+                    super::say(format_args!(
+                        "slot print_timing: prompt eval time = {:.2} ms / {} tokens",
+                        stats.prefill.as_secs_f64() * 1000.0,
+                        stats.prompt_tokens - stats.reused_tokens
+                    ));
                     super::say(format_args!(
                         "prompt {} tokens ({} from the cache) in {} ms, {what} {} tokens in {} ms",
                         stats.prompt_tokens,
