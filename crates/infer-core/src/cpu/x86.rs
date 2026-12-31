@@ -369,13 +369,20 @@ pub unsafe fn half_at(w: *const u8) -> f32 {
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn store_signed(q: *mut __m256i, v: __m256i, signs: u32) {
+    let minus = minus_of(signs);
+    let v = _mm256_sub_epi8(_mm256_xor_si256(v, minus), minus);
+    _mm256_store_si256(q, _mm256_add_epi8(v, _mm256_set1_epi8(64)));
+}
+
+/// All ones in byte i where bit i of `signs` is set, and zeros elsewhere.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn minus_of(signs: u32) -> __m256i {
     // Byte i of a register takes byte i / 8 of the signs and keeps bit i % 8 of it.
     let spread = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
     let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
     let signs = _mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), spread);
-    let minus = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bits), bits);
-    let v = _mm256_sub_epi8(_mm256_xor_si256(v, minus), minus);
-    _mm256_store_si256(q, _mm256_add_epi8(v, _mm256_set1_epi8(64)));
+    _mm256_cmpeq_epi8(_mm256_and_si256(signs, bits), bits)
 }
 
 /// The scales of an IQ block, one per 16 weights, and its float scale.
@@ -393,6 +400,84 @@ fn signs_of(aux: u32) -> u32 {
     u32::from_le_bytes(std::array::from_fn(|l| KSIGNS_IQ2XS[(aux >> (7 * l) & 127) as usize]))
 }
 
+/// The sizes of the 32 weights that eight places in the IQ3_XXS table stand for.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sizes_iq3xxs(w: *const u8, i: usize) -> __m256i {
+    let at = |k: usize| IQ3XXS_GRID[*w.add(2 + i * 8 + k) as usize] as i32;
+    _mm256_setr_epi32(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7))
+}
+
+/// As `sizes_iq3xxs` for IQ3_S, whose places have a ninth bit.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sizes_iq3s(w: *const u8, i: usize) -> __m256i {
+    let high = u32::from(*w.add(66 + i));
+    let at = |k: usize| IQ3S_GRID[*w.add(2 + i * 8 + k) as usize | (high << (8 - k) & 256) as usize] as i32;
+    _mm256_setr_epi32(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7))
+}
+
+/// The scale of 32 weights of an IQ3_S block.
+#[inline(always)]
+unsafe fn scale_iq3s(w: *const u8, i: usize) -> i16 {
+    1 + 2 * i16::from(*w.add(106 + i / 2) >> (i % 2 * 4) & 15)
+}
+
+/// For the seven sign bits of eight IQ3_XXS weights, a byte per weight: -1 where negative and 1 elsewhere.
+static SIGNS_IQ3XXS: [u64; 128] = {
+    let mut table = [0; 128];
+    let mut i = 0;
+    while i < 128 {
+        let mut bytes = [1; 8];
+        let mut k = 0;
+        while k < 8 {
+            if KSIGNS_IQ2XS[i] >> k & 1 != 0 {
+                bytes[k] = 0xff;
+            }
+            k += 1;
+        }
+        table[i] = u64::from_le_bytes(bytes);
+        i += 1;
+    }
+    table
+};
+
+/// A row of IQ3_XXS weights, or of IQ3_S weights when `SMALL`, times one activation row. The signs move to the
+/// activations, so nothing is unpacked into a block first and no offset has to come off again.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` and `a` hold `blocks` weight and Q8_K blocks.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_iq3<const SMALL: bool>(w: *const u8, a: *const u8, blocks: usize) -> f32 {
+    let size = if SMALL { 110 } else { 98 };
+    let mut total = _mm256_setzero_ps();
+    for i in 0..blocks {
+        let (w, a) = (w.add(i * size), a.add(i * 292));
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1024) as *const i8);
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1088) as *const i8);
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1152) as *const i8);
+        let mut acc = _mm256_setzero_si256();
+        for j in 0..8 {
+            let (sizes, signs, scale) = if SMALL {
+                let negative = minus_of((w.add(74 + j * 4) as *const u32).read_unaligned());
+                (sizes_iq3s(w, j), _mm256_or_si256(negative, _mm256_set1_epi8(1)), scale_iq3s(w, j))
+            } else {
+                let aux = (w.add(66 + j * 4) as *const u32).read_unaligned();
+                let at = |l: usize| SIGNS_IQ3XXS[(aux >> (7 * l) & 127) as usize] as i64;
+                (sizes_iq3xxs(w, j), _mm256_setr_epi64x(at(0), at(1), at(2), at(3)), 1 + 2 * (aux >> 28) as i16)
+            };
+            let v = _mm256_loadu_si256(a.add(4 + j * 32) as *const __m256i);
+            // Sizes reach 62 and activations 127, so the sums of two products fit 16 bits.
+            let pairs = _mm256_maddubs_epi16(sizes, _mm256_sign_epi8(v, signs));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, _mm256_set1_epi16(scale)));
+        }
+        // An IQ3_XXS scale is stored four times too large.
+        let d = half_at(w) * if SMALL { 1.0 } else { 0.25 };
+        total = _mm256_fmadd_ps(_mm256_set1_ps((a as *const f32).read_unaligned() * d), _mm256_cvtepi32_ps(acc), total);
+    }
+    sum(total)
+}
+
 /// # Safety
 /// Needs AVX2 and F16C. `w` holds an IQ3_XXS block of 98 bytes.
 #[inline]
@@ -402,9 +487,7 @@ pub unsafe fn unpack_iq3xxs(w: *const u8, b: &mut Block) {
     let mut scales = [0; 16];
     for i in 0..8 {
         let aux = (w.add(66 + i * 4) as *const u32).read_unaligned();
-        let at = |k: usize| IQ3XXS_GRID[*w.add(2 + i * 8 + k) as usize] as i32;
-        let v = _mm256_setr_epi32(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7));
-        store_signed(q.add(i), v, signs_of(aux));
+        store_signed(q.add(i), sizes_iq3xxs(w, i), signs_of(aux));
         scales[i * 2..i * 2 + 2].fill(1 + 2 * (aux >> 28) as i16);
     }
     iq_scales(b, scales, half_at(w) * 0.25);
@@ -418,12 +501,8 @@ pub unsafe fn unpack_iq3s(w: *const u8, b: &mut Block) {
     let q = b.q.0.as_mut_ptr() as *mut __m256i;
     let mut scales = [0; 16];
     for i in 0..8 {
-        // The ninth bits of the eight places in the table.
-        let high = u32::from(*w.add(66 + i));
-        let at = |k: usize| IQ3S_GRID[*w.add(2 + i * 8 + k) as usize | (high << (8 - k) & 256) as usize] as i32;
-        let v = _mm256_setr_epi32(at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7));
-        store_signed(q.add(i), v, (w.add(74 + i * 4) as *const u32).read_unaligned());
-        scales[i * 2..i * 2 + 2].fill(1 + 2 * i16::from(*w.add(106 + i / 2) >> (i % 2 * 4) & 15));
+        store_signed(q.add(i), sizes_iq3s(w, i), (w.add(74 + i * 4) as *const u32).read_unaligned());
+        scales[i * 2..i * 2 + 2].fill(scale_iq3s(w, i));
     }
     iq_scales(b, scales, half_at(w));
 }
@@ -609,8 +688,6 @@ dot!(dot_q5k, unpack_q5k, 176);
 dot!(dot_q3k, unpack_q3k, 110);
 dot!(dot_q6k, unpack_q6k, 210);
 dot!(dot_q2k, unpack_q2k, 84);
-dot!(dot_iq3xxs, unpack_iq3xxs, 98);
-dot!(dot_iq3s, unpack_iq3s, 110);
 dot!(dot_iq2xxs, unpack_iq2xxs, 66);
 dot!(dot_iq2xs, unpack_iq2xs, 74);
 dot!(dot_iq2s, unpack_iq2s, 82);
