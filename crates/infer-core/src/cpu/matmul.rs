@@ -598,8 +598,9 @@ mod tests {
                     products(cpu, &pool, vec![Product { ty, cols: 256, weights: &w, act: &act, out: &mut out }]);
                     for (r, row) in w.chunks_exact(ty.row_bytes(256)).enumerate() {
                         let (got, want) = (out[r], vec_dot(ty, row, &act, 256));
+                        // Kernels that add 64 to each weight take it off again in floats, which loses the last digits.
                         assert!(
-                            (got - want).abs() <= 1e-6 * want.abs(),
+                            (got - want).abs() <= 2e-5 * want.abs(),
                             "{} {} row {r} weight {place}: {got} {want}",
                             cpu.name(),
                             ty.name()
