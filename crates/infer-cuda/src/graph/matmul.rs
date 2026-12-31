@@ -122,12 +122,22 @@ impl MatmulOps {
         self.f16_slab.is_available()
     }
 
-    /// Returns whether `sm_80` FP16 Tensor Core `mm_f16_mma` or `Q8_0` slab is selected for `(ty, cols, n)`.
+    /// Returns whether `sm_80` FP16 Tensor Core `mm_f16_mma` or slab path is selected for `(ty, cols, n)`.
     pub fn will_use_f16_mma(&self, ty: GgmlType, cols: usize, n: usize) -> bool {
-        let ok_cols = cols > 0 && cols % 256 == 0 && ptx::kernel(ty).is_some_and(|k| cols % k.be == 0);
-        let supported =
-            matmul_f16_mma::supports(ty) || (self.f16_slab.is_available() && matches!(ty, GgmlType::Q8_0) && n >= SLAB_Q8_0_MIN_N);
-        self.f16_mma.is_available() && n >= MMA_F16_MIN_N && ok_cols && supported
+        if !self.f16_mma.is_available() || n < MMA_F16_MIN_N || cols == 0 {
+            return false;
+        }
+        let Some(k) = ptx::kernel(ty) else { return false };
+        if cols % k.be != 0 || cols % 32 != 0 {
+            return false;
+        }
+        if matmul_f16_mma::supports(ty) && cols % 256 == 0 {
+            return true;
+        }
+        self.f16_slab.is_available()
+            && matmul_f16_slab::supports(ty)
+            && n >= SLAB_Q8_0_MIN_N
+            && (!matmul_f16_slab::needs_cols_256(ty) || cols % 256 == 0)
     }
 
     /// Casts `n * cols` `f32` activations into `f16` at `f16_dst` once so projection
@@ -159,7 +169,10 @@ impl MatmulOps {
         if rows == 0 || cols == 0 || n == 0 {
             return Ok(());
         }
-        let use_slab = (matches!(ty, GgmlType::Q6K) && n >= SLAB_Q6K_MIN_N) || (matches!(ty, GgmlType::Q8_0) && n >= SLAB_Q8_0_MIN_N);
+        let slab_only = !matmul_f16_mma::supports_64(ty) && matmul_f16_slab::supports(ty);
+        let use_slab = (matches!(ty, GgmlType::Q6K) && n >= SLAB_Q6K_MIN_N)
+            || (matches!(ty, GgmlType::Q8_0) && n >= SLAB_Q8_0_MIN_N)
+            || (slab_only && n >= SLAB_Q8_0_MIN_N);
         if self.f16_slab.is_available() && use_slab && self.f16_slab.try_gemm_f16(stream, ty, w, x_f16, y, rows, cols, n)? {
             return Ok(());
         }
@@ -195,7 +208,7 @@ impl MatmulOps {
         }
         if self.will_use_f16_mma(ty, cols, n) {
             self.cast_f16(stream, x, f16_scratch, cols, n)?;
-            if matches!(ty, GgmlType::Q8_0) {
+            if !matmul_f16_mma::supports_64(ty) || (matmul_f16_mma::supports(ty) && cols % 256 != 0) {
                 if self.f16_slab.try_gemm_f16(stream, ty, w, f16_scratch, y, rows, cols, n)? {
                     return Ok(());
                 }

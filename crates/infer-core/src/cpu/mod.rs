@@ -9,6 +9,8 @@ pub mod math;
 pub mod matmul;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon;
+#[cfg(target_arch = "x86_64")]
+mod packed32;
 pub mod pool;
 #[cfg(target_arch = "x86_64")]
 mod x86;

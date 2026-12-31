@@ -289,6 +289,7 @@ struct LoadedModel {
     gemv_fused: gemv::GemvFast,
     use_fused_gemv: bool,
     use_gemv_add: bool,
+    use_fused_add_norm: bool,
     use_fused_prefill_glu: bool,
     use_fused_rope: bool,
     n_embd: usize,
@@ -456,6 +457,7 @@ impl GraphDevice for CudaGraphDevice {
             let gemv_fused = gemv::GemvFast::new(self.api.clone());
             let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
             let use_gemv_add = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_GEMV_ADD").is_none();
+            let use_fused_add_norm = use_gemv_add && dec.n_embd % 4 == 0 && std::env::var_os("DRAGGY_CUDA_NO_FUSED_ADD_NORM").is_none();
             let use_fused_prefill_glu = f16_mma_glu.is_available() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_PREFILL_GLU").is_none();
             let use_fused_rope = std::env::var_os("DRAGGY_CUDA_NO_FUSED_ROPE").is_none();
             let capture_api = if std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
@@ -494,6 +496,7 @@ impl GraphDevice for CudaGraphDevice {
                 gemv_fused,
                 use_fused_gemv,
                 use_gemv_add,
+                use_fused_add_norm,
                 use_fused_prefill_glu,
                 use_fused_rope,
                 n_embd: dec.n_embd,
@@ -538,7 +541,7 @@ impl GraphModel for ModelHandle {
             if (m.api.ctx_set_current)(m.ctx.raw) != 0 {
                 return Err("cuCtxSetCurrent failed".into());
             }
-            let mut pool = DevPool::new(m.api.clone(), m.ctx.raw, need)?;
+            let mut pool = DevPool::new(m.api.clone(), m.ctx.raw, need + 512)?;
             let stream = Stream::new(m.api.clone(), m.ctx.raw)?;
             let kv = KvCache::new(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)?;
             let alloc = |p: &mut DevPool, b: usize| p.alloc(b).ok_or_else(|| "out of VRAM allocating scratch".to_string());
@@ -557,14 +560,20 @@ impl GraphModel for ModelHandle {
                 alloc(&mut pool, scratch[11])?,
                 alloc(&mut pool, scratch[12])?,
             );
+            let norm_ctr = alloc(&mut pool, 4)?;
+            let norm_ss = alloc(&mut pool, 4)?;
+            stream.htod_async(norm_ctr, &0u32.to_le_bytes())?;
+            stream.htod_async(norm_ss, &0f32.to_le_bytes())?;
             let d_pos = DeviceScalarU32::new(&mut pool).ok_or_else(|| "out of VRAM allocating d_pos".to_string())?;
             let use_polling = std::env::var_os("DRAGGY_CUDA_NO_POLLING").is_none();
             let done_event = if use_polling { DoneEvent::new(m.api.clone(), m.ctx.raw) } else { None };
+            let pinned_pos = PinnedBuf::<u32>::new(m.api.clone(), m.ctx.raw, 1);
             let pinned_in = PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, max_batch * m.n_embd);
             let pinned_logits = PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, m.n_vocab);
             let host_in = if pinned_in.is_some() { Vec::new() } else { vec![0f32; max_batch * m.n_embd] };
             Ok(Box::new(CudaGraphSession {
                 captured: None,
+                captured_htod: false,
                 captured_dtoh: false,
                 decode_warmed: false,
                 capture_disabled: false,
@@ -573,6 +582,7 @@ impl GraphModel for ModelHandle {
                 done_event,
                 stream,
                 pool,
+                pinned_pos,
                 pinned_in,
                 pinned_logits,
                 model: self.0.clone(),
@@ -591,6 +601,8 @@ impl GraphModel for ModelHandle {
                 logits,
                 q8,
                 x_f16,
+                norm_ctr,
+                norm_ss,
                 max_batch,
                 host_in,
                 stats: GraphStats::default(),
@@ -605,8 +617,9 @@ impl GraphModel for ModelHandle {
 }
 
 struct CudaGraphSession {
-    /// Dropped BEFORE `pinned_logits`, `done_event`, `stream`, `pool`, and `model` (`CudaCtx`) so teardown runs while all handles are valid.
+    /// Dropped BEFORE `pinned_*`, `done_event`, `stream`, `pool`, and `model` (`CudaCtx`) so teardown runs while all handles are valid.
     captured: Option<CapturedDecode>,
+    captured_htod: bool,
     captured_dtoh: bool,
     /// True after one uncaptured `n == 1` pass warms up lazy `GemvFast` / `tile=1` modules.
     decode_warmed: bool,
@@ -619,6 +632,7 @@ struct CudaGraphSession {
     stream: Stream,
     #[allow(dead_code)]
     pool: DevPool,
+    pinned_pos: Option<PinnedBuf<u32>>,
     pinned_in: Option<PinnedBuf<f32>>,
     pinned_logits: Option<PinnedBuf<f32>>,
     model: Arc<LoadedModel>,
@@ -637,6 +651,8 @@ struct CudaGraphSession {
     logits: DevPtr,
     q8: DevPtr,
     x_f16: DevPtr,
+    norm_ctr: DevPtr,
+    norm_ss: DevPtr,
     max_batch: usize,
     host_in: Vec<f32>,
     stats: GraphStats,
@@ -689,20 +705,27 @@ impl GraphSession for CudaGraphSession {
             if let Some(cap_api) =
                 m.capture_api.as_ref().filter(|_| n == 1 && !all && self.decode_warmed && !self.capture_disabled && timing != Timing::Each)
             {
-                self.d_pos.write_async(&self.stream, pos as u32)?;
-                let in_slice = if let Some(p) = self.pinned_in.as_ref() { &p.as_slice()[..d] } else { &self.host_in[..d] };
-                self.stream.htod_async(self.x, f32_bytes(in_slice))?;
                 let out_buf = self.logits;
                 let stream = &self.stream;
                 let kv = &self.kv;
                 let d_pos_ptr = self.d_pos.ptr();
                 let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, q8) =
                     (self.x, self.norm, self.q, self.k, self.v, self.attn_out, self.proj, self.gate, self.up, self.ffn_mid, self.q8);
+                let (norm_ctr, norm_ss) = (self.norm_ctr, self.norm_ss);
                 let pin_logits = self.pinned_logits.as_mut().map(|p| p.as_mut_slice());
                 let want_cap_dtoh = pin_logits.is_some();
+                let want_cap_htod =
+                    std::env::var_os("DRAGGY_CUDA_NO_GRAPH_HTOD").is_none() && self.pinned_pos.is_some() && self.pinned_in.is_some();
                 if self.captured.is_none() {
                     let cap_api = cap_api.clone();
+                    let pin_pos_ref = self.pinned_pos.as_ref().filter(|_| want_cap_htod);
+                    let pin_in_ref = self.pinned_in.as_ref().filter(|_| want_cap_htod);
                     match CapturedDecode::capture(cap_api, stream, || {
+                        if let (Some(pp), Some(pi)) = (pin_pos_ref, pin_in_ref) {
+                            let pos_bytes = std::slice::from_raw_parts(pp.as_slice().as_ptr().cast::<u8>(), size_of::<u32>());
+                            stream.htod_async(d_pos_ptr, pos_bytes)?;
+                            stream.htod_async(x, f32_bytes(&pi.as_slice()[..d]))?;
+                        }
                         m.ops.launch_rmsnorm(stream, x, m.layers[0].attn_norm, norm, d as u32, m.eps, 1)?;
                         for (li, l) in m.layers.iter().enumerate() {
                             let qkv_fused_gemv = m.use_fused_gemv
@@ -800,7 +823,12 @@ impl GraphSession for CudaGraphSession {
                                 && l.attn_post_norm.is_none()
                                 && gemv::supports(l.wo.ty)
                                 && ptx::kernel(l.wo.ty).is_some_and(|k| l.wo.cols % k.be == 0);
-                            if wo_add {
+                            if wo_add && m.use_fused_add_norm {
+                                m.gemv_fused.launch_add_rmsnorm(
+                                    stream, l.wo.ty, l.wo.ptr, attn_out, x, l.wo.rows, l.wo.cols, l.ffn_norm, norm, norm_ctr, norm_ss,
+                                    m.eps,
+                                )?;
+                            } else if wo_add {
                                 m.gemv_fused.launch_add(stream, l.wo.ty, l.wo.ptr, attn_out, x, l.wo.rows, l.wo.cols)?;
                                 m.ops.launch_rmsnorm(stream, x, l.ffn_norm, norm, d as u32, m.eps, 1)?;
                             } else {
@@ -838,7 +866,22 @@ impl GraphSession for CudaGraphSession {
                                 && l.ffn_post_norm.is_none()
                                 && gemv::supports(l.down.ty)
                                 && ptx::kernel(l.down.ty).is_some_and(|k| l.down.cols % k.be == 0);
-                            if down_add {
+                            if down_add && m.use_fused_add_norm {
+                                m.gemv_fused.launch_add_rmsnorm(
+                                    stream,
+                                    l.down.ty,
+                                    l.down.ptr,
+                                    ffn_mid,
+                                    x,
+                                    l.down.rows,
+                                    l.down.cols,
+                                    next_norm,
+                                    norm,
+                                    norm_ctr,
+                                    norm_ss,
+                                    m.eps,
+                                )?;
+                            } else if down_add {
                                 m.gemv_fused.launch_add(stream, l.down.ty, l.down.ptr, ffn_mid, x, l.down.rows, l.down.cols)?;
                                 m.ops.launch_rmsnorm(stream, x, next_norm, norm, d as u32, m.eps, 1)?;
                             } else {
@@ -857,15 +900,26 @@ impl GraphSession for CudaGraphSession {
                     }) {
                         Ok(cap) => {
                             self.captured = Some(cap);
+                            self.captured_htod = want_cap_htod;
                             self.captured_dtoh = want_cap_dtoh;
                         }
                         Err(_) => {
                             self.capture_disabled = true;
+                            self.captured_htod = false;
                             self.captured_dtoh = false;
                         }
                     }
                 }
                 if let Some(cap) = self.captured.as_mut() {
+                    if self.captured_htod {
+                        if let Some(pp) = self.pinned_pos.as_mut() {
+                            pp.as_mut_slice()[0] = pos as u32;
+                        }
+                    } else {
+                        self.d_pos.write_async(&self.stream, pos as u32)?;
+                        let in_slice = if let Some(p) = self.pinned_in.as_ref() { &p.as_slice()[..d] } else { &self.host_in[..d] };
+                        self.stream.htod_async(self.x, f32_bytes(in_slice))?;
+                    }
                     if whole {
                         if let Some(t) = self.timer.as_ref() {
                             t.begin(&self.stream)?;
@@ -1063,7 +1117,24 @@ impl GraphSession for CudaGraphSession {
                     && ptx::kernel(l.wo.ty).is_some_and(|k| l.wo.cols % k.be == 0);
                 let gate_up_shared_f16 =
                     m.matmul.will_use_f16_mma(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_f16_mma(l.up.ty, l.up.cols, n);
-                if wo_fused_add {
+                if wo_fused_add && m.use_fused_add_norm {
+                    time_op(timer, stream, times, "wo_add_norm", || {
+                        m.gemv_fused.launch_add_rmsnorm(
+                            stream,
+                            l.wo.ty,
+                            l.wo.ptr,
+                            self.attn_out,
+                            self.x,
+                            l.wo.rows,
+                            l.wo.cols,
+                            l.ffn_norm,
+                            self.norm,
+                            self.norm_ctr,
+                            self.norm_ss,
+                            m.eps,
+                        )
+                    })?;
+                } else if wo_fused_add {
                     time_op(timer, stream, times, "wo_add", || {
                         m.gemv_fused.launch_add(stream, l.wo.ty, l.wo.ptr, self.attn_out, self.x, l.wo.rows, l.wo.cols)
                     })?;
@@ -1192,7 +1263,25 @@ impl GraphSession for CudaGraphSession {
                     && l.ffn_post_norm.is_none()
                     && gemv::supports(l.down.ty)
                     && ptx::kernel(l.down.ty).is_some_and(|k| l.down.cols % k.be == 0);
-                if down_fused_add {
+                if down_fused_add && m.use_fused_add_norm {
+                    let label = if li + 1 == m.layers.len() { "out_add_norm" } else { "down_add_norm" };
+                    time_op(timer, stream, times, label, || {
+                        m.gemv_fused.launch_add_rmsnorm(
+                            stream,
+                            l.down.ty,
+                            l.down.ptr,
+                            self.ffn_mid,
+                            self.x,
+                            l.down.rows,
+                            l.down.cols,
+                            next_norm,
+                            self.norm,
+                            self.norm_ctr,
+                            self.norm_ss,
+                            m.eps,
+                        )
+                    })?;
+                } else if down_fused_add {
                     time_op(timer, stream, times, "down_add", || {
                         m.gemv_fused.launch_add(stream, l.down.ty, l.down.ptr, self.ffn_mid, self.x, l.down.rows, l.down.cols)
                     })?;
