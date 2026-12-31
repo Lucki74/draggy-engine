@@ -42,7 +42,7 @@ impl Gpu {
         let info = vk::BufferCreateInfo::default().size(size).usage(usage);
         // SAFETY: a valid create info; the handles go straight into `out`, whose drop frees them on every path.
         let buf = unsafe { self.dev.create_buffer(&info, None) }.map_err(|e| err("buffer", e))?;
-        let mut out = Buffer { gpu: self.clone(), buf, mem: vk::DeviceMemory::null(), map: std::ptr::null_mut(), size };
+        let mut out = Buffer { gpu: self.clone(), buf, mem: vk::DeviceMemory::null(), map: std::ptr::null_mut(), size, local: 0 };
         // SAFETY: `buf` was just created by this device.
         let req = unsafe { self.dev.get_buffer_memory_requirements(buf) };
         let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
@@ -56,6 +56,10 @@ impl Gpu {
         // the whole allocation and lives until the memory is freed.
         unsafe {
             out.mem = self.dev.allocate_memory(&alloc, None).map_err(|e| err(&format!("{} MiB of GPU memory", req.size >> 20), e))?;
+            if types[ty].property_flags.contains(F::DEVICE_LOCAL) {
+                out.local = req.size;
+                infer_core::hardware::device_took(out.local);
+            }
             self.dev.bind_buffer_memory(buf, out.mem, 0).map_err(|e| err("buffer memory", e))?;
             if want.contains(MAPPED) {
                 let p = self.dev.map_memory(out.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| err("mapping", e))?;
@@ -147,6 +151,8 @@ pub struct Buffer {
     /// Start of the mapping, or null for memory the CPU does not see.
     pub(super) map: *mut u8,
     pub size: u64,
+    /// The bytes of it that are in the device's own memory.
+    local: u64,
 }
 
 // SAFETY: the handles are plain ids and the mapping stays valid for the life of the buffer. Reads and writes
@@ -223,6 +229,7 @@ impl Drop for Buffer {
             self.gpu.dev.destroy_buffer(self.buf, None);
             self.gpu.dev.free_memory(self.mem, None);
         }
+        infer_core::hardware::device_gave(self.local);
     }
 }
 

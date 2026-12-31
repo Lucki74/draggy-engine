@@ -142,6 +142,30 @@ fn ranks(merges: &[Value]) -> Option<HashMap<String, u32>> {
     Some(ranks)
 }
 
+/// Whether patterns from a file could take gigabytes once they are compiled. Each look-around cuts a pattern into parts, a part
+/// can take 12 MB, and `{200}` makes one that large from a few characters. The patterns of models stay far below both limits.
+fn too_large(patterns: &[String]) -> bool {
+    const MOST_BYTES: usize = 4096;
+    const MOST_REPEATS: usize = 1000;
+    let mut repeats = 1usize;
+    for p in patterns {
+        let mut rest = p.chars();
+        while let Some(c) = rest.next() {
+            // The braces in `\x{4E00}` and `\p{N}` hold no count.
+            let named = c == '\\' && matches!(rest.next(), Some('x' | 'u' | 'U' | 'p' | 'P')) && rest.as_str().starts_with('{');
+            if named {
+                rest.find(|c| *c == '}');
+            } else if c == '{' {
+                let count = rest.as_str().split('}').next().unwrap_or("");
+                let count =
+                    count.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(|n| n.parse().unwrap_or(usize::MAX)).max();
+                repeats = repeats.saturating_mul(count.unwrap_or(1).max(1));
+            }
+        }
+    }
+    repeats > MOST_REPEATS || patterns.iter().map(String::len).sum::<usize>() > MOST_BYTES
+}
+
 /// Splits `text` into characters and joins neighbours until `priority` allows no pair any more. The highest priority goes
 /// first, and the leftmost pair among equals.
 fn merge<P: Ord>(text: &str, priority: impl Fn(&str, &str) -> Option<P>) -> Vec<&str> {
@@ -232,7 +256,14 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
     let id = |text: &str| ids.get(text).copied();
     // The last two start the next turn, which only this family uses as an end.
     let texts = &ENDS[..if pre == "flint" { ENDS.len() } else { ENDS.len() - 2 }];
-    let mut ends: HashSet<u32> = texts.iter().filter_map(|t| id(t)).collect();
+    // Match llama.cpp f0eb2c123: `</s>` is EOG only when marked as a control token (e.g. PaddleOCR).
+    let mut ends: HashSet<u32> = texts
+        .iter()
+        .filter_map(|t| {
+            let id = id(t)?;
+            (*t != "</s>" || kinds[id as usize] == TokKind::Control).then_some(id)
+        })
+        .collect();
     ends.extend(FIM.iter().zip(fim).filter(|(_, named)| named.is_none()).filter_map(|(texts, _)| texts.iter().find_map(|t| id(t))));
     for end in &ends {
         kinds[*end as usize] = TokKind::Control;
@@ -241,12 +272,10 @@ fn end_tokens(ids: &HashMap<String, u32>, kinds: &mut [TokKind], pre: &str, name
     let has = |text: &str| id(text).is_some_and(|id| ends.contains(&id));
     // Models with channels write this between the parts of one answer.
     let part = (has("<|call|>") || has("<|calls|>")) && (has("<|return|>") || has("<|flush|>"));
-    // Plain text in these families.
-    let text = has("<|tool_response>") || has("<|plamo:eos|>") || id("<rfl:parameter name=\"").is_some();
-    for (applies, token, kind) in [(part, "<|end|>", TokKind::UserDefined), (text, "</s>", TokKind::Normal)] {
-        if let Some(id) = id(token).filter(|id| applies && ends.contains(id)) {
+    if part {
+        if let Some(id) = id("<|end|>").filter(|id| ends.contains(id)) {
             ends.remove(&id);
-            kinds[id as usize] = kind;
+            kinds[id as usize] = TokKind::UserDefined;
         }
     }
     ends
@@ -279,8 +308,11 @@ fn find_specials(specials: &[(String, u32)], text: &str, wanted: impl Fn(u32) ->
 fn occurrences(words: &[(String, u32)], text: &str) -> Vec<(usize, usize)> {
     /// Searching for this many one by one is faster, as most do not occur.
     const FEW: usize = 8;
+    /// Longer ones are not searched one by one, because each place where one starts costs its length again. A word of
+    /// 100,000 bytes and a text that repeats it took 7 minutes per megabyte.
+    const SHORT: usize = 64;
     let len = words[0].0.len();
-    if words.len() <= FEW {
+    if words.len() <= FEW && len <= SHORT {
         let each = words.iter().enumerate().filter(|(_, (word, _))| text.contains(word.as_str()));
         return each.flat_map(|(i, (word, _))| starts(word, text).map(move |start| (i, start))).collect();
     }
@@ -625,6 +657,9 @@ impl Tokenizer {
         }
         if patterns.is_empty() {
             patterns.push(GPT2.to_string());
+        }
+        if too_large(&patterns) {
+            return Err(bad("the pre-tokenizer patterns are too large"));
         }
         let mut pre = Vec::new();
         for p in &patterns {
@@ -1096,7 +1131,13 @@ mod tests {
             let (found, kinds) = ends(&["<|end|>", rest[0], rest[1]], "", None);
             assert_eq!((found.as_slice(), kinds[0]), (&rest.map(String::from)[..], TokKind::UserDefined));
         }
-        assert_eq!(ends(&["</s>"], "", None).0, ["</s>"]);
+        let (found, kinds) = ends(&["</s>"], "", None);
+        assert!(found.is_empty());
+        assert_eq!(kinds[0], TokKind::Normal);
+        let ids: HashMap<String, u32> = [("</s>".to_string(), 0)].into_iter().collect();
+        let mut ctrl_kinds = vec![TokKind::Control];
+        assert!(end_tokens(&ids, &mut ctrl_kinds, "", &[None], [None; 3]).contains(&0));
+        assert_eq!(ends(&["</s>"], "", Some("</s>")).0, ["</s>"]);
         let (found, kinds) = ends(&["</s>", "<|tool_response>"], "", None);
         assert_eq!((found.as_slice(), kinds[0]), (&["<|tool_response>".to_string()][..], TokKind::Normal));
         assert_eq!(ends(&["</s>", "<rfl:parameter name=\""], "", None).0.len(), 0);
@@ -1182,6 +1223,18 @@ mod tests {
     }
 
     #[test]
+    fn a_long_special_token_in_a_text_that_repeats_it_takes_little_time() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let word = "a".repeat(100_000);
+            let found = find_specials(&[(word.clone(), 0)], &"a".repeat(1 << 20), |_| true);
+            assert_eq!(found, (0..10).map(|i| (i * word.len(), (i + 1) * word.len(), 0)).collect::<Vec<_>>());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("it ends soon");
+    }
+
+    #[test]
     fn detok_writes_what_follows_bad_bytes_at_once() {
         let mut tk = tokenizer(["<0xFF>", "<0xC3>", "ab"].map(String::from).to_vec());
         tk.kinds = vec![TokKind::Byte, TokKind::Byte, TokKind::Normal];
@@ -1255,6 +1308,32 @@ mod tests {
         std::fs::write(dir.join("tokenizer.json"), body).unwrap();
         let e = Tokenizer::from_hf_dir(&dir, 0).err().unwrap();
         assert!(e.detail.contains("too sparse"), "{e} {}", e.detail);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_hf_dir_rejects_patterns_that_need_much_memory() {
+        let dir = std::env::temp_dir().join(format!("draggy-tok-patterns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |patterns: Vec<String>| {
+            let split = |p: String| serde_json::json!({"type": "Split", "pattern": {"Regex": p}});
+            let pre = serde_json::json!({"type": "Sequence", "pretokenizers": patterns.into_iter().map(split).collect::<Vec<_>>()});
+            let body = serde_json::json!({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}, "pre_tokenizer": pre});
+            std::fs::write(dir.join("tokenizer.json"), body.to_string()).unwrap();
+            Tokenizer::from_hf_dir(&dir, 0)
+        };
+        for patterns in [vec![r"(?=\w{50})".repeat(20)], vec![r"\w{50}".into(); 20], vec!["a".into(); 5000]] {
+            let e = load(patterns).err().expect("the patterns are taken");
+            assert!(e.detail.contains("too large"), "{e} {}", e.detail);
+        }
+        // The names of the patterns that models have, and one with classes written as numbers.
+        for name in
+            ["llama3", "qwen2", "qwen35", "gpt-2", "smollm", "tekken", "tekken-num3", "inkling2", "deepseek-v3", "falcon", "default"]
+        {
+            load(pre_patterns(name).unwrap().iter().map(|p| p.to_string()).collect()).unwrap();
+        }
+        load(vec![r"[\x{4E00}-\x{9FFF}]{1,8}|\p{N}{1,3}".into()]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

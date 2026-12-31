@@ -218,7 +218,8 @@ const GO_ON: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 const COMMENT: &str = ":\n\n";
 
 /// Finds out whether a client that has ended its side is still there. One that waits and one that is gone look the same
-/// until something is written, so it gets signs, more and more rarely.
+/// until something is written, so it gets signs, more and more rarely. The second one follows the first closely: a filter
+/// on the way, such as that of an antivirus, can take the first and only fail on the one after it.
 pub struct Signs {
     next: Instant,
     pause: Duration,
@@ -249,7 +250,11 @@ impl Signs {
         if Instant::now() < self.next {
             return Ok(());
         }
-        self.pause = (self.pause * 2).min(30 * FIRST_SIGN);
+        self.pause = match self.pause {
+            FIRST_SIGN => STEP,
+            STEP => 2 * FIRST_SIGN,
+            pause => (pause * 2).min(30 * FIRST_SIGN),
+        };
         self.next = Instant::now() + self.pause;
         sock.write_all(sign)
     }
@@ -270,6 +275,7 @@ fn reason(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -454,7 +460,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         // Each sign doubles the pause.
-        assert_eq!(signs.pause, FIRST_SIGN * 2, "only a later sign showed it");
+        assert_eq!(signs.pause, STEP, "only a later sign showed it");
+    }
+
+    #[test]
+    fn the_second_sign_follows_the_first_closely() {
+        let door = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+        let mut sock = door.accept().unwrap().0;
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(sock.read(&mut [0]).unwrap(), 0);
+        let mut signs = Signs::new();
+        let start = Instant::now();
+        while start.elapsed() < FIRST_SIGN + FIRST_SIGN / 2 {
+            signs.before_reply(&mut sock).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(sock);
+        let mut sent = Vec::new();
+        client.read_to_end(&mut sent).unwrap();
+        assert_eq!(sent, [GO_ON, GO_ON].concat());
     }
 
     #[test]
@@ -489,5 +514,12 @@ mod tests {
         let other = head("GET / HTTP/1.1\r\nHost: 127.0.0.2:9\r\n\r\n").unwrap();
         assert!(check_source(&other, at("127.0.0.2:9")).is_ok());
         assert!(check_source(&other, at("127.0.0.1:9")).is_err());
+    }
+
+    #[test]
+    fn a_status_line_names_its_own_status() {
+        // What a server says when it is asked for what it was not started to do.
+        assert_eq!(reason(501), "Not Implemented");
+        assert_eq!(reason(500), "Internal Server Error");
     }
 }

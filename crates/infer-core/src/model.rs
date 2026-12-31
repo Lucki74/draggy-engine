@@ -2,7 +2,7 @@
 //! muse-glimmer, nemochonk, mistral) on the CPU.
 //! Follows llama.cpp's graph so logits can be compared against it.
 
-use crate::accel::Accel;
+use crate::accel::{self, Accel};
 use crate::block_index::{self, Index, Keys};
 use crate::cohere2;
 pub use crate::cpu::attention::KvType;
@@ -1123,9 +1123,11 @@ impl Model {
 
     fn load_hf(path: &Path, acc: Option<Arc<dyn Accel>>, read_ahead: bool) -> Result<Model> {
         let dir = if path.is_dir() { path.to_path_buf() } else { path.parent().unwrap_or(Path::new(".")).to_path_buf() };
-        let cfg_bytes = std::fs::read(dir.join("config.json")).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::new(Code::NotFound, "config.json not found next to the weights"),
-            _ => e.into(),
+        // A real one is a few kilobytes. Parsed JSON can take 16 times the room of its text.
+        const MAX_CONFIG: u64 = 10 * 1024 * 1024;
+        let cfg_bytes = crate::safetensors::read_limited(&dir.join("config.json"), MAX_CONFIG).map_err(|e| match e.code {
+            Code::NotFound => Error::new(Code::NotFound, "config.json not found next to the weights"),
+            code => Error::new(code, format!("config.json: {}", e.detail)),
         })?;
         let cfg: serde_json::Value =
             serde_json::from_slice(&cfg_bytes).map_err(|e| Error::new(Code::SafetensorsCorrupt, format!("config.json: {e}")))?;
@@ -1697,6 +1699,25 @@ pub(crate) struct Job<'a> {
     pub out: &'a mut [f32],
 }
 
+/// Computes the products of matrices that live on an accelerator and returns the jobs that are left for the CPU.
+fn accelerated(jobs: Vec<Job>) -> Vec<Job> {
+    let (mut acc, mut mats, mut products, mut left) = (None, Vec::new(), Vec::new(), Vec::new());
+    for j in jobs {
+        let Some(g) = &j.mat.gpu else {
+            left.push(j);
+            continue;
+        };
+        acc = Some(&g.acc);
+        mats.push(j.mat);
+        let n = j.x.len() / j.mat.cols;
+        products.push(accel::Product { id: g.id, row0: g.row0, rows: j.mat.rows, x: j.x, n, out: j.out, done: false });
+    }
+    let Some(acc) = acc else { return left };
+    acc.matmul_all(&mut products);
+    left.extend(mats.into_iter().zip(products).filter(|(_, p)| !p.done).map(|(mat, p)| Job { mat, x: p.x, out: p.out }));
+    left
+}
+
 /// The CPU, its threads, and the inputs of the products in progress as the weights need them.
 pub(crate) struct Worker {
     cpu: Cpu,
@@ -1723,12 +1744,7 @@ impl Worker {
         let mut inputs: Vec<(&[f32], usize, ActFmt, usize)> = Vec::new();
         let mut size = 0;
         let mut rest = Vec::with_capacity(jobs.len());
-        for j in jobs {
-            if let Some(g) = &j.mat.gpu {
-                if g.acc.matmul(g.id, g.row0, j.mat.rows, j.x, j.x.len() / j.mat.cols, j.out) {
-                    continue;
-                }
-            }
+        for j in accelerated(jobs) {
             let fmt = act_format(j.mat.ty);
             let known = inputs.iter().position(|(x, cols, f, _)| std::ptr::eq(*x, j.x) && *cols == j.mat.cols && *f == fmt);
             let input = known.unwrap_or_else(|| {

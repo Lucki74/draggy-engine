@@ -7,6 +7,7 @@ pub mod graph;
 mod ptx;
 
 use infer_core::accel::Accel;
+use infer_core::hardware::DeviceHeld;
 use infer_core::quant::GgmlType;
 use libloading::Library;
 use std::collections::HashMap;
@@ -109,6 +110,7 @@ struct State {
     q8: Option<(DevPtr, usize)>,
     used: usize,
     failed: bool,
+    held: DeviceHeld,
 }
 
 // SAFETY: the raw handles are only used while holding the state mutex, with the context
@@ -268,16 +270,18 @@ impl Cuda {
         Some(f)
     }
 
-    unsafe fn grow(&self, slot: &mut Option<(DevPtr, usize)>, need: usize) -> Option<DevPtr> {
+    unsafe fn grow(&self, held: &mut DeviceHeld, slot: &mut Option<(DevPtr, usize)>, need: usize) -> Option<DevPtr> {
         if let Some((p, cap)) = *slot {
             if cap >= need {
                 return Some(p);
             }
             (self.api.mem_free)(p);
+            held.gave(cap as u64);
             *slot = None;
         }
         let cap = need.max(1 << 16);
         let p = self.alloc(cap)?;
+        held.took(cap as u64);
         *slot = Some((p, cap));
         Some(p)
     }
@@ -313,6 +317,7 @@ impl Accel for Cuda {
                 return None;
             }
             st.used += data.len();
+            st.held.took(data.len() as u64);
             st.tensors.push(Tensor { ptr, ty, rows, cols, row_bytes: cols / k.be * k.bs });
             Some(st.tensors.len() as u64 - 1)
         }
@@ -348,10 +353,10 @@ impl Accel for Cuda {
             let fast = if dp4a { self.func_dp4a(&mut st, ty, tile).zip(self.quant_fn(&mut st)) } else { None };
             let Some(f) = fast.map(|(f, _)| f).or_else(|| self.func(&mut st, ty, tile)) else { return false };
             let mut xs = st.x.take();
-            let xp = self.grow(&mut xs, n * cols * 4);
+            let xp = self.grow(&mut st.held, &mut xs, n * cols * 4);
             st.x = xs;
             let mut ys = st.y.take();
-            let yp = self.grow(&mut ys, n * rows * 4);
+            let yp = self.grow(&mut st.held, &mut ys, n * rows * 4);
             st.y = ys;
             let (Some(xp), Some(yp)) = (xp, yp) else { return false };
             if (self.api.htod)(xp, x.as_ptr().cast(), n * cols * 4) != 0 {
@@ -360,7 +365,7 @@ impl Accel for Cuda {
             let act_ptr = if let Some((_, qf)) = fast {
                 let qnblk = n * (cols / 32);
                 let mut qs = st.q8.take();
-                let qp = self.grow(&mut qs, qnblk * ptx::Q8_1_BYTES);
+                let qp = self.grow(&mut st.held, &mut qs, qnblk * ptx::Q8_1_BYTES);
                 st.q8 = qs;
                 let Some(qp) = qp else { return false };
                 let mut q_x: DevPtr = xp;
@@ -688,5 +693,7 @@ mod tests {
         let mut got = [0f32; 2];
         assert!(acc.matmul(id, 0, 1, &x, n, &mut got));
         assert_eq!(got, [32.0, 64.0]);
+        // The weights, and the buffers of the input and the output, which have at least 64 KiB each.
+        assert_eq!(acc.state.lock().unwrap().held.bytes(), block.len() as u64 + (2 << 16));
     }
 }

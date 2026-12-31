@@ -1,6 +1,12 @@
 # draggy-engine
 
-Rust inference engine for local LLMs. Own Cargo workspace and git repo, independent of the Draggy apps. `PLAN.md` is the spec.
+Rust inference engine for local LLMs. Own Cargo workspace and git repo, independent of the Draggy apps. `REFERENCE.md` describes what it does, and `CONTRIBUTING.md` applies to agents too.
+
+## Vague requests
+
+- If a request doesn't say what's broken or what should change ("fix it", "make it better", "fix everything"), don't touch any file. Restate what you think is meant in one or two sentences (the symptom, where it happens, what should happen instead) and ask the human to confirm or correct it, with concrete questions.
+- If the answer still doesn't name the problem ("decide for me", "you choose", "just do it", "whatever", "idk"), stop and do not carry on. Say exactly what's missing (steps to reproduce, the error message, the file, the expected behaviour) and wait. Never pick the problem or the fix yourself.
+- A clear request skips this: an issue with steps, an error message, or a named file and behaviour. Restate it and go on as "Commits, branches and pull requests" says.
 
 ## Layout
 
@@ -13,7 +19,7 @@ Rust inference engine for local LLMs. Own Cargo workspace and git repo, independ
 
 ## Build and test
 
-The sibling directory `../temp` (at the root of `draggy`) is reserved for running tests with cargo and scratch test outputs. Keep it clean after tests.
+The sibling directory `../temp` (at the root of `draggy`) is reserved for running tests with cargo and scratch test outputs. Keep it clean after tests. Never share a `CARGO_TARGET_DIR` between worktrees, `../temp` included: cargo can run another worktree's stale test binary and report passes for code that never ran.
 
 Cargo lives in `~/.cargo/bin`. In PowerShell: `$env:PATH += ";$env:USERPROFILE\.cargo\bin"`.
 
@@ -44,7 +50,7 @@ cargo run --release -p infer-cli -- parity <model.gguf> --llama-dir .local/llama
 
 llama.cpp always runs on the CPU for this. Its extra flags go in `DRAGGY_PARITY_ARGS`. The run passes when the tokenizer matches, every step agrees on the top token (a flip counts when llama's own gap is under 0.1 nat) and mean KL stays under `--max-kl`.
 
-The whole-token graph picks kernels by what the card supports. `DRAGGY_VULKAN_WITHOUT` leaves features out to test the other kernels on one card: a comma list of `subgroup-64`, `float-matrix`, `wide-attention`, `int-matrix`, `nv-matrix`, `decode-vector`, `half-sums`, `half-modes`, `nv-hardware`, `direct-reads`, `mapping`, `wide-vectors`, `float-vectors`, `large-groups`, `int-vectors`, `few-tokens`, `host-inputs`, `host-logits`, `polling`, `background`, `driver-cache` and `own-handles`. When a model loads, `src/graph/check.rs` runs the chosen matrix and attention kernels on random data, compares them with the CPU and leaves out those that are wrong, because Vulkan lets drivers order the elements of a cooperative matrix as they like. `nv-hardware` runs the kernels for `VK_NV_cooperative_matrix2` on any card: `src/graph/emulate.rs` rewrites them to compute the same with ordinary shared code, about a hundred times slower. NVIDIA's driver needs half a minute to compile those kernels the first time, so `src/graph/late.rs` compiles and checks them in the background, and they take over between two batches. Passes of 2 to 8 tokens use the kernels for one token, made for that many, and beside the kernels for `VK_NV_cooperative_matrix2` only passes of 2 to 4, or 2 to 6 in a model at least 3072 values wide. `src/graph/few.rs` compiles and checks them in the background when the first pass of a size comes. Leaving out `background` makes loading and those passes wait for their kernels, which every measurement and most tests want. Where the driver can, every kernel asks for 16-bit floats that round to even and keep very small values (`with_half_modes` in `src/graph/spirv.rs`), and leaving out `half-modes` loads the kernels as they were compiled. Leaving out `driver-cache` changes a constant in every kernel, so that the driver compiles them all as on a first start. The rewritten kernels read no pointers, so they can't show a missing address flag or a wrong alignment. The experts of a mixture stay in RAM: the recording of a token is cut into legs, and between two of them the CPU computes the experts of a layer (`Experts` in `infer-core/src/graph.rs`). `bench --times` prints how long the GPU spends in each kernel and where the time outside the GPU goes, as medians. `bench --kernels` runs every matrix kernel on the shapes of the model, to see whether the best one is in use. `crates/infer-vulkan/tests/graph.rs` runs each one and skips without a GPU. `scripts/lavapipe-test.sh` runs it without one, on a driver that computes on the CPU, and CI does too. That driver has no 16 x 16 cooperative matrices and only subgroups of 8, so the kernels for those still need a card. After a change in `src/graph`, run that test under the Vulkan validation layer too. With its shader access heuristic the layer reports that `attention` writes the keys and values. The kernel declares them read-only, and the report stays with a full barrier before every step, so leave it.
+The whole-token graph picks kernels by what the card supports. `DRAGGY_VULKAN_WITHOUT` leaves features out to test the other kernels on one card: a comma list of `subgroup-64`, `float-matrix`, `wide-attention`, `int-matrix`, `nv-matrix`, `decode-vector`, `half-sums`, `half-modes`, `nv-hardware`, `direct-reads`, `mapping`, `wide-vectors`, `float-vectors`, `large-groups`, `int-vectors`, `few-tokens`, `host-inputs`, `host-logits`, `tile-limit`, `polling`, `background`, `driver-cache` and `own-handles`. When a model loads, `src/graph/check.rs` runs the chosen matrix and attention kernels on random data, compares them with the CPU and leaves out those that are wrong, because Vulkan lets drivers order the elements of a cooperative matrix as they like. `tile-limit` adds a tile of 256 tokens to the integer matrix kernels, which stop at 128 without it because nobody has measured the larger one. It needs a card with those matrices and more than 32 KB of shared memory, so it changes nothing with AMD's Windows driver. `nv-hardware` runs the kernels for `VK_NV_cooperative_matrix2` on any card: `src/graph/emulate.rs` rewrites them to compute the same with ordinary shared code, about a hundred times slower. NVIDIA's driver needs half a minute to compile those kernels the first time, so `src/graph/late.rs` compiles and checks them in the background, and they take over between two batches. Passes of 2 to 8 tokens use the kernels for one token, made for that many, and beside the kernels for `VK_NV_cooperative_matrix2` only passes of 2 to 4, or 2 to 6 in a model at least 3072 values wide. `src/graph/few.rs` compiles and checks them in the background when the first pass of a size comes. Leaving out `background` makes loading and those passes wait for their kernels, which every measurement and most tests want. Where the driver can, every kernel asks for 16-bit floats that round to even and keep very small values (`with_half_modes` in `src/graph/spirv.rs`), and leaving out `half-modes` loads the kernels as they were compiled. Leaving out `driver-cache` changes a constant in every kernel, so that the driver compiles them all as on a first start. The rewritten kernels read no pointers, so they can't show a missing address flag or a wrong alignment. The experts of a mixture stay in RAM: the recording of a token is cut into legs, and between two of them the CPU computes the experts of a layer (`Experts` in `infer-core/src/graph.rs`). `bench --times` prints how long the GPU spends in each kernel and where the time outside the GPU goes, as medians. `bench --kernels` runs every matrix kernel on the shapes of the model, to see whether the best one is in use. `crates/infer-vulkan/tests/graph.rs` runs each one and skips without a GPU. `scripts/lavapipe-test.sh` runs it without one, on a driver that computes on the CPU, and CI does too. That driver has no 16 x 16 cooperative matrices and only subgroups of 8, so the kernels for those still need a card. After a change in `src/graph`, run that test under the Vulkan validation layer too. With its shader access heuristic the layer reports that `attention` writes the keys and values. The kernel declares them read-only, and the report stays with a full barrier before every step, so leave it.
 
 GLSL lives in `crates/infer-vulkan/shaders/ggml`. After changing it run `crates/infer-vulkan/shaders/build.sh`, which needs `glslc` and, for the `mat_nv` kernels, `glslang` 16.4 or newer (`GLSLANG` can name it), and commit the `spv` files. A test fails when they don't match.
 
@@ -66,24 +72,62 @@ GLSL lives in `crates/infer-vulkan/shaders/ggml`. After changing it run `crates/
 - No code signing. Prose files (README, CONTRIBUTING, SECURITY, NOTICE, DONATE) get rewritten with the humanizer skill before saving.
 - No stubs or "later" notes in shipped code.
 
-## Git
+## House style
 
-These rules follow the ones in the main Draggy repository.
+Match the surrounding file style.
 
-- Start a change in a new git worktree on its own branch from an up-to-date `main`. The main checkout often holds the owner's uncommitted work.
-- Name branches after the change, lowercase with hyphens, without a tool prefix such as `claude/` or `codex/`.
-- When the owner sends an issue, restate what they asked, fix it, test it and open a pull request that names the issue. If a request doesn't say what is broken or what should change, ask before touching a file.
-- Merge only after the tests pass, and only when the owner has asked for it. Squash merge. Never merge a fix you have not tested, and never force push.
-- Pull request descriptions follow `.github/PULL_REQUEST_TEMPLATE.md`. Its AI box is the one place to say a change was made with AI. Commits, titles, comments and code carry no AI attribution, no `Co-Authored-By` line for a tool and no session links.
-- Commits are authored by the person who asked for the change, with their GitHub noreply address if they want their email kept private.
+- Comments explain why, never what. At most two lines per comment and twenty-five words per line, doc comments included.
+- Source files use CRLF in the working copy. A script that rewrites a file keeps them.
+- Avoid new dependencies unless strictly necessary.
+
+### Readable code
+
+- Names say what the thing holds: `retry_count`, `model_path`, `chunk`, `error`. This covers variables, parameters, closure arguments and function names.
+- Short names are allowed only for `i`, `j`, `k` as loop counters, `x`, `y`, `z` for coordinates or maths, `_` for an ignored value, `a`, `b` in compare closures, and single uppercase generic parameters.
+- No cryptic abbreviations: `settings` over `cfg`, `message` over `msg`, `response` over `res`. Common ones stay (`id`, `url`, `api`, `json`, `cpu`, `gpu`, `llm`), and so do names fixed by an outside API or by existing code.
+- No dead code: no commented-out code, no debug output left from testing (`dbg!`, stray `println!`), no unused helpers.
+- Leave existing names alone unless the task is about them.
+
+## Verification
+
+- Get evidence before you call work done.
+- Check a guard test against an injected regression, so you know it fails when the thing breaks.
+- Say what couldn't be verified on this machine.
+
+## Commits, branches and pull requests
+
+When the owner sends a GitHub issue, first restate roughly what they asked. Then fix it, test that the fix works and that nothing else broke, open a PR, and merge it once the tests pass. Never merge a fix you have not tested.
+
+Every PR description follows `.github/PULL_REQUEST_TEMPLATE.md`: what and why in a sentence or two with `Fixes #N` when there is an issue, the changes as a short list, the AI box ticked with the model and tool, and anything else only when there is something to say. Write the prose with the humanizer skill.
+
+- Start every change in a new git worktree on its own branch from an up-to-date `main` (`git worktree add -b <branch> ../<folder> origin/main`). The main checkout often holds the owner's uncommitted work, so leave it alone.
+- Commit messages are a subject line only, short, with no commas and no body. Squash merge with `gh pr merge N --squash --subject "<title> (#N)" --body ""`. Never force push.
+- No AI attribution anywhere: commits, PR titles and descriptions, comments, review replies, code, docs. That means no `Co-Authored-By:` line naming an AI tool, no `Made-with:` or `Claude-Session:` trailer, no "Generated with" footer, no robot emoji and no session or task links. If your tool adds attribution by default, switch it off.
+- The AI box in the PR template is the one place to say a change was made with AI. Fill it in honestly.
+- Commits are authored by the human who asked for the change. If `git config user.email` is an AI or bot address, set the human's name and GitHub noreply address before the first commit. `gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"'` prints the address.
+- Name branches after the change, lowercase with hyphens, without a tool prefix (`claude/`, `codex/`, `copilot/`, `cursor/`, `gemini/`, `devin/`, `jules/`). If a cloud session only lets you push a prefixed branch, rename it on GitHub before you open the PR: `gh api -X POST repos/<owner>/<repo>/branches/<old>/rename -f new_name=<new>`.
+- No AI notes in code comments.
 - Keep keys, tokens, home folder paths, host names and other people's details out of files and commits. Look at `git status` before committing, because agent tools can leave files behind.
-- Commit messages: subject line only, short, no commas, no body.
-- Release tags are `b-1`, `b-2`, `b-3` and so on. Do not create `v*` tags. Tag only when asked.
-- The release workflow runs on `b-*` tags.
+- The PR rules check (`scripts/check-pr-rules.mjs`) enforces much of this. When it fails, fix what it names. Don't work around it.
+
+## Releases
+
+Release tags are `b-1`, `b-2`, `b-3` and so on, and the release workflow runs on them. Do not create `v*` tags. Do not tag or publish a release unless asked.
+
+## Waiting on slow commands
+
+- Send quick calls (`git diff`, reading a file) on their own, not in the same batch as a build or a test run.
+- Run a command that takes longer than about 30 seconds in the background if your tool can, keep working, and act on its completion notice. Don't wait with `sleep` or a polling loop.
+- For a CI run, wait on the run itself (`gh run watch --exit-status`, `gh pr checks --watch`). Without `--exit-status`, `gh run watch` succeeds even when the run failed.
+
+## Environment notes
+
+- Bash heredocs can eat backslashes. Write a Python or Node helper script for complex strings.
+- PowerShell collections turn empty arrays into `$null`. Use hashtables when comparing sets.
 
 ## Working style
 
-- Work end to end and autonomously. Do not stop at phase boundaries.
+- Once a request is clear, work end to end. Do not stop at phase boundaries.
 - Ask only when blocked, and ask before any download beyond what the user already approved.
 - Report failures and unverified items faithfully. Metal cannot be verified here (no Mac), and macOS CI is paused, so Metal code is not compiled anywhere right now.
 - Gate hardware: this Windows PC with an AMD iGPU (Vulkan) and an RTX 4070 with 8 GB (CUDA and Vulkan).

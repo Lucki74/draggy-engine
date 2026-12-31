@@ -1,9 +1,9 @@
 name: ci
 on:
-  # A push that only changes Markdown has nothing to test. PLAN.md is part of the Windows package and a prompt in its script.
+  # A push that only changes Markdown has nothing to test. REFERENCE.md is part of the Windows package and a prompt in its script.
   push:
     branches: [main]
-    paths: ['**', '!**.md', 'PLAN.md']
+    paths: ['**', '!**.md', 'REFERENCE.md']
   # Every pull request runs, because the branch rule waits for these checks.
   pull_request:
 
@@ -66,7 +66,7 @@ jobs:
         run: |
           cargo build --release --locked -p infer-cli
           mkdir gpu-test
-          cp target/release/draggy-engine.exe scripts/gpu-test.ps1 scripts/cpu-test.ps1 PLAN.md LICENSE NOTICE gpu-test/
+          cp target/release/draggy-engine.exe scripts/gpu-test.ps1 scripts/cpu-test.ps1 REFERENCE.md LICENSE NOTICE gpu-test/
           # NOTICE names this file by its path.
           cp --parents crates/infer-vulkan/shaders/ggml/LICENSE gpu-test/
       - name: Try start.ps1
