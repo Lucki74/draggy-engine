@@ -285,8 +285,10 @@ struct LoadedModel {
     ops: Ops,
     attn: AttentionOps,
     matmul: MatmulOps,
+    f16_mma_glu: matmul_f16_mma::F16MmaMatmul,
     gemv_fused: gemv::GemvFast,
     use_fused_gemv: bool,
+    use_fused_prefill_glu: bool,
     use_fused_rope: bool,
     n_embd: usize,
     n_ff: usize,
@@ -449,8 +451,10 @@ impl GraphDevice for CudaGraphDevice {
             let ops = Ops::new(self.api.clone()).map_err(LoadError::Unsupported)?;
             let attn = AttentionOps::new(self.api.clone()).map_err(LoadError::Unsupported)?;
             let matmul = MatmulOps::with_mma(self.api.clone(), self.cc, self.use_dp4a);
+            let f16_mma_glu = matmul_f16_mma::F16MmaMatmul::new(self.api.clone(), self.cc);
             let gemv_fused = gemv::GemvFast::new(self.api.clone());
             let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
+            let use_fused_prefill_glu = f16_mma_glu.is_available() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_PREFILL_GLU").is_none();
             let use_fused_rope = std::env::var_os("DRAGGY_CUDA_NO_FUSED_ROPE").is_none();
             let capture_api = if std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
                 GraphCaptureApi::load().map(Arc::new)
@@ -484,8 +488,10 @@ impl GraphDevice for CudaGraphDevice {
                 ops,
                 attn,
                 matmul,
+                f16_mma_glu,
                 gemv_fused,
                 use_fused_gemv,
+                use_fused_prefill_glu,
                 use_fused_rope,
                 n_embd: dec.n_embd,
                 n_ff: dec.n_ff,
@@ -792,14 +798,34 @@ impl GraphSession for CudaGraphSession {
                                 m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
                             }
                             m.ops.launch_add_rmsnorm(stream, x, proj, l.ffn_norm, norm, d as u32, m.eps, 1)?;
-                            m.matmul.launch(stream, l.gate.ty, l.gate.ptr, norm, gate, q8, l.gate.rows, l.gate.cols, 1)?;
-                            m.matmul.launch(stream, l.up.ty, l.up.ptr, norm, up, q8, l.up.rows, l.up.cols, 1)?;
-                            m.ops.launch_glu(stream, m.gelu, gate, up, ffn_mid, m.n_ff as u32)?;
+                            let gu_fused = m.use_fused_gemv
+                                && l.gate.ty == l.up.ty
+                                && l.gate.rows == l.up.rows
+                                && l.gate.cols == l.up.cols
+                                && ((l.gate.ty == GgmlType::Q4K && l.gate.cols % 256 == 0)
+                                    || (l.gate.ty == GgmlType::Q8_0 && l.gate.cols % 32 == 0));
+                            if gu_fused {
+                                m.gemv_fused.launch_gate_up_glu(
+                                    stream,
+                                    l.gate.ty,
+                                    l.gate.ptr,
+                                    l.up.ptr,
+                                    norm,
+                                    ffn_mid,
+                                    l.gate.rows,
+                                    l.gate.cols,
+                                    m.gelu,
+                                )?;
+                            } else {
+                                m.matmul.launch(stream, l.gate.ty, l.gate.ptr, norm, gate, q8, l.gate.rows, l.gate.cols, 1)?;
+                                m.matmul.launch(stream, l.up.ty, l.up.ptr, norm, up, q8, l.up.rows, l.up.cols, 1)?;
+                                m.ops.launch_glu(stream, m.gelu, gate, up, ffn_mid, m.n_ff as u32)?;
+                            }
+                            let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
                             m.matmul.launch(stream, l.down.ty, l.down.ptr, ffn_mid, proj, q8, l.down.rows, l.down.cols, 1)?;
                             if let Some(pn) = l.ffn_post_norm {
                                 m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
                             }
-                            let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
                             m.ops.launch_add_rmsnorm(stream, x, proj, next_norm, norm, d as u32, m.eps, 1)?;
                         }
                         m.matmul.launch(stream, m.out.ty, m.out.ptr, norm, out_buf, q8, m.out.rows, m.out.cols, 1)?;
@@ -1039,6 +1065,15 @@ impl GraphSession for CudaGraphSession {
                     }
                 })?;
                 let down_f16 = m.matmul.will_use_f16_mma(l.down.ty, l.down.cols, n);
+                let gate_up_fused_prefill = n >= 64
+                    && gate_up_shared_f16
+                    && down_f16
+                    && m.use_fused_prefill_glu
+                    && l.gate.ty == GgmlType::Q4K
+                    && l.up.ty == GgmlType::Q4K
+                    && l.gate.rows == l.up.rows
+                    && l.gate.cols == l.up.cols
+                    && l.gate.cols % 256 == 0;
                 let gate_up_fused_gemv = n == 1
                     && m.use_fused_gemv
                     && !down_f16
@@ -1046,7 +1081,24 @@ impl GraphSession for CudaGraphSession {
                     && l.gate.rows == l.up.rows
                     && l.gate.cols == l.up.cols
                     && ((l.gate.ty == GgmlType::Q4K && l.gate.cols % 256 == 0) || (l.gate.ty == GgmlType::Q8_0 && l.gate.cols % 32 == 0));
-                if gate_up_fused_gemv {
+                let mut down_x_f16 = self.x_f16;
+                if gate_up_fused_prefill {
+                    // Write f16 GLU output into unused `self.gate` (4B/elem >= 2B/elem) to avoid aliasing `self.x_f16`.
+                    time_op(timer, stream, times, "gate_up_glu_f16", || {
+                        m.f16_mma_glu.gemm_f16_gate_up_glu_f16(
+                            stream,
+                            l.gate.ptr,
+                            l.up.ptr,
+                            self.x_f16,
+                            self.gate,
+                            l.gate.rows,
+                            l.gate.cols,
+                            n,
+                            m.gelu,
+                        )
+                    })?;
+                    down_x_f16 = self.gate;
+                } else if gate_up_fused_gemv {
                     time_op(timer, stream, times, "gate_up_glu", || {
                         m.gemv_fused.launch_gate_up_glu(
                             stream,
@@ -1099,7 +1151,7 @@ impl GraphSession for CudaGraphSession {
                 }
                 time_op(timer, stream, times, "down", || {
                     if down_f16 {
-                        m.matmul.launch_f16(stream, l.down.ty, l.down.ptr, self.x_f16, self.proj, l.down.rows, l.down.cols, n)
+                        m.matmul.launch_f16(stream, l.down.ty, l.down.ptr, down_x_f16, self.proj, l.down.rows, l.down.cols, n)
                     } else {
                         m.matmul.launch_with_f16(
                             stream,
