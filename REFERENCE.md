@@ -10,7 +10,7 @@ Commands, supported models, backends, settings, the HTTP server and the comparis
 | | Today |
 | --- | --- |
 | **CPU** | Works, and is the default |
-| **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama, Qwen 3 and Qwen 3.5 models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
+| **NVIDIA and Vulkan GPUs** | Llama and Qwen 3 models in common formats such as Q4_K_M can run on the GPU as a whole, with `cuda` on NVIDIA cards or with `vulkan-graph`, which also takes Qwen 3.5. Both are new and off by default. Otherwise only the matrix products run on the GPU |
 | **Windows and Linux on x86-64** | Built and tested in CI |
 | **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. CI builds and tests the Metal code, but only on a virtual Mac |
@@ -115,7 +115,7 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backe
 | `cuda` | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 | Loads the NVIDIA driver at run time, so you don't need the CUDA toolkit |
 | `vulkan` | The same, plus BF16 and Q5_0 | Uses Vulkan through [wgpu](https://github.com/gfx-rs/wgpu) |
 | `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K. F16, Q4_1 and Q5_1 take the room of F32 on the card. Q4_0, Q5_0, Q3_K, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0 and TQ2_0 take that of Q8_0. Only Llama, Qwen 3 and Qwen 3.5 models | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
-| `auto` | | Tries CUDA, then Vulkan, then the CPU |
+| `auto` | | Tries CUDA, then Vulkan, then the CPU. Skips Vulkan drivers that compute on the CPU, such as lavapipe |
 
 Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`. `vulkan-graph` also takes a part of the card's name, as in `vulkan-graph:4070`.
 
@@ -125,7 +125,7 @@ The 95% ranges of those speeds were 1,061-1,073 and 62.1-64.0 for this engine, 8
 
 On an NVIDIA card, `vulkan-graph` reads prompts slower at first. The driver compiles the fastest kernels the first time a model of that kind runs, and the engine switches to them when they are ready. On an RTX 4070 laptop that took about ten seconds. If you quit before that, the engine waits for the kernels it is compiling at that moment, which took about five seconds there.
 
-Every GPU backend except `vulkan-graph` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. Run `bench` with each backend to see what your machine does.
+`vulkan` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. `cuda` works the same way unless it can run the whole model, which it does for Llama and Qwen 3 models in F32, F16, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K or Q8_0 that fit in the card's memory. Run `bench` with each backend to see what your machine does.
 
 ### Graphics card speed
 
@@ -195,7 +195,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain`. Without it the engine uses the fastest the processor has |
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
 | `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
-| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead, and `vulkan-graph` ignores it |
+| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead. A GPU that runs the whole model ignores all three |
 | `DRAGGY_DRAFT=4` | Makes `chat`, `run` and `serve` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` also takes `--draft 4`. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
@@ -209,6 +209,8 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 draggy-engine serve -m model.gguf --port 8080 -c 4096
 curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Say hi"}]}'
 ```
+
+`--cache-type-k` and `--cache-type-v` take `f16` or `q8_0`, the same for both. The engine has no `q4_0` cache. If you ask for one, `serve` uses `q8_0`, which takes almost twice the memory, and makes the context smaller when it doesn't fit.
 
 | Address | What it returns |
 | --- | --- |
