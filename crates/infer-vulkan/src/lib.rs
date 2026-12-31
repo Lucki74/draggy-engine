@@ -140,17 +140,29 @@ fn describe(a: &wgpu::Adapter) -> String {
     format!("{} ({:?}, {})", i.name, i.device_type, if cfg!(target_os = "macos") { "metal" } else { "vulkan" })
 }
 
-/// `sel` is empty or "auto" (first discrete GPU, else first adapter) or an adapter index.
+/// The adapter `open` takes when none is named: the first discrete GPU, else the first other one. A driver that computes
+/// on the processor, such as lavapipe, is far slower than the CPU backend, so "auto" never takes one.
+fn pick(kinds: &[wgpu::DeviceType], auto: bool) -> Option<usize> {
+    let at = |fits: fn(wgpu::DeviceType) -> bool| kinds.iter().position(|k| fits(*k));
+    at(|k| k == wgpu::DeviceType::DiscreteGpu)
+        .or_else(|| at(|k| k != wgpu::DeviceType::Cpu))
+        .or_else(|| (!auto && !kinds.is_empty()).then_some(0))
+}
+
+/// `sel` is an adapter index, "auto" (a real GPU or nothing) or empty (a GPU if there is one, else whatever there is).
 pub fn open(sel: &str) -> Result<Arc<dyn Accel>, String> {
     let mut all = adapters();
     if all.is_empty() {
         return Err("no GPU adapter found".into());
     }
-    let pick = match sel.trim() {
-        "" | "auto" => all.iter().position(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu).unwrap_or(0),
+    let at = match sel.trim() {
+        s @ ("" | "auto") => {
+            let kinds: Vec<_> = all.iter().map(|a| a.get_info().device_type).collect();
+            pick(&kinds, s == "auto").ok_or("no GPU adapter found")?
+        }
         s => s.parse::<usize>().ok().filter(|i| *i < all.len()).ok_or_else(|| format!("no GPU adapter '{s}'"))?,
     };
-    let adapter = all.swap_remove(pick);
+    let adapter = all.swap_remove(at);
     Vulkan::new(adapter).map(|v| Arc::new(v) as Arc<dyn Accel>)
 }
 
@@ -495,12 +507,28 @@ mod tests {
         (*s >> 33) as u32
     }
 
+    /// CI sets `DRAGGY_TEST_GPU` where there is a GPU, so that losing it fails instead of skipping.
+    fn skip_gpu_test(error: &str) {
+        assert!(std::env::var_os("DRAGGY_TEST_GPU").is_none(), "{error}");
+        eprintln!("skipped: {error}");
+    }
+
+    #[test]
+    fn auto_never_takes_a_software_adapter() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+        assert_eq!(pick(&[Cpu], true), None);
+        assert_eq!(pick(&[Cpu], false), Some(0));
+        assert_eq!(pick(&[Cpu, IntegratedGpu], true), Some(1));
+        assert_eq!(pick(&[Cpu, IntegratedGpu], false), Some(1));
+        assert_eq!(pick(&[IntegratedGpu, Cpu, DiscreteGpu], true), Some(2));
+        assert_eq!(pick(&[], false), None);
+    }
+
     #[test]
     fn what_the_device_holds_is_counted() {
         let mut all = adapters();
         if all.is_empty() {
-            eprintln!("no Vulkan adapter, skipping");
-            return;
+            return skip_gpu_test("no GPU adapter found");
         }
         let vk = Vulkan::new(all.swap_remove(0)).unwrap();
         let held = || vk.state.lock().unwrap().held.bytes();
@@ -525,9 +553,9 @@ mod tests {
     /// Every supported type must match the CPU dequantizer on random blocks.
     #[test]
     fn kernels_match_cpu_dequant() {
-        let Ok(acc) = open("auto") else {
-            eprintln!("no Vulkan adapter, skipping");
-            return;
+        let acc = match open("") {
+            Ok(acc) => acc,
+            Err(error) => return skip_gpu_test(&error),
         };
         // (type, offsets of f16 scale fields inside a block)
         let cases: [(GgmlType, &[usize]); 23] = [
@@ -623,9 +651,9 @@ mod tests {
     /// Products that share activations, that need more than one batch and that can't run, in one call.
     #[test]
     fn products_together_match_products_alone() {
-        let Ok(acc) = open("auto") else {
-            eprintln!("no Vulkan adapter, skipping");
-            return;
+        let acc = match open("") {
+            Ok(acc) => acc,
+            Err(error) => return skip_gpu_test(&error),
         };
         let (rows, cols, n) = (48usize, 67usize, 3usize);
         let mut seed = 11u64;

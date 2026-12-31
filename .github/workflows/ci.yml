@@ -22,8 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # TODO: re-enable macOS: add macos-latest, macos-13 back
-        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -55,7 +54,10 @@ jobs:
         shell: bash
         env:
           DRAGGY_TEST_MODEL: ${{ github.workspace }}/.local/models/smollm2-Q8_0.gguf
-        run: cargo test --workspace --release
+        # The Mac has a GPU, so its GPU tests must fail rather than skip when Metal offers none.
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then export DRAGGY_TEST_GPU=auto; fi
+          cargo test --workspace --release
       # The package is for measuring speed, so it is built the way a release is.
       - name: Build for the GPU test
         if: runner.os == 'Windows'
