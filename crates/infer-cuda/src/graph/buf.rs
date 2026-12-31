@@ -300,12 +300,13 @@ impl<T: Copy> PinnedBuf<T> {
             return None;
         }
         let bytes = len.checked_mul(size_of::<T>())?;
-        let mut raw = std::ptr::null_mut();
-        if alloc(&mut raw, bytes, 0) != 0 || raw.is_null() {
+        let mut raw = std::mem::MaybeUninit::<*mut c_void>::uninit();
+        if alloc(raw.as_mut_ptr(), bytes, 0) != 0 {
             return None;
         }
-        std::ptr::write_bytes(raw.cast::<u8>(), 0, bytes);
-        Some(PinnedBuf { api, ctx, ptr: raw.cast(), len })
+        let ptr = std::ptr::NonNull::new(raw.assume_init().cast::<u8>())?;
+        std::slice::from_raw_parts_mut(ptr.as_ptr(), bytes).fill(0);
+        Some(PinnedBuf { api, ctx, ptr: ptr.as_ptr().cast(), len })
     }
 
     pub fn as_slice(&self) -> &[T] {
