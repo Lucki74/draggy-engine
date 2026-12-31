@@ -12,6 +12,11 @@ pub fn use_f16_kv() -> bool {
     std::env::var("DRAGGY_KV_F16").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Returns true when `DRAGGY_KV_Q8=1` selects `Q8_0` quantized KV cache storage.
+pub fn use_q8_kv() -> bool {
+    std::env::var("DRAGGY_KV_Q8").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 fn kv_elem_bytes(f16: bool) -> usize {
     if f16 {
         size_of::<u16>()
@@ -62,7 +67,7 @@ pub fn kv_total_bytes(n_layer: usize, n_ctx: usize, n_head_kv: usize, head_dim: 
     kv_total_bytes_for(n_layer, n_ctx, n_head_kv, head_dim, use_f16_kv())
 }
 
-/// Device-resident fp32 or fp16 KV cache: `[n_layer][n_ctx][n_head_kv * head_dim]`.
+/// Device-resident fp32, fp16, or `Q8_0` KV cache: `[n_layer][n_ctx][n_head_kv * head_dim]`.
 pub struct KvCache {
     k: Vec<DevPtr>,
     v: Vec<DevPtr>,
@@ -70,6 +75,7 @@ pub struct KvCache {
     n_head_kv: usize,
     head_dim: usize,
     f16: bool,
+    q8_0: bool,
 }
 
 impl KvCache {
@@ -95,11 +101,29 @@ impl KvCache {
             k.push(pool.alloc(plane).ok_or("out of VRAM allocating K cache")?);
             v.push(pool.alloc(plane).ok_or("out of VRAM allocating V cache")?);
         }
-        Ok(KvCache { k, v, n_ctx, n_head_kv, head_dim, f16 })
+        Ok(KvCache { k, v, n_ctx, n_head_kv, head_dim, f16, q8_0: false })
+    }
+
+    pub fn new_q8_0(pool: &mut DevPool, n_layer: usize, n_ctx: usize, n_head_kv: usize, head_dim: usize) -> Result<KvCache, String> {
+        if n_layer == 0 || n_ctx == 0 || n_head_kv == 0 || head_dim == 0 {
+            return Err("KV cache dimensions must be non-zero".into());
+        }
+        let plane = kv_layer_bytes_q8_0(n_ctx, n_head_kv, head_dim).ok_or("Q8_0 KV cache requires head_dim % 32 == 0")?;
+        let mut k = Vec::with_capacity(n_layer);
+        let mut v = Vec::with_capacity(n_layer);
+        for _ in 0..n_layer {
+            k.push(pool.alloc(plane).ok_or("out of VRAM allocating Q8_0 K cache")?);
+            v.push(pool.alloc(plane).ok_or("out of VRAM allocating Q8_0 V cache")?);
+        }
+        Ok(KvCache { k, v, n_ctx, n_head_kv, head_dim, f16: false, q8_0: true })
     }
 
     pub fn is_f16(&self) -> bool {
         self.f16
+    }
+
+    pub fn is_q8_0(&self) -> bool {
+        self.q8_0
     }
 
     pub fn layer(&self, i: usize) -> Option<(DevPtr, DevPtr)> {

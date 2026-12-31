@@ -1896,7 +1896,13 @@ impl Session {
     fn build(model: Arc<Model>, n_ctx: usize, kv: KvType, whole: bool, f16_kv: Option<bool>) -> Session {
         let hp = &model.hp;
         let kv = model.kv_type(kv);
-        let graph = model.graph.as_ref().map(|g| g.session_with_f16_kv(n_ctx, f16_kv));
+        let graph = model.graph.as_ref().map(|g| {
+            if matches!(kv, KvType::Q8_0) && f16_kv.is_none() {
+                g.session_with_q8_kv(n_ctx)
+            } else {
+                g.session_with_f16_kv(n_ctx, f16_kv)
+            }
+        });
         let on_card = graph.is_some();
         let windows = model.gemma4.as_ref().filter(|_| !on_card && !whole).and_then(|g| g.windows(n_ctx));
         let rows = |cached: bool| if cached && !on_card { n_ctx } else { 0 };

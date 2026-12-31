@@ -242,6 +242,11 @@ pub trait GraphModel: Send + Sync {
     fn session_with_f16_kv(&self, n_ctx: usize, _f16_kv: Option<bool>) -> Result<Box<dyn GraphSession>, String> {
         self.session(n_ctx)
     }
+
+    /// Creates a session configured for `Q8_0` KV cache when supported by the backend.
+    fn session_with_q8_kv(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String> {
+        self.session_with_f16_kv(n_ctx, None)
+    }
     /// Runs each matrix kernel the card could use on the model's matrices and copies memory to the card, and returns the
     /// median time of each.
     fn measure_kernels(&self) -> Result<Vec<StepTime>, String>;
