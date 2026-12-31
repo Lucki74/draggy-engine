@@ -867,7 +867,27 @@ const PREFILL_WARPS: u32 = 8;
 const PREFILL_BK: u32 = 32;
 const LOG2E_HEX: &str = "0f3FB8AA3B";
 const DECODE_WARPS: u32 = 4;
-const DECODE_SPLIT_K: u32 = 8;
+const DECODE_SPLIT_K_MAX: u32 = 32;
+
+/// Chooses dynamic split-K factor (`8`, `16`, or `32`) to saturate SMs across `n_head_kv` and context length.
+/// For captured `dpos` launches, `pos_or_ctx` is `n_ctx` (static at capture time).
+pub(crate) fn decode_split_k(n_head_kv: u32, pos_or_ctx: u32, dpos: bool) -> u32 {
+    if dpos {
+        if n_head_kv <= 2 || pos_or_ctx >= 2048 {
+            32
+        } else if n_head_kv <= 4 || pos_or_ctx >= 512 {
+            16
+        } else {
+            8
+        }
+    } else if (n_head_kv <= 2 && pos_or_ctx >= 128) || (n_head_kv <= 4 && pos_or_ctx >= 512) || pos_or_ctx >= 2048 {
+        32
+    } else if pos_or_ctx >= 512 || n_head_kv <= 2 {
+        16
+    } else {
+        8
+    }
+}
 
 fn use_gqa_pack_decode() -> bool {
     std::env::var_os("DRAGGY_CUDA_NO_GQA_PACK").is_none()
@@ -883,16 +903,17 @@ fn uses_gqa_pack_decode(p: &AttnParams) -> bool {
         && (p.n_head / p.n_head_kv).is_multiple_of(4)
 }
 
-/// Emits an `sm_52`-safe GQA-packed + split-K `n=1` decode kernel (`4` warps/CTA,
-/// `4` GQA heads sharing every `K`/`V` load, `SPLIT_K = 8` CTAs per KV head).
+/// Emits an `sm_52`-safe GQA-packed + dynamic split-K `n=1` decode kernel (`4` warps/CTA,
+/// `4` GQA heads sharing every vectorized `K`/`V` load, runtime `split_k` in `{8, 16, 32}`).
 fn gqa_decode_split_ptx(f16: bool, dpos: bool, head_dim: u32) -> String {
     use std::fmt::Write as _;
     debug_assert!(matches!(head_dim, 64 | 128 | 256));
-    let elems = (head_dim / 32) as usize;
+    let elems = (head_dim / 32) as usize; // 2, 4, or 8 contiguous elems per lane
     let rec_f32 = head_dim + 2;
     let rec_bytes = rec_f32 * 4;
     let kv_shift = if f16 { 1 } else { 2 };
     let d_shift = head_dim.trailing_zeros();
+    let e_shift = (elems as u32).trailing_zeros();
     let entry = format!("gqa_decode_split_{}_{}_d{}", if f16 { "f16" } else { "f32" }, if dpos { "dpos" } else { "pos" }, head_dim);
     let pos_param = if dpos { ".param .u64 pdpos" } else { ".param .u32 ppos0" };
     let pos_load = if dpos { "ld.param.u64 %rd10, [pdpos];\n    ld.global.u32 %r4, [%rd10];" } else { "ld.param.u32 %r4, [ppos0];" };
@@ -929,12 +950,14 @@ fn gqa_decode_split_ptx(f16: bool, dpos: bool, head_dim: u32) -> String {
     .param .u32 pn_head_kv,
     {pos_param},
     .param .f32 pscale,
-    .param .u32 pwindow
+    .param .u32 pwindow,
+    .param .u32 psplit_k,
+    .param .u32 psplit_shift
 )
 {{
     .reg .pred %p<6>;
-    .reg .b16 %h<3>;
-    .reg .b32 %r<36>;
+    .reg .b16 %h<9>;
+    .reg .b32 %r<44>;
     .reg .b64 %rd<22>;
     .reg .f32 %f<{f_count}>;
 
@@ -949,12 +972,15 @@ fn gqa_decode_split_ptx(f16: bool, dpos: bool, head_dim: u32) -> String {
     {pos_load}
     ld.param.f32 %f{t_scale}, [pscale];
     ld.param.u32 %r5, [pwindow];
+    ld.param.u32 %r31, [psplit_k];
+    ld.param.u32 %r32, [psplit_shift];
 
     mov.u32 %r6, %ctaid.x;        // kv_head
-    mov.u32 %r7, %ctaid.y;        // split_id (0..SPLIT_K-1)
+    mov.u32 %r7, %ctaid.y;        // split_id (0..split_k-1)
     mov.u32 %r8, %tid.x;          // 0..127
     shr.u32 %r9, %r8, 5;          // warp_id (0..3)
     and.b32 %r10, %r8, 31;        // lane (0..31)
+    shl.b32 %r33, %r10, {e_shift}; // lane_elem = lane * elems
 
     div.u32 %r11, %r1, %r2;       // G = n_head / n_head_kv (multiple of 4)
     mul.lo.u32 %r12, %r6, %r11;   // h_base = kv_head * G
@@ -969,26 +995,26 @@ fn gqa_decode_split_ptx(f16: bool, dpos: bool, head_dim: u32) -> String {
     @%p1 sub.u32 %r15, %r14, %r5;
 KSTART_OK:
     sub.u32 %r16, %r14, %r15;     // span
-    add.u32 %r17, %r16, {};       // span + SPLIT_K - 1
-    shr.u32 %r17, %r17, 3;        // chunk = ceil(span / 8)
+    add.u32 %r17, %r16, %r31;
+    sub.u32 %r17, %r17, 1;
+    shr.u32 %r17, %r17, %r32;     // chunk = ceil(span / split_k)
     mul.lo.u32 %r18, %r7, %r17;
     add.u32 %r18, %r15, %r18;     // s_lo
     add.u32 %r19, %r18, %r17;
     min.u32 %r19, %r19, %r14;     // s_hi
 
-    // Precompute kv_head element offset.
+    // Precompute kv_head element offset for this lane's contiguous chunk.
     shl.b32 %r20, %r6, {d_shift};
-    add.u32 %r20, %r20, %r10;     // kv_head * D + lane
+    add.u32 %r20, %r20, %r33;     // kv_head * D + lane * elems
 
     mov.u32 %r21, 0;              // gb = 0, 4, ..., G - 4
 GB_LOOP:
     setp.ge.u32 %p1, %r21, %r11;
     @%p1 bra ALL_DONE;
-"#,
-        DECODE_SPLIT_K - 1
+"#
     );
 
-    // Initialize O=0, m=-FLT_MAX, l=0, load Q[4][elems].
+    // Initialize O=0, m=-FLT_MAX, l=0, load contiguous vectorized Q[4][elems].
     for hi in 0..4usize {
         let _ = writeln!(s, "    mov.f32 %f{}, 0fFF7FFFFF;\n    mov.f32 %f{}, 0f00000000;", m_base + hi, l_base + hi);
         for e in 0..elems {
@@ -999,14 +1025,33 @@ GB_LOOP:
             "    add.u32 %r22, %r12, %r21;\n\
     add.u32 %r22, %r22, {hi};\n\
     shl.b32 %r22, %r22, {d_shift};\n\
-    add.u32 %r22, %r22, %r10;\n\
+    add.u32 %r22, %r22, %r33;\n\
     cvt.u64.u32 %rd5, %r22;\n\
     shl.b64 %rd5, %rd5, 2;\n\
     add.u64 %rd5, %rd1, %rd5;"
         );
-        for e in 0..elems {
-            let off = e * 32 * 4;
-            let _ = writeln!(s, "    ld.global.f32 %f{}, [%rd5+{off}];", q_base + hi * elems + e);
+        let q0 = q_base + hi * elems;
+        match elems {
+            2 => {
+                let _ = writeln!(s, "    ld.global.v2.f32 {{%f{q0}, %f{}}}, [%rd5];", q0 + 1);
+            }
+            4 => {
+                let _ = writeln!(s, "    ld.global.v4.f32 {{%f{q0}, %f{}, %f{}, %f{}}}, [%rd5];", q0 + 1, q0 + 2, q0 + 3);
+            }
+            _ => {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.v4.f32 {{%f{q0}, %f{}, %f{}, %f{}}}, [%rd5];\n\
+    ld.global.v4.f32 {{%f{}, %f{}, %f{}, %f{}}}, [%rd5+16];",
+                    q0 + 1,
+                    q0 + 2,
+                    q0 + 3,
+                    q0 + 4,
+                    q0 + 5,
+                    q0 + 6,
+                    q0 + 7
+                );
+            }
         }
     }
 
@@ -1023,21 +1068,121 @@ K_LOOP:\n\
     add.u64 %rd8, %rd3, %rd6;"
     );
 
-    // Load K and V ONCE for all 4 GQA heads.
-    for e in 0..elems {
-        let off = e * 32 * (if f16 { 2 } else { 4 });
-        if f16 {
-            let _ = writeln!(
-                s,
-                "    ld.global.u16 %h1, [%rd7+{off}];\n\
+    // Load K and V ONCE for all 4 GQA heads with coalesced vectorized loads.
+    if f16 {
+        match elems {
+            2 => {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.b32 %r34, [%rd7];\n\
+    mov.b32 {{%h1, %h2}}, %r34;\n\
+    cvt.f32.f16 %f{k_base}, %h1;\n\
+    cvt.f32.f16 %f{}, %h2;\n\
+    ld.global.b32 %r35, [%rd8];\n\
+    mov.b32 {{%h3, %h4}}, %r35;\n\
+    cvt.f32.f16 %f{v_base}, %h3;\n\
+    cvt.f32.f16 %f{}, %h4;",
+                    k_base + 1,
+                    v_base + 1
+                );
+            }
+            4 => {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.v2.b32 {{%r34, %r35}}, [%rd7];\n\
+    mov.b32 {{%h1, %h2}}, %r34;\n\
+    mov.b32 {{%h3, %h4}}, %r35;\n\
+    cvt.f32.f16 %f{k_base}, %h1;\n\
+    cvt.f32.f16 %f{}, %h2;\n\
+    cvt.f32.f16 %f{}, %h3;\n\
+    cvt.f32.f16 %f{}, %h4;\n\
+    ld.global.v2.b32 {{%r36, %r37}}, [%rd8];\n\
+    mov.b32 {{%h5, %h6}}, %r36;\n\
+    mov.b32 {{%h7, %h8}}, %r37;\n\
+    cvt.f32.f16 %f{v_base}, %h5;\n\
+    cvt.f32.f16 %f{}, %h6;\n\
+    cvt.f32.f16 %f{}, %h7;\n\
+    cvt.f32.f16 %f{}, %h8;",
+                    k_base + 1,
+                    k_base + 2,
+                    k_base + 3,
+                    v_base + 1,
+                    v_base + 2,
+                    v_base + 3
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.v4.b32 {{%r34, %r35, %r36, %r37}}, [%rd7];\n\
+    ld.global.v4.b32 {{%r38, %r39, %r40, %r41}}, [%rd8];"
+                );
+                for w in 0..4usize {
+                    let kr = 34 + w;
+                    let vr = 38 + w;
+                    let _ = writeln!(
+                        s,
+                        "    mov.b32 {{%h1, %h2}}, %r{kr};\n\
     cvt.f32.f16 %f{}, %h1;\n\
-    ld.global.u16 %h2, [%rd8+{off}];\n\
-    cvt.f32.f16 %f{}, %h2;",
-                k_base + e,
-                v_base + e
-            );
-        } else {
-            let _ = writeln!(s, "    ld.global.f32 %f{}, [%rd7+{off}];\n    ld.global.f32 %f{}, [%rd8+{off}];", k_base + e, v_base + e);
+    cvt.f32.f16 %f{}, %h2;\n\
+    mov.b32 {{%h3, %h4}}, %r{vr};\n\
+    cvt.f32.f16 %f{}, %h3;\n\
+    cvt.f32.f16 %f{}, %h4;",
+                        k_base + w * 2,
+                        k_base + w * 2 + 1,
+                        v_base + w * 2,
+                        v_base + w * 2 + 1
+                    );
+                }
+            }
+        }
+    } else {
+        match elems {
+            2 => {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.v2.f32 {{%f{k_base}, %f{}}}, [%rd7];\n\
+    ld.global.v2.f32 {{%f{v_base}, %f{}}}, [%rd8];",
+                    k_base + 1,
+                    v_base + 1
+                );
+            }
+            4 => {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.v4.f32 {{%f{k_base}, %f{}, %f{}, %f{}}}, [%rd7];\n\
+    ld.global.v4.f32 {{%f{v_base}, %f{}, %f{}, %f{}}}, [%rd8];",
+                    k_base + 1,
+                    k_base + 2,
+                    k_base + 3,
+                    v_base + 1,
+                    v_base + 2,
+                    v_base + 3
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.v4.f32 {{%f{k_base}, %f{}, %f{}, %f{}}}, [%rd7];\n\
+    ld.global.v4.f32 {{%f{}, %f{}, %f{}, %f{}}}, [%rd7+16];\n\
+    ld.global.v4.f32 {{%f{v_base}, %f{}, %f{}, %f{}}}, [%rd8];\n\
+    ld.global.v4.f32 {{%f{}, %f{}, %f{}, %f{}}}, [%rd8+16];",
+                    k_base + 1,
+                    k_base + 2,
+                    k_base + 3,
+                    k_base + 4,
+                    k_base + 5,
+                    k_base + 6,
+                    k_base + 7,
+                    v_base + 1,
+                    v_base + 2,
+                    v_base + 3,
+                    v_base + 4,
+                    v_base + 5,
+                    v_base + 6,
+                    v_base + 7
+                );
+            }
         }
     }
 
@@ -1092,7 +1237,7 @@ K_DONE:
 "#,
     );
 
-    // Store each warp's partial (m, l, O[d_e]) into smem[(hi * 4 + warp_id) * rec_f32].
+    // Store each warp's partial (m, l, O[lane * elems + e]) into smem[(hi * 4 + warp_id) * rec_f32].
     for hi in 0..4usize {
         let base_slot = (hi * 4) as u32;
         let o0 = o_base + hi * elems;
@@ -1107,13 +1252,13 @@ K_DONE:
     setp.eq.u32 %p2, %r10, 0;\n\
     @%p2 st.f32 [%rd11], %f{mf};\n\
     @%p2 st.f32 [%rd11+4], %f{lf};\n\
-    shl.b32 %r28, %r10, 2;\n\
+    shl.b32 %r28, %r33, 2;\n\
     add.u32 %r28, %r28, 8;\n\
     cvt.u64.u32 %rd12, %r28;\n\
     add.u64 %rd11, %rd11, %rd12;"
         );
         for e in 0..elems {
-            let off = e * 32 * 4;
+            let off = e * 4;
             let _ = writeln!(s, "    st.f32 [%rd11+{off}], %f{};", o0 + e);
         }
     }
@@ -1147,7 +1292,7 @@ K_DONE:
         for e in 0..elems {
             let _ = writeln!(s, "    mov.f32 %f{}, 0f00000000;", o_base + e);
         }
-        let _ = writeln!(s, "    shl.b32 %r29, %r10, 2;\n    add.u32 %r29, %r29, 8;\n    cvt.u64.u32 %rd13, %r29;");
+        let _ = writeln!(s, "    shl.b32 %r29, %r33, 2;\n    add.u32 %r29, %r29, 8;\n    cvt.u64.u32 %rd13, %r29;");
         for w in 0..4u32 {
             let w_off = slot0 + w * rec_bytes;
             let _ = writeln!(
@@ -1164,7 +1309,7 @@ K_DONE:
                 w_off + 4
             );
             for e in 0..elems {
-                let off = w_off + (e as u32) * 32 * 4;
+                let off = w_off + (e as u32) * 4;
                 let _ = writeln!(
                     s,
                     "    ld.f32 %f{t_acc}, [%rd14+{off}];\n    fma.rn.f32 %f{}, %f{t_acc}, %f{t_alpha}, %f{};",
@@ -1177,8 +1322,7 @@ K_DONE:
             s,
             "    add.u32 %r30, %r12, %r21;\n\
     add.u32 %r30, %r30, {hi};\n\
-    shl.b32 %r30, %r30, 3;\n\
-    add.u32 %r30, %r30, %r7;\n\
+    mad.lo.u32 %r30, %r30, %r31, %r7;\n\
     mul.wide.u32 %rd15, %r30, {rec_bytes};\n\
     add.u64 %rd15, %rd4, %rd15;\n\
     setp.eq.u32 %p3, %r10, 0;\n\
@@ -1187,7 +1331,7 @@ K_DONE:
     add.u64 %rd15, %rd15, %rd13;"
         );
         for e in 0..elems {
-            let off = e * 32 * 4;
+            let off = e * 4;
             let _ = writeln!(s, "    st.global.f32 [%rd15+{off}], %f{};", o_base + e);
         }
     }
@@ -1205,13 +1349,14 @@ ALL_DONE:
     s
 }
 
-/// Reduces `SPLIT_K = 8` partial `(m, l, O)` records per head into `out[n_head * head_dim]`.
+/// Reduces runtime `split_k` partial `(m, l, O)` records per head into `out[n_head * head_dim]`.
 fn gqa_decode_reduce_ptx(head_dim: u32) -> String {
     use std::fmt::Write as _;
     debug_assert!(matches!(head_dim, 64 | 128 | 256));
     let elems = (head_dim / 32) as usize;
     let rec_bytes = (head_dim + 2) * 4;
     let d_shift = head_dim.trailing_zeros();
+    let e_shift = (elems as u32).trailing_zeros();
     let entry = format!("gqa_decode_reduce_d{head_dim}");
     let o_base = 1usize;
     let f_mmax = o_base + elems;
@@ -1230,24 +1375,27 @@ fn gqa_decode_reduce_ptx(head_dim: u32) -> String {
 
 .visible .entry {entry}(
     .param .u64 ppartial,
-    .param .u64 pout
+    .param .u64 pout,
+    .param .u32 psplit_k
 )
 {{
     .reg .pred %p<4>;
-    .reg .b32 %r<10>;
-    .reg .b64 %rd<8>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<10>;
     .reg .f32 %f<{f_count}>;
 
     ld.param.u64 %rd1, [ppartial];
     ld.param.u64 %rd2, [pout];
+    ld.param.u32 %r6, [psplit_k];
     mov.u32 %r1, %ctaid.x;        // head
     mov.u32 %r2, %tid.x;          // lane (0..31)
+    shl.b32 %r7, %r2, {e_shift};  // lane_elem = lane * elems
 
-    shl.b32 %r3, %r1, 3;          // head * SPLIT_K
+    mul.lo.u32 %r3, %r1, %r6;     // head * split_k
     mul.wide.u32 %rd3, %r3, {rec_bytes};
     add.u64 %rd3, %rd1, %rd3;     // partial base for head
 
-    shl.b32 %r4, %r2, 2;
+    shl.b32 %r4, %r7, 2;
     add.u32 %r4, %r4, 8;
     cvt.u64.u32 %rd4, %r4;
     add.u64 %rd4, %rd3, %rd4;     // partial O base for lane
@@ -1258,48 +1406,62 @@ fn gqa_decode_reduce_ptx(head_dim: u32) -> String {
     for e in 0..elems {
         let _ = writeln!(s, "    mov.f32 %f{}, 0f00000000;", o_base + e);
     }
-    for sp in 0..DECODE_SPLIT_K {
-        let off = sp * rec_bytes;
-        let _ = writeln!(s, "    ld.global.f32 %f{f_acc}, [%rd3+{off}];\n    max.f32 %f{f_mmax}, %f{f_mmax}, %f{f_acc};");
-    }
-    for sp in 0..DECODE_SPLIT_K {
-        let off = sp * rec_bytes;
-        let _ = writeln!(
-            s,
-            "    ld.global.f32 %f{f_acc}, [%rd3+{off}];\n\
-    setp.gt.f32 %p1, %f{f_acc}, 0fF149F2CA;\n\
+    let _ = writeln!(
+        s,
+        "    mov.u32 %r8, 0;\n\
+    mov.u64 %rd6, %rd3;\n\
+MAX_SP:\n\
+    setp.ge.u32 %p1, %r8, %r6;\n\
+    @%p1 bra MAX_SP_DONE;\n\
+    ld.global.f32 %f{f_acc}, [%rd6];\n\
+    max.f32 %f{f_mmax}, %f{f_mmax}, %f{f_acc};\n\
+    add.u64 %rd6, %rd6, {rec_bytes};\n\
+    add.u32 %r8, %r8, 1;\n\
+    bra MAX_SP;\n\
+MAX_SP_DONE:\n\
+    mov.u32 %r8, 0;\n\
+    mov.u64 %rd6, %rd3;\n\
+    mov.u64 %rd7, %rd4;\n\
+COMB_SP:\n\
+    setp.ge.u32 %p1, %r8, %r6;\n\
+    @%p1 bra COMB_SP_DONE;\n\
+    ld.global.f32 %f{f_acc}, [%rd6];\n\
+    setp.gt.f32 %p2, %f{f_acc}, 0fF149F2CA;\n\
     sub.f32 %f{f_diff}, %f{f_acc}, %f{f_mmax};\n\
     mul.f32 %f{f_diff}, %f{f_diff}, {LOG2E_HEX};\n\
     ex2.approx.f32 %f{f_alpha}, %f{f_diff};\n\
-    selp.f32 %f{f_alpha}, %f{f_alpha}, 0f00000000, %p1;\n\
-    ld.global.f32 %f{f_acc}, [%rd3+{}];\n\
-    fma.rn.f32 %f{f_l}, %f{f_acc}, %f{f_alpha}, %f{f_l};",
-            off + 4
+    selp.f32 %f{f_alpha}, %f{f_alpha}, 0f00000000, %p2;\n\
+    ld.global.f32 %f{f_acc}, [%rd6+4];\n\
+    fma.rn.f32 %f{f_l}, %f{f_acc}, %f{f_alpha}, %f{f_l};"
+    );
+    for e in 0..elems {
+        let o_off = (e as u32) * 4;
+        let _ = writeln!(
+            s,
+            "    ld.global.f32 %f{f_acc}, [%rd7+{o_off}];\n    fma.rn.f32 %f{}, %f{f_acc}, %f{f_alpha}, %f{};",
+            o_base + e,
+            o_base + e
         );
-        for e in 0..elems {
-            let o_off = off + (e as u32) * 32 * 4;
-            let _ = writeln!(
-                s,
-                "    ld.global.f32 %f{f_acc}, [%rd4+{o_off}];\n    fma.rn.f32 %f{}, %f{f_acc}, %f{f_alpha}, %f{};",
-                o_base + e,
-                o_base + e
-            );
-        }
     }
     let _ = writeln!(
         s,
-        "    setp.gt.f32 %p2, %f{f_l}, 0f00000000;\n\
+        "    add.u64 %rd6, %rd6, {rec_bytes};\n\
+    add.u64 %rd7, %rd7, {rec_bytes};\n\
+    add.u32 %r8, %r8, 1;\n\
+    bra COMB_SP;\n\
+COMB_SP_DONE:\n\
+    setp.gt.f32 %p2, %f{f_l}, 0f00000000;\n\
     selp.f32 %f{f_alpha}, %f{f_l}, 0f3F800000, %p2;\n\
     rcp.rn.f32 %f{f_alpha}, %f{f_alpha};\n\
     @!%p2 mov.f32 %f{f_alpha}, 0f00000000;\n\
     shl.b32 %r5, %r1, {d_shift};\n\
-    add.u32 %r5, %r5, %r2;\n\
+    add.u32 %r5, %r5, %r7;\n\
     cvt.u64.u32 %rd5, %r5;\n\
     shl.b64 %rd5, %rd5, 2;\n\
     add.u64 %rd5, %rd2, %rd5;"
     );
     for e in 0..elems {
-        let off = e * 32 * 4;
+        let off = e * 4;
         let _ = writeln!(s, "    mul.f32 %f{f_diff}, %f{}, %f{f_alpha};\n    st.global.f32 [%rd5+{off}], %f{f_diff};", o_base + e);
     }
     s.push_str("    ret;\n}\n");
@@ -2367,15 +2529,34 @@ impl AttentionOps {
         p: AttnParams,
         f16: bool,
     ) -> Result<(), String> {
+        let split_k = decode_split_k(p.n_head_kv, if dpos { p.n_ctx } else { pos_or_dpos as u32 }, dpos);
+        self.launch_gqa_decode_pack_with_split(stream, q, k_cache, v_cache, out, pos_or_dpos, dpos, p, f16, split_k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_gqa_decode_pack_with_split(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        pos_or_dpos: u64,
+        dpos: bool,
+        p: AttnParams,
+        f16: bool,
+        split_k: u32,
+    ) -> Result<(), String> {
         let rec_bytes = (p.head_dim as usize + 2) * 4;
-        let need = (p.n_head as usize).saturating_mul(DECODE_SPLIT_K as usize).saturating_mul(rec_bytes);
+        let need = (p.n_head as usize).saturating_mul(DECODE_SPLIT_K_MAX as usize).saturating_mul(rec_bytes);
         let partial = self.ensure_decode_scratch(need)?;
         let (mut q, mut kc, mut vc, mut pt) = (q, k_cache, v_cache, partial);
         let (mut nh, mut nhkv, mut sc, mut win) = (p.n_head, p.n_head_kv, p.attn_scale, p.window);
+        let (mut sk, mut sk_shift) = (split_k, split_k.trailing_zeros());
         let mut pos_u32 = pos_or_dpos as u32;
         let mut dpos_u64 = pos_or_dpos;
         let pos_ptr: *mut c_void = if dpos { std::ptr::from_mut(&mut dpos_u64).cast() } else { std::ptr::from_mut(&mut pos_u32).cast() };
-        let mut params: [*mut c_void; 9] = [
+        let mut params: [*mut c_void; 11] = [
             std::ptr::from_mut(&mut q).cast(),
             std::ptr::from_mut(&mut kc).cast(),
             std::ptr::from_mut(&mut vc).cast(),
@@ -2385,6 +2566,8 @@ impl AttentionOps {
             pos_ptr,
             std::ptr::from_mut(&mut sc).cast(),
             std::ptr::from_mut(&mut win).cast(),
+            std::ptr::from_mut(&mut sk).cast(),
+            std::ptr::from_mut(&mut sk_shift).cast(),
         ];
         let (f_split, f_red) = match (f16, dpos, p.head_dim) {
             (false, false, 64) => (self.gqa_dec_f32_pos_d64, self.gqa_dec_reduce_d64),
@@ -2405,7 +2588,7 @@ impl AttentionOps {
         if (self.api.launch)(
             f_split,
             p.n_head_kv,
-            DECODE_SPLIT_K,
+            split_k,
             1,
             DECODE_WARPS * 32,
             1,
@@ -2419,7 +2602,8 @@ impl AttentionOps {
             return Err("gqa_decode_split launch failed".into());
         }
         let mut out_p = out;
-        let mut rparams: [*mut c_void; 2] = [std::ptr::from_mut(&mut pt).cast(), std::ptr::from_mut(&mut out_p).cast()];
+        let mut rparams: [*mut c_void; 3] =
+            [std::ptr::from_mut(&mut pt).cast(), std::ptr::from_mut(&mut out_p).cast(), std::ptr::from_mut(&mut sk).cast()];
         if (self.api.launch)(f_red, p.n_head, 1, 1, 32, 1, 1, 0, stream.raw(), rparams.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("gqa_decode_reduce launch failed".into());
         }
@@ -3677,6 +3861,12 @@ mod tests {
                     seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                     ((seed >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
                 };
+                assert_eq!(decode_split_k(8, 128, false), 8);
+                assert_eq!(decode_split_k(8, 512, false), 16);
+                assert_eq!(decode_split_k(8, 2048, false), 32);
+                assert_eq!(decode_split_k(1, 128, false), 32);
+                assert_eq!(decode_split_k(1, 64, true), 32);
+                assert_eq!(decode_split_k(8, 2048, true), 32);
                 for &(f16, d, g, n_head_kv, pos, window) in &[
                     (false, 64usize, 4usize, 8usize, 1usize, 0u32),
                     (true, 64, 4, 8, 33, 0),
@@ -3684,6 +3874,10 @@ mod tests {
                     (true, 64, 8, 2, 1025, 128),
                     (false, 128, 4, 2, 33, 0),
                     (true, 128, 4, 2, 512, 64),
+                    (false, 256, 4, 1, 1, 0),
+                    (true, 256, 4, 1, 512, 0),
+                    (false, 256, 4, 1, 2048, 0),
+                    (true, 256, 4, 1, 4096, 512),
                 ] {
                     let n_head = n_head_kv * g;
                     let (qd, kvd) = (n_head * d, n_head_kv * d);
@@ -3715,16 +3909,22 @@ mod tests {
                         window,
                         gated: false,
                     };
-                    ops.launch_gqa_decode_pack(&stream, dq, kc, vc, d_out, pos as u64, false, params, f16).unwrap();
                     ops.launch_gqa_scalar_ref(&stream, dq, kc, vc, d_ref, params, f16).unwrap();
-                    let mut got = vec![0f32; qd];
                     let mut want = vec![0f32; qd];
-                    stream.dtoh_async(as_bytes_mut(&mut got), d_out).unwrap();
                     stream.dtoh_async(as_bytes_mut(&mut want), d_ref).unwrap();
                     stream.sync().unwrap();
-                    let max_err = got.iter().zip(&want).fold(0f32, |m, (&a, &b)| m.max((a - b).abs()));
-                    let tol = if f16 { 2e-3 } else { 5e-4 };
-                    assert!(max_err < tol, "decode_pack f16={f16} d={d} g={g} pos={pos} win={window}: max_err={max_err} (tol={tol})");
+                    for sk in [8u32, 16, 32] {
+                        ops.launch_gqa_decode_pack_with_split(&stream, dq, kc, vc, d_out, pos as u64, false, params, f16, sk).unwrap();
+                        let mut got = vec![0f32; qd];
+                        stream.dtoh_async(as_bytes_mut(&mut got), d_out).unwrap();
+                        stream.sync().unwrap();
+                        let max_err = got.iter().zip(&want).fold(0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                        let tol = if f16 { 2e-3 } else { 5e-4 };
+                        assert!(
+                            max_err < tol,
+                            "decode_pack f16={f16} d={d} g={g} pos={pos} win={window} sk={sk}: max_err={max_err} (tol={tol})"
+                        );
+                    }
                     pool.reset();
                 }
 
