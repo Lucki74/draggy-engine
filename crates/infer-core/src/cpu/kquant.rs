@@ -194,16 +194,18 @@ impl Kernel {
                     };
                 }
             }};
-            (@pick panel_512, $left:ident, $p:ident, $a:ident, $row:ident, $out:ident, $($sub:tt),*) => {
+            (@pick panel_256, $left:ident, $p:ident, $a:ident, $row:ident, $out:ident, $($sub:tt),*) => {
                 match $left {
-                    8.. => { panel_512::<8, $($sub),*>($p, $a, $row, $out); 8 }
-                    4.. => { panel_512::<4, $($sub),*>($p, $a, $row, $out); 4 }
-                    2.. => { panel_512::<2, $($sub),*>($p, $a, $row, $out); 2 }
-                    _ => { panel_512::<1, $($sub),*>($p, $a, $row, $out); 1 }
+                    4.. => { panel_256::<4, $($sub),*>($p, $a, $row, $out); 4 }
+                    2.. => { panel_256::<2, $($sub),*>($p, $a, $row, $out); 2 }
+                    _ => { panel_256::<1, $($sub),*>($p, $a, $row, $out); 1 }
                 }
             };
+            // The other kernels multiply and add up in one instruction, which waits for its own last result. Eight
+            // rows give the processor enough of them to work on side by side.
             (@pick $f:ident, $left:ident, $p:ident, $a:ident, $row:ident, $out:ident, $($sub:tt),*) => {
                 match $left {
+                    8.. => { $f::<8, $($sub),*>($p, $a, $row, $out); 8 }
                     4.. => { $f::<4, $($sub),*>($p, $a, $row, $out); 4 }
                     2.. => { $f::<2, $($sub),*>($p, $a, $row, $out); 2 }
                     _ => { $f::<1, $($sub),*>($p, $a, $row, $out); 1 }
