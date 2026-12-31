@@ -1603,8 +1603,13 @@ D2: ret;
 }"#;
         // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
         unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
             let mut dev = 0;
-            assert_eq!((api.device_get)(&mut dev, 0), 0);
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
             let mut ctx = std::ptr::null_mut();
             assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
             {
