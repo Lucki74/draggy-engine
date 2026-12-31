@@ -123,6 +123,49 @@ pub fn ptx_module_64_with(ty: GgmlType, half_sums: bool) -> Option<String> {
 }
 
 fn emit_mma_loop(s: &mut String, n_tiles: usize, half_sums: bool) {
+    if half_sums {
+        let b_pair = ["{%r48, %r49}", "{%r54, %r55}"];
+        for kk in 0..2usize {
+            let k_b = kk * 32;
+            let b0_off = SMEM_B_OFF + k_b;
+            let _ = writeln!(
+                s,
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r44, %r45, %r46, %r47}}, [%rd21+{k_b}];\n\
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r50, %r51, %r52, %r53}}, [%rd21+{}];\n\
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {}, [%rd22+{b0_off}];",
+                1280 + k_b,
+                b_pair[0],
+            );
+            for nt in 0..n_tiles {
+                let cur_b = b_pair[nt & 1];
+                if nt + 1 < n_tiles {
+                    let nxt_b = b_pair[(nt + 1) & 1];
+                    let nxt_off = SMEM_B_OFF + (nt + 1) * 640 + k_b;
+                    let _ = writeln!(s, "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {nxt_b}, [%rd22+{nxt_off}];");
+                }
+                let h0 = nt * 2 + 1;
+                let h1 = (n_tiles + nt) * 2 + 1;
+                let _ = writeln!(
+                    s,
+                    "    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
+        {{%rh{h0}, %rh{}}},\n\
+        {{%r44, %r45, %r46, %r47}},\n\
+        {cur_b},\n\
+        {{%rh{h0}, %rh{}}};\n\
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
+        {{%rh{h1}, %rh{}}},\n\
+        {{%r50, %r51, %r52, %r53}},\n\
+        {cur_b},\n\
+        {{%rh{h1}, %rh{}}};",
+                    h0 + 1,
+                    h0 + 1,
+                    h1 + 1,
+                    h1 + 1,
+                );
+            }
+        }
+        return;
+    }
     for kk in 0..2usize {
         let k_b = kk * 32;
         let _ = writeln!(
@@ -133,33 +176,11 @@ fn emit_mma_loop(s: &mut String, n_tiles: usize, half_sums: bool) {
         );
         for nt in 0..n_tiles {
             let b_off = SMEM_B_OFF + nt * 640 + k_b;
-            if half_sums {
-                let h0 = nt * 2 + 1;
-                let h1 = (n_tiles + nt) * 2 + 1;
-                let _ = writeln!(
-                    s,
-                    "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%r48, %r49}}, [%rd22+{b_off}];\n\
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
-        {{%rh{h0}, %rh{}}},\n\
-        {{%r44, %r45, %r46, %r47}},\n\
-        {{%r48, %r49}},\n\
-        {{%rh{h0}, %rh{}}};\n\
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
-        {{%rh{h1}, %rh{}}},\n\
-        {{%r50, %r51, %r52, %r53}},\n\
-        {{%r48, %r49}},\n\
-        {{%rh{h1}, %rh{}}};",
-                    h0 + 1,
-                    h0 + 1,
-                    h1 + 1,
-                    h1 + 1,
-                );
-            } else {
-                let acc0 = nt * 4 + 1;
-                let acc1 = (n_tiles + nt) * 4 + 1;
-                let _ = writeln!(
-                    s,
-                    "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%r48, %r49}}, [%rd22+{b_off}];\n\
+            let acc0 = nt * 4 + 1;
+            let acc1 = (n_tiles + nt) * 4 + 1;
+            let _ = writeln!(
+                s,
+                "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%r48, %r49}}, [%rd22+{b_off}];\n\
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n\
         {{%f{acc0}, %f{}, %f{}, %f{}}},\n\
         {{%r44, %r45, %r46, %r47}},\n\
@@ -170,37 +191,119 @@ fn emit_mma_loop(s: &mut String, n_tiles: usize, half_sums: bool) {
         {{%r50, %r51, %r52, %r53}},\n\
         {{%r48, %r49}},\n\
         {{%f{acc1}, %f{}, %f{}, %f{}}};",
-                    acc0 + 1,
-                    acc0 + 2,
-                    acc0 + 3,
-                    acc0 + 1,
-                    acc0 + 2,
-                    acc0 + 3,
-                    acc1 + 1,
-                    acc1 + 2,
-                    acc1 + 3,
-                    acc1 + 1,
-                    acc1 + 2,
-                    acc1 + 3,
+                acc0 + 1,
+                acc0 + 2,
+                acc0 + 3,
+                acc0 + 1,
+                acc0 + 2,
+                acc0 + 3,
+                acc1 + 1,
+                acc1 + 2,
+                acc1 + 3,
+                acc1 + 1,
+                acc1 + 2,
+                acc1 + 3,
+            );
+        }
+    }
+}
+
+fn emit_epilogue(s: &mut String, n_tiles: usize, half_sums: bool) {
+    for mt in 0..2usize {
+        let mr = mt * 16;
+        let _ = writeln!(
+            s,
+            "    add.u32 %r40, %r11, %r27;\n\
+    add.u32 %r40, %r40, {mr};\n\
+    add.u32 %r41, %r40, 8;\n\
+    setp.lt.u32 %p2, %r40, %r1;\n\
+    setp.lt.u32 %p3, %r41, %r1;\n\
+    cvt.u64.u32 %rd12, %r40;"
+        );
+        for nt in 0..n_tiles {
+            let off_t = nt * 8;
+            if half_sums {
+                let h0 = (mt * n_tiles + nt) * 2 + 1;
+                let h1 = h0 + 1;
+                let _ = writeln!(
+                    s,
+                    "    mov.b32 {{%h2, %h3}}, %rh{h0};\n\
+    cvt.f32.f16 %f1, %h2;\n\
+    cvt.f32.f16 %f2, %h3;\n\
+    mov.b32 {{%h2, %h3}}, %rh{h1};\n\
+    cvt.f32.f16 %f3, %h2;\n\
+    cvt.f32.f16 %f4, %h3;\n\
+    add.u32 %r43, %r42, {off_t};\n\
+    add.u32 %r44, %r43, 1;\n\
+    setp.lt.u32 %p4, %r43, %r3;\n\
+    setp.lt.u32 %p5, %r44, %r3;\n\
+    mul.wide.u32 %rd13, %r43, %r1;\n\
+    add.u64 %rd14, %rd13, %rd12;\n\
+    shl.b64 %rd14, %rd14, 2;\n\
+    add.u64 %rd14, %rd3, %rd14;\n\
+    and.pred %p1, %p2, %p4;\n\
+    @%p1 st.global.f32 [%rd14], %f1;\n\
+    and.pred %p1, %p3, %p4;\n\
+    @%p1 st.global.f32 [%rd14+32], %f3;\n\
+    mul.wide.u32 %rd15, %r44, %r1;\n\
+    add.u64 %rd16, %rd15, %rd12;\n\
+    shl.b64 %rd16, %rd16, 2;\n\
+    add.u64 %rd16, %rd3, %rd16;\n\
+    and.pred %p1, %p2, %p5;\n\
+    @%p1 st.global.f32 [%rd16], %f2;\n\
+    and.pred %p1, %p3, %p5;\n\
+    @%p1 st.global.f32 [%rd16+32], %f4;"
+                );
+            } else {
+                let a0 = (mt * n_tiles + nt) * 4 + 1;
+                let a1 = a0 + 1;
+                let a2 = a0 + 2;
+                let a3 = a0 + 3;
+                let _ = writeln!(
+                    s,
+                    "    add.u32 %r43, %r42, {off_t};\n\
+    add.u32 %r44, %r43, 1;\n\
+    setp.lt.u32 %p4, %r43, %r3;\n\
+    setp.lt.u32 %p5, %r44, %r3;\n\
+    mul.wide.u32 %rd13, %r43, %r1;\n\
+    add.u64 %rd14, %rd13, %rd12;\n\
+    shl.b64 %rd14, %rd14, 2;\n\
+    add.u64 %rd14, %rd3, %rd14;\n\
+    and.pred %p1, %p2, %p4;\n\
+    @%p1 st.global.f32 [%rd14], %f{a0};\n\
+    and.pred %p1, %p3, %p4;\n\
+    @%p1 st.global.f32 [%rd14+32], %f{a2};\n\
+    mul.wide.u32 %rd15, %r44, %r1;\n\
+    add.u64 %rd16, %rd15, %rd12;\n\
+    shl.b64 %rd16, %rd16, 2;\n\
+    add.u64 %rd16, %rd3, %rd16;\n\
+    and.pred %p1, %p2, %p5;\n\
+    @%p1 st.global.f32 [%rd16], %f{a1};\n\
+    and.pred %p1, %p3, %p5;\n\
+    @%p1 st.global.f32 [%rd16+32], %f{a3};"
                 );
             }
         }
     }
 }
 
-fn emit_half_fold(s: &mut String, n_acc_b32: usize) {
-    for i in 1..=n_acc_b32 {
-        let f0 = i * 2 - 1;
-        let f1 = i * 2;
-        let _ = writeln!(
-            s,
-            "    mov.b32 {{%h2, %h3}}, %rh{i};\n\
-    cvt.f32.f16 %f69, %h2;\n\
-    cvt.f32.f16 %f70, %h3;\n\
-    add.f32 %f{f0}, %f{f0}, %f69;\n\
-    add.f32 %f{f1}, %f{f1}, %f70;"
-        );
-    }
+fn emit_l2_swizzle(s: &mut String) {
+    s.push_str(
+        "    mov.u32 %r4, %ctaid.x;\n\
+    mov.u32 %r5, %ctaid.y;\n\
+    mov.u32 %r36, %nctaid.x;\n\
+    mov.u32 %r37, %nctaid.y;\n\
+    mad.lo.u32 %r38, %r5, %r36, %r4;\n\
+    shl.b32 %r39, %r37, 3;\n\
+    div.u32 %r40, %r38, %r39;\n\
+    rem.u32 %r41, %r38, %r39;\n\
+    shl.b32 %r40, %r40, 3;\n\
+    sub.u32 %r42, %r36, %r40;\n\
+    min.u32 %r42, %r42, 8;\n\
+    rem.u32 %r43, %r41, %r42;\n\
+    add.u32 %r4, %r40, %r43;\n\
+    div.u32 %r5, %r41, %r42;\n",
+    );
 }
 
 fn emit_sub_step(s: &mut String, sub: usize, bn128: bool, half_sums: bool) {
@@ -370,11 +473,12 @@ fn build_ptx_q4k_f16(bn128: bool, half_sums: bool) -> String {
     ld.param.u64 %rd3, [py];
     ld.param.u32 %r1, [prows];
     ld.param.u32 %r2, [pcols];
-    ld.param.u32 %r3, [pn];
-
-    mov.u32 %r4, %ctaid.x;
-    mov.u32 %r5, %ctaid.y;
-    mov.u32 %r6, %tid.x;          // 0..255
+    ld.param.u32 %r3, [pn];"#
+    );
+    emit_l2_swizzle(&mut s);
+    let _ = writeln!(
+        s,
+        r#"    mov.u32 %r6, %tid.x;          // 0..255
     shr.u32 %r7, %r6, 5;          // warp_id (0..7)
     and.b32 %r8, %r6, 31;         // lane (0..31)
     shr.u32 %r9, %r8, 2;          // groupID (0..7)
@@ -476,8 +580,14 @@ fn build_ptx_q4k_f16(bn128: bool, half_sums: bool) -> String {
     mov.b32 %r60, 0x64006400;"#
     );
 
-    for i in 1..=n_acc {
-        let _ = writeln!(s, "    mov.f32 %f{i}, 0f00000000;");
+    if half_sums {
+        for i in 1..=n_acc_b32 {
+            let _ = writeln!(s, "    mov.b32 %rh{i}, 0;");
+        }
+    } else {
+        for i in 1..=n_acc {
+            let _ = writeln!(s, "    mov.f32 %f{i}, 0f00000000;");
+        }
     }
 
     s.push_str(
@@ -494,16 +604,8 @@ SUPER_LOOP:\n\
     cvt.f32.f16 %f66, %h2;\n",
     );
 
-    if half_sums {
-        for i in 1..=n_acc_b32 {
-            let _ = writeln!(s, "    mov.b32 %rh{i}, 0;");
-        }
-    }
     for sub in 0..8usize {
         emit_sub_step(&mut s, sub, bn128, half_sums);
-    }
-    if half_sums {
-        emit_half_fold(&mut s, n_acc_b32);
     }
 
     s.push_str(
@@ -518,48 +620,7 @@ K_DONE:\n\
     add.u32 %r42, %r12, %r42;\n",
     );
 
-    for mt in 0..2usize {
-        let mr = mt * 16;
-        let _ = writeln!(
-            s,
-            "    add.u32 %r40, %r11, %r27;\n\
-    add.u32 %r40, %r40, {mr};\n\
-    add.u32 %r41, %r40, 8;\n\
-    setp.lt.u32 %p2, %r40, %r1;\n\
-    setp.lt.u32 %p3, %r41, %r1;\n\
-    cvt.u64.u32 %rd12, %r40;"
-        );
-        for nt in 0..n_tiles {
-            let off_t = nt * 8;
-            let a0 = (mt * n_tiles + nt) * 4 + 1;
-            let a1 = a0 + 1;
-            let a2 = a0 + 2;
-            let a3 = a0 + 3;
-            let _ = writeln!(
-                s,
-                "    add.u32 %r43, %r42, {off_t};\n\
-    add.u32 %r44, %r43, 1;\n\
-    setp.lt.u32 %p4, %r43, %r3;\n\
-    setp.lt.u32 %p5, %r44, %r3;\n\
-    mul.wide.u32 %rd13, %r43, %r1;\n\
-    add.u64 %rd14, %rd13, %rd12;\n\
-    shl.b64 %rd14, %rd14, 2;\n\
-    add.u64 %rd14, %rd3, %rd14;\n\
-    and.pred %p1, %p2, %p4;\n\
-    @%p1 st.global.f32 [%rd14], %f{a0};\n\
-    and.pred %p1, %p3, %p4;\n\
-    @%p1 st.global.f32 [%rd14+32], %f{a2};\n\
-    mul.wide.u32 %rd15, %r44, %r1;\n\
-    add.u64 %rd16, %rd15, %rd12;\n\
-    shl.b64 %rd16, %rd16, 2;\n\
-    add.u64 %rd16, %rd3, %rd16;\n\
-    and.pred %p1, %p2, %p5;\n\
-    @%p1 st.global.f32 [%rd16], %f{a1};\n\
-    and.pred %p1, %p3, %p5;\n\
-    @%p1 st.global.f32 [%rd16+32], %f{a3};"
-            );
-        }
-    }
+    emit_epilogue(&mut s, n_tiles, half_sums);
 
     s.push_str("    ret;\n}\n");
     s
@@ -709,11 +770,12 @@ fn build_ptx_q6k_f16(bn128: bool, half_sums: bool) -> String {
     ld.param.u64 %rd3, [py];
     ld.param.u32 %r1, [prows];
     ld.param.u32 %r2, [pcols];
-    ld.param.u32 %r3, [pn];
-
-    mov.u32 %r4, %ctaid.x;
-    mov.u32 %r5, %ctaid.y;
-    mov.u32 %r6, %tid.x;          // 0..255
+    ld.param.u32 %r3, [pn];"#
+    );
+    emit_l2_swizzle(&mut s);
+    let _ = writeln!(
+        s,
+        r#"    mov.u32 %r6, %tid.x;          // 0..255
     shr.u32 %r7, %r6, 5;          // warp_id (0..7)
     and.b32 %r8, %r6, 31;         // lane (0..31)
     shr.u32 %r9, %r8, 2;          // groupID (0..7)
@@ -818,8 +880,14 @@ fn build_ptx_q6k_f16(bn128: bool, half_sums: bool) -> String {
     mov.b32 %r62, 0x64206420;     // f16x2(1056.0, 1056.0) -> (q|0x6400) - 0x6420 == q - 32"#
     );
 
-    for i in 1..=n_acc {
-        let _ = writeln!(s, "    mov.f32 %f{i}, 0f00000000;");
+    if half_sums {
+        for i in 1..=n_acc_b32 {
+            let _ = writeln!(s, "    mov.b32 %rh{i}, 0;");
+        }
+    } else {
+        for i in 1..=n_acc {
+            let _ = writeln!(s, "    mov.f32 %f{i}, 0f00000000;");
+        }
     }
 
     s.push_str(
@@ -831,11 +899,6 @@ SUPER_LOOP:\n\
     cvt.f32.f16 %f65, %h1;\n",
     );
 
-    if half_sums {
-        for i in 1..=n_acc_b32 {
-            let _ = writeln!(s, "    mov.b32 %rh{i}, 0;");
-        }
-    }
     // Associative K-order 0,2,1,3,4,6,5,7: hoist qh once per half and ql once per even/odd pair.
     for (sub, load_qh, load_ql) in [
         (0usize, true, true),
@@ -848,9 +911,6 @@ SUPER_LOOP:\n\
         (7, false, false),
     ] {
         emit_sub_step_q6k(&mut s, sub, bn128, half_sums, load_qh, load_ql);
-    }
-    if half_sums {
-        emit_half_fold(&mut s, n_acc_b32);
     }
 
     s.push_str(
@@ -866,48 +926,7 @@ K_DONE:\n\
     add.u32 %r42, %r12, %r42;\n",
     );
 
-    for mt in 0..2usize {
-        let mr = mt * 16;
-        let _ = writeln!(
-            s,
-            "    add.u32 %r40, %r11, %r27;\n\
-    add.u32 %r40, %r40, {mr};\n\
-    add.u32 %r41, %r40, 8;\n\
-    setp.lt.u32 %p2, %r40, %r1;\n\
-    setp.lt.u32 %p3, %r41, %r1;\n\
-    cvt.u64.u32 %rd12, %r40;"
-        );
-        for nt in 0..n_tiles {
-            let off_t = nt * 8;
-            let a0 = (mt * n_tiles + nt) * 4 + 1;
-            let a1 = a0 + 1;
-            let a2 = a0 + 2;
-            let a3 = a0 + 3;
-            let _ = writeln!(
-                s,
-                "    add.u32 %r43, %r42, {off_t};\n\
-    add.u32 %r44, %r43, 1;\n\
-    setp.lt.u32 %p4, %r43, %r3;\n\
-    setp.lt.u32 %p5, %r44, %r3;\n\
-    mul.wide.u32 %rd13, %r43, %r1;\n\
-    add.u64 %rd14, %rd13, %rd12;\n\
-    shl.b64 %rd14, %rd14, 2;\n\
-    add.u64 %rd14, %rd3, %rd14;\n\
-    and.pred %p1, %p2, %p4;\n\
-    @%p1 st.global.f32 [%rd14], %f{a0};\n\
-    and.pred %p1, %p3, %p4;\n\
-    @%p1 st.global.f32 [%rd14+32], %f{a2};\n\
-    mul.wide.u32 %rd15, %r44, %r1;\n\
-    add.u64 %rd16, %rd15, %rd12;\n\
-    shl.b64 %rd16, %rd16, 2;\n\
-    add.u64 %rd16, %rd3, %rd16;\n\
-    and.pred %p1, %p2, %p5;\n\
-    @%p1 st.global.f32 [%rd16], %f{a1};\n\
-    and.pred %p1, %p3, %p5;\n\
-    @%p1 st.global.f32 [%rd16+32], %f{a3};"
-            );
-        }
-    }
+    emit_epilogue(&mut s, n_tiles, half_sums);
 
     s.push_str("    ret;\n}\n");
     s
