@@ -77,7 +77,8 @@ pub struct ServeArgs {
     /// Type of the value cache, the same as for the keys [also -ctv]
     #[arg(long, default_value = "f16")]
     cache_type_v: String,
-    /// 0 keeps the model on the CPU. Anything else leaves the choice to --backend [also -ngl]
+    /// Layers for the GPU. 0 keeps the model on the CPU. Any other count, auto or all picks a GPU for the whole model,
+    /// unless --backend names one [also -ngl]
     #[arg(long, allow_hyphen_values = true)]
     pub n_gpu_layers: Option<String>,
     /// Worker threads (default: physical cores)
@@ -286,6 +287,17 @@ fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available:
     Ok(n_ctx)
 }
 
+/// llama-server's report of the layers on the GPU, which Draggy reads. llama.cpp counts the output layer as one more.
+fn offload_line(n_layer: usize, on_card: bool, none_of_those_asked_for: bool) -> Option<String> {
+    let total = n_layer + 1;
+    let layers = match (on_card, none_of_those_asked_for) {
+        (true, _) => total,
+        (false, true) => 0,
+        (false, false) => return None,
+    };
+    Some(format!("load_tensors: offloaded {layers}/{total} layers to GPU"))
+}
+
 /// Contexts below the largest are tried in multiples of this.
 const CTX_STEP: usize = 256;
 
@@ -401,10 +413,9 @@ impl Server {
         // One model marks its reasoning in one way, whichever template a request uses.
         let marks = [&renderer, &tool_renderer].into_iter().flatten().find_map(|r| Marks::of(r.template().source())).unwrap_or(&MARKS[0]);
         let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, tool_renderer, format: format.clone() };
-        if on_card {
-            // llama.cpp counts the output layer as one more.
-            let layers = model.hp.n_layer + 1;
-            say(format_args!("load_tensors: offloaded {layers}/{layers} layers to GPU"));
+        let no_gpu = crate::runs_on().is_some_and(|(name, _)| name == "cpu");
+        if let Some(line) = offload_line(model.hp.n_layer, on_card, no_gpu && crate::wants_gpu(args.n_gpu_layers.as_deref())) {
+            say(format_args!("{line}"));
         }
         say(format_args!("srv    load_model: model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
         let _ = self.loaded.set(loaded);
@@ -1048,6 +1059,13 @@ mod tests {
         assert_eq!(largest(700, room(300)).unwrap().0, 256);
         // Nothing has room, so the reason is the one for the context that was wanted.
         assert_eq!(largest(1000, room(0)).unwrap_err().message, "1000");
+    }
+
+    #[test]
+    fn the_layers_line_is_the_one_draggy_reads() {
+        assert_eq!(offload_line(30, true, false).unwrap(), "load_tensors: offloaded 31/31 layers to GPU");
+        assert_eq!(offload_line(30, false, true).unwrap(), "load_tensors: offloaded 0/31 layers to GPU");
+        assert_eq!(offload_line(30, false, false), None);
     }
 
     #[test]
