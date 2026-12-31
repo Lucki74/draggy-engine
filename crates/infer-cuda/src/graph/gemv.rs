@@ -12,6 +12,15 @@ use std::sync::{Arc, Mutex};
 /// Output rows computed per thread block (1 warp per row).
 pub const ROWS_PER_CTA: u32 = 4;
 
+/// Smaller CTA tiling for `rows <= 4096` to fill more SMs (`wo`, `down`).
+pub const ROWS_PER_CTA_SMALL: u32 = 2;
+
+const SMALL_ROWS_MAX: usize = 4096;
+
+fn to_rows_per_cta_2(src: &str) -> String {
+    src.replacen("shl.b32 %r7, %r3, 2;", "shl.b32 %r7, %r3, 1;", 1)
+}
+
 /// Returns `true` when `ty` has a vectorized multi-row `n = 1` GEMV kernel.
 pub fn supports(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0)
@@ -1608,8 +1617,8 @@ DONE:
 /// Lazily compiles and launches multi-row `n = 1` GEMV kernels.
 pub struct GemvFast {
     api: Arc<GraphApi>,
-    funcs: Mutex<HashMap<GgmlType, *mut c_void>>,
-    funcs_add: Mutex<HashMap<GgmlType, *mut c_void>>,
+    funcs: Mutex<HashMap<(GgmlType, u32), *mut c_void>>,
+    funcs_add: Mutex<HashMap<(GgmlType, u32), *mut c_void>>,
     gate_up_fn: Mutex<Option<*mut c_void>>,
     qkv_fn: Mutex<Option<*mut c_void>>,
     gate_up_q8_fn: Mutex<Option<*mut c_void>>,
@@ -1672,14 +1681,18 @@ impl GemvFast {
         if cols % k.be != 0 {
             return Err(format!("cols {cols} not divisible by block size {}", k.be));
         }
+        let rpt = if rows <= SMALL_ROWS_MAX { ROWS_PER_CTA_SMALL } else { ROWS_PER_CTA };
         let func = {
             let mut map = self.funcs.lock().map_err(|_| "gemv cache poisoned".to_string())?;
-            if let Some(&f) = map.get(&ty) {
+            if let Some(&f) = map.get(&(ty, rpt)) {
                 f
             } else {
-                let src = ptx_module(ty).ok_or_else(|| format!("no GemvFast PTX for {ty:?}"))?;
+                let mut src = ptx_module(ty).ok_or_else(|| format!("no GemvFast PTX for {ty:?}"))?;
+                if rpt == ROWS_PER_CTA_SMALL {
+                    src = to_rows_per_cta_2(&src);
+                }
                 let f = load_entry(&self.api, &src, "gemv")?;
-                map.insert(ty, f);
+                map.insert((ty, rpt), f);
                 f
             }
         };
@@ -1692,8 +1705,8 @@ impl GemvFast {
             std::ptr::from_mut(&mut rows_u).cast(),
             std::ptr::from_mut(&mut cols_u).cast(),
         ];
-        let gx = (rows as u32).div_ceil(ROWS_PER_CTA);
-        if (self.api.launch)(func, gx, 1, 1, ROWS_PER_CTA * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        let gx = (rows as u32).div_ceil(rpt);
+        if (self.api.launch)(func, gx, 1, 1, rpt * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err(format!("gemv launch failed for {ty:?}"));
         }
         Ok(())
@@ -1724,14 +1737,18 @@ impl GemvFast {
         if cols % k.be != 0 {
             return Err(format!("cols {cols} not divisible by block size {}", k.be));
         }
+        let rpt = if rows <= SMALL_ROWS_MAX { ROWS_PER_CTA_SMALL } else { ROWS_PER_CTA };
         let func = {
             let mut map = self.funcs_add.lock().map_err(|_| "gemv_add cache poisoned".to_string())?;
-            if let Some(&f) = map.get(&ty) {
+            if let Some(&f) = map.get(&(ty, rpt)) {
                 f
             } else {
-                let src = ptx_module_add(ty).ok_or_else(|| format!("no GemvFast add PTX for {ty:?}"))?;
+                let mut src = ptx_module_add(ty).ok_or_else(|| format!("no GemvFast add PTX for {ty:?}"))?;
+                if rpt == ROWS_PER_CTA_SMALL {
+                    src = to_rows_per_cta_2(&src);
+                }
                 let f = load_entry(&self.api, &src, "gemv_add")?;
-                map.insert(ty, f);
+                map.insert((ty, rpt), f);
                 f
             }
         };
@@ -1744,8 +1761,8 @@ impl GemvFast {
             std::ptr::from_mut(&mut rows_u).cast(),
             std::ptr::from_mut(&mut cols_u).cast(),
         ];
-        let gx = (rows as u32).div_ceil(ROWS_PER_CTA);
-        if (self.api.launch)(func, gx, 1, 1, ROWS_PER_CTA * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        let gx = (rows as u32).div_ceil(rpt);
+        if (self.api.launch)(func, gx, 1, 1, rpt * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err(format!("gemv_add launch failed for {ty:?}"));
         }
         Ok(())
