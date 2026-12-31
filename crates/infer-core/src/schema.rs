@@ -138,6 +138,30 @@ const SKIPPED: &[&str] = &[
     "uniqueItems",
 ];
 
+/// Whether a word says something about which values fit. Any other word is a note.
+fn narrows(word: &str) -> bool {
+    ["type", "const", "enum"].contains(&word) || SKIPPED.contains(&word)
+}
+
+/// Makes `known` ask for what `more` asks too. It stays one flat list, so that many parts do not nest deeply.
+fn require_both(known: &mut Value, more: &Value) {
+    let says_nothing =
+        |schema: &Value| *schema == Value::Bool(true) || schema.as_object().is_some_and(|words| !words.keys().any(|word| narrows(word)));
+    if known == more || says_nothing(more) {
+        return;
+    }
+    if says_nothing(known) {
+        *known = more.clone();
+    } else if let Some(Value::Array(parts)) =
+        known.as_object_mut().filter(|words| words.len() == 1).and_then(|words| words.get_mut("allOf"))
+    {
+        parts.push(more.clone());
+    } else {
+        let parts = Value::Array(vec![known.take(), more.clone()]);
+        *known = Value::Object(Map::from_iter([("allOf".into(), parts)]));
+    }
+}
+
 /// The words that are followed for a type.
 fn followed(kind: &str) -> &'static [&'static str] {
     match kind {
@@ -509,8 +533,7 @@ impl<'a> Rules<'a> {
     fn join(&mut self, whole: &mut Map<String, Value>, part: &Map<String, Value>) -> Result<()> {
         self.left.take(part.len(), 0)?;
         for (word, value) in part {
-            if !(["type", "const", "enum"].contains(&word.as_str()) || SKIPPED.contains(&word.as_str())) {
-                // A note.
+            if !narrows(word) {
                 continue;
             }
             let (parts, text) = weight(value);
@@ -519,7 +542,16 @@ impl<'a> Rules<'a> {
                 (None, _) => {
                     whole.insert(word.clone(), value.clone());
                 }
-                (Some(Value::Object(all)), Value::Object(more)) if word == "properties" => all.extend(more.clone()),
+                (Some(Value::Object(all)), Value::Object(more)) if word == "properties" => {
+                    for (name, property) in more {
+                        match all.get_mut(name) {
+                            Some(known) => require_both(known, property),
+                            None => {
+                                all.insert(name.clone(), property.clone());
+                            }
+                        }
+                    }
+                }
                 (Some(Value::Array(all)), Value::Array(more)) if word == "required" => all.extend(more.iter().cloned()),
                 (Some(known), _) if known == value => {}
                 _ => self.lack("allOf")?,
@@ -573,6 +605,12 @@ impl<'a> Rules<'a> {
                 if let Some(Value::Array(items)) = schema.get("prefixItems").or(schema.get("items")) {
                     let items = items.iter().map(|item| self.value(item)).collect::<Result<Vec<_>>>()?;
                     return Ok(self.rule(&format!("\"[\" space {} space \"]\"", items.join(" \",\" space "))));
+                }
+                if schema.get("items") == Some(&Value::Bool(false)) {
+                    if self.bounds(schema, "minItems", "maxItems")?.is_some_and(|(least, _)| least > 0) {
+                        return Err(invalid("'minItems' asks for items and 'items' allows none"));
+                    }
+                    return Ok(self.rule("\"[\" space \"]\""));
                 }
                 let item = schema.get("items").map_or(Ok("json-value".into()), |items| self.value(items))?;
                 let (least, most) = self.bounds(schema, "minItems", "maxItems")?.unwrap_or((0, None));
@@ -793,6 +831,17 @@ mod tests {
                 vec![r#"["a"]"#, r#"["a","b","c","d"]"#, r#"["","b"]"#, r#"["abcd","b"]"#],
             ),
             (json!({ "type": "array", "maxItems": 0 }), vec!["[]"], vec!["[1]"]),
+            (json!({ "type": "array", "items": false }), vec!["[]", "[ ]"], vec!["[1]", "[null]"]),
+            // A property that two parts describe has to fit both. A part with only a note or `true` adds nothing.
+            (
+                json!({ "allOf": [
+                    { "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"] },
+                    { "properties": { "a": { "minLength": 2 } } },
+                    { "properties": { "a": { "description": "d" } } },
+                    { "properties": { "a": true } }] }),
+                vec![r#"{"a":"xy"}"#],
+                vec![r#"{"a":"x"}"#, r#"{"a":12}"#, r#"{"a":"xy","a":"xy"}"#],
+            ),
             (list, vec![r#"{"v":1,"next":{"v":2,"next":null}}"#], vec![r#"{"v":1,"next":3}"#]),
             (
                 json!({ "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "string" }], "items": false }),
@@ -959,20 +1008,39 @@ mod tests {
     }
 
     #[test]
+    fn a_property_in_many_parts_does_not_nest() {
+        let part = |i: usize| {
+            let words = if i % 2 == 0 { json!({ "type": "string" }) } else { json!({ "minLength": 2 }) };
+            json!({ "properties": { "a": words } })
+        };
+        let parts: Vec<Value> = (0..1000).map(part).collect();
+        let g = grammar(&json!({ "allOf": parts })).unwrap();
+        assert!(takes(&g, r#"{"a":"xy"}"#) && !takes(&g, r#"{"a":"x"}"#));
+    }
+
+    #[test]
     fn what_llama_cpp_follows_is_refused_or_left_open() {
         for (schema, no) in [
             (json!({ "type": "string", "minLength": 9999 }), Some("1")),
             (json!({ "allOf": [{ "type": "string" }, { "type": "null" }] }), Some("1")),
             (json!({ "allOf": [{ "enum": [1, 2] }, { "enum": [2, 3] }] }), Some("3")),
+            (
+                json!({ "allOf": [{ "properties": { "a": { "type": "string" } } }, { "properties": { "a": { "type": "null" } } }] }),
+                Some(r#"{"a":1}"#),
+            ),
             (json!({ "$ref": "https://example.com/x" }), None),
         ] {
             assert_eq!(grammar(&schema).unwrap_err().code, Code::Unsupported, "{schema}");
             let (g, _) = open(&schema);
             assert!(no.map_or(takes(&g, "1"), |no| !takes(&g, no)), "{schema}\n{g}");
         }
-        for schema in
-            [json!(1), json!({ "type": "thing" }), json!({ "enum": [] }), json!({ "type": "array", "minItems": 2, "maxItems": 1 })]
-        {
+        for schema in [
+            json!(1),
+            json!({ "type": "thing" }),
+            json!({ "enum": [] }),
+            json!({ "type": "array", "minItems": 2, "maxItems": 1 }),
+            json!({ "type": "array", "items": false, "minItems": 1 }),
+        ] {
             assert_eq!(grammar(&schema).unwrap_err().code, Code::Invalid, "{schema}");
         }
         // References in a row, long enough to use up the stack.
