@@ -288,6 +288,7 @@ struct LoadedModel {
     f16_mma_glu: matmul_f16_mma::F16MmaMatmul,
     gemv_fused: gemv::GemvFast,
     use_fused_gemv: bool,
+    use_gemv_add: bool,
     use_fused_prefill_glu: bool,
     use_fused_rope: bool,
     n_embd: usize,
@@ -454,6 +455,7 @@ impl GraphDevice for CudaGraphDevice {
             let f16_mma_glu = matmul_f16_mma::F16MmaMatmul::new(self.api.clone(), self.cc);
             let gemv_fused = gemv::GemvFast::new(self.api.clone());
             let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
+            let use_gemv_add = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_GEMV_ADD").is_none();
             let use_fused_prefill_glu = f16_mma_glu.is_available() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_PREFILL_GLU").is_none();
             let use_fused_rope = std::env::var_os("DRAGGY_CUDA_NO_FUSED_ROPE").is_none();
             let capture_api = if std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
@@ -491,6 +493,7 @@ impl GraphDevice for CudaGraphDevice {
                 f16_mma_glu,
                 gemv_fused,
                 use_fused_gemv,
+                use_gemv_add,
                 use_fused_prefill_glu,
                 use_fused_rope,
                 n_embd: dec.n_embd,
@@ -793,11 +796,20 @@ impl GraphSession for CudaGraphSession {
                                     gated: false,
                                 },
                             )?;
-                            m.matmul.launch(stream, l.wo.ty, l.wo.ptr, attn_out, proj, q8, l.wo.rows, l.wo.cols, 1)?;
-                            if let Some(pn) = l.attn_post_norm {
-                                m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
+                            let wo_add = m.use_gemv_add
+                                && l.attn_post_norm.is_none()
+                                && gemv::supports(l.wo.ty)
+                                && ptx::kernel(l.wo.ty).is_some_and(|k| l.wo.cols % k.be == 0);
+                            if wo_add {
+                                m.gemv_fused.launch_add(stream, l.wo.ty, l.wo.ptr, attn_out, x, l.wo.rows, l.wo.cols)?;
+                                m.ops.launch_rmsnorm(stream, x, l.ffn_norm, norm, d as u32, m.eps, 1)?;
+                            } else {
+                                m.matmul.launch(stream, l.wo.ty, l.wo.ptr, attn_out, proj, q8, l.wo.rows, l.wo.cols, 1)?;
+                                if let Some(pn) = l.attn_post_norm {
+                                    m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
+                                }
+                                m.ops.launch_add_rmsnorm(stream, x, proj, l.ffn_norm, norm, d as u32, m.eps, 1)?;
                             }
-                            m.ops.launch_add_rmsnorm(stream, x, proj, l.ffn_norm, norm, d as u32, m.eps, 1)?;
                             let gu_fused = m.use_fused_gemv
                                 && l.gate.ty == l.up.ty
                                 && l.gate.rows == l.up.rows
@@ -822,11 +834,20 @@ impl GraphSession for CudaGraphSession {
                                 m.ops.launch_glu(stream, m.gelu, gate, up, ffn_mid, m.n_ff as u32)?;
                             }
                             let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
-                            m.matmul.launch(stream, l.down.ty, l.down.ptr, ffn_mid, proj, q8, l.down.rows, l.down.cols, 1)?;
-                            if let Some(pn) = l.ffn_post_norm {
-                                m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
+                            let down_add = m.use_gemv_add
+                                && l.ffn_post_norm.is_none()
+                                && gemv::supports(l.down.ty)
+                                && ptx::kernel(l.down.ty).is_some_and(|k| l.down.cols % k.be == 0);
+                            if down_add {
+                                m.gemv_fused.launch_add(stream, l.down.ty, l.down.ptr, ffn_mid, x, l.down.rows, l.down.cols)?;
+                                m.ops.launch_rmsnorm(stream, x, next_norm, norm, d as u32, m.eps, 1)?;
+                            } else {
+                                m.matmul.launch(stream, l.down.ty, l.down.ptr, ffn_mid, proj, q8, l.down.rows, l.down.cols, 1)?;
+                                if let Some(pn) = l.ffn_post_norm {
+                                    m.ops.launch_rmsnorm(stream, proj, pn, proj, d as u32, m.eps, 1)?;
+                                }
+                                m.ops.launch_add_rmsnorm(stream, x, proj, next_norm, norm, d as u32, m.eps, 1)?;
                             }
-                            m.ops.launch_add_rmsnorm(stream, x, proj, next_norm, norm, d as u32, m.eps, 1)?;
                         }
                         m.matmul.launch(stream, m.out.ty, m.out.ptr, norm, out_buf, q8, m.out.rows, m.out.cols, 1)?;
                         if let Some(dst) = pin_logits {
@@ -1035,35 +1056,50 @@ impl GraphSession for CudaGraphSession {
                         },
                     )
                 })?;
-                time_op(timer, stream, times, "wo", || {
-                    m.matmul.launch_with_f16(
-                        stream,
-                        l.wo.ty,
-                        l.wo.ptr,
-                        self.attn_out,
-                        self.proj,
-                        self.q8,
-                        self.x_f16,
-                        l.wo.rows,
-                        l.wo.cols,
-                        n,
-                    )
-                })?;
-                if let Some(pn) = l.attn_post_norm {
-                    time_op(timer, stream, times, "rmsnorm", || {
-                        m.ops.launch_rmsnorm(stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)
-                    })?;
-                }
+                let wo_fused_add = n == 1
+                    && m.use_gemv_add
+                    && l.attn_post_norm.is_none()
+                    && gemv::supports(l.wo.ty)
+                    && ptx::kernel(l.wo.ty).is_some_and(|k| l.wo.cols % k.be == 0);
                 let gate_up_shared_f16 =
                     m.matmul.will_use_f16_mma(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_f16_mma(l.up.ty, l.up.cols, n);
-                time_op(timer, stream, times, "add_rmsnorm", || {
-                    if gate_up_shared_f16 {
-                        m.ops
-                            .launch_add_rmsnorm_f16(stream, self.x, self.proj, l.ffn_norm, self.norm, self.x_f16, d as u32, m.eps, n as u32)
-                    } else {
-                        m.ops.launch_add_rmsnorm(stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)
+                if wo_fused_add {
+                    time_op(timer, stream, times, "wo_add", || {
+                        m.gemv_fused.launch_add(stream, l.wo.ty, l.wo.ptr, self.attn_out, self.x, l.wo.rows, l.wo.cols)
+                    })?;
+                    time_op(timer, stream, times, "rmsnorm", || {
+                        m.ops.launch_rmsnorm(stream, self.x, l.ffn_norm, self.norm, d as u32, m.eps, 1)
+                    })?;
+                } else {
+                    time_op(timer, stream, times, "wo", || {
+                        m.matmul.launch_with_f16(
+                            stream,
+                            l.wo.ty,
+                            l.wo.ptr,
+                            self.attn_out,
+                            self.proj,
+                            self.q8,
+                            self.x_f16,
+                            l.wo.rows,
+                            l.wo.cols,
+                            n,
+                        )
+                    })?;
+                    if let Some(pn) = l.attn_post_norm {
+                        time_op(timer, stream, times, "rmsnorm", || {
+                            m.ops.launch_rmsnorm(stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)
+                        })?;
                     }
-                })?;
+                    time_op(timer, stream, times, "add_rmsnorm", || {
+                        if gate_up_shared_f16 {
+                            m.ops.launch_add_rmsnorm_f16(
+                                stream, self.x, self.proj, l.ffn_norm, self.norm, self.x_f16, d as u32, m.eps, n as u32,
+                            )
+                        } else {
+                            m.ops.launch_add_rmsnorm(stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)
+                        }
+                    })?;
+                }
                 let down_f16 = m.matmul.will_use_f16_mma(l.down.ty, l.down.cols, n);
                 let gate_up_fused_prefill = n >= 64
                     && gate_up_shared_f16
@@ -1149,43 +1185,61 @@ impl GraphSession for CudaGraphSession {
                         }
                     })?;
                 }
-                time_op(timer, stream, times, "down", || {
-                    if down_f16 {
-                        m.matmul.launch_f16(stream, l.down.ty, l.down.ptr, down_x_f16, self.proj, l.down.rows, l.down.cols, n)
-                    } else {
-                        m.matmul.launch_with_f16(
-                            stream,
-                            l.down.ty,
-                            l.down.ptr,
-                            self.ffn_mid,
-                            self.proj,
-                            self.q8,
-                            self.x_f16,
-                            l.down.rows,
-                            l.down.cols,
-                            n,
-                        )
+                let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
+                let down_fused_add = n == 1
+                    && m.use_gemv_add
+                    && !down_f16
+                    && l.ffn_post_norm.is_none()
+                    && gemv::supports(l.down.ty)
+                    && ptx::kernel(l.down.ty).is_some_and(|k| l.down.cols % k.be == 0);
+                if down_fused_add {
+                    time_op(timer, stream, times, "down_add", || {
+                        m.gemv_fused.launch_add(stream, l.down.ty, l.down.ptr, self.ffn_mid, self.x, l.down.rows, l.down.cols)
+                    })?;
+                    let label = if li + 1 == m.layers.len() { "out_norm" } else { "rmsnorm" };
+                    time_op(timer, stream, times, label, || {
+                        m.ops.launch_rmsnorm(stream, self.x, next_norm, self.norm, d as u32, m.eps, 1)
+                    })?;
+                } else {
+                    time_op(timer, stream, times, "down", || {
+                        if down_f16 {
+                            m.matmul.launch_f16(stream, l.down.ty, l.down.ptr, down_x_f16, self.proj, l.down.rows, l.down.cols, n)
+                        } else {
+                            m.matmul.launch_with_f16(
+                                stream,
+                                l.down.ty,
+                                l.down.ptr,
+                                self.ffn_mid,
+                                self.proj,
+                                self.q8,
+                                self.x_f16,
+                                l.down.rows,
+                                l.down.cols,
+                                n,
+                            )
+                        }
+                    })?;
+                    if let Some(pn) = l.ffn_post_norm {
+                        time_op(timer, stream, times, "rmsnorm", || {
+                            m.ops.launch_rmsnorm(stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)
+                        })?;
                     }
-                })?;
-                if let Some(pn) = l.ffn_post_norm {
-                    time_op(timer, stream, times, "rmsnorm", || {
-                        m.ops.launch_rmsnorm(stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)
+                    let next_qkv_f16 = m.layers.get(li + 1).is_some_and(|nl| {
+                        m.matmul.will_use_f16_mma(nl.wq.ty, nl.wq.cols, n)
+                            && m.matmul.will_use_f16_mma(nl.wk.ty, nl.wk.cols, n)
+                            && m.matmul.will_use_f16_mma(nl.wv.ty, nl.wv.cols, n)
+                    });
+                    let label = if li + 1 == m.layers.len() { "add_out_norm" } else { "add_rmsnorm" };
+                    time_op(timer, stream, times, label, || {
+                        if next_qkv_f16 {
+                            m.ops.launch_add_rmsnorm_f16(
+                                stream, self.x, self.proj, next_norm, self.norm, self.x_f16, d as u32, m.eps, n as u32,
+                            )
+                        } else {
+                            m.ops.launch_add_rmsnorm(stream, self.x, self.proj, next_norm, self.norm, d as u32, m.eps, n as u32)
+                        }
                     })?;
                 }
-                let next_qkv_f16 = m.layers.get(li + 1).is_some_and(|nl| {
-                    m.matmul.will_use_f16_mma(nl.wq.ty, nl.wq.cols, n)
-                        && m.matmul.will_use_f16_mma(nl.wk.ty, nl.wk.cols, n)
-                        && m.matmul.will_use_f16_mma(nl.wv.ty, nl.wv.cols, n)
-                });
-                let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
-                let label = if li + 1 == m.layers.len() { "add_out_norm" } else { "add_rmsnorm" };
-                time_op(timer, stream, times, label, || {
-                    if next_qkv_f16 {
-                        m.ops.launch_add_rmsnorm_f16(stream, self.x, self.proj, next_norm, self.norm, self.x_f16, d as u32, m.eps, n as u32)
-                    } else {
-                        m.ops.launch_add_rmsnorm(stream, self.x, self.proj, next_norm, self.norm, d as u32, m.eps, n as u32)
-                    }
-                })?;
             }
             let (out_n, norm_ptr) = if all { (n, self.norm) } else { (1, self.norm + ((n - 1) * d * 4) as u64) };
             time_op(timer, stream, times, "lm_head", || {
