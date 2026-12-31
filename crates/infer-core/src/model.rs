@@ -1879,19 +1879,24 @@ impl Session {
 
     /// Like `new` with a chosen cache type, if the model can have it.
     pub fn with_kv(model: Arc<Model>, n_ctx: usize, kv: KvType) -> Session {
-        Session::build(model, n_ctx, kv, false)
+        Session::build(model, n_ctx, kv, false, None)
+    }
+
+    /// Like `with_kv` while forwarding an explicit `f16` KV cache override to whole-token graph backends.
+    pub fn with_f16_kv(model: Arc<Model>, n_ctx: usize, kv: KvType, f16_kv: Option<bool>) -> Session {
+        Session::build(model, n_ctx, kv, false, f16_kv)
     }
 
     /// Like `new` for a text that is evaluated in long batches, and that `truncate` can cut anywhere. Other sessions keep
     /// only the last tokens in the layers of Gemma 4 with a window, and take batches of up to 512 tokens there.
     pub fn whole(model: Arc<Model>, n_ctx: usize) -> Session {
-        Session::build(model, n_ctx, KvType::from_env(), true)
+        Session::build(model, n_ctx, KvType::from_env(), true, None)
     }
 
-    fn build(model: Arc<Model>, n_ctx: usize, kv: KvType, whole: bool) -> Session {
+    fn build(model: Arc<Model>, n_ctx: usize, kv: KvType, whole: bool, f16_kv: Option<bool>) -> Session {
         let hp = &model.hp;
         let kv = model.kv_type(kv);
-        let graph = model.graph.as_ref().map(|g| g.session(n_ctx));
+        let graph = model.graph.as_ref().map(|g| g.session_with_f16_kv(n_ctx, f16_kv));
         let on_card = graph.is_some();
         let windows = model.gemma4.as_ref().filter(|_| !on_card && !whole).and_then(|g| g.windows(n_ctx));
         let rows = |cached: bool| if cached && !on_card { n_ctx } else { 0 };

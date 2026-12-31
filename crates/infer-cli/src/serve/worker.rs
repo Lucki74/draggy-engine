@@ -375,7 +375,8 @@ impl Steer for Reply<'_> {
 
 /// A session that has the memory it needs.
 pub fn session(model: &Arc<Model>, n_ctx: usize, kv: KvType) -> Result<Session> {
-    let sess = Session::with_kv(model.clone(), n_ctx, kv);
+    let f16_kv = matches!(kv, KvType::F16).then_some(true);
+    let sess = Session::with_f16_kv(model.clone(), n_ctx, kv, f16_kv);
     sess.check()?;
     Ok(sess)
 }

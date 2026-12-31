@@ -10,7 +10,7 @@ Commands, supported models, backends, settings, the HTTP server and the comparis
 | | Today |
 | --- | --- |
 | **CPU** | Works, and is the default |
-| **NVIDIA and Vulkan GPUs** | Llama and Qwen 3 models in common formats such as Q4_K_M can run on the GPU as a whole, with `cuda` on NVIDIA cards or with `vulkan-graph`, which also takes Qwen 3.5. Both are new and off by default. Otherwise only the matrix products run on the GPU |
+| **NVIDIA and Vulkan GPUs** | Llama, Qwen 3 and Gemma 3 models in common formats such as Q4_K_M can run on the GPU as a whole, with `cuda` on NVIDIA cards or with `vulkan-graph`, which also takes Qwen 3.5. Both are new and off by default. Otherwise only the matrix products run on the GPU |
 | **Windows and Linux on x86-64** | Built and tested in CI |
 | **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. CI builds and tests the Metal code, but only on a virtual Mac |
@@ -125,13 +125,34 @@ The 95% ranges of those speeds were 1,061-1,073 and 62.1-64.0 for this engine, 8
 
 On an NVIDIA card, `vulkan-graph` reads prompts slower at first. The driver compiles the fastest kernels the first time a model of that kind runs, and the engine switches to them when they are ready. On an RTX 4070 laptop that took about ten seconds. If you quit before that, the engine waits for the kernels it is compiling at that moment, which took about five seconds there.
 
-`vulkan` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. `cuda` works the same way unless it can run the whole model, which it does for Llama and Qwen 3 models in F32, F16, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K or Q8_0 that fit in the card's memory. Run `bench` with each backend to see what your machine does.
+`vulkan` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. `cuda` works the same way unless it can run the whole model, which it does for Llama, Qwen 3 and Gemma 3 models in F32, F16, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K or Q8_0 that fit in the card's memory. Run `bench` with each backend to see what your machine does.
 
 ### Graphics card speed
 
-These are medians of 5 runs with Llama 3.2 1B Q4_K_M on an RTX 4070 laptop with 8 GB, with 95% ranges in brackets. The kernels for `VK_NV_cooperative_matrix2` read a prompt of 512 tokens at 16,976 [15,914-19,094] tokens per second, and the integer kernels at 6,582 [6,412-6,905]. In the same run llama.cpp read it at 15,149 [14,802-16,039] on Vulkan and at 16,104 [15,335-18,117] on CUDA. The answers were as close to llama.cpp on the CPU as those of its own GPU builds.
+These numbers are medians of 3 runs on a Windows laptop with an RTX 4070 (8 GB). Values are tokens per second. Linux, AMD, Intel and Mac GPU numbers have not been measured.
 
-NVIDIA's driver took 34 seconds to compile those kernels one after the other. They now compile in the background on 8 threads while the integer kernels answer, which takes about 10 seconds on that laptop. The first token of a first start comes after 2,527 ms [2,485-2,757], and after 2,581 ms [2,510-2,603] without these kernels.
+`--backend cuda` ran at commit `b314681` with `DRAGGY_KV_F16=1` and no cuBLAS. `--backend vulkan-graph` ran at commit `de7d3a2` with `DRAGGY_VULKAN_WITHOUT=background`. The llama.cpp baseline is CUDA `b12032` with `-fa 1`.
+
+| Model and backend | pp128 | pp512 | pp1024 | pp2048 | pp4096 | tg64@128 | tg128@512 | tg128@2048 | tg128@4096 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| llama32-1b-Q4_K_M, llama.cpp CUDA | 6,834 | 13,039 | 13,741 | - | - | 185.0 | 191.6 | - | - |
+| llama32-1b-Q4_K_M, `cuda` | 10,274 | 18,142 | 18,784 | 16,972 | 14,747 | 228.1 | 217.0 | - | 192.4 |
+| llama32-1b-Q4_K_M, `vulkan-graph` | - | 15,010 | 16,593 | - | - | 209.7 | 216.1 | - | - |
+| smollm2-Q4_K_M, `cuda` | - | 55,556 | 78,440 | - | - | 601.0 | - | - | - |
+| smollm2-Q4_K_M, `vulkan-graph` | - | 54,414 | 51,536 | - | - | 597.0 | 568.1 | - | - |
+| gemma3-270m-Q8_0, `cuda` | - | 44,783 | 67,611 | - | - | 425.5 | - | 422.5 | - |
+| gemma3-270m-Q8_0, `vulkan-graph` | - | 42,621 | 37,413 | - | - | 371.6 | 391.0 | - | - |
+| qwen3-0.6b-Q8_0, `cuda` | - | 23,192 | 24,167 | - | - | 219.2 | - | - | - |
+| qwen3-0.6b-Q8_0, `vulkan-graph` | - | 25,482 | 24,495 | - | - | 233.9 | 229.3 | - | - |
+| smollm2-f16, `cuda` | - | 55,349 | - | - | - | 375.3 | - | - | - |
+| smollm2-Q5_K_M, `cuda` | - | 33,953 | - | - | - | 474.9 | - | - | - |
+| smollm2-Q5_K_M, `vulkan-graph` | - | 23,470 | 21,850 | - | - | 407.7 | - | - | - |
+| llama32-1b-Q8_0, `cuda` | - | - | 14,041 | - | - | 146.5 | - | - | - |
+| llama32-1b-Q8_0, `vulkan-graph` | - | 17,072 | 16,401 | - | - | 149.1 | - | - | - |
+
+In 16-step `parity` checks against llama.cpp CUDA `b12032`, mean KL stayed between 0.000874 and 0.004333 across these models.
+
+An earlier run of 5 medians with Llama 3.2 1B Q4_K_M on the same laptop measured `vulkan-graph` startup and driver compile times. NVIDIA's driver took 34 seconds to compile the `VK_NV_cooperative_matrix2` kernels one after the other. They now compile in the background on 8 threads while the integer kernels answer, which takes about 10 seconds on that laptop. The first token of a first start comes after 2,527 ms [2,485-2,757], and after 2,581 ms [2,510-2,603] without these kernels.
 
 With its kernels in the driver's cache, the engine gives the first token of a prompt of 512 after 1,712 ms [1,701-1,716]. A separate run, before the parts of a model loaded at the same time, took 2,386 ms [2,364-2,388].
 
