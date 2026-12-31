@@ -193,12 +193,15 @@ unsafe fn multiply_rows<const BLOCK: usize>(
     heads: &[Head],
     unpack: impl Fn(*const u8) -> (f32, __m256i),
 ) -> [f32; 4] {
+    // The processor follows a row but not the jump to the next four, so ask for those while these are computed.
+    let ahead = 4 * BLOCK * heads.len();
     let mut total = _mm_setzero_ps();
     for (i, head) in heads.iter().enumerate() {
         let act = _mm256_loadu_si256(act.as_ptr().add(i * ACT_BLOCK + 2).cast());
         let mut scales = [0f32; 4];
         let mut sums = [_mm256_setzero_si256(); 4];
         for j in 0..4 {
+            _mm_prefetch::<_MM_HINT_T0>(rows[j].wrapping_add(i * BLOCK + ahead).cast());
             let (scale, values) = unpack(rows[j].add(i * BLOCK));
             scales[j] = scale;
             sums[j] = _mm256_dpbusd_avx_epi32(sums[j], _mm256_xor_si256(values, _mm256_set1_epi8(-128)), act);
