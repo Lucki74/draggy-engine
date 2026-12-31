@@ -34,11 +34,11 @@ Llama 3.2 1B in Q4_K_M gets 0.0013. LFM3 1.7B gets 0.0035. My first try with the
 
 Before the engine replaces llama.cpp for a model, it needs to be about as fast, use less memory and give the first word sooner. That's checked per model and per kind of hardware. Even then, llama.cpp only leaves Draggy if everyone involved agrees.
 
-On my numbers so far, reading a prompt goes faster than llama.cpp at its best setting there, and writing is a tie. [REFERENCE.md](REFERENCE.md#graphics-card-speed) has the graphics card results.
+On my numbers so far, a laptop CPU reads a prompt about 9% faster with draggy-engine than with llama.cpp at its best setting, and writing is a tie. [REFERENCE.md](REFERENCE.md#graphics-card-speed) has the graphics card results.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/media/speed-dark.svg">
-  <img src=".github/media/speed-light.svg" width="720" alt="Bar charts of tokens per second on a Ryzen 9 PRO 8945HS. Reading a prompt: draggy-engine 1,072, llama.cpp at its fastest setting 888, llama.cpp by default 652. Writing: 63.0, 62.4 and 59.6.">
+  <img src=".github/media/speed-light.svg" width="720" alt="Bar charts of tokens per second on a Core i9-14900HX laptop. Reading a prompt: draggy-engine 516, llama.cpp by default 466, llama.cpp with --repack 0 381. Writing: 56.8, 54.0 and 55.8.">
 </picture>
 
 ## Try it
@@ -65,7 +65,7 @@ With a Nomic Embed or ModernBERT embedding model and `--embedding`, the server t
 
 The engine has no `q4_0` cache. If you start the server with `--cache-type-k q4_0 --cache-type-v q4_0`, it uses `q8_0`, which takes almost twice the memory, so you may get a smaller context than you asked for.
 
-Everything runs on the CPU unless you say otherwise. For `serve`, llama-server's `-ngl` above 0 is enough, and the engine picks the card itself. `--backend vulkan-graph` moves the whole model to the graphics card for Llama, Qwen 3 and Qwen 3.5. On an NVIDIA card, `--backend cuda` now does the same for Llama, Qwen 3 and Gemma 3 models in common formats such as Q4_K_M, if they fit in the card's memory. Both are new. For other models, and always with `--backend vulkan`, only part of the work runs on the card, and that can end up slower than the CPU. `--backend auto` never picks a Vulkan driver that computes on the CPU, such as lavapipe.
+Everything runs on the CPU unless you say otherwise. For `serve`, llama-server's `-ngl` above 0 is enough, and the engine picks the card itself. `--backend vulkan-graph` moves the whole model to the graphics card for Llama, Qwen 3, Qwen 3.5 and Gemma 3. On an NVIDIA card, `--backend cuda` now does the same for Llama, Qwen 3 and Gemma 3 models in common formats such as Q4_K_M, if they fit in the card's memory. Both are new. For other models, and always with `--backend vulkan`, only part of the work runs on the card, and that can end up slower than the CPU. `--backend auto` never picks a Vulkan driver that computes on the CPU, such as lavapipe.
 
 [REFERENCE.md](REFERENCE.md) has every command, model family, backend and setting.
 
