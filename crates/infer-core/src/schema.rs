@@ -348,6 +348,8 @@ pub struct Rules<'a> {
     /// Where `$ref` looks things up.
     root: &'a Value,
     refs: HashMap<String, String>,
+    /// The rule of each `allOf` so far, by its text.
+    joined: HashMap<String, String>,
     /// Refuse what llama.cpp follows and this does not. Otherwise such a part is left open.
     strict: bool,
     notation: Notation,
@@ -385,8 +387,8 @@ fn invalid(message: &str) -> Error {
 
 impl<'a> Rules<'a> {
     pub fn new(root: &'a Value, strict: bool, prefix: String, left: &'a mut Allowance) -> Rules<'a> {
-        let (out, refs, skipped) = (String::new(), HashMap::new(), BTreeSet::new());
-        Rules { out, paid: 0, left, count: 0, prefix, root, refs, strict, notation: Notation::Json, depth: 0, skipped }
+        let (out, refs, joined, skipped) = (String::new(), HashMap::new(), HashMap::new(), BTreeSet::new());
+        Rules { out, paid: 0, left, count: 0, prefix, root, refs, joined, strict, notation: Notation::Json, depth: 0, skipped }
     }
 
     pub fn written_in(self, notation: Notation) -> Rules<'a> {
@@ -475,8 +477,7 @@ impl<'a> Rules<'a> {
             return Ok(self.rule(&values.join(" | ")));
         }
         if schema.contains_key("allOf") {
-            let whole = self.merged(schema)?;
-            return self.value(&Value::Object(whole));
+            return self.all_of(schema);
         }
         // Next to properties, these mostly say which of them go together.
         if let Some(word) = ["anyOf", "oneOf"].into_iter().find(|w| schema.contains_key(*w) && !schema.contains_key("properties")) {
@@ -513,6 +514,25 @@ impl<'a> Rules<'a> {
         target_of(self.root, reference).ok_or_else(|| unsupported("$ref to another document"))
     }
 
+    fn all_of(&mut self, schema: &Map<String, Value>) -> Result<String> {
+        let mut schema = schema.clone();
+        if let Some(Value::Array(parts)) = schema.get_mut("allOf") {
+            let mut known = HashSet::new();
+            parts.retain(|part| known.insert(part.to_string()));
+        }
+        let text = Value::Object(schema.clone()).to_string();
+        self.left.take(0, text.len())?;
+        if let Some(name) = self.joined.get(&text) {
+            return Ok(name.clone());
+        }
+        let whole = self.merged(&schema)?;
+        // Known before its rules are made, because a property of two parts can ask for the same two again.
+        let name = self.name();
+        self.joined.insert(text, name.clone());
+        let value = self.value(&Value::Object(whole))?;
+        self.define(name, &value)
+    }
+
     /// The parts of an `allOf` and what stands next to it as one schema.
     fn merged(&mut self, schema: &Map<String, Value>) -> Result<Map<String, Value>> {
         let parts = schema["allOf"].as_array().ok_or_else(|| invalid("'allOf' must be a list of schemas"))?;
@@ -520,10 +540,15 @@ impl<'a> Rules<'a> {
         self.join(&mut whole, schema)?;
         whole.remove("allOf");
         for part in parts {
-            let part = match part.get("$ref").and_then(Value::as_str) {
-                Some(reference) => self.target(reference)?,
-                None => part,
-            };
+            let mut part = part;
+            let mut followed = 0;
+            while let Some(reference) = part.get("$ref").and_then(Value::as_str) {
+                if followed == MAX_DEPTH {
+                    return Err(invalid("it is nested too deeply"));
+                }
+                part = self.target(reference)?;
+                followed += 1;
+            }
             self.join(&mut whole, part.as_object().ok_or_else(|| invalid("a schema must be an object"))?)?;
         }
         Ok(whole)
@@ -569,6 +594,11 @@ impl<'a> Rules<'a> {
         let name = self.name();
         self.refs.insert(target.into(), name.clone());
         let value = self.value(found)?;
+        self.define(name, &value)
+    }
+
+    /// Writes the rule of a name that was given out before.
+    fn define(&mut self, name: String, value: &str) -> Result<String> {
         if value == name {
             return Err(invalid("a '$ref' refers to itself"));
         }
@@ -854,6 +884,21 @@ mod tests {
                 vec![r#"{"a":1,"b":null}"#],
                 vec![r#"{"a":1}"#, r#"{"b":null}"#],
             ),
+            // A part can name a schema that only names another one.
+            (
+                json!({ "allOf": [{ "$ref": "#/$defs/a" }, { "properties": { "b": { "type": "null" } }, "required": ["b"] }],
+                    "$defs": { "a": { "$ref": "#/$defs/c" }, "c": { "properties": { "a": { "type": "integer" } }, "required": ["a"] } } }),
+                vec![r#"{"a":1,"b":null}"#],
+                vec![r#"{"a":1}"#, r#"{"b":null}"#],
+            ),
+            // Each `next` of a wide list has to be a wide list too.
+            (
+                json!({ "$ref": "#/$defs/wide", "$defs": {
+                    "list": { "type": "object", "properties": { "v": { "type": "integer" }, "next": { "$ref": "#/$defs/list" } }, "required": ["v"] },
+                    "wide": { "allOf": [{ "$ref": "#/$defs/list" }, { "properties": { "next": { "$ref": "#/$defs/wide" }, "w": { "type": "null" } }, "required": ["w"] }] } } }),
+                vec![r#"{"v":1,"w":null}"#, r#"{"v":1,"w":null,"next":{"v":2,"w":null,"next":{"v":3,"w":null}}}"#],
+                vec![r#"{"v":1}"#, r#"{"v":1,"w":null,"next":{"v":2}}"#],
+            ),
             (
                 json!({ "type": "string", "format": "date-time" }),
                 vec![r#""2026-12-24T18:30:00Z""#, r#""2026-12-24T18:30:00.250-01:30""#],
@@ -1050,9 +1095,10 @@ mod tests {
         let twice = |i: usize| json!({ "properties": { "a": { "allOf": [{ "$ref": format!("#/$defs/a{i}") }] }, "b": { "allOf": [{ "$ref": format!("#/$defs/a{i}") }] } } });
         let tree: Map<String, Value> = (0..90).map(|i| (format!("a{i}"), twice(i + 1))).collect();
         assert_eq!(grammar(&json!({ "$ref": "#/$defs/a0", "$defs": tree })).unwrap_err().code, Code::Invalid);
-        // The same large part for each property: as a rule of its own, and as a copy.
+        // The same large part for each property, next to a word that differs: as a rule of its own, and as a copy.
         for part in [json!({ "enum": ["x".repeat(100_000)] }), json!({ "properties": { "a": { "description": "x".repeat(100_000) } } })] {
-            let all: Map<String, Value> = (0..1000).map(|i| (format!("p{i}"), json!({ "allOf": [{ "$ref": "#/$defs/e" }] }))).collect();
+            let all: Map<String, Value> =
+                (0..1000).map(|i| (format!("p{i}"), json!({ "allOf": [{ "$ref": "#/$defs/e" }], "minItems": i }))).collect();
             let schema = json!({ "type": "object", "properties": all, "$defs": { "e": part } });
             assert_eq!(grammar(&schema).unwrap_err().code, Code::Invalid);
         }
@@ -1060,8 +1106,14 @@ mod tests {
         let (mut left, half) = (Allowance::default(), json!({ "enum": ["x".repeat(3 << 20)] }));
         Rules::new(&half, false, String::new(), &mut left).value(&half).unwrap();
         assert_eq!(Rules::new(&half, false, String::new(), &mut left).value(&half).unwrap_err().code, Code::Invalid);
-        // A reference that leads nowhere but to itself.
-        let circle = json!({ "$ref": "#/$defs/a", "$defs": { "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/a" } } });
-        assert!(grammar(&circle).map_or(true, |g| Grammar::parse(&g).is_err() || !takes(&g, "1")));
+        // References that lead nowhere but to themselves, alone and as parts.
+        let circles = json!({
+            "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/a" }, "c": { "allOf": [{ "$ref": "#/$defs/a" }] },
+            "d": { "allOf": [{ "$ref": "#/$defs/e" }] }, "e": { "allOf": [{ "$ref": "#/$defs/d" }] },
+        });
+        for name in ["a", "c", "d"] {
+            let circle = json!({ "$ref": format!("#/$defs/{name}"), "$defs": circles });
+            assert!(grammar(&circle).map_or(true, |g| Grammar::parse(&g).is_err() || !takes(&g, "1")), "{name}");
+        }
     }
 }
