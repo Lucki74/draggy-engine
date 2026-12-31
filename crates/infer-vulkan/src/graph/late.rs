@@ -56,7 +56,7 @@ pub struct Late {
 }
 
 impl Late {
-    pub fn start(gpu: &Arc<Gpu>, t: &Traits, types: Vec<GgmlType>) -> Result<Late, String> {
+    pub fn start(gpu: &Arc<Gpu>, t: &Traits, types: Vec<GgmlType>, q8_nv: bool) -> Result<Late, String> {
         let shared = Arc::new(Shared {
             stage: Mutex::new(Stage::Compiling),
             changed: Condvar::new(),
@@ -67,7 +67,7 @@ impl Late {
         let (what, s, gpu, t) = (t.matrices(), shared.clone(), gpu.clone(), t.clone());
         let work = move || {
             let done = Done(s);
-            make(&done.0, &gpu, t, &types, &from);
+            make(&done.0, &gpu, t, &types, q8_nv, &from);
         };
         let thread = std::thread::Builder::new().name("kernels".into()).spawn(work).map_err(|e| format!("no thread for kernels: {e}"))?;
         Ok(Late { shared, nets: Some(nets), thread: Some(thread), what })
@@ -130,13 +130,13 @@ impl Drop for Done {
     }
 }
 
-fn make(shared: &Shared, gpu: &Arc<Gpu>, mut t: Traits, types: &[GgmlType], nets: &Receiver<(Arc<Net>, bool)>) {
+fn make(shared: &Shared, gpu: &Arc<Gpu>, mut t: Traits, types: &[GgmlType], q8_nv: bool, nets: &Receiver<(Arc<Net>, bool)>) {
     let start = Instant::now();
     let mut kept = None;
     loop {
         // Half of the cores, as the model may be running and one of its threads waits for the GPU.
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 8);
-        let tiles = match Tiles::new(gpu, &t, types, threads, &shared.stop) {
+        let tiles = match Tiles::new(gpu, &t, types, q8_nv, threads, &shared.stop) {
             Ok(tiles) => tiles,
             Err(_) if shared.stop.load(Ordering::Relaxed) => return,
             Err(e) => return log::warn!("{} cannot compile {} ({e}); using others", t.name, t.matrices()),

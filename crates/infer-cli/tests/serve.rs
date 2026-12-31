@@ -412,6 +412,33 @@ fn keeps_what_two_turns_share() {
 }
 
 #[test]
+fn runs_without_a_subcommand_and_logs_what_draggy_reads() {
+    let s = Server::start_with(2048, "127.0.0.1", |serve| {
+        let mut bare = Command::new(serve.get_program());
+        bare.args(serve.get_args().skip(1)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        bare.envs(serve.get_envs().filter_map(|(name, value)| Some((name, value?))));
+        bare
+    });
+    s.chat("hello", json!({}));
+    s.chat("hello", json!({}));
+    s.until("logged", || s.log().matches("generated 5 tokens").count() == 2);
+    let log = s.log();
+    for line in [
+        "srv    load_model: loading model '",
+        "srv    load_model: model loaded in ",
+        "slot get_availabl: selected slot by LRU\n",
+        "slot get_availabl: selected slot by LCP similarity, f_sim_best = 1.000, f_keep = 0.",
+        "slot print_timing: prompt eval time = ",
+        // The second time only the last token of the prompt is read again.
+        " ms / 1 tokens\n",
+    ] {
+        assert!(log.contains(line), "{line:?}: {log}");
+    }
+    // Nothing went to a GPU.
+    assert!(!log.contains("offloaded"), "{log}");
+}
+
+#[test]
 fn a_request_in_between_leaves_a_chat_in_the_cache() {
     let s = Server::start(2048);
     let cached = |role: &str, text: &str| {
@@ -1484,7 +1511,7 @@ fn a_client_that_is_done_sending_still_gets_its_reply() {
     // This one comes after the client that left, which got none.
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
     s.until("logged", || s.log().matches("generated 5 tokens").count() == 3);
-    assert_eq!(s.log().matches("prompt ").count(), 4, "{}", s.log());
+    assert_eq!(s.log().matches("from the cache)").count(), 4, "{}", s.log());
 }
 
 #[test]
@@ -1602,7 +1629,7 @@ fn a_connection_without_a_second_handle_starts_no_reply() {
     drop(idle);
     assert_eq!(content(&s.chat("hello", json!({})).1), "Hello world");
     s.until("logged", || s.log().matches("generated 5 tokens").count() == 2);
-    assert!(!s.log().contains("cancelled") && s.log().matches("prompt ").count() == 2, "{}", s.log());
+    assert!(!s.log().contains("cancelled") && s.log().matches("from the cache)").count() == 2, "{}", s.log());
 }
 
 #[test]
