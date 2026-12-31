@@ -430,6 +430,13 @@ impl Accel for Cuda {
     }
 }
 
+/// Lets one test at a time use the GPU. Together they fill the memory of an 8 GB card.
+#[cfg(test)]
+pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +483,7 @@ mod tests {
     /// Every supported type must match the CPU dequantizer on random blocks.
     #[test]
     fn kernels_match_cpu_dequant() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(acc) = open("auto") else {
             eprintln!("no CUDA device, skipping");
             return;
@@ -541,6 +549,7 @@ mod tests {
 
     #[test]
     fn memory_budget_reports_positive_bytes() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(acc) = open("auto") else {
             eprintln!("no CUDA device, skipping");
             return;

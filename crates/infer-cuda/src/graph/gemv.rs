@@ -2668,6 +2668,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_gemv_fast_matches_cpu_and_benches() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -3226,6 +3227,7 @@ mod tests {
         use super::super::capture::{CapturedDecode, GraphCaptureApi};
         use super::super::ops::Ops;
 
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;

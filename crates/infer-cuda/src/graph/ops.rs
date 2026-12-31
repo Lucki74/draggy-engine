@@ -1143,6 +1143,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_ops_match_cpu_reference() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -1272,6 +1273,7 @@ mod tests {
 
     #[test]
     fn rope_large_pos_matches_cpu() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -1343,6 +1345,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_add_rmsnorm_matches_unfused() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -1406,6 +1409,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_glu_f16_matches_f32_and_handles_tails() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -1473,6 +1477,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_norm_f16_matches_f32_and_handles_odd_dims() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -1562,6 +1567,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_rmsnorm_v4_matches_and_benches() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
