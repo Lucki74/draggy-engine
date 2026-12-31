@@ -680,6 +680,33 @@ pub fn ptx_module(ty: GgmlType) -> Option<String> {
     }
 }
 
+/// Returns the `y[r] += dot(w[r, :], x[:])` PTX 7.0 GEMV kernel source for `ty`.
+pub fn ptx_module_add(ty: GgmlType) -> Option<String> {
+    let base = ptx_module(ty)?;
+    let (old_entry, new_entry, old_st, new_st) = match ty {
+        GgmlType::Q4K => (
+            ".visible .entry gemv(",
+            ".visible .entry gemv_add(",
+            "st.global.f32 [%rd11], %f1;",
+            "ld.global.f32 %f0, [%rd11];\n    add.f32 %f1, %f1, %f0;\n    st.global.f32 [%rd11], %f1;",
+        ),
+        GgmlType::Q6K => (
+            ".visible .entry gemv(",
+            ".visible .entry gemv_add(",
+            "st.global.f32 [%rd12], %f1;",
+            "ld.global.f32 %f0, [%rd12];\n    add.f32 %f1, %f1, %f0;\n    st.global.f32 [%rd12], %f1;",
+        ),
+        GgmlType::Q8_0 => (
+            ".visible .entry gemv(",
+            ".visible .entry gemv_add(",
+            "st.global.f32 [%rd9], %f1;",
+            "ld.global.f32 %f0, [%rd9];\n    add.f32 %f1, %f1, %f0;\n    st.global.f32 [%rd9], %f1;",
+        ),
+        _ => return None,
+    };
+    Some(base.replacen(old_entry, new_entry, 1).replacen(old_st, new_st, 1))
+}
+
 /// Multi-row `Q6_K` (210B / 256) GEMV.
 /// `210` is 2-byte aligned (not 4-byte), so `d`, `ql`, and `qh` use coalesced `ld.global.u16`,
 /// `sc` uses `ld.global.s8` (4 scales/lane since both bytes of a pair share a 16-elem sub-block),
@@ -1582,6 +1609,7 @@ DONE:
 pub struct GemvFast {
     api: Arc<GraphApi>,
     funcs: Mutex<HashMap<GgmlType, *mut c_void>>,
+    funcs_add: Mutex<HashMap<GgmlType, *mut c_void>>,
     gate_up_fn: Mutex<Option<*mut c_void>>,
     qkv_fn: Mutex<Option<*mut c_void>>,
     gate_up_q8_fn: Mutex<Option<*mut c_void>>,
@@ -1611,6 +1639,7 @@ impl GemvFast {
         GemvFast {
             api,
             funcs: Mutex::new(HashMap::new()),
+            funcs_add: Mutex::new(HashMap::new()),
             gate_up_fn: Mutex::new(None),
             qkv_fn: Mutex::new(None),
             gate_up_q8_fn: Mutex::new(None),
@@ -1666,6 +1695,58 @@ impl GemvFast {
         let gx = (rows as u32).div_ceil(ROWS_PER_CTA);
         if (self.api.launch)(func, gx, 1, 1, ROWS_PER_CTA * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err(format!("gemv launch failed for {ty:?}"));
+        }
+        Ok(())
+    }
+
+    /// Launches `y[r] += dot(w[r, :], x[:])` for `n = 1` decode token (fused residual add).
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `(rows, cols)`, `(cols,)`, and `(rows,)`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_add(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevPtr,
+        x: DevPtr,
+        y: DevPtr,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), String> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let k = ptx::kernel(ty).ok_or_else(|| format!("unsupported weight type {ty:?}"))?;
+        if !supports(ty) {
+            return Err(format!("no GemvFast kernel for {ty:?}"));
+        }
+        if cols % k.be != 0 {
+            return Err(format!("cols {cols} not divisible by block size {}", k.be));
+        }
+        let func = {
+            let mut map = self.funcs_add.lock().map_err(|_| "gemv_add cache poisoned".to_string())?;
+            if let Some(&f) = map.get(&ty) {
+                f
+            } else {
+                let src = ptx_module_add(ty).ok_or_else(|| format!("no GemvFast add PTX for {ty:?}"))?;
+                let f = load_entry(&self.api, &src, "gemv_add")?;
+                map.insert(ty, f);
+                f
+            }
+        };
+        let (mut w_ptr, mut x_ptr, mut y_ptr) = (w, x, y);
+        let (mut rows_u, mut cols_u) = (rows as u32, cols as u32);
+        let mut params: [*mut c_void; 5] = [
+            std::ptr::from_mut(&mut w_ptr).cast(),
+            std::ptr::from_mut(&mut x_ptr).cast(),
+            std::ptr::from_mut(&mut y_ptr).cast(),
+            std::ptr::from_mut(&mut rows_u).cast(),
+            std::ptr::from_mut(&mut cols_u).cast(),
+        ];
+        let gx = (rows as u32).div_ceil(ROWS_PER_CTA);
+        if (self.api.launch)(func, gx, 1, 1, ROWS_PER_CTA * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err(format!("gemv_add launch failed for {ty:?}"));
         }
         Ok(())
     }
@@ -1864,6 +1945,8 @@ mod tests {
         for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0] {
             let src = ptx_module(ty).unwrap();
             check_ptx_src(&format!("{ty:?}"), "gemv", &src);
+            let add_src = ptx_module_add(ty).unwrap();
+            check_ptx_src(&format!("{ty:?}_add"), "gemv_add", &add_src);
         }
         check_ptx_src("Q4K_gate_up_glu", "gemv_gate_up_glu", &ptx_gemv_q4k_gate_up_glu());
         check_ptx_src("Q4K_qkv", "gemv_qkv", &ptx_gemv_q4k_qkv());
@@ -1945,6 +2028,20 @@ mod tests {
                         let g = got[r] as f64;
                         let tol = 1e-4 * (1.0 + want.abs());
                         assert!((g - want).abs() < tol, "{ty:?} r={r}: gpu {g} cpu {want}");
+                    }
+
+                    // Verify launch_add accumulates onto non-zero initial y.
+                    let y0: Vec<f32> = (0..rows).map(|i| (i as f32 - 18.0) * 0.25).collect();
+                    stream.htod_async(dy, f32_bytes(&y0)).unwrap();
+                    gemv.launch_add(&stream, ty, dw, dx, dy, rows, cols).unwrap();
+                    let mut got_add = vec![0f32; rows];
+                    stream.dtoh_async(f32_bytes_mut(&mut got_add), dy).unwrap();
+                    stream.sync().unwrap();
+                    for r in 0..rows {
+                        let want = got[r] as f64 + y0[r] as f64;
+                        let g = got_add[r] as f64;
+                        let tol = 1e-4 * (1.0 + want.abs());
+                        assert!((g - want).abs() < tol, "{ty:?} add r={r}: gpu {g} want {want}");
                     }
                     pool.reset();
                 }
