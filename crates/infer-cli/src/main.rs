@@ -37,7 +37,7 @@ struct Cli {
     /// Compute backend: cpu, cuda, vulkan (metal on macOS), cuda:N or vulkan:N (device index), or auto.
     /// vulkan-graph runs whole tokens on the GPU for the models it supports, and vulkan for the rest. It takes a number
     /// too, or a part of the GPU's name: vulkan-graph:4070
-    /// The default is cpu, and for chat `default_backend` of config.json
+    /// The default is cpu, or auto for serve with -ngl above 0, and for chat `default_backend` of config.json
     #[arg(long, global = true, env = "DRAGGY_BACKEND")]
     backend: Option<String>,
     #[command(subcommand)]
@@ -459,6 +459,19 @@ fn gpu_times(s: &mut Session, ids: &[u32], gen: usize) -> Result<()> {
     Ok(())
 }
 
+/// Whether llama-server's -ngl asks for the GPU: a count other than 0, where negative ones and the words mean all that fit.
+pub fn wants_gpu(ngl: Option<&str>) -> bool {
+    ngl.is_some_and(|n| matches!(n, "auto" | "all") || n.parse::<i64>().is_ok_and(|n| n != 0))
+}
+
+/// The backend to load on. `-ngl 0` keeps the model on the CPU even when a backend is named.
+fn chosen_backend(given: Option<String>, ngl: Option<&str>) -> String {
+    if ngl.is_some_and(|n| n.parse() == Ok(0)) {
+        return "cpu".into();
+    }
+    given.unwrap_or_else(|| if wants_gpu(ngl) { "auto" } else { "cpu" }.into())
+}
+
 fn run() -> Result<()> {
     // Neither the arguments nor the path of the program need to be Unicode.
     let mut words = std::env::args_os().skip(1);
@@ -470,13 +483,17 @@ fn run() -> Result<()> {
     mark("the log is open");
     let matches = command().get_matches_from(serve::long_names(with_serve(std::env::args_os()).into_iter()));
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
-    // Only chat reads the settings, so that a broken config.json stops no other command.
-    let backend = match (cli.backend, &cli.cmd) {
-        (Some(b), _) => b,
-        (None, Cmd::Chat { .. }) => config::Config::load()?.default_backend,
-        (None, _) => "cpu".into(),
+    let ngl = match &cli.cmd {
+        Cmd::Serve(a) => a.n_gpu_layers.as_deref(),
+        _ => None,
     };
-    let on_cpu = matches!(&cli.cmd, Cmd::Serve(a) if a.n_gpu_layers.as_deref() == Some("0")) || matches!(backend.as_str(), "" | "cpu");
+    // Only chat reads the settings, so that a broken config.json stops no other command.
+    let given = match (cli.backend, &cli.cmd) {
+        (None, Cmd::Chat { .. }) => Some(config::Config::load()?.default_backend),
+        (given, _) => given,
+    };
+    let backend = chosen_backend(given, ngl);
+    let on_cpu = matches!(backend.as_str(), "" | "cpu");
     let _ = BACKEND.set(if on_cpu { "cpu".into() } else { backend });
     match cli.cmd {
         Cmd::Serve(args) => {
@@ -816,6 +833,20 @@ mod tests {
             assert_eq!(parse(&format!("{parity}{right}")), Ok(()), "{right}");
         }
         assert_eq!(parse("draggy-engine bench m.gguf --prompt-len 0"), Err(clap::error::ErrorKind::ValueValidation));
+    }
+
+    #[test]
+    fn layers_for_the_gpu_pick_one_unless_a_backend_is_named() {
+        for ngl in ["1", "99", "-1", "-2", "auto", "all"] {
+            assert_eq!(chosen_backend(None, Some(ngl)), "auto", "{ngl}");
+            assert_eq!(chosen_backend(Some("cpu".into()), Some(ngl)), "cpu", "{ngl}");
+            assert_eq!(chosen_backend(Some("cuda:1".into()), Some(ngl)), "cuda:1", "{ngl}");
+        }
+        for ngl in [None, Some("0"), Some(""), Some("many")] {
+            assert_eq!(chosen_backend(None, ngl), "cpu", "{ngl:?}");
+        }
+        assert_eq!(chosen_backend(Some("cuda".into()), Some("0")), "cpu");
+        assert_eq!(chosen_backend(Some("vulkan".into()), None), "vulkan");
     }
 
     #[test]

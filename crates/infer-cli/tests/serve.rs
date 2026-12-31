@@ -50,8 +50,12 @@ impl Drop for Server {
 }
 
 fn command(model: &std::path::Path, args: &[&str]) -> Command {
+    command_with_layers(model, "0", args)
+}
+
+fn command_with_layers(model: &std::path::Path, ngl: &str, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
-    c.arg("serve").arg("-m").arg(model).args(["-ngl", "0", "-t", "2"]).args(args).stdin(Stdio::null()).stdout(Stdio::null());
+    c.arg("serve").arg("-m").arg(model).args(["-ngl", ngl, "-t", "2"]).args(args).stdin(Stdio::null()).stdout(Stdio::null());
     c.stderr(Stdio::piped()).env("DRAGGY_ENGINE_HOME", model.with_file_name("home")).env_remove("LLAMA_API_KEY");
     c
 }
@@ -1776,4 +1780,40 @@ fn reports_all_timings_and_usage_fields() {
     for key in ["prompt_ms", "prompt_per_second", "predicted_ms", "predicted_per_second"] {
         assert!(timings[key].as_f64().is_some_and(|x| x.is_finite() && x >= 0.0), "{key}: {timings}");
     }
+}
+
+/// What a server logs until its model is loaded.
+fn load_log(mut command: Command) -> String {
+    let mut child = command.spawn().unwrap();
+    let mut log = String::new();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok) {
+        log.push_str(&(line.clone() + "\n"));
+        if line.contains("model loaded") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    log
+}
+
+#[test]
+fn layers_for_the_gpu_pick_a_backend_and_a_named_one_wins() {
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, model_file()).unwrap();
+    let asked = |ngl| {
+        let mut c = command_with_layers(&model, ngl, &["--port", "0"]);
+        c.env_remove("DRAGGY_BACKEND");
+        c
+    };
+    // Which backend it is depends on the machine, and one without a GPU says that it is the CPU.
+    let log = load_log(asked("99"));
+    assert!(log.contains("backend: "), "{log}");
+    let mut named = asked("99");
+    named.env("DRAGGY_BACKEND", "cpu");
+    let log = load_log(named);
+    assert!(!log.contains("backend: ") && log.contains("load_tensors: offloaded 0/"), "{log}");
+    let log = load_log(asked("0"));
+    assert!(!log.contains("backend: ") && !log.contains("offloaded"), "{log}");
 }
