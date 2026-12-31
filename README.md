@@ -67,7 +67,7 @@ The engine has no telemetry and no accounts. It goes online when you search for 
 
 ## What I can't do alone
 
-I don't have a Mac, so macOS isn't supported. The Metal code in the repository isn't built or tested. I also can't test Intel cards or separate AMD cards. What I have is a Windows PC with an RTX 4070 with 8 GB.
+I don't have a Mac, so macOS isn't supported. CI builds the Metal code and runs its tests on a virtual Mac, but I can't try it on a real one. I also can't test Intel cards or separate AMD cards. What I have is a Windows PC with an RTX 4070 with 8 GB.
 
 If you own something else, run `draggy-engine parity` or `draggy-engine bench` on it and send me what comes out. [CONTRIBUTING.md](CONTRIBUTING.md) covers code changes, and [SECURITY.md](SECURITY.md) covers security problems.
 
