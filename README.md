@@ -65,7 +65,7 @@ With a Nomic Embed or ModernBERT embedding model and `--embedding`, the server t
 
 The engine has no `q4_0` cache. If you start the server with `--cache-type-k q4_0 --cache-type-v q4_0`, it uses `q8_0`, which takes almost twice the memory, so you may get a smaller context than you asked for.
 
-Everything runs on the CPU unless you say otherwise. `--backend vulkan-graph` moves the whole model to the graphics card for Llama, Qwen 3 and Qwen 3.5. On an NVIDIA card, `--backend cuda` now does the same for Llama, Qwen 3 and Gemma 3 models in common formats such as Q4_K_M, if they fit in the card's memory. Both are new. For other models, and always with `--backend vulkan`, only part of the work runs on the card, and that can end up slower than the CPU. `--backend auto` never picks a Vulkan driver that computes on the CPU, such as lavapipe.
+Everything runs on the CPU unless you say otherwise. For `serve`, llama-server's `-ngl` above 0 is enough, and the engine picks the card itself. `--backend vulkan-graph` moves the whole model to the graphics card for Llama, Qwen 3 and Qwen 3.5. On an NVIDIA card, `--backend cuda` now does the same for Llama, Qwen 3 and Gemma 3 models in common formats such as Q4_K_M, if they fit in the card's memory. Both are new. For other models, and always with `--backend vulkan`, only part of the work runs on the card, and that can end up slower than the CPU. `--backend auto` never picks a Vulkan driver that computes on the CPU, such as lavapipe.
 
 [REFERENCE.md](REFERENCE.md) has every command, model family, backend and setting.
 

@@ -129,5 +129,5 @@ Release tags are `b-1`, `b-2`, `b-3` and so on, and the release workflow runs on
 
 - Once a request is clear, work end to end. Do not stop at phase boundaries.
 - Ask only when blocked, and ask before any download beyond what the user already approved.
-- Report failures and unverified items faithfully. Metal cannot be verified here (no Mac), and macOS CI is paused, so Metal code is not compiled anywhere right now.
+- Report failures and unverified items faithfully. There is no Mac here. CI builds the Metal code and runs its tests on a virtual Mac, so its speed and its behaviour on a real Mac stay unverified.
 - Gate hardware: this Windows PC with an AMD iGPU (Vulkan) and an RTX 4070 with 8 GB (CUDA and Vulkan).
