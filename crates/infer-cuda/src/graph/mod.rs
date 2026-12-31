@@ -15,7 +15,7 @@ pub mod timing;
 
 use crate::ptx;
 use attention::{kv_total_bytes, AttentionOps, AttnParams, KvCache};
-use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, GraphApi, Stream, ALIGN};
+use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, DoneEvent, GraphApi, PinnedBuf, Stream, ALIGN};
 use capture::{CapturedDecode, DeviceScalarU32, GraphCaptureApi};
 use infer_core::graph::{
     part, Decoder, DecoderEntry, DecoderFfn, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
@@ -549,13 +549,23 @@ impl GraphModel for ModelHandle {
                 alloc(&mut pool, scratch[12])?,
             );
             let d_pos = DeviceScalarU32::new(&mut pool).ok_or_else(|| "out of VRAM allocating d_pos".to_string())?;
+            let use_polling = std::env::var_os("DRAGGY_CUDA_NO_POLLING").is_none();
+            let done_event = if use_polling { DoneEvent::new(m.api.clone(), m.ctx.raw) } else { None };
+            let pinned_in = PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, max_batch * m.n_embd);
+            let pinned_logits = PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, m.n_vocab);
+            let host_in = if pinned_in.is_some() { Vec::new() } else { vec![0f32; max_batch * m.n_embd] };
             Ok(Box::new(CudaGraphSession {
                 captured: None,
+                captured_dtoh: false,
                 decode_warmed: false,
                 capture_disabled: false,
+                use_polling,
                 timer: None,
+                done_event,
                 stream,
                 pool,
+                pinned_in,
+                pinned_logits,
                 model: self.0.clone(),
                 kv,
                 d_pos,
@@ -573,7 +583,7 @@ impl GraphModel for ModelHandle {
                 q8,
                 x_f16,
                 max_batch,
-                host_in: vec![0f32; max_batch * m.n_embd],
+                host_in,
                 stats: GraphStats::default(),
                 times: Times::new(Timing::Off),
             }))
@@ -586,17 +596,22 @@ impl GraphModel for ModelHandle {
 }
 
 struct CudaGraphSession {
-    /// Dropped BEFORE `stream`, `pool`, and `model` (`CudaCtx`) so teardown runs while context is valid.
+    /// Dropped BEFORE `pinned_logits`, `done_event`, `stream`, `pool`, and `model` (`CudaCtx`) so teardown runs while all handles are valid.
     captured: Option<CapturedDecode>,
+    captured_dtoh: bool,
     /// True after one uncaptured `n == 1` pass warms up lazy `GemvFast` / `tile=1` modules.
     decode_warmed: bool,
     /// Set if `CapturedDecode::capture` fails so subsequent decode tokens run uncaptured.
     capture_disabled: bool,
+    use_polling: bool,
     /// Lazily created only when `set_timing` enables `Timing::Whole` or `Timing::Each`.
     timer: Option<EventTimer>,
+    done_event: Option<DoneEvent>,
     stream: Stream,
     #[allow(dead_code)]
     pool: DevPool,
+    pinned_in: Option<PinnedBuf<f32>>,
+    pinned_logits: Option<PinnedBuf<f32>>,
     model: Arc<LoadedModel>,
     kv: KvCache,
     d_pos: DeviceScalarU32,
@@ -629,7 +644,12 @@ impl GraphSession for CudaGraphSession {
     }
 
     fn input(&mut self, n: usize) -> &mut [f32] {
-        &mut self.host_in[..n * self.model.n_embd]
+        let len = n * self.model.n_embd;
+        if let Some(p) = self.pinned_in.as_mut() {
+            &mut p.as_mut_slice()[..len]
+        } else {
+            &mut self.host_in[..len]
+        }
     }
 
     fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, _experts: &mut Experts) -> Result<(), String> {
@@ -661,21 +681,38 @@ impl GraphSession for CudaGraphSession {
                 m.capture_api.as_ref().filter(|_| n == 1 && !all && self.decode_warmed && !self.capture_disabled && timing != Timing::Each)
             {
                 self.d_pos.write_async(&self.stream, pos as u32)?;
-                self.stream.htod_async(self.x, f32_bytes(&self.host_in[..d]))?;
+                let in_slice = if let Some(p) = self.pinned_in.as_ref() { &p.as_slice()[..d] } else { &self.host_in[..d] };
+                self.stream.htod_async(self.x, f32_bytes(in_slice))?;
                 let out_buf = self.logits;
                 let stream = &self.stream;
                 let kv = &self.kv;
                 let d_pos_ptr = self.d_pos.ptr();
                 let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, q8) =
                     (self.x, self.norm, self.q, self.k, self.v, self.attn_out, self.proj, self.gate, self.up, self.ffn_mid, self.q8);
+                let pin_logits = self.pinned_logits.as_mut().map(|p| p.as_mut_slice());
+                let want_cap_dtoh = pin_logits.is_some();
                 if self.captured.is_none() {
                     let cap_api = cap_api.clone();
                     match CapturedDecode::capture(cap_api, stream, || {
                         m.ops.launch_rmsnorm(stream, x, m.layers[0].attn_norm, norm, d as u32, m.eps, 1)?;
                         for (li, l) in m.layers.iter().enumerate() {
-                            m.matmul.launch(stream, l.wq.ty, l.wq.ptr, norm, q, q8, l.wq.rows, l.wq.cols, 1)?;
-                            m.matmul.launch(stream, l.wk.ty, l.wk.ptr, norm, k, q8, l.wk.rows, l.wk.cols, 1)?;
-                            m.matmul.launch(stream, l.wv.ty, l.wv.ptr, norm, v, q8, l.wv.rows, l.wv.cols, 1)?;
+                            let qkv_fused_gemv = m.use_fused_gemv
+                                && l.wk.ty == l.wq.ty
+                                && l.wv.ty == l.wq.ty
+                                && l.wk.cols == l.wq.cols
+                                && l.wv.cols == l.wq.cols
+                                && ((l.wq.ty == GgmlType::Q4K && l.wq.cols % 256 == 0)
+                                    || (l.wq.ty == GgmlType::Q8_0 && l.wq.cols % 32 == 0));
+                            if qkv_fused_gemv {
+                                m.gemv_fused.launch_qkv(
+                                    stream, l.wq.ty, l.wq.ptr, l.wk.ptr, l.wv.ptr, norm, q, k, v, l.wq.rows, l.wk.rows, l.wv.rows,
+                                    l.wq.cols,
+                                )?;
+                            } else {
+                                m.matmul.launch(stream, l.wq.ty, l.wq.ptr, norm, q, q8, l.wq.rows, l.wq.cols, 1)?;
+                                m.matmul.launch(stream, l.wk.ty, l.wk.ptr, norm, k, q8, l.wk.rows, l.wk.cols, 1)?;
+                                m.matmul.launch(stream, l.wv.ty, l.wv.ptr, norm, v, q8, l.wv.rows, l.wv.cols, 1)?;
+                            }
                             if let Some(qn) = l.q_norm {
                                 m.ops.launch_rmsnorm(stream, q, qn, q, m.head_dim as u32, m.eps, m.n_head as u32)?;
                             }
@@ -766,10 +803,19 @@ impl GraphSession for CudaGraphSession {
                             m.ops.launch_add_rmsnorm(stream, x, proj, next_norm, norm, d as u32, m.eps, 1)?;
                         }
                         m.matmul.launch(stream, m.out.ty, m.out.ptr, norm, out_buf, q8, m.out.rows, m.out.cols, 1)?;
+                        if let Some(dst) = pin_logits {
+                            stream.dtoh_async(f32_bytes_mut(dst), out_buf)?;
+                        }
                         Ok(())
                     }) {
-                        Ok(cap) => self.captured = Some(cap),
-                        Err(_) => self.capture_disabled = true,
+                        Ok(cap) => {
+                            self.captured = Some(cap);
+                            self.captured_dtoh = want_cap_dtoh;
+                        }
+                        Err(_) => {
+                            self.capture_disabled = true;
+                            self.captured_dtoh = false;
+                        }
                     }
                 }
                 if let Some(cap) = self.captured.as_mut() {
@@ -785,15 +831,27 @@ impl GraphSession for CudaGraphSession {
                             self.times.add(part::GPU, ms);
                         }
                     }
-                    let start = logits.len();
-                    logits.resize(start + m.n_vocab, 0.0);
-                    self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
-                    self.stream.sync()?;
+                    if self.captured_dtoh {
+                        if let Some(ev) = self.done_event.as_ref().filter(|_| self.use_polling) {
+                            ev.record(&self.stream)?;
+                            ev.wait_poll()?;
+                        } else {
+                            self.stream.sync()?;
+                        }
+                        let src = self.pinned_logits.as_ref().ok_or("missing pinned_logits")?;
+                        logits.extend_from_slice(&src.as_slice()[..m.n_vocab]);
+                    } else {
+                        let start = logits.len();
+                        logits.resize(start + m.n_vocab, 0.0);
+                        self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
+                        self.stream.sync()?;
+                    }
                     self.stats.submits += 1;
                     return Ok(());
                 }
             }
-            self.stream.htod_async(self.x, f32_bytes(&self.host_in[..n * d]))?;
+            let in_slice = if let Some(p) = self.pinned_in.as_ref() { &p.as_slice()[..n * d] } else { &self.host_in[..n * d] };
+            self.stream.htod_async(self.x, f32_bytes(in_slice))?;
             if whole {
                 if let Some(t) = self.timer.as_ref() {
                     t.begin(&self.stream)?;
