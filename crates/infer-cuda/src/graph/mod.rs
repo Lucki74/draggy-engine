@@ -273,6 +273,8 @@ struct LoadedModel {
     ops: Ops,
     attn: AttentionOps,
     matmul: MatmulOps,
+    gemv_fused: gemv::GemvFast,
+    use_fused_gemv: bool,
     n_embd: usize,
     n_ff: usize,
     n_head: usize,
@@ -434,6 +436,8 @@ impl GraphDevice for CudaGraphDevice {
             let ops = Ops::new(self.api.clone()).map_err(LoadError::Unsupported)?;
             let attn = AttentionOps::new(self.api.clone()).map_err(LoadError::Unsupported)?;
             let matmul = MatmulOps::with_mma(self.api.clone(), self.cc, self.use_dp4a);
+            let gemv_fused = gemv::GemvFast::new(self.api.clone());
+            let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
             let capture_api = if std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
                 GraphCaptureApi::load().map(Arc::new)
             } else {
@@ -466,6 +470,8 @@ impl GraphDevice for CudaGraphDevice {
                 ops,
                 attn,
                 matmul,
+                gemv_fused,
+                use_fused_gemv,
                 n_embd: dec.n_embd,
                 n_ff: dec.n_ff,
                 n_head: dec.n_head,
@@ -776,6 +782,14 @@ impl GraphSession for CudaGraphSession {
             })?;
 
             for (li, l) in m.layers.iter().enumerate() {
+                let qkv_fused_gemv = n == 1
+                    && m.use_fused_gemv
+                    && l.wq.ty == GgmlType::Q4K
+                    && l.wk.ty == GgmlType::Q4K
+                    && l.wv.ty == GgmlType::Q4K
+                    && l.wq.cols % 256 == 0
+                    && l.wk.cols == l.wq.cols
+                    && l.wv.cols == l.wq.cols;
                 let qkv_shared_f16 = m.matmul.will_use_f16_mma(l.wq.ty, l.wq.cols, n)
                     && m.matmul.will_use_f16_mma(l.wk.ty, l.wk.cols, n)
                     && m.matmul.will_use_f16_mma(l.wv.ty, l.wv.cols, n);
@@ -783,7 +797,23 @@ impl GraphSession for CudaGraphSession {
                     && m.matmul.will_use_q8(l.wk.ty, l.wk.cols, n)
                     && m.matmul.will_use_q8(l.wv.ty, l.wv.cols, n);
                 time_op(timer, stream, times, "qkv", || {
-                    if qkv_shared_f16 {
+                    if qkv_fused_gemv {
+                        m.gemv_fused.launch_qkv(
+                            stream,
+                            GgmlType::Q4K,
+                            l.wq.ptr,
+                            l.wk.ptr,
+                            l.wv.ptr,
+                            self.norm,
+                            self.q,
+                            self.k,
+                            self.v,
+                            l.wq.rows,
+                            l.wk.rows,
+                            l.wv.rows,
+                            l.wq.cols,
+                        )
+                    } else if qkv_shared_f16 {
                         m.matmul.launch_f16(stream, l.wq.ty, l.wq.ptr, self.x_f16, self.q, l.wq.rows, l.wq.cols, n)?;
                         m.matmul.launch_f16(stream, l.wk.ty, l.wk.ptr, self.x_f16, self.k, l.wk.rows, l.wk.cols, n)?;
                         m.matmul.launch_f16(stream, l.wv.ty, l.wv.ptr, self.x_f16, self.v, l.wv.rows, l.wv.cols, n)
@@ -900,41 +930,66 @@ impl GraphSession for CudaGraphSession {
                         m.ops.launch_add_rmsnorm(stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)
                     }
                 })?;
-                let gate_up_shared = m.matmul.will_use_q8(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_q8(l.up.ty, l.up.cols, n);
-                time_op(timer, stream, times, "gate_up", || {
-                    if gate_up_shared_f16 {
-                        m.matmul.launch_f16(stream, l.gate.ty, l.gate.ptr, self.x_f16, self.gate, l.gate.rows, l.gate.cols, n)?;
-                        m.matmul.launch_f16(stream, l.up.ty, l.up.ptr, self.x_f16, self.up, l.up.rows, l.up.cols, n)
-                    } else if gate_up_shared {
-                        m.matmul.quantize_q8_1(stream, self.norm, self.q8, d, n)?;
-                        m.matmul.launch_q8(stream, l.gate.ty, l.gate.ptr, self.q8, self.gate, l.gate.rows, l.gate.cols, n)?;
-                        m.matmul.launch_q8(stream, l.up.ty, l.up.ptr, self.q8, self.up, l.up.rows, l.up.cols, n)
-                    } else {
-                        m.matmul.launch_with_f16(
+                let down_f16 = m.matmul.will_use_f16_mma(l.down.ty, l.down.cols, n);
+                let gate_up_fused_gemv = n == 1
+                    && m.use_fused_gemv
+                    && !down_f16
+                    && l.gate.ty == GgmlType::Q4K
+                    && l.up.ty == GgmlType::Q4K
+                    && l.gate.rows == l.up.rows
+                    && l.gate.cols == l.up.cols
+                    && l.gate.cols % 256 == 0;
+                if gate_up_fused_gemv {
+                    time_op(timer, stream, times, "gate_up_glu", || {
+                        m.gemv_fused.launch_gate_up_glu(
                             stream,
-                            l.gate.ty,
+                            GgmlType::Q4K,
                             l.gate.ptr,
+                            l.up.ptr,
                             self.norm,
-                            self.gate,
-                            self.q8,
-                            self.x_f16,
+                            self.ffn_mid,
                             l.gate.rows,
                             l.gate.cols,
-                            n,
-                        )?;
-                        m.matmul
-                            .launch_with_f16(stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, self.x_f16, l.up.rows, l.up.cols, n)
-                    }
-                })?;
-                let down_f16 = m.matmul.will_use_f16_mma(l.down.ty, l.down.cols, n);
-                let glu_name = if m.gelu { "geglu" } else { "swiglu" };
-                time_op(timer, stream, times, glu_name, || {
-                    if down_f16 {
-                        m.ops.launch_glu_f16(stream, m.gelu, self.gate, self.up, self.x_f16, (n * m.n_ff) as u32)
-                    } else {
-                        m.ops.launch_glu(stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)
-                    }
-                })?;
+                            m.gelu,
+                        )
+                    })?;
+                } else {
+                    let gate_up_shared = m.matmul.will_use_q8(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_q8(l.up.ty, l.up.cols, n);
+                    time_op(timer, stream, times, "gate_up", || {
+                        if gate_up_shared_f16 {
+                            m.matmul.launch_f16(stream, l.gate.ty, l.gate.ptr, self.x_f16, self.gate, l.gate.rows, l.gate.cols, n)?;
+                            m.matmul.launch_f16(stream, l.up.ty, l.up.ptr, self.x_f16, self.up, l.up.rows, l.up.cols, n)
+                        } else if gate_up_shared {
+                            m.matmul.quantize_q8_1(stream, self.norm, self.q8, d, n)?;
+                            m.matmul.launch_q8(stream, l.gate.ty, l.gate.ptr, self.q8, self.gate, l.gate.rows, l.gate.cols, n)?;
+                            m.matmul.launch_q8(stream, l.up.ty, l.up.ptr, self.q8, self.up, l.up.rows, l.up.cols, n)
+                        } else {
+                            m.matmul.launch_with_f16(
+                                stream,
+                                l.gate.ty,
+                                l.gate.ptr,
+                                self.norm,
+                                self.gate,
+                                self.q8,
+                                self.x_f16,
+                                l.gate.rows,
+                                l.gate.cols,
+                                n,
+                            )?;
+                            m.matmul.launch_with_f16(
+                                stream, l.up.ty, l.up.ptr, self.norm, self.up, self.q8, self.x_f16, l.up.rows, l.up.cols, n,
+                            )
+                        }
+                    })?;
+                    let glu_name = if m.gelu { "geglu" } else { "swiglu" };
+                    time_op(timer, stream, times, glu_name, || {
+                        if down_f16 {
+                            m.ops.launch_glu_f16(stream, m.gelu, self.gate, self.up, self.x_f16, (n * m.n_ff) as u32)
+                        } else {
+                            m.ops.launch_glu(stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * m.n_ff) as u32)
+                        }
+                    })?;
+                }
                 time_op(timer, stream, times, "down", || {
                     if down_f16 {
                         m.matmul.launch_f16(stream, l.down.ty, l.down.ptr, self.x_f16, self.proj, l.down.rows, l.down.cols, n)
