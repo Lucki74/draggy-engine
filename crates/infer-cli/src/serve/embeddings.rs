@@ -74,7 +74,7 @@ impl Embeddings {
             0 => model.max_tokens(),
             n => (n / args.parallel as usize).min(model.max_tokens()),
         };
-        say(format_args!("embedding model loaded in {:.1} s for texts of up to {longest} tokens", start.elapsed().as_secs_f64()));
+        say(format_args!("srv    load_model: model loaded in {:.1} s for texts of up to {longest} tokens", start.elapsed().as_secs_f64()));
         let model = &self.loaded.get_or_init(|| Loaded { model, longest }).model;
         loop {
             let job = self.queue.pop();
