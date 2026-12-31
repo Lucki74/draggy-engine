@@ -44,14 +44,16 @@ class ModelTier:
     model: str
     prompt_usd_per_m: float
     completion_usd_per_m: float
+    # Reasoning counts against max_tokens, so it can use up the reply and leave content empty.
+    reasoning_effort: str | None = None
 
 
 # Verified live OpenRouter slugs (pricing USD per 1M tokens).
 TIERS: tuple[ModelTier, ...] = (
-    ModelTier("free-triage", "z-ai/glm-5.3:free", 0.0, 0.0),
+    ModelTier("free-triage", "z-ai/glm-5.3:free", 0.0, 0.0, "low"),
     ModelTier("paid-triage", "upstage/solar-mini-4-5", 0.03, 0.12),
-    ModelTier("simple-port", "deepseek/deepseek-v4.1-flash", 0.05, 0.24),
-    ModelTier("escalation", "qwen/qwen4-35b-a3b", 0.06, 0.36),
+    ModelTier("simple-port", "deepseek/deepseek-v4.1-flash", 0.05, 0.24, "none"),
+    ModelTier("escalation", "qwen/qwen4-35b-a3b", 0.06, 0.36, "none"),
 )
 
 
@@ -169,6 +171,7 @@ def render_report(
     matched: list[UpstreamCommit],
     summaries: dict[str, str] | None = None,
     spent_usd: float = 0.0,
+    failed_count: int | None = None,
 ) -> str:
     lines = [
         "# Upstream llama.cpp sync report",
@@ -177,6 +180,8 @@ def render_report(
         f"Matched commits: **{len(matched)}** | LLM spend: **${spent_usd:.5f}**.",
         "",
     ]
+    if failed_count is not None:
+        lines += [f"Summaries: **{len(summaries or {})}** | failed: **{failed_count}**.", ""]
     if not matched:
         lines.append("No model-surface commits found in this range.")
         return "\n".join(lines) + "\n"
@@ -224,10 +229,11 @@ def triage_commits(
     budget: BudgetTracker,
     post_json: Callable[[str, dict, str], dict] = default_post_json,
     tiers: tuple[ModelTier, ...] = TIERS,
+    failed: list[str] | None = None,
 ) -> tuple[dict[str, str], bool]:
     """Summarize filtered commits via tiered OpenRouter routing under `budget`.
 
-    Returns `(summaries_by_sha, stopped_on_budget)`.
+    Returns `(summaries_by_sha, stopped_on_budget)` and adds commits no tier summarized to `failed`.
     """
     summaries: dict[str, str] = {}
     for c in commits:
@@ -245,14 +251,22 @@ def triage_commits(
                 "max_tokens": 120,
                 "messages": [{"role": "user", "content": prompt}],
             }
+            if tier.reasoning_effort:
+                payload["reasoning"] = {"effort": tier.reasoning_effort}
             try:
                 resp = post_json(OPENROUTER_URL, payload, api_key)
                 budget.record(tier, resp.get("usage") or {})
-                content = resp["choices"][0]["message"]["content"].strip()
+                choice = resp["choices"][0]
+                content = (choice["message"].get("content") or "").strip()
+                if not content:
+                    raise ValueError(f"empty content, finish_reason {choice.get('finish_reason')}")
                 summaries[c.sha] = f"[{tier.name}] {content}"
                 break
-            except (urllib.error.URLError, KeyError, IndexError, ValueError):
-                continue
+            except (OSError, KeyError, IndexError, TypeError, AttributeError, ValueError) as error:
+                sys.stderr.write(f"{c.sha[:9]} {tier.model}: {type(error).__name__}: {error}\n")
+        else:
+            if failed is not None:
+                failed.append(c.sha)
     return summaries, False
 
 
@@ -299,8 +313,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     budget = BudgetTracker(args.budget)
-    summaries, stopped = triage_commits(matched, api_key, budget)
-    report = render_report(base_sha, head_sha, matched, summaries=summaries, spent_usd=budget.spent_usd)
+    failed: list[str] = []
+    summaries, stopped = triage_commits(matched, api_key, budget, failed=failed)
+    report = render_report(
+        base_sha, head_sha, matched, summaries=summaries, spent_usd=budget.spent_usd, failed_count=len(failed)
+    )
     if stopped:
         report += "\nStopped early: daily spend cap reached.\n"
     if args.out is not None:
