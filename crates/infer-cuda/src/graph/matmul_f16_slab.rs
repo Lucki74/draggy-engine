@@ -19,20 +19,19 @@ use std::sync::{Arc, Mutex};
 pub const MIN_CC: u32 = 80;
 /// Reusable `f16` weight slab size (`16 MiB`, fits `2x` inside RTX 4070's `32 MiB` L2 cache).
 pub const SLAB_BYTES: usize = 16 * 1024 * 1024;
-/// Dynamic shared memory for 2-stage `128x128x32` `cp.async`: `2 * (128 + 128) * 40 * 2 = 40,960 B`.
-pub const SMEM_BYTES: u32 = 2 * 256 * 80;
-/// Dynamic shared memory for 2-stage `128x64x32` `cp.async`: `2 * (128 + 64) * 40 * 2 = 30,720 B`.
-pub const SMEM_BYTES_64: u32 = 2 * 192 * 80;
-const STAGE_B: usize = 256 * 80; // 20,480 B
-const STAGE_B_64: usize = 192 * 80; // 15,360 B
-const SMEM_B_OFF: usize = 128 * 80; // 10,240 B
+/// Dynamic shared memory for 2-stage XOR-swizzled `128x128x32` `cp.async`: `2 * (128 + 128) * 32 * 2 = 32,768 B`.
+pub const SMEM_BYTES: u32 = 2 * 256 * 64;
+/// Dynamic shared memory for 2-stage XOR-swizzled `128x64x32` `cp.async`: `2 * (128 + 64) * 32 * 2 = 24,576 B`.
+pub const SMEM_BYTES_64: u32 = 2 * 192 * 64;
+const STAGE_B: usize = 256 * 64; // 16,384 B
+const STAGE_B_64: usize = 192 * 64; // 12,288 B
 
 const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
 const CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 9;
 
 /// Returns `true` when `ty` has a Pass 1 dequant-to-`f16` kernel.
 pub fn supports(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
+    matches!(ty, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0)
 }
 
 /// Returns `true` when `sm_80` 2-pass FP16 slab GEMM is enabled.
@@ -304,77 +303,167 @@ DONE:
     s
 }
 
+/// Pass 1 PTX: dequantize `Q8_0` (`34 B` block, 2B-aligned) -> `f16`.
+/// `4` threads/block -> `8` contiguous `f16` (`16 B` `st.global.v4.b32`) per thread.
+pub fn ptx_dequant_q8_0_f16() -> String {
+    let mut s = String::with_capacity(2048);
+    s.push_str(
+        r#".version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry dequant_q8_0_f16(
+    .param .u64 pw,
+    .param .u64 pdst,
+    .param .u32 ptotal_blk
+)
+{
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    shr.u32 %r5, %r4, 2;           // blk_idx
+    and.b32 %r6, %r4, 3;           // chunk (0..3)
+    ld.param.u32 %r7, [ptotal_blk];
+    setp.ge.u32 %p1, %r5, %r7;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [pdst];
+    mul.wide.u32 %rd3, %r5, 34;
+    add.u64 %rd4, %rd1, %rd3;      // block base (2B-aligned)
+
+    ld.global.u16 %h1, [%rd4];
+    cvt.f32.f16 %f1, %h1;
+    cvt.rn.f16x2.f32 %r10, %f1, %f1;
+
+    shl.b32 %r8, %r6, 3;           // chunk * 8
+    add.u32 %r8, %r8, 2;
+    cvt.u64.u32 %rd5, %r8;
+    add.u64 %rd5, %rd4, %rd5;
+"#,
+    );
+    for i in 0..4usize {
+        let off = i * 2;
+        let out_r = 16 + i;
+        let _ = writeln!(
+            s,
+            "    ld.global.u16 %r11, [%rd5+{off}];\n\
+    shl.b32 %r12, %r11, 24;\n\
+    shr.s32 %r12, %r12, 24;\n\
+    cvt.rn.f32.s32 %f2, %r12;\n\
+    shl.b32 %r13, %r11, 16;\n\
+    shr.s32 %r13, %r13, 24;\n\
+    cvt.rn.f32.s32 %f3, %r13;\n\
+    cvt.rn.f16x2.f32 %r{out_r}, %f3, %f2;\n\
+    mul.rn.f16x2 %r{out_r}, %r{out_r}, %r10;"
+        );
+    }
+    s.push_str(
+        r#"
+    mul.wide.u32 %rd6, %r5, 64;    // blk * 32 * 2B
+    shl.b32 %r9, %r6, 4;           // chunk * 8 * 2B
+    cvt.u64.u32 %rd7, %r9;
+    add.u64 %rd8, %rd2, %rd6;
+    add.u64 %rd8, %rd8, %rd7;
+    st.global.v4.b32 [%rd8], {%r16, %r17, %r18, %r19};
+DONE:
+    ret;
+}
+"#,
+    );
+    s
+}
+
 fn emit_slab_cpasync_v(s: &mut String, bn128: bool, stage_off: usize, k_off: usize, pred: Option<&str>) {
     let p = pred.map(|n| format!("@{n} ")).unwrap_or_default();
     if bn128 {
         let _ = writeln!(
             s,
             "    {p}cp.async.ca.shared.global [%rd28+{stage_off}], [%rd4+{k_off}], 16;\n\
-    {p}cp.async.ca.shared.global [%rd28+{}], [%rd4+{}], 16;\n\
+    {p}cp.async.ca.shared.global [%rd30+{stage_off}], [%rd4+{}], 16;\n\
     {p}cp.async.ca.shared.global [%rd29+{stage_off}], [%rd5+{k_off}], 16;\n\
-    {p}cp.async.ca.shared.global [%rd29+{}], [%rd5+{}], 16;\n\
+    {p}cp.async.ca.shared.global [%rd31+{stage_off}], [%rd5+{}], 16;\n\
     {p}cp.async.commit_group;",
-            stage_off + 16,
             k_off + 16,
-            stage_off + 16,
             k_off + 16,
         );
     } else {
         let _ = writeln!(
             s,
             "    {p}cp.async.ca.shared.global [%rd28+{stage_off}], [%rd4+{k_off}], 16;\n\
-    {p}cp.async.ca.shared.global [%rd28+{}], [%rd4+{}], 16;\n\
+    {p}cp.async.ca.shared.global [%rd30+{stage_off}], [%rd4+{}], 16;\n\
     {p}cp.async.ca.shared.global [%rd29+{stage_off}], [%rd5+{k_off}], 16;\n\
     {p}cp.async.commit_group;",
-            stage_off + 16,
             k_off + 16,
         );
     }
 }
 
 fn emit_slab_mma_v(s: &mut String, n_tiles: usize, stage_off: usize) {
+    // Prefetch A0/A1 for kk=0, then overlap A0/A1 for kk=1 with the last kk=0 mma.
+    let _ = writeln!(
+        s,
+        "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r44, %r45, %r46, %r47}}, [%rd21+{stage_off}];\n\
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r50, %r51, %r52, %r53}}, [%rd21+{}];",
+        stage_off + 1024
+    );
     for kk in 0..2usize {
-        let k_b = kk * 32;
-        let a0 = stage_off + k_b;
-        let a1 = stage_off + 1280 + k_b;
-        let _ = writeln!(
-            s,
-            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r44, %r45, %r46, %r47}}, [%rd21+{a0}];\n\
-    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r50, %r51, %r52, %r53}}, [%rd21+{a1}];"
-        );
+        let a_ptr = if kk == 0 {
+            ("{%r44, %r45, %r46, %r47}", "{%r50, %r51, %r52, %r53}")
+        } else {
+            ("{%r54, %r55, %r56, %r57}", "{%r58, %r59, %r60, %r61}")
+        };
+        let b_reg = if kk == 0 { "%rd22" } else { "%rd24" };
         for nt in 0..n_tiles {
-            let b_off = stage_off + SMEM_B_OFF + nt * 640 + k_b;
+            if kk == 0 && nt + 1 == n_tiles {
+                let _ = writeln!(
+                    s,
+                    "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r54, %r55, %r56, %r57}}, [%rd23+{stage_off}];\n\
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r58, %r59, %r60, %r61}}, [%rd23+{}];",
+                    stage_off + 1024
+                );
+            }
+            let b_off = stage_off + nt * 512;
             let h0 = nt * 2 + 1;
             let h1 = (n_tiles + nt) * 2 + 1;
             let _ = writeln!(
                 s,
-                "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%r48, %r49}}, [%rd22+{b_off}];\n\
+                "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%r48, %r49}}, [{b_reg}+{b_off}];\n\
     mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
         {{%rh{h0}, %rh{}}},\n\
-        {{%r44, %r45, %r46, %r47}},\n\
+        {},\n\
         {{%r48, %r49}},\n\
         {{%rh{h0}, %rh{}}};\n\
     mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
         {{%rh{h1}, %rh{}}},\n\
-        {{%r50, %r51, %r52, %r53}},\n\
+        {},\n\
         {{%r48, %r49}},\n\
         {{%rh{h1}, %rh{}}};",
                 h0 + 1,
+                a_ptr.0,
                 h0 + 1,
                 h1 + 1,
+                a_ptr.1,
                 h1 + 1,
             );
         }
     }
 }
 
-/// Pass 2 PTX: pure `f16 x f16` `128x128x32` 2-stage `cp.async` HMMA with `K=256` `f32` fold.
+/// Pass 2 PTX: pure `f16 x f16` `128x128x32` 2-stage XOR-swizzled `cp.async` HMMA (`32,768 B` smem).
 /// Zero dequant ALU inside the K-loop. `cols` must be divisible by `256`.
 pub fn ptx_gemm_f16_cpasync() -> String {
     build_ptx_gemm_f16_cpasync(true)
 }
 
-/// Pass 2 PTX: pure `f16 x f16` `128x64x32` 2-stage `cp.async` HMMA with `K=256` `f32` fold.
+/// Pass 2 PTX: pure `f16 x f16` `128x64x32` 2-stage XOR-swizzled `cp.async` HMMA (`24,576 B` smem).
 /// Halves accumulator registers (`96 -> 48`) for higher occupancy (`3 CTAs/SM`).
 pub fn ptx_gemm_f16_cpasync_64() -> String {
     build_ptx_gemm_f16_cpasync(false)
@@ -409,7 +498,7 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
 {{
     .reg .pred %p<6>;
     .reg .b16 %h<4>;
-    .reg .b32 %r<56>;
+    .reg .b32 %r<64>;
     .reg .b32 %rh<{}>;
     .reg .b64 %rd<32>;
     .reg .f32 %f<{}>;
@@ -441,6 +530,7 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
     shl.b32 %r18, %r2, 1;         // row_stride_bytes = cols * 2
 
     // A staging: 2 threads/row -> 32 B = 16 f16 per thread per K=32 step.
+    // Bank-conflict-free 64B XOR swizzle: chunk' = chunk ^ ((row >> 1) & 3).
     shr.u32 %r19, %r6, 1;         // ar (0..127)
     and.b32 %r20, %r6, 1;         // ahalf (0..1)
     add.u32 %r21, %r11, %r19;
@@ -451,12 +541,20 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
     add.u64 %rd4, %rd4, %rd6;
     add.u64 %rd4, %rd1, %rd4;     // A global ptr
 
-    mul.lo.u32 %r29, %r19, 80;
-    shl.b32 %r28, %r20, 5;
-    add.u32 %r29, %r29, %r28;
-    cvt.u64.u32 %rd28, %r29;
+    shl.b32 %r29, %r19, 6;        // ar * 64
+    shr.u32 %r28, %r19, 1;
+    and.b32 %r28, %r28, 3;        // (ar >> 1) & 3
+    shl.b32 %r31, %r20, 1;        // c0 = ahalf * 2
+    xor.b32 %r32, %r31, %r28;     // c0'
+    shl.b32 %r32, %r32, 4;        // c0' * 16
+    add.u32 %r33, %r29, %r32;
+    xor.b32 %r34, %r33, 16;       // c1' = c0' ^ 1
+    cvt.u64.u32 %rd28, %r33;
     add.u64 %rd28, %rd20, %rd28;
-    cvta.to.shared.u64 %rd28, %rd28; // A shared dst"#,
+    cvta.to.shared.u64 %rd28, %rd28; // A shared dst chunk 0
+    cvt.u64.u32 %rd30, %r34;
+    add.u64 %rd30, %rd20, %rd30;
+    cvta.to.shared.u64 %rd30, %rd30; // A shared dst chunk 1"#,
         n_acc_b32 + 1,
         n_acc + 3
     );
@@ -468,13 +566,14 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
     mul.wide.u32 %rd5, %r24, %r18;
     add.u64 %rd5, %rd5, %rd6;
     add.u64 %rd5, %rd2, %rd5;
-    mul.lo.u32 %r29, %r19, 80;
-    shl.b32 %r28, %r20, 5;
-    add.u32 %r29, %r29, %r28;
-    cvt.u64.u32 %rd29, %r29;
+    cvt.u64.u32 %rd29, %r33;
     add.u64 %rd29, %rd20, %rd29;
-    add.u64 %rd29, %rd29, 10240;
-    cvta.to.shared.u64 %rd29, %rd29;
+    add.u64 %rd29, %rd29, 8192;
+    cvta.to.shared.u64 %rd29, %rd29; // B shared dst chunk 0
+    cvt.u64.u32 %rd31, %r34;
+    add.u64 %rd31, %rd20, %rd31;
+    add.u64 %rd31, %rd31, 8192;
+    cvta.to.shared.u64 %rd31, %rd31; // B shared dst chunk 1
 "#,
         );
     } else {
@@ -489,12 +588,15 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
     cvt.u64.u32 %rd6, %r29;
     add.u64 %rd5, %rd5, %rd6;
     add.u64 %rd5, %rd2, %rd5;
-    mul.lo.u32 %r29, %r22, 80;
-    shl.b32 %r28, %r23, 4;
-    add.u32 %r29, %r29, %r28;
-    cvt.u64.u32 %rd29, %r29;
+    shl.b32 %r29, %r22, 6;        // br * 64
+    shr.u32 %r28, %r22, 1;
+    and.b32 %r28, %r28, 3;        // (br >> 1) & 3
+    xor.b32 %r32, %r23, %r28;     // bcol'
+    shl.b32 %r32, %r32, 4;
+    add.u32 %r33, %r29, %r32;
+    cvt.u64.u32 %rd29, %r33;
     add.u64 %rd29, %rd20, %rd29;
-    add.u64 %rd29, %rd29, 10240;
+    add.u64 %rd29, %rd29, 8192;
     cvta.to.shared.u64 %rd29, %rd29;
 "#,
         );
@@ -508,26 +610,44 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
     shl.b32 %r26, %r26, {w_n_shift};
     add.u32 %r27, %r25, %r9;
 
-    and.b32 %r28, %r8, 15;
+    // A ldmatrix shared-space pointers for kk=0 (%rd21) and kk=1 (%rd23).
+    and.b32 %r28, %r8, 15;        // row_local (0..15)
     add.u32 %r29, %r25, %r28;
-    mul.lo.u32 %r29, %r29, 80;
-    shr.u32 %r28, %r8, 4;
-    shl.b32 %r28, %r28, 4;
-    add.u32 %r29, %r29, %r28;
-    cvt.u64.u32 %rd21, %r29;
+    shl.b32 %r29, %r29, 6;        // row * 64
+    shr.u32 %r31, %r28, 1;
+    and.b32 %r31, %r31, 3;        // (row_local >> 1) & 3
+    shr.u32 %r32, %r8, 4;         // chunk (0 or 1)
+    xor.b32 %r33, %r32, %r31;
+    shl.b32 %r33, %r33, 4;
+    add.u32 %r34, %r29, %r33;
+    xor.b32 %r35, %r34, 32;       // kk=1 flips bit 5
+    cvt.u64.u32 %rd21, %r34;
     add.u64 %rd21, %rd20, %rd21;
     cvta.to.shared.u64 %rd21, %rd21;
+    cvt.u64.u32 %rd23, %r35;
+    add.u64 %rd23, %rd20, %rd23;
+    cvta.to.shared.u64 %rd23, %rd23;
 
-    and.b32 %r28, %r8, 7;
+    // B ldmatrix shared-space pointers for kk=0 (%rd22) and kk=1 (%rd24).
+    and.b32 %r28, %r8, 7;         // row_local (0..7)
     add.u32 %r29, %r26, %r28;
-    mul.lo.u32 %r29, %r29, 80;
-    shr.u32 %r28, %r8, 3;
-    and.b32 %r28, %r28, 1;
-    shl.b32 %r28, %r28, 4;
-    add.u32 %r29, %r29, %r28;
-    cvt.u64.u32 %rd22, %r29;
+    shl.b32 %r29, %r29, 6;        // row * 64
+    shr.u32 %r31, %r28, 1;
+    and.b32 %r31, %r31, 3;        // (row_local >> 1) & 3
+    shr.u32 %r32, %r8, 3;
+    and.b32 %r32, %r32, 1;        // chunk (0 or 1)
+    xor.b32 %r33, %r32, %r31;
+    shl.b32 %r33, %r33, 4;
+    add.u32 %r34, %r29, %r33;
+    xor.b32 %r35, %r34, 32;       // kk=1 flips bit 5
+    cvt.u64.u32 %rd22, %r34;
     add.u64 %rd22, %rd20, %rd22;
-    cvta.to.shared.u64 %rd22, %rd22;"#
+    add.u64 %rd22, %rd22, 8192;
+    cvta.to.shared.u64 %rd22, %rd22;
+    cvt.u64.u32 %rd24, %r35;
+    add.u64 %rd24, %rd20, %rd24;
+    add.u64 %rd24, %rd24, 8192;
+    cvta.to.shared.u64 %rd24, %rd24;"#
     );
     for i in 1..=n_acc {
         let _ = writeln!(s, "    mov.f32 %f{i}, 0f00000000;");
@@ -728,7 +848,8 @@ impl F16SlabMatmul {
                 return Ok(false);
             }
         };
-        let (gemm_fn, smem_bytes, tile_n) = if matches!(ty, GgmlType::Q4K) {
+        let use_64 = matches!(ty, GgmlType::Q4K) || (matches!(ty, GgmlType::Q8_0) && n < 256);
+        let (gemm_fn, smem_bytes, tile_n) = if use_64 {
             match self.ensure_gemm_64() {
                 Ok(f) => (f, SMEM_BYTES_64, 64usize),
                 Err(_) => {
@@ -762,6 +883,7 @@ impl F16SlabMatmul {
             let (src, entry) = match ty {
                 GgmlType::Q4K => (ptx_dequant_q4k_f16(), "dequant_q4k_f16"),
                 GgmlType::Q6K => (ptx_dequant_q6k_f16(), "dequant_q6k_f16"),
+                GgmlType::Q8_0 => (ptx_dequant_q8_0_f16(), "dequant_q8_0_f16"),
                 _ => return Err(format!("no f16 slab dequant kernel for {ty:?}")),
             };
             let f = load_entry(&self.api, &src, entry)?;
@@ -836,11 +958,16 @@ impl F16SlabMatmul {
     #[cfg(test)]
     pub unsafe fn dequant_slab(&self, stream: &Stream, ty: GgmlType, w_slab: DevPtr, slab_r: usize, cols: usize) -> Result<DevPtr, String> {
         let (slab, dq_fn, _) = self.ensure_ready(ty)?;
-        let total_sb = (slab_r * (cols / 256)) as u32;
-        let (mut wp, mut dp, mut sb_u) = (w_slab, slab, total_sb);
+        let (total_units, grid) = if matches!(ty, GgmlType::Q8_0) {
+            let blks = (slab_r * (cols / 32)) as u32;
+            (blks, blks.div_ceil(32).max(1))
+        } else {
+            let sbs = (slab_r * (cols / 256)) as u32;
+            (sbs, sbs.div_ceil(4).max(1))
+        };
+        let (mut wp, mut dp, mut sb_u) = (w_slab, slab, total_units);
         let mut params: [*mut c_void; 3] =
             [std::ptr::from_mut(&mut wp).cast(), std::ptr::from_mut(&mut dp).cast(), std::ptr::from_mut(&mut sb_u).cast()];
-        let grid = total_sb.div_ceil(4).max(1);
         if (self.api.launch)(dq_fn, grid, 1, 1, 128, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err(format!("dequant slab launch failed for {ty:?}"));
         }
@@ -947,11 +1074,16 @@ impl F16SlabMatmul {
         while row0 < rows {
             let slab_r = (rows - row0).min(m_slab);
             let w_ptr = w + (row0 * row_bytes) as u64;
-            let total_sb = (slab_r * (cols / 256)) as u32;
-            let (mut wp, mut dp, mut sb_u) = (w_ptr, slab, total_sb);
+            let (total_units, dq_grid) = if matches!(ty, GgmlType::Q8_0) {
+                let blks = (slab_r * (cols / 32)) as u32;
+                (blks, blks.div_ceil(32).max(1))
+            } else {
+                let sbs = (slab_r * (cols / 256)) as u32;
+                (sbs, sbs.div_ceil(4).max(1))
+            };
+            let (mut wp, mut dp, mut sb_u) = (w_ptr, slab, total_units);
             let mut dq_params: [*mut c_void; 3] =
                 [std::ptr::from_mut(&mut wp).cast(), std::ptr::from_mut(&mut dp).cast(), std::ptr::from_mut(&mut sb_u).cast()];
-            let dq_grid = total_sb.div_ceil(4).max(1);
             if (self.api.launch)(dq_fn, dq_grid, 1, 1, 128, 1, 1, 0, stream.raw(), dq_params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
                 return Err(format!("dequant slab launch failed for {ty:?}"));
             }
@@ -996,9 +1128,11 @@ mod tests {
         assert_eq!(slab_rows(100, 256), 100);
         assert_eq!(slab_rows(16, (SLAB_BYTES / 2) + 1), 0);
         const {
-            assert!(SMEM_BYTES == 40_960);
+            assert!(SMEM_BYTES == 32_768);
+            assert!(SMEM_BYTES_64 == 24_576);
         }
-        for src in [ptx_dequant_q4k_f16(), ptx_dequant_q6k_f16(), ptx_gemm_f16_cpasync(), ptx_gemm_f16_cpasync_64()] {
+        for src in [ptx_dequant_q4k_f16(), ptx_dequant_q6k_f16(), ptx_dequant_q8_0_f16(), ptx_gemm_f16_cpasync(), ptx_gemm_f16_cpasync_64()]
+        {
             assert!(src.contains(".version 7.0"));
             assert!(src.contains(".target sm_80"));
             assert!(!src.contains("{{"));
@@ -1100,15 +1234,20 @@ mod tests {
                 let fused = F16MmaMatmul::new(api.clone(), cc);
                 let mut seed = 919u64;
 
-                // 1) Parity for Q4_K and Q6_K including odd rows/n and multi-slab.
-                for ty in [GgmlType::Q4K, GgmlType::Q6K] {
+                // 1) Parity for Q4_K, Q6_K, and Q8_0 including odd rows/n and multi-slab.
+                for ty in [GgmlType::Q4K, GgmlType::Q6K, GgmlType::Q8_0] {
                     let k = ptx::kernel(ty).unwrap();
                     for (rows, cols, n) in [(100usize, 256usize, 65usize), (200, 512, 130), (2048, 2048, 256), (4200, 2048, 129)] {
                         let rb = cols / k.be * k.bs;
                         let mut w: Vec<u8> = (0..rows * rb).map(|_| lcg(&mut seed) as u8).collect();
                         for r in 0..rows {
                             for b in 0..cols / k.be {
-                                let offs: &[usize] = if ty == GgmlType::Q4K { &[0, 2] } else { &[208] };
+                                let offs: &[usize] = match ty {
+                                    GgmlType::Q4K => &[0, 2],
+                                    GgmlType::Q6K => &[208],
+                                    GgmlType::Q8_0 => &[0],
+                                    _ => &[],
+                                };
                                 for &o in offs {
                                     let h = 0x2800u16 + (lcg(&mut seed) % 0x0600) as u16;
                                     let at = r * rb + b * k.bs + o;
@@ -1154,6 +1293,19 @@ mod tests {
                     }
                 }
 
+                let (_, _, f128) = slabm.ensure_ready(GgmlType::Q6K).unwrap();
+                let f64 = slabm.ensure_gemm_64().unwrap();
+                if let Ok(lib) = libloading::Library::new(if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so.1" }) {
+                    if let Ok(func_get_attr) = lib.get::<unsafe extern "C" fn(*mut i32, i32, *mut c_void) -> i32>(b"cuFuncGetAttribute\0") {
+                        for (lbl, f) in [("xor_128", f128), ("xor_64", f64)] {
+                            let (mut nr, mut lb, mut mt) = (0, 0, 0);
+                            func_get_attr(&mut nr, 4, f);
+                            func_get_attr(&mut lb, 2, f);
+                            func_get_attr(&mut mt, 0, f);
+                            eprintln!("ATTR {lbl}: num_regs={nr} local_bytes={lb} max_thr={mt}");
+                        }
+                    }
+                }
                 // 2) Paired micro-bench: #256 fused vs Pass1 alone vs Pass2 alone vs Pass1+Pass2 combined.
                 fn bench<F: FnMut()>(stream: &Stream, mut f: F, iters: usize) -> f64 {
                     for _ in 0..3 {
