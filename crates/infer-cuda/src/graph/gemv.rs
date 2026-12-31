@@ -719,6 +719,118 @@ pub fn ptx_module_add(ty: GgmlType) -> Option<String> {
     Some(base.replacen(old_entry, new_entry, 1).replacen(old_st, new_st, 1))
 }
 
+/// Returns PTX 7.0 source for fused `y += w @ x; norm = rmsnorm(y, nw, eps)` using a
+/// WDDM-safe single-pass atomic arrival counter (the last arriving CTA runs RMSNorm and resets
+/// `counter = 0` and `sum_sq = 0.0` so `cuGraph` replay needs no `memset`).
+pub fn ptx_module_add_rmsnorm(ty: GgmlType) -> Option<String> {
+    let base = ptx_module(ty)?;
+    let rd_y = match ty {
+        GgmlType::Q4K | GgmlType::Q5K => "%rd11",
+        GgmlType::Q6K => "%rd12",
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 => "%rd9",
+        _ => return None,
+    };
+    let old_params = "    .param .u32 pcols\n)";
+    let new_params = "    .param .u32 pcols,\n    .param .u64 pnw,\n    .param .u64 pnorm,\n    .param .u64 pctr,\n    .param .u64 pss,\n    .param .f32 peps\n)";
+    let old_open = ")\n{\n";
+    let new_open = ")\n{\n    .shared .align 4 .u32 sm_last;\n    .shared .align 4 .f32 sm_inv;\n    .reg .u32 %rn<10>;\n    .reg .u64 %rnd<10>;\n    .reg .f32 %fn<10>;\n    .reg .pred %pn<4>;\n";
+    let old_st = format!("st.global.f32 [{rd_y}], %f1;");
+    let new_st = format!(
+        "ld.global.f32 %f0, [{rd_y}];\n    add.f32 %f1, %f1, %f0;\n    st.global.f32 [{rd_y}], %f1;\n    ld.param.u64 %rnd3, [pss];\n    mul.f32 %fn0, %f1, %f1;\n    red.global.add.f32 [%rnd3], %fn0;\n    membar.gl;"
+    );
+    let old_done = "DONE:\n    ret;";
+    let new_done = r#"DONE:
+    bar.sync 0;
+    mov.u32 %rn0, %tid.x;
+    setp.eq.u32 %pn0, %rn0, 0;
+    @!%pn0 bra WAIT_LAST;
+    membar.gl;
+    ld.param.u64 %rnd2, [pctr];
+    atom.global.add.u32 %rn1, [%rnd2], 1;
+    mov.u32 %rn2, %nctaid.x;
+    sub.u32 %rn2, %rn2, 1;
+    setp.eq.u32 %pn1, %rn1, %rn2;
+    selp.u32 %rn3, 1, 0, %pn1;
+    st.shared.u32 [sm_last], %rn3;
+WAIT_LAST:
+    bar.sync 0;
+    ld.shared.u32 %rn3, [sm_last];
+    setp.eq.u32 %pn1, %rn3, 0;
+    @%pn1 bra EXIT_EPILOGUE;
+    ld.param.u32 %rn4, [prows];
+    ld.param.u64 %rnd0, [py];
+    ld.param.u64 %rnd1, [pnw];
+    ld.param.u64 %rnd4, [pnorm];
+    setp.eq.u32 %pn0, %rn0, 0;
+    @!%pn0 bra WAIT_INV;
+    membar.gl;
+    ld.param.u64 %rnd2, [pctr];
+    ld.param.u64 %rnd3, [pss];
+    ld.param.f32 %fn3, [peps];
+    ld.global.cg.f32 %fn1, [%rnd3];
+    st.global.u32 [%rnd2], 0;
+    st.global.f32 [%rnd3], 0f00000000;
+    cvt.rn.f32.u32 %fn2, %rn4;
+    div.rn.f32 %fn1, %fn1, %fn2;
+    add.f32 %fn1, %fn1, %fn3;
+    rsqrt.approx.f32 %fn1, %fn1;
+    st.shared.f32 [sm_inv], %fn1;
+WAIT_INV:
+    bar.sync 0;
+    ld.shared.f32 %fn1, [sm_inv];
+    mov.u32 %rn5, %ntid.x;
+    and.b32 %rn6, %rn4, 3;
+    setp.ne.u32 %pn2, %rn6, 0;
+    @%pn2 bra RMS_SCALAR;
+    shl.b32 %rn7, %rn0, 2;
+    shl.b32 %rn8, %rn5, 2;
+RMS_VEC_LOOP:
+    setp.ge.u32 %pn2, %rn7, %rn4;
+    @%pn2 bra EXIT_EPILOGUE;
+    mul.wide.u32 %rnd5, %rn7, 4;
+    add.u64 %rnd6, %rnd0, %rnd5;
+    add.u64 %rnd7, %rnd1, %rnd5;
+    add.u64 %rnd8, %rnd4, %rnd5;
+    ld.global.cg.v4.f32 {%fn4, %fn5, %fn6, %fn7}, [%rnd6];
+    ld.global.v4.f32 {%fn0, %fn2, %fn3, %fn8}, [%rnd7];
+    mul.f32 %fn4, %fn4, %fn1;
+    mul.f32 %fn5, %fn5, %fn1;
+    mul.f32 %fn6, %fn6, %fn1;
+    mul.f32 %fn7, %fn7, %fn1;
+    mul.f32 %fn4, %fn4, %fn0;
+    mul.f32 %fn5, %fn5, %fn2;
+    mul.f32 %fn6, %fn6, %fn3;
+    mul.f32 %fn7, %fn7, %fn8;
+    st.global.v4.f32 [%rnd8], {%fn4, %fn5, %fn6, %fn7};
+    add.u32 %rn7, %rn7, %rn8;
+    bra RMS_VEC_LOOP;
+RMS_SCALAR:
+    mov.u32 %rn7, %rn0;
+RMS_SCALAR_LOOP:
+    setp.ge.u32 %pn2, %rn7, %rn4;
+    @%pn2 bra EXIT_EPILOGUE;
+    mul.wide.u32 %rnd5, %rn7, 4;
+    add.u64 %rnd6, %rnd0, %rnd5;
+    add.u64 %rnd7, %rnd1, %rnd5;
+    add.u64 %rnd8, %rnd4, %rnd5;
+    ld.global.cg.f32 %fn4, [%rnd6];
+    ld.global.f32 %fn0, [%rnd7];
+    mul.f32 %fn4, %fn4, %fn1;
+    mul.f32 %fn4, %fn4, %fn0;
+    st.global.f32 [%rnd8], %fn4;
+    add.u32 %rn7, %rn7, %rn5;
+    bra RMS_SCALAR_LOOP;
+EXIT_EPILOGUE:
+    ret;"#;
+    let out = base
+        .replacen(".visible .entry gemv(", ".visible .entry gemv_add_rmsnorm(", 1)
+        .replacen(old_params, new_params, 1)
+        .replacen(old_open, new_open, 1)
+        .replacen(&old_st, &new_st, 1)
+        .replacen(old_done, new_done, 1);
+    Some(out)
+}
+
 /// Returns PTX for multi-row `Q5_K` (176B / 256) GEMV with branchless hoisted `3x ld.global.b32` scales.
 /// Layout: `d`(2) + `dmin`(2) + `scales`(12) + `qh`(32) + `qs`(128) — all 4-byte aligned.
 fn ptx_gemv_q5k() -> String {
@@ -2117,6 +2229,7 @@ pub struct GemvFast {
     api: Arc<GraphApi>,
     funcs: Mutex<HashMap<(GgmlType, u32), *mut c_void>>,
     funcs_add: Mutex<HashMap<(GgmlType, u32), *mut c_void>>,
+    funcs_add_norm: Mutex<HashMap<(GgmlType, u32), *mut c_void>>,
     gate_up_fn: Mutex<Option<*mut c_void>>,
     qkv_fn: Mutex<Option<*mut c_void>>,
     gate_up_q8_fn: Mutex<Option<*mut c_void>>,
@@ -2147,6 +2260,7 @@ impl GemvFast {
             api,
             funcs: Mutex::new(HashMap::new()),
             funcs_add: Mutex::new(HashMap::new()),
+            funcs_add_norm: Mutex::new(HashMap::new()),
             gate_up_fn: Mutex::new(None),
             qkv_fn: Mutex::new(None),
             gate_up_q8_fn: Mutex::new(None),
@@ -2262,6 +2376,76 @@ impl GemvFast {
         let gx = (rows as u32).div_ceil(rpt);
         if (self.api.launch)(func, gx, 1, 1, rpt * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err(format!("gemv_add launch failed for {ty:?}"));
+        }
+        Ok(())
+    }
+
+    /// Launches fused `y[r] += dot(w[r, :], x[:]); norm = rmsnorm(y, nw, eps)` for `n = 1` decode.
+    /// `counter` (`u32[1]`) and `sum_sq` (`f32[1]`) must start zeroed before the first launch; the
+    /// last arriving CTA resets both back to zero so `cuGraph` replay needs no `memset`.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `(rows, cols)`, `(cols,)`, `(rows,)`, `1 u32`, `1 f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_add_rmsnorm(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevPtr,
+        x: DevPtr,
+        y: DevPtr,
+        rows: usize,
+        cols: usize,
+        norm_w: DevPtr,
+        norm_out: DevPtr,
+        counter: DevPtr,
+        sum_sq: DevPtr,
+        eps: f32,
+    ) -> Result<(), String> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let k = ptx::kernel(ty).ok_or_else(|| format!("unsupported weight type {ty:?}"))?;
+        if !supports(ty) {
+            return Err(format!("no GemvFast kernel for {ty:?}"));
+        }
+        if cols % k.be != 0 {
+            return Err(format!("cols {cols} not divisible by block size {}", k.be));
+        }
+        let rpt = if rows <= SMALL_ROWS_MAX { ROWS_PER_CTA_SMALL } else { ROWS_PER_CTA };
+        let func = {
+            let mut map = self.funcs_add_norm.lock().map_err(|_| "gemv_add_rmsnorm cache poisoned".to_string())?;
+            if let Some(&f) = map.get(&(ty, rpt)) {
+                f
+            } else {
+                let mut src = ptx_module_add_rmsnorm(ty).ok_or_else(|| format!("no GemvFast add_rmsnorm PTX for {ty:?}"))?;
+                if rpt == ROWS_PER_CTA_SMALL {
+                    src = to_rows_per_cta_2(&src);
+                }
+                let f = load_entry(&self.api, &src, "gemv_add_rmsnorm")?;
+                map.insert((ty, rpt), f);
+                f
+            }
+        };
+        let (mut w_ptr, mut x_ptr, mut y_ptr) = (w, x, y);
+        let (mut rows_u, mut cols_u) = (rows as u32, cols as u32);
+        let (mut nw_ptr, mut norm_ptr, mut ctr_ptr, mut ss_ptr) = (norm_w, norm_out, counter, sum_sq);
+        let mut eps_f = eps;
+        let mut params: [*mut c_void; 10] = [
+            std::ptr::from_mut(&mut w_ptr).cast(),
+            std::ptr::from_mut(&mut x_ptr).cast(),
+            std::ptr::from_mut(&mut y_ptr).cast(),
+            std::ptr::from_mut(&mut rows_u).cast(),
+            std::ptr::from_mut(&mut cols_u).cast(),
+            std::ptr::from_mut(&mut nw_ptr).cast(),
+            std::ptr::from_mut(&mut norm_ptr).cast(),
+            std::ptr::from_mut(&mut ctr_ptr).cast(),
+            std::ptr::from_mut(&mut ss_ptr).cast(),
+            std::ptr::from_mut(&mut eps_f).cast(),
+        ];
+        let gx = (rows as u32).div_ceil(rpt);
+        if (self.api.launch)(func, gx, 1, 1, rpt * 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err(format!("gemv_add_rmsnorm launch failed for {ty:?}"));
         }
         Ok(())
     }
@@ -3000,6 +3184,257 @@ mod tests {
                         "bench Q8_0 qkv 2048+512+512x2048: 3x_gemv {sep_ms:.4} ms -> fused {fused_ms:.4} ms ({fused_gbs:.1} GB/s, {:.2}x)",
                         sep_ms / fused_ms
                     );
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn gemv_add_rmsnorm_ptx_is_sm52_well_formed() {
+        for ty in [GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0] {
+            let src = ptx_module_add_rmsnorm(ty).unwrap();
+            assert!(src.contains(".version 7.0"), "{ty:?}: missing .version 7.0");
+            assert!(src.contains(".target sm_52"), "{ty:?}: missing .target sm_52");
+            assert!(src.contains(".visible .entry gemv_add_rmsnorm("), "{ty:?}: missing entry");
+            assert!(src.contains("bar.sync 0;"), "{ty:?}: missing bar.sync");
+            assert!(src.contains("atom.global.add.u32"), "{ty:?}: missing atomic counter");
+            assert!(src.contains("red.global.add.f32"), "{ty:?}: missing red.global.add.f32");
+            assert!(!src.contains("{{") && !src.contains("}}"), "{ty:?}: stray double braces");
+            let opens = src.bytes().filter(|&b| b == b'{').count();
+            let closes = src.bytes().filter(|&b| b == b'}').count();
+            assert_eq!(opens, closes, "{ty:?}: unbalanced braces");
+            for line in src.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("mad.").or_else(|| t.strip_prefix("add.")).or_else(|| t.strip_prefix("mul.")) {
+                    assert!(!rest.contains("%tid.") && !rest.contains("%ctaid.") && !rest.contains("%ntid."), "{ty:?}: special reg in {t}");
+                }
+                if t.contains("shfl.sync.") {
+                    assert!(!t.contains("%f"), "{ty:?}: float reg in shfl.sync: {t}");
+                }
+                if let Some(target) = t.strip_prefix("bra ").or_else(|| t.split_once("bra ").map(|(_, r)| r)) {
+                    let lbl = target.trim_end_matches(';');
+                    assert!(src.contains(&format!("{lbl}:")), "{ty:?}: missing label {lbl}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_gemv_add_rmsnorm_parity_replay_and_bench() {
+        use super::super::capture::{CapturedDecode, GraphCaptureApi};
+        use super::super::ops::Ops;
+
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            if (api.ctx_create)(&mut ctx, 0, dev) != 0 {
+                return;
+            }
+            {
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let mut pool = DevPool::new(api.clone(), ctx, 64 * 1024 * 1024).unwrap();
+                let gemv = GemvFast::new(api.clone());
+                let ops = Ops::new(api.clone()).unwrap();
+                let eps = 1e-5f32;
+                let mut seed = 0x517cc1b727220a95u64;
+
+                let cases: &[(GgmlType, usize, usize)] = &[
+                    (GgmlType::Q4K, 576, 1536),
+                    (GgmlType::Q4K, 1024, 2048),
+                    (GgmlType::Q4K, 2048, 2048),
+                    (GgmlType::Q4K, 4096, 2048),
+                    (GgmlType::Q6K, 576, 1536),
+                    (GgmlType::Q6K, 2048, 8192),
+                    (GgmlType::Q8_0, 1024, 1024),
+                    (GgmlType::Q8_0, 2048, 2048),
+                ];
+
+                for &(ty, rows, cols) in cases {
+                    let k = ptx::kernel(ty).unwrap();
+                    let rb = (cols / k.be) * k.bs;
+                    let scale_offs: &[usize] = match ty {
+                        GgmlType::Q4K => &[0, 2],
+                        GgmlType::Q6K => &[208],
+                        _ => &[0],
+                    };
+                    let mut w_bytes: Vec<u8> = (0..rows * rb).map(|_| (lcg(&mut seed) & 0x7f) as u8).collect();
+                    for r in 0..rows {
+                        for blk in 0..(cols / k.be) {
+                            for &o in scale_offs {
+                                let h = 0x3400u16 + (lcg(&mut seed) % 0x0400) as u16;
+                                let at = r * rb + blk * k.bs + o;
+                                w_bytes[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    }
+                    let x: Vec<f32> = (0..cols).map(|_| (lcg(&mut seed) as f32 / u32::MAX as f32) * 0.5 - 0.25).collect();
+                    let y_init: Vec<f32> = (0..rows).map(|_| (lcg(&mut seed) as f32 / u32::MAX as f32) * 0.5 - 0.25).collect();
+                    let nw: Vec<f32> = (0..rows).map(|_| 0.5 + (lcg(&mut seed) as f32 / u32::MAX as f32)).collect();
+
+                    let dw = pool.alloc(w_bytes.len()).unwrap();
+                    let dx = pool.alloc(cols * 4).unwrap();
+                    let dy_ref = pool.alloc(rows * 4).unwrap();
+                    let dy_fus = pool.alloc(rows * 4).unwrap();
+                    let dnw = pool.alloc(rows * 4).unwrap();
+                    let dn_ref = pool.alloc(rows * 4).unwrap();
+                    let dn_fus = pool.alloc(rows * 4).unwrap();
+                    let dctr = pool.alloc(4).unwrap();
+                    let dss = pool.alloc(4).unwrap();
+
+                    stream.htod_async(dw, &w_bytes).unwrap();
+                    stream.htod_async(dx, f32_bytes(&x)).unwrap();
+                    stream.htod_async(dy_ref, f32_bytes(&y_init)).unwrap();
+                    stream.htod_async(dy_fus, f32_bytes(&y_init)).unwrap();
+                    stream.htod_async(dnw, f32_bytes(&nw)).unwrap();
+                    stream.htod_async(dctr, &0u32.to_le_bytes()).unwrap();
+                    stream.htod_async(dss, &0f32.to_le_bytes()).unwrap();
+
+                    gemv.launch_add(&stream, ty, dw, dx, dy_ref, rows, cols).unwrap();
+                    ops.launch_rmsnorm(&stream, dy_ref, dnw, dn_ref, rows as u32, eps, 1).unwrap();
+                    gemv.launch_add_rmsnorm(&stream, ty, dw, dx, dy_fus, rows, cols, dnw, dn_fus, dctr, dss, eps).unwrap();
+
+                    let mut y_ref_out = vec![0f32; rows];
+                    let mut y_fus_out = vec![0f32; rows];
+                    let mut n_ref_out = vec![0f32; rows];
+                    let mut n_fus_out = vec![0f32; rows];
+                    let mut ctr_out = [0u8; 4];
+                    let mut ss_out = [0u8; 4];
+                    stream.dtoh_async(f32_bytes_mut(&mut y_ref_out), dy_ref).unwrap();
+                    stream.dtoh_async(f32_bytes_mut(&mut y_fus_out), dy_fus).unwrap();
+                    stream.dtoh_async(f32_bytes_mut(&mut n_ref_out), dn_ref).unwrap();
+                    stream.dtoh_async(f32_bytes_mut(&mut n_fus_out), dn_fus).unwrap();
+                    stream.dtoh_async(&mut ctr_out, dctr).unwrap();
+                    stream.dtoh_async(&mut ss_out, dss).unwrap();
+                    stream.sync().unwrap();
+
+                    let max_y = y_ref_out.iter().zip(&y_fus_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let max_n = n_ref_out.iter().zip(&n_fus_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let ctr_val = u32::from_le_bytes(ctr_out);
+                    let ss_val = f32::from_le_bytes(ss_out);
+                    eprintln!("add_rmsnorm {ty:?} {rows}x{cols}: max_y={max_y:.2e} max_n={max_n:.2e} ctr={ctr_val} ss={ss_val}");
+                    assert_eq!(ctr_val, 0, "counter not reset for {ty:?} {rows}x{cols}");
+                    assert_eq!(ss_val, 0.0, "sum_sq not reset for {ty:?} {rows}x{cols}");
+                    assert!(max_y < 1e-4, "y mismatch {max_y} for {ty:?} {rows}x{cols}");
+                    assert!(max_n < 1e-4, "norm mismatch {max_n} for {ty:?} {rows}x{cols}");
+
+                    // 200 back-to-back launches without memset (verifies replay safety)
+                    if ty == GgmlType::Q6K && rows == 2048 {
+                        stream.htod_async(dy_ref, f32_bytes(&y_init)).unwrap();
+                        stream.htod_async(dy_fus, f32_bytes(&y_init)).unwrap();
+                        for _ in 0..200 {
+                            gemv.launch_add(&stream, ty, dw, dx, dy_ref, rows, cols).unwrap();
+                            ops.launch_rmsnorm(&stream, dy_ref, dnw, dn_ref, rows as u32, eps, 1).unwrap();
+                            gemv.launch_add_rmsnorm(&stream, ty, dw, dx, dy_fus, rows, cols, dnw, dn_fus, dctr, dss, eps).unwrap();
+                        }
+                        stream.dtoh_async(f32_bytes_mut(&mut n_ref_out), dn_ref).unwrap();
+                        stream.dtoh_async(f32_bytes_mut(&mut n_fus_out), dn_fus).unwrap();
+                        stream.dtoh_async(&mut ctr_out, dctr).unwrap();
+                        stream.dtoh_async(&mut ss_out, dss).unwrap();
+                        stream.sync().unwrap();
+                        let max_n200 = n_ref_out.iter().zip(&n_fus_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                        assert_eq!(u32::from_le_bytes(ctr_out), 0);
+                        assert_eq!(f32::from_le_bytes(ss_out), 0.0);
+                        assert!(max_n200 < 1e-4, "200x replay mismatch {max_n200}");
+                        eprintln!("200x back-to-back Q6K 2048x8192 OK: max_n={max_n200:.2e}");
+
+                        // cuGraph capture + 50 replays
+                        if let Some(cap) = GraphCaptureApi::load() {
+                            stream.htod_async(dy_ref, f32_bytes(&y_init)).unwrap();
+                            stream.htod_async(dy_fus, f32_bytes(&y_init)).unwrap();
+                            stream.sync().unwrap();
+                            let mut captured = CapturedDecode::capture(Arc::new(cap), &stream, || {
+                                gemv.launch_add_rmsnorm(&stream, ty, dw, dx, dy_fus, rows, cols, dnw, dn_fus, dctr, dss, eps)
+                            })
+                            .unwrap();
+                            for _ in 0..50 {
+                                gemv.launch_add(&stream, ty, dw, dx, dy_ref, rows, cols).unwrap();
+                                ops.launch_rmsnorm(&stream, dy_ref, dnw, dn_ref, rows as u32, eps, 1).unwrap();
+                                captured.replay(&stream).unwrap();
+                            }
+                            stream.dtoh_async(f32_bytes_mut(&mut n_ref_out), dn_ref).unwrap();
+                            stream.dtoh_async(f32_bytes_mut(&mut n_fus_out), dn_fus).unwrap();
+                            stream.dtoh_async(&mut ctr_out, dctr).unwrap();
+                            stream.dtoh_async(&mut ss_out, dss).unwrap();
+                            stream.sync().unwrap();
+                            let max_ng = n_ref_out.iter().zip(&n_fus_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                            assert_eq!(u32::from_le_bytes(ctr_out), 0);
+                            assert_eq!(f32::from_le_bytes(ss_out), 0.0);
+                            assert!(max_ng < 1e-4, "cuGraph replay mismatch {max_ng}");
+                            eprintln!("cuGraph 50x replay Q6K 2048x8192 OK: max_n={max_ng:.2e}");
+                        }
+
+                        // Micro-bench 16x down_add + rmsnorm
+                        let iters = 200;
+                        for _ in 0..20 {
+                            gemv.launch_add(&stream, ty, dw, dx, dy_ref, rows, cols).unwrap();
+                            ops.launch_rmsnorm(&stream, dy_ref, dnw, dn_ref, rows as u32, eps, 1).unwrap();
+                        }
+                        stream.sync().unwrap();
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            for _ in 0..16 {
+                                gemv.launch_add(&stream, ty, dw, dx, dy_ref, rows, cols).unwrap();
+                                ops.launch_rmsnorm(&stream, dy_ref, dnw, dn_ref, rows as u32, eps, 1).unwrap();
+                            }
+                        }
+                        stream.sync().unwrap();
+                        let sep_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                        let t1 = Instant::now();
+                        for _ in 0..iters {
+                            for _ in 0..16 {
+                                gemv.launch_add_rmsnorm(&stream, ty, dw, dx, dy_fus, rows, cols, dnw, dn_fus, dctr, dss, eps).unwrap();
+                            }
+                        }
+                        stream.sync().unwrap();
+                        let fus_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                        eprintln!(
+                            "bench 16x Q6K down_add+rmsnorm 2048x8192: sep {sep_ms:.4} ms -> fused {fus_ms:.4} ms ({:.2}x)",
+                            sep_ms / fus_ms
+                        );
+                    }
+                    if ty == GgmlType::Q4K && rows == 2048 && cols == 2048 {
+                        let iters = 200;
+                        for _ in 0..20 {
+                            gemv.launch_add(&stream, ty, dw, dx, dy_ref, rows, cols).unwrap();
+                            ops.launch_rmsnorm(&stream, dy_ref, dnw, dn_ref, rows as u32, eps, 1).unwrap();
+                        }
+                        stream.sync().unwrap();
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            for _ in 0..16 {
+                                gemv.launch_add(&stream, ty, dw, dx, dy_ref, rows, cols).unwrap();
+                                ops.launch_rmsnorm(&stream, dy_ref, dnw, dn_ref, rows as u32, eps, 1).unwrap();
+                            }
+                        }
+                        stream.sync().unwrap();
+                        let sep_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                        let t1 = Instant::now();
+                        for _ in 0..iters {
+                            for _ in 0..16 {
+                                gemv.launch_add_rmsnorm(&stream, ty, dw, dx, dy_fus, rows, cols, dnw, dn_fus, dctr, dss, eps).unwrap();
+                            }
+                        }
+                        stream.sync().unwrap();
+                        let fus_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                        eprintln!(
+                            "bench 16x Q4K wo_add+rmsnorm 2048x2048: sep {sep_ms:.4} ms -> fused {fus_ms:.4} ms ({:.2}x)",
+                            sep_ms / fus_ms
+                        );
+                    }
                     pool.reset();
                 }
             }
