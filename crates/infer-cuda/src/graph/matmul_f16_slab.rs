@@ -34,6 +34,11 @@ pub fn supports(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0)
 }
 
+/// Returns `true` when pure `f16`-accumulator slab GEMM is enabled (`DRAGGY_CUDA_NO_HALF_SUMS=1` selects `K=256` `f32` fold).
+pub fn use_pure_f16() -> bool {
+    std::env::var_os("DRAGGY_CUDA_NO_HALF_SUMS").is_none()
+}
+
 /// Returns `true` when `sm_80` 2-pass FP16 slab GEMM is enabled.
 pub fn is_available(cc: u32) -> bool {
     cc >= MIN_CC
@@ -406,36 +411,36 @@ fn emit_slab_cpasync_v(s: &mut String, bn128: bool, stage_off: usize, k_off: usi
     }
 }
 
-fn emit_slab_mma_v(s: &mut String, n_tiles: usize, stage_off: usize) {
-    // Prefetch A0/A1 for kk=0, then overlap A0/A1 for kk=1 with the last kk=0 mma.
-    let _ = writeln!(
-        s,
-        "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r44, %r45, %r46, %r47}}, [%rd21+{stage_off}];\n\
+fn emit_slab_mma_v(s: &mut String, n_tiles: usize, stage_off: usize, pure_f16: bool) {
+    if !pure_f16 {
+        let _ = writeln!(
+            s,
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r44, %r45, %r46, %r47}}, [%rd21+{stage_off}];\n\
     ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r50, %r51, %r52, %r53}}, [%rd21+{}];",
-        stage_off + 1024
-    );
-    for kk in 0..2usize {
-        let a_ptr = if kk == 0 {
-            ("{%r44, %r45, %r46, %r47}", "{%r50, %r51, %r52, %r53}")
-        } else {
-            ("{%r54, %r55, %r56, %r57}", "{%r58, %r59, %r60, %r61}")
-        };
-        let b_reg = if kk == 0 { "%rd22" } else { "%rd24" };
-        for nt in 0..n_tiles {
-            if kk == 0 && nt + 1 == n_tiles {
+            stage_off + 1024
+        );
+        for kk in 0..2usize {
+            let a_ptr = if kk == 0 {
+                ("{%r44, %r45, %r46, %r47}", "{%r50, %r51, %r52, %r53}")
+            } else {
+                ("{%r54, %r55, %r56, %r57}", "{%r58, %r59, %r60, %r61}")
+            };
+            let b_reg = if kk == 0 { "%rd22" } else { "%rd24" };
+            for nt in 0..n_tiles {
+                if kk == 0 && nt + 1 == n_tiles {
+                    let _ = writeln!(
+                        s,
+                        "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r54, %r55, %r56, %r57}}, [%rd23+{stage_off}];\n\
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r58, %r59, %r60, %r61}}, [%rd23+{}];",
+                        stage_off + 1024
+                    );
+                }
+                let b_off = stage_off + nt * 512;
+                let h0 = nt * 2 + 1;
+                let h1 = (n_tiles + nt) * 2 + 1;
                 let _ = writeln!(
                     s,
-                    "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r54, %r55, %r56, %r57}}, [%rd23+{stage_off}];\n\
-    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r58, %r59, %r60, %r61}}, [%rd23+{}];",
-                    stage_off + 1024
-                );
-            }
-            let b_off = stage_off + nt * 512;
-            let h0 = nt * 2 + 1;
-            let h1 = (n_tiles + nt) * 2 + 1;
-            let _ = writeln!(
-                s,
-                "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%r48, %r49}}, [{b_reg}+{b_off}];\n\
+                    "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%r48, %r49}}, [{b_reg}+{b_off}];\n\
     mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
         {{%rh{h0}, %rh{}}},\n\
         {},\n\
@@ -446,11 +451,54 @@ fn emit_slab_mma_v(s: &mut String, n_tiles: usize, stage_off: usize) {
         {},\n\
         {{%r48, %r49}},\n\
         {{%rh{h1}, %rh{}}};",
+                    h0 + 1,
+                    a_ptr.0,
+                    h0 + 1,
+                    h1 + 1,
+                    a_ptr.1,
+                    h1 + 1,
+                );
+            }
+        }
+        return;
+    }
+    // Pure f16 path: drop kk=1 A prefetch (-8 regs), double-buffer B ldmatrix.x2 (+2 regs) to hide LDS stall.
+    let b_pair = ["{%r48, %r49}", "{%r54, %r55}"];
+    for kk in 0..2usize {
+        let a_reg = if kk == 0 { "%rd21" } else { "%rd23" };
+        let b_reg = if kk == 0 { "%rd22" } else { "%rd24" };
+        let _ = writeln!(
+            s,
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r44, %r45, %r46, %r47}}, [{a_reg}+{stage_off}];\n\
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r50, %r51, %r52, %r53}}, [{a_reg}+{}];\n\
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {}, [{b_reg}+{stage_off}];",
+            stage_off + 1024,
+            b_pair[0],
+        );
+        for nt in 0..n_tiles {
+            let cur_b = b_pair[nt & 1];
+            if nt + 1 < n_tiles {
+                let nxt_b = b_pair[(nt + 1) & 1];
+                let nxt_off = stage_off + (nt + 1) * 512;
+                let _ = writeln!(s, "    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {nxt_b}, [{b_reg}+{nxt_off}];");
+            }
+            let h0 = nt * 2 + 1;
+            let h1 = (n_tiles + nt) * 2 + 1;
+            let _ = writeln!(
+                s,
+                "    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
+        {{%rh{h0}, %rh{}}},\n\
+        {{%r44, %r45, %r46, %r47}},\n\
+        {cur_b},\n\
+        {{%rh{h0}, %rh{}}};\n\
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16\n\
+        {{%rh{h1}, %rh{}}},\n\
+        {{%r50, %r51, %r52, %r53}},\n\
+        {cur_b},\n\
+        {{%rh{h1}, %rh{}}};",
                 h0 + 1,
-                a_ptr.0,
                 h0 + 1,
                 h1 + 1,
-                a_ptr.1,
                 h1 + 1,
             );
         }
@@ -460,22 +508,24 @@ fn emit_slab_mma_v(s: &mut String, n_tiles: usize, stage_off: usize) {
 /// Pass 2 PTX: pure `f16 x f16` `128x128x32` 2-stage XOR-swizzled `cp.async` HMMA (`32,768 B` smem).
 /// Zero dequant ALU inside the K-loop. `cols` must be divisible by `256`.
 pub fn ptx_gemm_f16_cpasync() -> String {
-    build_ptx_gemm_f16_cpasync(true)
+    build_ptx_gemm_f16_cpasync(true, use_pure_f16())
 }
 
 /// Pass 2 PTX: pure `f16 x f16` `128x64x32` 2-stage XOR-swizzled `cp.async` HMMA (`24,576 B` smem).
 /// Halves accumulator registers (`96 -> 48`) for higher occupancy (`3 CTAs/SM`).
 pub fn ptx_gemm_f16_cpasync_64() -> String {
-    build_ptx_gemm_f16_cpasync(false)
+    build_ptx_gemm_f16_cpasync(false, use_pure_f16())
 }
 
-fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
+fn build_ptx_gemm_f16_cpasync(bn128: bool, pure_f16: bool) -> String {
     let stage_b = if bn128 { STAGE_B } else { STAGE_B_64 };
     let n_shift = if bn128 { 7 } else { 6 };
     let w_n_shift = if bn128 { 6 } else { 5 };
     let n_tiles = if bn128 { 8usize } else { 4usize };
     let n_acc = 2 * n_tiles * 4;
     let n_acc_b32 = 2 * n_tiles * 2;
+    let f_decl = if pure_f16 { 5 } else { n_acc + 3 };
+    let r_decl = if pure_f16 { 58 } else { 64 };
     let entry = if bn128 { "gemm_f16_cpasync" } else { "gemm_f16_cpasync_64" };
     let mut s = String::with_capacity(32_768);
     let _ = writeln!(
@@ -498,10 +548,10 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
 {{
     .reg .pred %p<6>;
     .reg .b16 %h<4>;
-    .reg .b32 %r<64>;
+    .reg .b32 %r<{r_decl}>;
     .reg .b32 %rh<{}>;
     .reg .b64 %rd<32>;
-    .reg .f32 %f<{}>;
+    .reg .f32 %f<{f_decl}>;
 
     cvta.shared.u64 %rd20, smem;
 
@@ -515,8 +565,26 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
 
     mov.u32 %r4, %ctaid.x;
     mov.u32 %r5, %ctaid.y;
-    mov.u32 %r6, %tid.x;          // 0..255
-    shr.u32 %r7, %r6, 5;          // warp (0..7)
+    // L2 CTA swizzle (group_m = 8 CTAs along M per N strip).
+    mov.u32 %r36, %nctaid.x;
+    mov.u32 %r37, %nctaid.y;
+    mad.lo.u32 %r38, %r5, %r36, %r4;
+    shl.b32 %r39, %r37, 3;
+    div.u32 %r40, %r38, %r39;
+    rem.u32 %r41, %r38, %r39;
+    shl.b32 %r40, %r40, 3;
+    sub.u32 %r42, %r36, %r40;
+    min.u32 %r42, %r42, 8;
+    rem.u32 %r43, %r41, %r42;
+    add.u32 %r4, %r40, %r43;
+    div.u32 %r5, %r41, %r42;
+
+    mov.u32 %r6, %tid.x;          // 0..255"#,
+        n_acc_b32 + 1,
+    );
+    let _ = writeln!(
+        s,
+        r#"    shr.u32 %r7, %r6, 5;          // warp (0..7)
     and.b32 %r8, %r6, 31;         // lane (0..31)
     shr.u32 %r9, %r8, 2;          // groupID (0..7)
     and.b32 %r10, %r8, 3;         // tid_g (0..3)
@@ -554,9 +622,7 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
     cvta.to.shared.u64 %rd28, %rd28; // A shared dst chunk 0
     cvt.u64.u32 %rd30, %r34;
     add.u64 %rd30, %rd20, %rd30;
-    cvta.to.shared.u64 %rd30, %rd30; // A shared dst chunk 1"#,
-        n_acc_b32 + 1,
-        n_acc + 3
+    cvta.to.shared.u64 %rd30, %rd30; // A shared dst chunk 1"#
     );
     if bn128 {
         s.push_str(
@@ -649,8 +715,10 @@ fn build_ptx_gemm_f16_cpasync(bn128: bool) -> String {
     add.u64 %rd24, %rd24, 8192;
     cvta.to.shared.u64 %rd24, %rd24;"#
     );
-    for i in 1..=n_acc {
-        let _ = writeln!(s, "    mov.f32 %f{i}, 0f00000000;");
+    if !pure_f16 {
+        for i in 1..=n_acc {
+            let _ = writeln!(s, "    mov.f32 %f{i}, 0f00000000;");
+        }
     }
     for i in 1..=n_acc_b32 {
         let _ = writeln!(s, "    mov.b32 %rh{i}, 0;");
@@ -670,7 +738,7 @@ SUPER_LOOP:\n",
         let cur_off = (sub & 1) * stage_b;
         let nxt_off = ((sub + 1) & 1) * stage_b;
         emit_slab_cpasync_v(&mut s, bn128, nxt_off, (sub + 1) * 64, None);
-        emit_slab_mma_v(&mut s, n_tiles, cur_off);
+        emit_slab_mma_v(&mut s, n_tiles, cur_off, pure_f16);
         s.push_str(
             "    cp.async.wait_group 0;\n\
     bar.sync 0;\n",
@@ -683,24 +751,28 @@ SUPER_LOOP:\n",
     setp.lt.u32 %p5, %r30, %r16;\n",
     );
     emit_slab_cpasync_v(&mut s, bn128, 0, 0, Some("%p5"));
-    emit_slab_mma_v(&mut s, n_tiles, stage_b);
-    let tf0 = n_acc + 1;
-    let tf1 = n_acc + 2;
-    for i in 1..=n_acc_b32 {
-        let f0 = i * 2 - 1;
-        let f1 = i * 2;
-        let _ = writeln!(
-            s,
-            "    mov.b32 {{%h2, %h3}}, %rh{i};\n\
+    emit_slab_mma_v(&mut s, n_tiles, stage_b, pure_f16);
+    if !pure_f16 {
+        let tf0 = n_acc + 1;
+        let tf1 = n_acc + 2;
+        for i in 1..=n_acc_b32 {
+            let f0 = i * 2 - 1;
+            let f1 = i * 2;
+            let _ = writeln!(
+                s,
+                "    mov.b32 {{%h2, %h3}}, %rh{i};\n\
     cvt.f32.f16 %f{tf0}, %h2;\n\
     cvt.f32.f16 %f{tf1}, %h3;\n\
     add.f32 %f{f0}, %f{f0}, %f{tf0};\n\
     add.f32 %f{f1}, %f{f1}, %f{tf1};"
-        );
+            );
+        }
     }
     s.push_str("    @!%p5 bra K_DONE;\n");
-    for i in 1..=n_acc_b32 {
-        let _ = writeln!(s, "    mov.b32 %rh{i}, 0;");
+    if !pure_f16 {
+        for i in 1..=n_acc_b32 {
+            let _ = writeln!(s, "    mov.b32 %rh{i}, 0;");
+        }
     }
     s.push_str(
         "    cp.async.wait_group 0;\n\
@@ -724,13 +796,46 @@ K_DONE:\n\
         );
         for nt in 0..n_tiles {
             let off_t = nt * 8;
-            let a0 = (mt * n_tiles + nt) * 4 + 1;
-            let a1 = a0 + 1;
-            let a2 = a0 + 2;
-            let a3 = a0 + 3;
-            let _ = writeln!(
-                s,
-                "    add.u32 %r43, %r42, {off_t};\n\
+            if pure_f16 {
+                let h0 = (mt * n_tiles + nt) * 2 + 1;
+                let h1 = h0 + 1;
+                let _ = writeln!(
+                    s,
+                    "    mov.b32 {{%h2, %h3}}, %rh{h0};\n\
+    cvt.f32.f16 %f1, %h2;\n\
+    cvt.f32.f16 %f2, %h3;\n\
+    mov.b32 {{%h2, %h3}}, %rh{h1};\n\
+    cvt.f32.f16 %f3, %h2;\n\
+    cvt.f32.f16 %f4, %h3;\n\
+    add.u32 %r43, %r42, {off_t};\n\
+    add.u32 %r44, %r43, 1;\n\
+    setp.lt.u32 %p4, %r43, %r3;\n\
+    setp.lt.u32 %p5, %r44, %r3;\n\
+    mul.wide.u32 %rd13, %r43, %r15;\n\
+    add.u64 %rd14, %rd13, %rd12;\n\
+    shl.b64 %rd14, %rd14, 2;\n\
+    add.u64 %rd14, %rd3, %rd14;\n\
+    and.pred %p1, %p2, %p4;\n\
+    @%p1 st.global.f32 [%rd14], %f1;\n\
+    and.pred %p1, %p3, %p4;\n\
+    @%p1 st.global.f32 [%rd14+32], %f3;\n\
+    mul.wide.u32 %rd15, %r44, %r15;\n\
+    add.u64 %rd16, %rd15, %rd12;\n\
+    shl.b64 %rd16, %rd16, 2;\n\
+    add.u64 %rd16, %rd3, %rd16;\n\
+    and.pred %p1, %p2, %p5;\n\
+    @%p1 st.global.f32 [%rd16], %f2;\n\
+    and.pred %p1, %p3, %p5;\n\
+    @%p1 st.global.f32 [%rd16+32], %f4;"
+                );
+            } else {
+                let a0 = (mt * n_tiles + nt) * 4 + 1;
+                let a1 = a0 + 1;
+                let a2 = a0 + 2;
+                let a3 = a0 + 3;
+                let _ = writeln!(
+                    s,
+                    "    add.u32 %r43, %r42, {off_t};\n\
     add.u32 %r44, %r43, 1;\n\
     setp.lt.u32 %p4, %r43, %r3;\n\
     setp.lt.u32 %p5, %r44, %r3;\n\
@@ -750,7 +855,8 @@ K_DONE:\n\
     @%p1 st.global.f32 [%rd16], %f{a1};\n\
     and.pred %p1, %p3, %p5;\n\
     @%p1 st.global.f32 [%rd16+32], %f{a3};"
-            );
+                );
+            }
         }
     }
     s.push_str("    ret;\n}\n");
