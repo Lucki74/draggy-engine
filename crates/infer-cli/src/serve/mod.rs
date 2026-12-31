@@ -78,7 +78,8 @@ pub struct ServeArgs {
     #[arg(long, default_value = "f16")]
     cache_type_v: String,
     /// Layers for the GPU. 0 keeps the model on the CPU. Any other count, auto or all picks a GPU for the whole model,
-    /// unless --backend names one [also -ngl]
+    /// unless --backend names one. Without it and without --backend, the GPU runs the model only if it can run all of
+    /// it, and else the CPU does [also -ngl]
     #[arg(long, allow_hyphen_values = true)]
     pub n_gpu_layers: Option<String>,
     /// Worker threads (default: physical cores)
@@ -89,7 +90,7 @@ pub struct ServeArgs {
     min_p: Option<f32>,
     /// Serve an embedding model, which only answers /v1/embeddings. It runs on the CPU
     #[arg(long, visible_alias = "embeddings")]
-    embedding: bool,
+    pub embedding: bool,
     /// How the vectors of the tokens become one: mean or cls. Only what the model has [needs --embedding]
     #[arg(long, requires = "embedding")]
     pooling: Option<String>,
@@ -302,6 +303,17 @@ fn offload_line(n_layer: usize, on_card: bool, none_of_those_asked_for: bool) ->
     Some(format!("load_tensors: offloaded {layers}/{total} layers to GPU"))
 }
 
+/// Runs `open`, and once more when the GPU had no room or failed and `leave` can give it up.
+fn or_on_cpu<T>(open: impl Fn() -> Result<T>, leave: impl FnOnce() -> bool) -> Result<T> {
+    match open() {
+        Err(e) if matches!(e.code, Code::Backend | Code::OutOfMemory) && leave() => {
+            say(format_args!("{}. It runs on the CPU instead", e.message));
+            open()
+        }
+        other => other,
+    }
+}
+
 /// Contexts below the largest are tried in multiples of this.
 const CTX_STEP: usize = 256;
 
@@ -391,22 +403,26 @@ impl Server {
     /// Loads the model and writes replies until that is no longer possible.
     fn work(&self, args: &ServeArgs, kv: KvType, on_cpu: bool, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<()> {
         let start = Instant::now();
-        let model = load(&args.model)?;
+        let open = || {
+            let model = load(&args.model)?;
+            // A graph backend keeps the model and its cache on the card, so free RAM says nothing about the context.
+            let on_card = crate::runs_on().is_some_and(|(name, offload)| name != "cpu" && offload.is_none());
+            let ram = if on_card { u64::MAX } else { hardware::ram_available() };
+            let most = context(args, &model, kv, on_cpu || crate::no_gpu(), ram)?;
+            // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
+            let make = |n| worker::session(&model, n, kv);
+            // The plan doesn't count what the card has left, so a context nobody asked for may have to be smaller.
+            // One asked for with q4_0 was sized for about half the memory that q8_0 takes.
+            let shrinks = args.ctx_size == 0 || args.cache_type_k == NO_CACHE_OF;
+            let made = if shrinks { largest(most, make) } else { make(most).map(|sess| (most, sess)) };
+            let (n_ctx, sess) = made.map_err(|e| refused(e, most))?;
+            Ok((model, on_card, most, n_ctx, sess))
+        };
+        let (model, on_card, most, n_ctx, sess) = or_on_cpu(open, crate::leave_gpu)?;
         if let Some(line) = cache_line(&model, kv) {
             say(format_args!("{line}"));
         }
         let defaults = defaults(args, &model);
-        // A graph backend keeps the model and its cache on the card, so free RAM says nothing about the context.
-        let on_card = crate::runs_on().is_some_and(|(name, offload)| name != "cpu" && offload.is_none());
-        let ram = if on_card { u64::MAX } else { hardware::ram_available() };
-        let most = context(args, &model, kv, on_cpu || crate::no_gpu(), ram)?;
-        // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
-        let make = |n| worker::session(&model, n, kv);
-        // The plan doesn't count what the card has left, so a context nobody asked for may have to be smaller.
-        // One asked for with q4_0 was sized for about half the memory that q8_0 takes.
-        let shrinks = args.ctx_size == 0 || args.cache_type_k == NO_CACHE_OF;
-        let made = if shrinks { largest(most, make) } else { make(most).map(|sess| (most, sess)) };
-        let (n_ctx, sess) = made.map_err(|e| refused(e, most))?;
         if n_ctx < most {
             say(format_args!("there is no room for a context of {most} tokens, so it is {n_ctx}"));
         }
@@ -421,7 +437,8 @@ impl Server {
         let marks = [&renderer, &tool_renderer].into_iter().flatten().find_map(|r| Marks::of(r.template().source())).unwrap_or(&MARKS[0]);
         let loaded = Loaded { model: model.clone(), n_ctx, defaults, renderer, tool_renderer, format: format.clone() };
         let no_gpu = crate::runs_on().is_some_and(|(name, _)| name == "cpu");
-        if let Some(line) = offload_line(model.hp.n_layer, on_card, no_gpu && crate::wants_gpu(args.n_gpu_layers.as_deref())) {
+        let asked = crate::gpu_by_default() || crate::wants_gpu(args.n_gpu_layers.as_deref());
+        if let Some(line) = offload_line(model.hp.n_layer, on_card, no_gpu && asked) {
             say(format_args!("{line}"));
         }
         say(format_args!("srv    load_model: model loaded in {:.1} s with a context of {n_ctx} tokens", start.elapsed().as_secs_f64()));
@@ -1075,6 +1092,29 @@ mod tests {
         assert_eq!(offload_line(30, true, false).unwrap(), "load_tensors: offloaded 31/31 layers to GPU");
         assert_eq!(offload_line(30, false, true).unwrap(), "load_tensors: offloaded 0/31 layers to GPU");
         assert_eq!(offload_line(30, false, false), None);
+    }
+
+    #[test]
+    fn a_gpu_without_room_is_left_once_and_only_when_it_may_be() {
+        let calls = std::cell::Cell::new(0);
+        let fails_first = |code| {
+            calls.set(0);
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    return Err(Error::new(code, "no room"));
+                }
+                Ok(calls.get())
+            }
+        };
+        assert_eq!(or_on_cpu(fails_first(Code::Backend), || true).unwrap(), 2);
+        assert_eq!(or_on_cpu(fails_first(Code::OutOfMemory), || true).unwrap(), 2);
+        assert!(or_on_cpu(fails_first(Code::Backend), || false).is_err());
+        assert_eq!(calls.get(), 1);
+        // No other backend would read a file better.
+        assert!(or_on_cpu(fails_first(Code::Io), || true).is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

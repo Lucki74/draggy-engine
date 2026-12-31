@@ -10,7 +10,7 @@ Commands, supported models, backends, settings, the HTTP server and the comparis
 | | Today |
 | --- | --- |
 | **CPU** | Works, and is the default |
-| **NVIDIA and Vulkan GPUs** | Llama, Qwen 3 and Gemma 3 models in common formats such as Q4_K_M can run on the GPU as a whole, with `cuda` on NVIDIA cards or with `vulkan-graph`, which also takes Qwen 3.5. Both are new and off by default. Otherwise only the matrix products run on the GPU |
+| **NVIDIA and Vulkan GPUs** | Llama, Qwen 3 and Gemma 3 models in common formats such as Q4_K_M can run on the GPU as a whole, with `cuda` on NVIDIA cards or with `vulkan-graph`, which also takes Qwen 3.5. Both are new. `serve` picks them by itself when it gets neither `-ngl` nor a backend and the model fits, and other commands leave them off. Otherwise only the matrix products run on the GPU |
 | **Windows and Linux on x86-64** | Built and tested in CI |
 | **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. CI builds and tests the Metal code, but only on a virtual Mac |
@@ -109,7 +109,11 @@ These are the tensor types inside a file. Mixes such as Q4_K_M are made of them.
 
 Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backend` in `config.json` sets it too, and the other two win over it.
 
-`serve` also reads llama-server's `-ngl` (`--n-gpu-layers`). With neither `--backend` nor `DRAGGY_BACKEND`, a count other than 0, `auto` or `all` works like `--backend auto`: CUDA first, then Vulkan (Metal on macOS), then the CPU. The engine places no single layers, so the count only says whether to use the card. `-ngl 0` keeps the model on the CPU, whatever the backend. When the whole model is on the card, the log has llama-server's line `load_tensors: offloaded N/N layers to GPU`, and `0/N` when `-ngl` asked for a GPU and none could be used. A backend that only takes over matrix products writes no such line, and its `backend:` line says how much it took.
+`serve` also reads llama-server's `-ngl` (`--n-gpu-layers`). With neither `--backend` nor `DRAGGY_BACKEND`, a count other than 0, `auto` or `all` works like `--backend auto`: CUDA first, then Vulkan (Metal on macOS), then the CPU. The engine places no single layers, so the count only says whether to use the card. `-ngl 0` keeps the model on the CPU, whatever the backend.
+
+With no `-ngl` and no backend, `serve` takes it as `auto`, like llama-server, but only uses a card that runs the whole model, which means CUDA or `vulkan-graph`. A model they cannot run goes to the CPU, and so does one whose weights or context do not fit on the card. macOS has no such backend yet, and `--embedding` always runs on the CPU.
+
+When the whole model is on the card, the log has llama-server's line `load_tensors: offloaded N/N layers to GPU`, and `0/N` when a GPU was wanted, by `-ngl` or by leaving it out, and the model is on the CPU. A backend that only takes over matrix products writes no such line, and its `backend:` line says how much it took.
 
 | Backend | Weights it takes | Notes |
 | --- | --- | --- |
