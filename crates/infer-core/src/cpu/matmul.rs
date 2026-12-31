@@ -581,6 +581,35 @@ mod tests {
         }
     }
 
+    /// Activations that are all zero but one show each weight with its sign and scale, which a sum of 256 can hide.
+    #[test]
+    fn single_iq3_rows_give_every_weight() {
+        let pool = Pool::new(1);
+        for ty in [GgmlType::Iq3Xxs, GgmlType::Iq3S] {
+            // Random blocks, enough to hold every place in the tables and every pattern of signs.
+            let (w, _) = data(ty, 200, 256, 1);
+            for place in 0..256 {
+                let mut x = vec![0.0; 256];
+                x[place] = 1.0;
+                let mut act = vec![0u8; act_format(ty).row_bytes(256)];
+                quantize(Cpu::all()[0], act_format(ty), &x, &mut act);
+                for cpu in Cpu::all() {
+                    let mut out = vec![f32::NAN; 200];
+                    products(cpu, &pool, vec![Product { ty, cols: 256, weights: &w, act: &act, out: &mut out }]);
+                    for (r, row) in w.chunks_exact(ty.row_bytes(256)).enumerate() {
+                        let (got, want) = (out[r], vec_dot(ty, row, &act, 256));
+                        assert!(
+                            (got - want).abs() <= 1e-6 * want.abs(),
+                            "{} {} row {r} weight {place}: {got} {want}",
+                            cpu.name(),
+                            ty.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn four_rows_at_once_equal_one_at_a_time() {
         let pool = Pool::new(2);
