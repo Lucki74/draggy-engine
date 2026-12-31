@@ -109,6 +109,8 @@ These are the tensor types inside a file. Mixes such as Q4_K_M are made of them.
 
 Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backend` in `config.json` sets it too, and the other two win over it.
 
+`serve` also reads llama-server's `-ngl` (`--n-gpu-layers`). With neither `--backend` nor `DRAGGY_BACKEND`, a count other than 0, `auto` or `all` works like `--backend auto`: CUDA first, then Vulkan (Metal on macOS), then the CPU. The engine places no single layers, so the count only says whether to use the card. `-ngl 0` keeps the model on the CPU, whatever the backend. When the whole model is on the card, the log has llama-server's line `load_tensors: offloaded N/N layers to GPU`, and `0/N` when `-ngl` asked for a GPU and none could be used. A backend that only takes over matrix products writes no such line, and its `backend:` line says how much it took.
+
 | Backend | Weights it takes | Notes |
 | --- | --- | --- |
 | `cpu` | Every type above | The default. Uses AVX-512, AVX-VNNI or AVX2 on x86-64 and NEON, with SDOT if present, on ARM |
