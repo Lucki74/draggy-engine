@@ -10,7 +10,7 @@ Commands, supported models, backends, settings, the HTTP server and the comparis
 | | Today |
 | --- | --- |
 | **CPU** | Works, and is the default |
-| **NVIDIA and Vulkan GPUs** | Matrix products run on the GPU, everything else stays on the CPU. Llama, Qwen 3 and Qwen 3.5 models in Q4_K_M can run on the GPU as a whole with `vulkan-graph`, which is new and off by default |
+| **NVIDIA and Vulkan GPUs** | Llama and Qwen 3 models in common formats such as Q4_K_M can run on the GPU as a whole, with `cuda` on NVIDIA cards or with `vulkan-graph`, which also takes Qwen 3.5. Both are new and off by default. Otherwise only the matrix products run on the GPU |
 | **Windows and Linux on x86-64** | Built and tested in CI |
 | **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
@@ -125,7 +125,7 @@ The 95% ranges of those speeds were 1,061-1,073 and 62.1-64.0 for this engine, 8
 
 On an NVIDIA card, `vulkan-graph` reads prompts slower at first. The driver compiles the fastest kernels the first time a model of that kind runs, and the engine switches to them when they are ready. On an RTX 4070 laptop that took about ten seconds. If you quit before that, the engine waits for the kernels it is compiling at that moment, which took about five seconds there.
 
-Every GPU backend except `vulkan-graph` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. Run `bench` with each backend to see what your machine does.
+`vulkan` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. `cuda` works the same way unless it can run the whole model, which it does for Llama and Qwen 3 models in F32, F16, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K or Q8_0 that fit in the card's memory. Run `bench` with each backend to see what your machine does.
 
 ### Graphics card speed
 
@@ -195,7 +195,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_CPU` | Kernels for the CPU: `avx512`, `avx-vnni`, `avx2`, `dotprod`, `neon` or `plain`. Without it the engine uses the fastest the processor has |
 | `DRAGGY_ENGINE_HOME` | Uses another folder for models, chats and settings |
 | `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
-| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead, and `vulkan-graph` ignores it |
+| `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead. A GPU that runs the whole model ignores all three |
 | `DRAGGY_DRAFT=4` | Makes `chat`, `run` and `serve` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` also takes `--draft 4`. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
