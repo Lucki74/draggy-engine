@@ -533,9 +533,30 @@ impl GraphModel for ModelHandle {
     }
 
     fn session_with_f16_kv(&self, n_ctx: usize, f16_kv: Option<bool>) -> Result<Box<dyn GraphSession>, String> {
+        let q8 = f16_kv.is_none() && attention::use_q8_kv();
+        self.build_session(n_ctx, f16_kv, q8)
+    }
+
+    fn session_with_q8_kv(&self, n_ctx: usize) -> Result<Box<dyn GraphSession>, String> {
+        self.build_session(n_ctx, None, true)
+    }
+
+    fn measure_kernels(&self) -> Result<Vec<StepTime>, String> {
+        Ok(Vec::new())
+    }
+}
+
+impl ModelHandle {
+    fn build_session(&self, n_ctx: usize, f16_kv: Option<bool>, q8_kv: bool) -> Result<Box<dyn GraphSession>, String> {
         let m = &self.0;
-        let f16 = f16_kv.unwrap_or_else(attention::use_f16_kv);
-        let kv_need = kv_total_bytes_for(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16).ok_or("KV cache size overflow")?;
+        let q8_ok = q8_kv && m.head_dim.is_multiple_of(32) && m.head_dim <= 256;
+        let f16 = !q8_ok && f16_kv.unwrap_or_else(attention::use_f16_kv);
+        let kv_need = if q8_ok {
+            attention::kv_total_bytes_q8_0(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)
+        } else {
+            kv_total_bytes_for(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16)
+        }
+        .ok_or("KV cache size overflow")?;
         let qd = m.n_head * m.head_dim;
         let kvd = m.n_head_kv * m.head_dim;
         let ov = std::env::var("DRAGGY_CUDA_MAX_BATCH").ok();
@@ -548,7 +569,11 @@ impl GraphModel for ModelHandle {
             }
             let mut pool = DevPool::new(m.api.clone(), m.ctx.raw, need + 512)?;
             let stream = Stream::new(m.api.clone(), m.ctx.raw)?;
-            let kv = KvCache::new_with_dtype(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16)?;
+            let kv = if q8_ok {
+                KvCache::new_q8_0(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)?
+            } else {
+                KvCache::new_with_dtype(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16)?
+            };
             let alloc = |p: &mut DevPool, b: usize| p.alloc(b).ok_or_else(|| "out of VRAM allocating scratch".to_string());
             let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, logits, q8, x_f16) = (
                 alloc(&mut pool, scratch[0])?,
@@ -614,10 +639,6 @@ impl GraphModel for ModelHandle {
                 times: Times::new(Timing::Off),
             }))
         }
-    }
-
-    fn measure_kernels(&self) -> Result<Vec<StepTime>, String> {
-        Ok(Vec::new())
     }
 }
 
@@ -758,7 +779,33 @@ impl GraphSession for CudaGraphSession {
                             }
                             let view = &m.views[l.view];
                             let (kc, vc) = kv.layer(li).ok_or("missing KV cache layer")?;
-                            if m.use_fused_rope {
+                            if kv.is_q8_0() {
+                                m.ops.launch_rope_dpos(
+                                    stream,
+                                    q,
+                                    view.inv_freq,
+                                    m.n_head as u32,
+                                    m.head_dim as u32,
+                                    view.n_rot as u32,
+                                    d_pos_ptr,
+                                    view.rope_mscale,
+                                    m.halves,
+                                    1,
+                                )?;
+                                m.ops.launch_rope_dpos(
+                                    stream,
+                                    k,
+                                    view.inv_freq,
+                                    m.n_head_kv as u32,
+                                    m.head_dim as u32,
+                                    view.n_rot as u32,
+                                    d_pos_ptr,
+                                    view.rope_mscale,
+                                    m.halves,
+                                    1,
+                                )?;
+                                m.attn.launch_kv_write_q8_0_dpos(stream, k, v, kc, vc, kvd as u32, d_pos_ptr, 1, kv.n_ctx() as u32)?;
+                            } else if m.use_fused_rope {
                                 m.attn.launch_rope_qkv_kv_write_dpos_with(
                                     stream,
                                     q,
@@ -806,27 +853,23 @@ impl GraphSession for CudaGraphSession {
                                     kv.is_f16(),
                                 )?;
                             }
-                            m.attn.launch_gqa_dpos_with(
-                                stream,
-                                q,
-                                kc,
-                                vc,
-                                attn_out,
-                                d_pos_ptr,
-                                AttnParams {
-                                    n_head: m.n_head as u32,
-                                    n_head_kv: m.n_head_kv as u32,
-                                    head_dim: m.head_dim as u32,
-                                    pos0: 0,
-                                    n: 1,
-                                    n_ctx: kv.n_ctx() as u32,
-                                    attn_scale: m.attn_scale,
-                                    attn_softcap: m.attn_softcap,
-                                    window: view.window,
-                                    gated: false,
-                                },
-                                kv.is_f16(),
-                            )?;
+                            let attn_params = AttnParams {
+                                n_head: m.n_head as u32,
+                                n_head_kv: m.n_head_kv as u32,
+                                head_dim: m.head_dim as u32,
+                                pos0: 0,
+                                n: 1,
+                                n_ctx: kv.n_ctx() as u32,
+                                attn_scale: m.attn_scale,
+                                attn_softcap: m.attn_softcap,
+                                window: view.window,
+                                gated: false,
+                            };
+                            if kv.is_q8_0() {
+                                m.attn.launch_causal_gqa_q8_0_dpos(stream, q, kc, vc, attn_out, d_pos_ptr, attn_params)?;
+                            } else {
+                                m.attn.launch_gqa_dpos_with(stream, q, kc, vc, attn_out, d_pos_ptr, attn_params, kv.is_f16())?;
+                            }
                             let wo_add = m.use_gemv_add
                                 && l.attn_post_norm.is_none()
                                 && gemv::supports(l.wo.ty)
@@ -1032,7 +1075,54 @@ impl GraphSession for CudaGraphSession {
                 let view = &m.views[l.view];
                 let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
                 let kv_f16 = self.kv.is_f16();
-                if m.use_fused_rope {
+                let kv_q8 = self.kv.is_q8_0();
+                if kv_q8 {
+                    time_op(timer, stream, times, "rope", || {
+                        m.ops.launch_rope(
+                            stream,
+                            self.q,
+                            view.inv_freq,
+                            m.n_head as u32,
+                            m.head_dim as u32,
+                            view.n_rot as u32,
+                            pos as u32,
+                            view.rope_mscale,
+                            m.halves,
+                            n as u32,
+                        )?;
+                        m.ops.launch_rope(
+                            stream,
+                            self.k,
+                            view.inv_freq,
+                            m.n_head_kv as u32,
+                            m.head_dim as u32,
+                            view.n_rot as u32,
+                            pos as u32,
+                            view.rope_mscale,
+                            m.halves,
+                            n as u32,
+                        )
+                    })?;
+                    if let Some(qg) = m.query_growth {
+                        let f = qg.at(pos);
+                        if (f - 1.0).abs() > f32::EPSILON {
+                            m.ops.launch_scale(stream, self.q, self.q, f, (n * qd) as u32)?;
+                        }
+                    }
+                    time_op(timer, stream, times, "kv_write_q8_0", || {
+                        m.attn.launch_kv_write_q8_0(
+                            stream,
+                            self.k,
+                            self.v,
+                            kc,
+                            vc,
+                            kvd as u32,
+                            pos as u32,
+                            n as u32,
+                            self.kv.n_ctx() as u32,
+                        )
+                    })?;
+                } else if m.use_fused_rope {
                     time_op(timer, stream, times, "rope_qkv_kv_write", || {
                         m.attn.launch_rope_qkv_kv_write_with(
                             stream,
@@ -1101,26 +1191,23 @@ impl GraphSession for CudaGraphSession {
                     })?;
                 }
                 time_op(timer, stream, times, "gqa", || {
-                    m.attn.launch_gqa_with(
-                        stream,
-                        self.q,
-                        kc,
-                        vc,
-                        self.attn_out,
-                        AttnParams {
-                            n_head: m.n_head as u32,
-                            n_head_kv: m.n_head_kv as u32,
-                            head_dim: m.head_dim as u32,
-                            pos0: pos as u32,
-                            n: n as u32,
-                            n_ctx: self.kv.n_ctx() as u32,
-                            attn_scale: m.attn_scale,
-                            attn_softcap: m.attn_softcap,
-                            window: view.window,
-                            gated: false,
-                        },
-                        kv_f16,
-                    )
+                    let params = AttnParams {
+                        n_head: m.n_head as u32,
+                        n_head_kv: m.n_head_kv as u32,
+                        head_dim: m.head_dim as u32,
+                        pos0: pos as u32,
+                        n: n as u32,
+                        n_ctx: self.kv.n_ctx() as u32,
+                        attn_scale: m.attn_scale,
+                        attn_softcap: m.attn_softcap,
+                        window: view.window,
+                        gated: false,
+                    };
+                    if kv_q8 {
+                        m.attn.launch_causal_gqa_q8_0(stream, self.q, kc, vc, self.attn_out, params)
+                    } else {
+                        m.attn.launch_gqa_with(stream, self.q, kc, vc, self.attn_out, params, kv_f16)
+                    }
                 })?;
                 let wo_fused_add = n == 1
                     && m.use_gemv_add

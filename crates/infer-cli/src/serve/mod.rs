@@ -1580,7 +1580,7 @@ mod tests {
     #[test]
     fn ctk_f16_forwards_f16_kv_hint_without_env() {
         #[derive(Clone)]
-        struct CaptureKv(Arc<Mutex<Vec<Option<bool>>>>);
+        struct CaptureKv(Arc<Mutex<Vec<Option<bool>>>>, Arc<Mutex<usize>>);
         struct DummySession;
         impl GraphSession for DummySession {
             fn max_batch(&self, _: bool) -> usize {
@@ -1616,6 +1616,10 @@ mod tests {
                 self.0.lock().unwrap().push(f16_kv);
                 Ok(Box::new(DummySession))
             }
+            fn session_with_q8_kv(&self, _: usize) -> std::result::Result<Box<dyn GraphSession>, String> {
+                *self.1.lock().unwrap() += 1;
+                Ok(Box::new(DummySession))
+            }
             fn measure_kernels(&self) -> std::result::Result<Vec<StepTime>, String> {
                 Ok(Vec::new())
             }
@@ -1625,12 +1629,14 @@ mod tests {
         let path = std::env::temp_dir().join(name);
         std::fs::write(&path, tiny::model_file()).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_q8 = Arc::new(Mutex::new(0usize));
         let mut model = Model::load(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        model.use_graph(&CaptureKv(seen.clone())).unwrap();
+        model.use_graph(&CaptureKv(seen.clone(), seen_q8.clone())).unwrap();
         let model = Arc::new(model);
         let _ = worker::session(&model, 16, KvType::F16).unwrap();
         let _ = worker::session(&model, 16, KvType::Q8_0).unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![Some(true), None]);
+        assert_eq!(*seen.lock().unwrap(), vec![Some(true)]);
+        assert_eq!(*seen_q8.lock().unwrap(), 1);
     }
 }

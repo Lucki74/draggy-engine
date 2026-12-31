@@ -12,6 +12,11 @@ pub fn use_f16_kv() -> bool {
     std::env::var("DRAGGY_KV_F16").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Returns true when `DRAGGY_KV_Q8=1` selects `Q8_0` quantized KV cache storage.
+pub fn use_q8_kv() -> bool {
+    std::env::var("DRAGGY_KV_Q8").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 fn kv_elem_bytes(f16: bool) -> usize {
     if f16 {
         size_of::<u16>()
@@ -62,7 +67,7 @@ pub fn kv_total_bytes(n_layer: usize, n_ctx: usize, n_head_kv: usize, head_dim: 
     kv_total_bytes_for(n_layer, n_ctx, n_head_kv, head_dim, use_f16_kv())
 }
 
-/// Device-resident fp32 or fp16 KV cache: `[n_layer][n_ctx][n_head_kv * head_dim]`.
+/// Device-resident fp32, fp16, or `Q8_0` KV cache: `[n_layer][n_ctx][n_head_kv * head_dim]`.
 pub struct KvCache {
     k: Vec<DevPtr>,
     v: Vec<DevPtr>,
@@ -70,6 +75,7 @@ pub struct KvCache {
     n_head_kv: usize,
     head_dim: usize,
     f16: bool,
+    q8_0: bool,
 }
 
 impl KvCache {
@@ -95,11 +101,29 @@ impl KvCache {
             k.push(pool.alloc(plane).ok_or("out of VRAM allocating K cache")?);
             v.push(pool.alloc(plane).ok_or("out of VRAM allocating V cache")?);
         }
-        Ok(KvCache { k, v, n_ctx, n_head_kv, head_dim, f16 })
+        Ok(KvCache { k, v, n_ctx, n_head_kv, head_dim, f16, q8_0: false })
+    }
+
+    pub fn new_q8_0(pool: &mut DevPool, n_layer: usize, n_ctx: usize, n_head_kv: usize, head_dim: usize) -> Result<KvCache, String> {
+        if n_layer == 0 || n_ctx == 0 || n_head_kv == 0 || head_dim == 0 {
+            return Err("KV cache dimensions must be non-zero".into());
+        }
+        let plane = kv_layer_bytes_q8_0(n_ctx, n_head_kv, head_dim).ok_or("Q8_0 KV cache requires head_dim % 32 == 0")?;
+        let mut k = Vec::with_capacity(n_layer);
+        let mut v = Vec::with_capacity(n_layer);
+        for _ in 0..n_layer {
+            k.push(pool.alloc(plane).ok_or("out of VRAM allocating Q8_0 K cache")?);
+            v.push(pool.alloc(plane).ok_or("out of VRAM allocating Q8_0 V cache")?);
+        }
+        Ok(KvCache { k, v, n_ctx, n_head_kv, head_dim, f16: false, q8_0: true })
     }
 
     pub fn is_f16(&self) -> bool {
         self.f16
+    }
+
+    pub fn is_q8_0(&self) -> bool {
+        self.q8_0
     }
 
     pub fn layer(&self, i: usize) -> Option<(DevPtr, DevPtr)> {
@@ -984,6 +1008,329 @@ SKIP_D:
 }}
 "#
     )
+}
+
+/// `d_pos` variant of [`ptx_kv_write_q8_0`] reading `pos0` from device memory (`cuGraph`-capturable).
+pub fn ptx_kv_write_q8_0_dpos() -> String {
+    ptx_kv_write_q8_0()
+        .replace(".entry kv_write_q8_0(", ".entry kv_write_q8_0_dpos(")
+        .replace(".param .u32 ppos0,", ".param .u64 ppos_ptr,")
+        .replace("ld.param.u32 %r3, [ppos0];", "ld.param.u64 %rd11, [ppos_ptr];\n    ld.global.u32 %r3, [%rd11];")
+}
+
+/// Generates `sm_52`-safe 8-warp (`256`-thread) register-cached split-K causal GQA attention
+/// reading `Q8_0`-quantized K/V cache planes directly (`head_dim % 32 == 0 && head_dim <= 256`).
+/// Uses dynamic shared memory of `8 * (head_dim + 2) * 4` bytes once at the end to combine warps.
+pub fn ptx_causal_gqa_q8_0_fast(dpos: bool) -> String {
+    use std::fmt::Write as _;
+    let log2e = f32_hex(std::f32::consts::LOG2_E);
+    let entry = if dpos { "causal_gqa_q8_0_fast_dpos" } else { "causal_gqa_q8_0_fast" };
+    let pos_param = if dpos { ".param .u64 ppos_ptr," } else { ".param .u32 ppos0," };
+    let pos_load =
+        if dpos { "    ld.param.u64 %rd15, [ppos_ptr];\n    ld.global.u32 %r5, [%rd15];" } else { "    ld.param.u32 %r5, [ppos0];" };
+    let mut s = String::with_capacity(12_288);
+    let _ = writeln!(
+        s,
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.extern .shared .align 16 .b8 smem[];
+
+.visible .entry {entry}(
+    .param .u64 pq,
+    .param .u64 pkc,
+    .param .u64 pvc,
+    .param .u64 pout,
+    .param .u32 pnh,
+    .param .u32 pnhkv,
+    .param .u32 phd,
+    {pos_param}
+    .param .u32 pnctx,
+    .param .f32 pscale,
+    .param .f32 psoftcap,
+    .param .u32 pwin
+)
+{{
+    .reg .u32 %r<32>;
+    .reg .s32 %rs<2>;
+    .reg .u64 %rd<18>;
+    .reg .f32 %f<16>, %fq<8>, %fo<8>;
+    .reg .b16 %h<2>;
+    .reg .pred %p<6>;
+
+    cvta.shared.u64 %rd16, smem;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    shr.u32 %r27, %r1, 5;         // warp (0..7)
+    and.b32 %r28, %r1, 31;        // lane (0..31)
+
+    ld.param.u32 %r2, [pnh];
+    ld.param.u32 %r3, [pnhkv];
+    ld.param.u32 %r4, [phd];
+{pos_load}
+    ld.param.u32 %r6, [pwin];
+    ld.param.f32 %f0, [pscale];
+    ld.param.f32 %f1, [psoftcap];
+
+    div.u32 %r7, %r0, %r2;        // tok
+    rem.u32 %r8, %r0, %r2;        // q_head
+    div.u32 %r9, %r2, %r3;        // group
+    div.u32 %r10, %r8, %r9;       // kv_head
+    shr.u32 %r11, %r4, 5;         // n_blk = head_dim / 32 (1..8)
+    mul.lo.u32 %r12, %r3, %r11;   // blocks_per_row
+    mul.lo.u32 %r13, %r10, %r11;  // kv_head_blk_off
+    add.u32 %r14, %r5, %r7;       // q_pos
+
+    mov.u32 %r15, 0;              // k_start
+    setp.eq.u32 %p0, %r6, 0;
+    @%p0 bra WIN_DONE;
+    add.u32 %r16, %r14, 1;
+    setp.le.u32 %p0, %r16, %r6;
+    @%p0 bra WIN_DONE;
+    sub.u32 %r15, %r16, %r6;
+WIN_DONE:
+
+    ld.param.u64 %rd0, [pq];
+    ld.param.u64 %rd1, [pkc];
+    ld.param.u64 %rd2, [pvc];
+    ld.param.u64 %rd3, [pout];
+
+    mad.lo.u32 %r17, %r7, %r2, %r8;
+    mul.lo.u32 %r17, %r17, %r4;   // q/out base elem
+    mul.wide.u32 %rd4, %r17, 4;
+    add.u64 %rd5, %rd0, %rd4;     // q_ptr
+    add.u64 %rd6, %rd3, %rd4;     // out_ptr
+
+    mov.f32 %fo0, 0f00000000;
+    mov.f32 %fo1, 0f00000000;
+    mov.f32 %fo2, 0f00000000;
+    mov.f32 %fo3, 0f00000000;
+    mov.f32 %fo4, 0f00000000;
+    mov.f32 %fo5, 0f00000000;
+    mov.f32 %fo6, 0f00000000;
+    mov.f32 %fo7, 0f00000000;
+"#
+    );
+    for b in 0..8usize {
+        let elem = b * 32;
+        let _ = writeln!(
+            s,
+            "    setp.lt.u32 %p0, {b}, %r11;\n\
+    @!%p0 bra LQ_SKIP_{b};\n\
+    add.u32 %r19, %r28, {elem};\n\
+    mul.wide.u32 %rd7, %r19, 4;\n\
+    add.u64 %rd8, %rd5, %rd7;\n\
+    ld.global.f32 %fq{b}, [%rd8];\n\
+    mul.f32 %fq{b}, %fq{b}, %f0;\n\
+LQ_SKIP_{b}:"
+        );
+    }
+    s.push_str(
+        r#"
+    mov.f32 %f3, 0fFF7FFFFF;      // m = -FLT_MAX
+    mov.f32 %f4, 0f00000000;      // l = 0.0
+    add.u32 %r23, %r15, %r27;     // k_pos = k_start + warp
+    cvt.u64.u32 %rd10, %r28;
+    add.u64 %rd10, %rd10, 2;      // lane + 2
+
+K_LOOP:
+    setp.gt.u32 %p0, %r23, %r14;
+    @%p0 bra K_DONE;
+
+    mad.lo.u32 %r24, %r23, %r12, %r13;
+    mul.wide.u32 %rd9, %r24, 34;
+    mov.f32 %f5, 0f00000000;
+"#,
+    );
+    for b in 0..8usize {
+        let off = b * 34;
+        let _ = writeln!(
+            s,
+            "    setp.lt.u32 %p0, {b}, %r11;\n\
+    @!%p0 bra DOT_SKIP_{b};\n\
+    add.u64 %rd12, %rd1, %rd9;\n\
+    add.u64 %rd12, %rd12, {off};\n\
+    ld.global.b16 %h0, [%rd12];\n\
+    cvt.f32.f16 %f6, %h0;\n\
+    add.u64 %rd13, %rd12, %rd10;\n\
+    ld.global.s8 %rs0, [%rd13];\n\
+    cvt.rn.f32.s32 %f7, %rs0;\n\
+    mul.f32 %f7, %f7, %f6;\n\
+    fma.rn.f32 %f5, %fq{b}, %f7, %f5;\n\
+DOT_SKIP_{b}:"
+        );
+    }
+    for d in [16, 8, 4, 2, 1] {
+        let _ = writeln!(
+            s,
+            "    mov.b32 %r25, %f5;\n\
+    shfl.sync.bfly.b32 %r26, %r25, {d}, 31, -1;\n\
+    mov.b32 %f6, %r26;\n\
+    add.f32 %f5, %f5, %f6;"
+        );
+    }
+    let _ = writeln!(
+        s,
+        r#"    setp.le.f32 %p1, %f1, 0f00000000;
+    @%p1 bra NO_CAP;
+    div.rn.f32 %f6, %f5, %f1;
+    mul.f32 %f6, %f6, 0f40000000;
+    mul.f32 %f6, %f6, {log2e};
+    ex2.approx.f32 %f6, %f6;
+    sub.f32 %f7, %f6, 0f3F800000;
+    add.f32 %f8, %f6, 0f3F800000;
+    div.rn.f32 %f6, %f7, %f8;
+    mul.f32 %f5, %f6, %f1;
+NO_CAP:
+    max.f32 %f9, %f3, %f5;
+    sub.f32 %f10, %f3, %f9;
+    mul.f32 %f10, %f10, {log2e};
+    ex2.approx.f32 %f10, %f10;
+    sub.f32 %f11, %f5, %f9;
+    mul.f32 %f11, %f11, {log2e};
+    ex2.approx.f32 %f11, %f11;
+    fma.rn.f32 %f4, %f4, %f10, %f11;
+    mov.f32 %f3, %f9;
+"#
+    );
+    for b in 0..8usize {
+        let off = b * 34;
+        let _ = writeln!(
+            s,
+            "    setp.lt.u32 %p0, {b}, %r11;\n\
+    @!%p0 bra ACC_SKIP_{b};\n\
+    add.u64 %rd12, %rd2, %rd9;\n\
+    add.u64 %rd12, %rd12, {off};\n\
+    ld.global.b16 %h0, [%rd12];\n\
+    cvt.f32.f16 %f6, %h0;\n\
+    add.u64 %rd13, %rd12, %rd10;\n\
+    ld.global.s8 %rs0, [%rd13];\n\
+    cvt.rn.f32.s32 %f7, %rs0;\n\
+    mul.f32 %f7, %f7, %f6;\n\
+    mul.f32 %fo{b}, %fo{b}, %f10;\n\
+    fma.rn.f32 %fo{b}, %f11, %f7, %fo{b};\n\
+ACC_SKIP_{b}:"
+        );
+    }
+    let _ = writeln!(
+        s,
+        r#"    add.u32 %r23, %r23, 8;
+    bra K_LOOP;
+
+K_DONE:
+    add.u32 %r29, %r4, 2;
+    mul.lo.u32 %r30, %r27, %r29;
+    mul.wide.u32 %rd14, %r30, 4;
+    add.u64 %rd14, %rd16, %rd14;
+    setp.eq.u32 %p0, %r28, 0;
+    @!%p0 bra ST_O;
+    st.f32 [%rd14], %f3;
+    st.f32 [%rd14+4], %f4;
+ST_O:
+    add.u64 %rd14, %rd14, 8;
+"#
+    );
+    for b in 0..8usize {
+        let elem = b * 32;
+        let _ = writeln!(
+            s,
+            "    setp.lt.u32 %p0, {b}, %r11;\n\
+    @!%p0 bra STO_SKIP_{b};\n\
+    add.u32 %r19, %r28, {elem};\n\
+    mul.wide.u32 %rd7, %r19, 4;\n\
+    add.u64 %rd8, %rd14, %rd7;\n\
+    st.f32 [%rd8], %fo{b};\n\
+STO_SKIP_{b}:"
+        );
+    }
+    let _ = writeln!(
+        s,
+        r#"    bar.sync 0;
+
+    setp.ne.u32 %p0, %r27, 0;
+    @%p0 bra DONE;
+
+    mov.f32 %f3, 0fFF7FFFFF;
+    mov.u32 %r20, 0;
+MAX_W:
+    setp.ge.u32 %p0, %r20, 8;
+    @%p0 bra MAX_W_DONE;
+    mul.lo.u32 %r30, %r20, %r29;
+    mul.wide.u32 %rd14, %r30, 4;
+    add.u64 %rd14, %rd16, %rd14;
+    ld.f32 %f6, [%rd14];
+    max.f32 %f3, %f3, %f6;
+    add.u32 %r20, %r20, 1;
+    bra MAX_W;
+MAX_W_DONE:
+
+    mov.f32 %f4, 0f00000000;
+    mov.f32 %fo0, 0f00000000;
+    mov.f32 %fo1, 0f00000000;
+    mov.f32 %fo2, 0f00000000;
+    mov.f32 %fo3, 0f00000000;
+    mov.f32 %fo4, 0f00000000;
+    mov.f32 %fo5, 0f00000000;
+    mov.f32 %fo6, 0f00000000;
+    mov.f32 %fo7, 0f00000000;
+    mov.u32 %r20, 0;
+SUM_W:
+    setp.ge.u32 %p0, %r20, 8;
+    @%p0 bra SUM_W_DONE;
+    mul.lo.u32 %r30, %r20, %r29;
+    mul.wide.u32 %rd14, %r30, 4;
+    add.u64 %rd14, %rd16, %rd14;
+    ld.f32 %f6, [%rd14];
+    ld.f32 %f7, [%rd14+4];
+    setp.le.f32 %p0, %f7, 0f00000000;
+    @%p0 bra SUM_W_NEXT;
+    sub.f32 %f8, %f6, %f3;
+    mul.f32 %f8, %f8, {log2e};
+    ex2.approx.f32 %f8, %f8;
+    fma.rn.f32 %f4, %f7, %f8, %f4;
+    add.u64 %rd14, %rd14, 8;
+"#
+    );
+    for b in 0..8usize {
+        let elem = b * 32;
+        let _ = writeln!(
+            s,
+            "    setp.lt.u32 %p0, {b}, %r11;\n\
+    @!%p0 bra SWO_SKIP_{b};\n\
+    add.u32 %r19, %r28, {elem};\n\
+    mul.wide.u32 %rd7, %r19, 4;\n\
+    add.u64 %rd8, %rd14, %rd7;\n\
+    ld.f32 %f9, [%rd8];\n\
+    fma.rn.f32 %fo{b}, %f9, %f8, %fo{b};\n\
+SWO_SKIP_{b}:"
+        );
+    }
+    s.push_str(
+        r#"SUM_W_NEXT:
+    add.u32 %r20, %r20, 1;
+    bra SUM_W;
+SUM_W_DONE:
+    div.rn.f32 %f5, 0f3F800000, %f4;
+"#,
+    );
+    for b in 0..8usize {
+        let elem = b * 32;
+        let _ = writeln!(
+            s,
+            "    setp.lt.u32 %p0, {b}, %r11;\n\
+    @!%p0 bra OUT_SKIP_{b};\n\
+    add.u32 %r19, %r28, {elem};\n\
+    mul.wide.u32 %rd7, %r19, 4;\n\
+    add.u64 %rd8, %rd6, %rd7;\n\
+    mul.f32 %f9, %fo{b}, %f5;\n\
+    st.global.f32 [%rd8], %f9;\n\
+OUT_SKIP_{b}:"
+        );
+    }
+    s.push_str("DONE:\n    ret;\n}\n");
+    s
 }
 
 /// Returns PTX 7.0 source for causal GQA reading `Q8_0` KV cache planes directly (`head_dim % 32 == 0`, `<= 256`).
@@ -2775,7 +3122,10 @@ pub struct AttentionOps {
     gqa_dec_reduce_d128: *mut c_void,
     gqa_dec_reduce_d256: *mut c_void,
     kv_write_q8_0: *mut c_void,
+    kv_write_q8_0_dpos: *mut c_void,
     causal_gqa_q8_0: *mut c_void,
+    causal_gqa_q8_0_fast: *mut c_void,
+    causal_gqa_q8_0_fast_dpos: *mut c_void,
     fa2: Option<attention_fa2::Fa2Kernels>,
 }
 
@@ -2863,7 +3213,10 @@ impl AttentionOps {
             gqa_dec_reduce_d128: compile(&api, &gqa_decode_reduce_ptx(128), "gqa_decode_reduce_d128")?,
             gqa_dec_reduce_d256: compile(&api, &gqa_decode_reduce_ptx(256), "gqa_decode_reduce_d256")?,
             kv_write_q8_0: compile(&api, &ptx_kv_write_q8_0(), "kv_write_q8_0")?,
+            kv_write_q8_0_dpos: compile(&api, &ptx_kv_write_q8_0_dpos(), "kv_write_q8_0_dpos")?,
             causal_gqa_q8_0: compile(&api, &ptx_causal_gqa_q8_0(), "causal_gqa_q8_0")?,
+            causal_gqa_q8_0_fast: compile(&api, &ptx_causal_gqa_q8_0_fast(false), "causal_gqa_q8_0_fast")?,
+            causal_gqa_q8_0_fast_dpos: compile(&api, &ptx_causal_gqa_q8_0_fast(true), "causal_gqa_q8_0_fast_dpos")?,
             fa2: attention_fa2::Fa2Kernels::try_new(&api)?,
             api,
         })
@@ -3341,7 +3694,49 @@ impl AttentionOps {
         Ok(())
     }
 
-    /// Launches causal GQA attention reading `Q8_0`-quantized K/V cache planes directly (`head_dim % 32 == 0`, `<= 256`).
+    /// `d_pos` variant of [`Self::launch_kv_write_q8_0`] (`cuGraph`-capturable).
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `n * kvd` and `kv_layer_bytes_q8_0`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_kv_write_q8_0_dpos(
+        &self,
+        stream: &Stream,
+        k: DevPtr,
+        v: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        kvd: u32,
+        d_pos: DevPtr,
+        n: u32,
+        n_ctx: u32,
+    ) -> Result<(), String> {
+        if n == 0 || kvd == 0 {
+            return Ok(());
+        }
+        if !kvd.is_multiple_of(32) {
+            return Err(format!("q8_0 kv_write requires kvd % 32 == 0, got {kvd}"));
+        }
+        let gx = n * (kvd / 32);
+        let (mut kp, mut vp, mut kcp, mut vcp, mut dp) = (k, v, k_cache, v_cache, d_pos);
+        let (mut kvd_u, mut n_u, mut nctx_u) = (kvd, n, n_ctx);
+        let mut params: [*mut c_void; 8] = [
+            std::ptr::from_mut(&mut kp).cast(),
+            std::ptr::from_mut(&mut vp).cast(),
+            std::ptr::from_mut(&mut kcp).cast(),
+            std::ptr::from_mut(&mut vcp).cast(),
+            std::ptr::from_mut(&mut kvd_u).cast(),
+            std::ptr::from_mut(&mut dp).cast(),
+            std::ptr::from_mut(&mut n_u).cast(),
+            std::ptr::from_mut(&mut nctx_u).cast(),
+        ];
+        if (self.api.launch)(self.kv_write_q8_0_dpos, gx, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("kv_write_q8_0_dpos launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches 8-warp register-cached causal GQA attention reading `Q8_0` KV cache planes directly.
     ///
     /// # Safety
     /// Device pointers must be valid and sized for `p` and `Q8_0` KV cache (`kv_layer_bytes_q8_0`).
@@ -3361,6 +3756,8 @@ impl AttentionOps {
             return Err(format!("causal_gqa_q8_0 requires head_dim % 32 == 0 and <= 256, got {}", p.head_dim));
         }
         let gx = p.n * p.n_head;
+        let (func, block_x, smem) =
+            if p.n == 1 { (self.causal_gqa_q8_0_fast, 256u32, 8 * (p.head_dim + 2) * 4) } else { (self.causal_gqa_q8_0, 32u32, 0u32) };
         let (mut qp, mut kcp, mut vcp, mut op) = (q, k_cache, v_cache, out);
         let (mut nh, mut nhkv, mut hd, mut p0, mut nc) = (p.n_head, p.n_head_kv, p.head_dim, p.pos0, p.n_ctx);
         let (mut sc, mut cap, mut win) = (p.attn_scale, p.attn_softcap, p.window);
@@ -3378,8 +3775,67 @@ impl AttentionOps {
             std::ptr::from_mut(&mut cap).cast(),
             std::ptr::from_mut(&mut win).cast(),
         ];
-        if (self.api.launch)(self.causal_gqa_q8_0, gx, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        if (self.api.launch)(func, gx, 1, 1, block_x, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("causal_gqa_q8_0 launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// `d_pos` variant of [`Self::launch_causal_gqa_q8_0`] (`cuGraph`-capturable).
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `p` and `Q8_0` KV cache (`kv_layer_bytes_q8_0`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_causal_gqa_q8_0_dpos(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        d_pos: DevPtr,
+        p: AttnParams,
+    ) -> Result<(), String> {
+        if p.n == 0 || p.n_head == 0 {
+            return Ok(());
+        }
+        if !p.head_dim.is_multiple_of(32) || p.head_dim > 256 {
+            return Err(format!("causal_gqa_q8_0_dpos requires head_dim % 32 == 0 and <= 256, got {}", p.head_dim));
+        }
+        let gx = p.n * p.n_head;
+        let smem = 8 * (p.head_dim + 2) * 4;
+        let (mut qp, mut kcp, mut vcp, mut op, mut dp) = (q, k_cache, v_cache, out, d_pos);
+        let (mut nh, mut nhkv, mut hd, mut nc) = (p.n_head, p.n_head_kv, p.head_dim, p.n_ctx);
+        let (mut sc, mut cap, mut win) = (p.attn_scale, p.attn_softcap, p.window);
+        let mut params: [*mut c_void; 12] = [
+            std::ptr::from_mut(&mut qp).cast(),
+            std::ptr::from_mut(&mut kcp).cast(),
+            std::ptr::from_mut(&mut vcp).cast(),
+            std::ptr::from_mut(&mut op).cast(),
+            std::ptr::from_mut(&mut nh).cast(),
+            std::ptr::from_mut(&mut nhkv).cast(),
+            std::ptr::from_mut(&mut hd).cast(),
+            std::ptr::from_mut(&mut dp).cast(),
+            std::ptr::from_mut(&mut nc).cast(),
+            std::ptr::from_mut(&mut sc).cast(),
+            std::ptr::from_mut(&mut cap).cast(),
+            std::ptr::from_mut(&mut win).cast(),
+        ];
+        if (self.api.launch)(
+            self.causal_gqa_q8_0_fast_dpos,
+            gx,
+            1,
+            1,
+            256,
+            1,
+            1,
+            smem,
+            stream.raw(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return Err("causal_gqa_q8_0_fast_dpos launch failed".into());
         }
         Ok(())
     }
