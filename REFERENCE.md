@@ -210,6 +210,8 @@ draggy-engine serve -m model.gguf --port 8080 -c 4096
 curl http://127.0.0.1:8080/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Say hi"}]}'
 ```
 
+`--cache-type-k` and `--cache-type-v` take `f16` or `q8_0`, the same for both. The engine has no `q4_0` cache. If you ask for one, `serve` uses `q8_0`, which takes almost twice the memory, and makes the context smaller when it doesn't fit.
+
 | Address | What it returns |
 | --- | --- |
 | `GET /health` | 200 when the model is loaded, 503 before that |
