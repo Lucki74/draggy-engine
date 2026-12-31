@@ -29,7 +29,8 @@ use std::ffi::{c_int, c_void};
 use std::sync::{Arc, Mutex};
 use timing::{drain_times, time_op, EventApi, EventTimer};
 
-const MAX_BATCH: usize = 512;
+const MAX_BATCH: usize = 1024;
+const MAX_ALL_BATCH: usize = 64;
 const MIN_BATCH: usize = 64;
 
 fn parse_max_batch(ov: Option<&str>) -> usize {
@@ -40,21 +41,22 @@ fn session_scratch(batch: usize, n_embd: usize, qd: usize, kvd: usize, n_ff: usi
     let max_cols = n_embd.max(qd).max(n_ff);
     let q8_bytes = batch.checked_mul(max_cols / 32 + 1)?.checked_mul(ptx::Q8_1_BYTES)?;
     let f16_bytes = batch.checked_mul(max_cols)?.checked_mul(2)?;
+    let logits_rows = batch.min(MAX_ALL_BATCH);
     let scratch = [
-        batch.checked_mul(n_embd)?.checked_mul(4)?,  // x
-        batch.checked_mul(n_embd)?.checked_mul(4)?,  // norm
-        batch.checked_mul(qd)?.checked_mul(4)?,      // q
-        batch.checked_mul(kvd)?.checked_mul(4)?,     // k
-        batch.checked_mul(kvd)?.checked_mul(4)?,     // v
-        batch.checked_mul(qd)?.checked_mul(4)?,      // attn_out
-        batch.checked_mul(n_embd)?.checked_mul(4)?,  // proj
-        batch.checked_mul(n_ff)?.checked_mul(4)?,    // gate
-        batch.checked_mul(n_ff)?.checked_mul(4)?,    // up
-        batch.checked_mul(n_ff)?.checked_mul(4)?,    // ffn_mid
-        batch.checked_mul(n_vocab)?.checked_mul(4)?, // logits
-        q8_bytes,                                    // q8 scratch
-        f16_bytes,                                   // f16 activation scratch
-        size_of::<u32>(),                            // d_pos scalar
+        batch.checked_mul(n_embd)?.checked_mul(4)?,        // x
+        batch.checked_mul(n_embd)?.checked_mul(4)?,        // norm
+        batch.checked_mul(qd)?.checked_mul(4)?,            // q
+        batch.checked_mul(kvd)?.checked_mul(4)?,           // k
+        batch.checked_mul(kvd)?.checked_mul(4)?,           // v
+        batch.checked_mul(qd)?.checked_mul(4)?,            // attn_out
+        batch.checked_mul(n_embd)?.checked_mul(4)?,        // proj
+        batch.checked_mul(n_ff)?.checked_mul(4)?,          // gate
+        batch.checked_mul(n_ff)?.checked_mul(4)?,          // up
+        batch.checked_mul(n_ff)?.checked_mul(4)?,          // ffn_mid
+        logits_rows.checked_mul(n_vocab)?.checked_mul(4)?, // logits (capped to MAX_ALL_BATCH)
+        q8_bytes,                                          // q8 scratch
+        f16_bytes,                                         // f16 activation scratch
+        size_of::<u32>(),                                  // d_pos scalar
     ];
     let need = scratch.iter().try_fold(0usize, |acc, &b| acc.checked_add(align_up(b.max(1), ALIGN)?))?;
     Some((scratch, need))
@@ -597,8 +599,12 @@ struct CudaGraphSession {
 }
 
 impl GraphSession for CudaGraphSession {
-    fn max_batch(&self, _all: bool) -> usize {
-        self.max_batch
+    fn max_batch(&self, all: bool) -> usize {
+        if all {
+            self.max_batch.min(MAX_ALL_BATCH)
+        } else {
+            self.max_batch
+        }
     }
 
     fn input(&mut self, n: usize) -> &mut [f32] {
@@ -612,8 +618,8 @@ impl GraphSession for CudaGraphSession {
             if n == 0 {
                 return Ok(());
             }
-            if n > self.max_batch {
-                return Err(format!("batch {n} exceeds max_batch {}", self.max_batch));
+            if n > self.max_batch(all) {
+                return Err(format!("batch {n} exceeds max_batch {} (all={all})", self.max_batch(all)));
             }
             if pos + n > self.kv.n_ctx() {
                 return Err(format!("position {} exceeds n_ctx {}", pos + n, self.kv.n_ctx()));
@@ -757,8 +763,16 @@ impl GraphSession for CudaGraphSession {
             let stream = &self.stream;
             let times = &mut self.times;
             let _ = kvd;
+            let l0 = &m.layers[0];
+            let l0_qkv_f16 = m.matmul.will_use_f16_mma(l0.wq.ty, l0.wq.cols, n)
+                && m.matmul.will_use_f16_mma(l0.wk.ty, l0.wk.cols, n)
+                && m.matmul.will_use_f16_mma(l0.wv.ty, l0.wv.cols, n);
             time_op(timer, stream, times, "rmsnorm", || {
-                m.ops.launch_rmsnorm(stream, self.x, m.layers[0].attn_norm, self.norm, d as u32, m.eps, n as u32)
+                if l0_qkv_f16 {
+                    m.ops.launch_rmsnorm_f16(stream, self.x, l0.attn_norm, self.norm, self.x_f16, d as u32, m.eps, n as u32)
+                } else {
+                    m.ops.launch_rmsnorm(stream, self.x, l0.attn_norm, self.norm, d as u32, m.eps, n as u32)
+                }
             })?;
 
             for (li, l) in m.layers.iter().enumerate() {
@@ -770,7 +784,6 @@ impl GraphSession for CudaGraphSession {
                     && m.matmul.will_use_q8(l.wv.ty, l.wv.cols, n);
                 time_op(timer, stream, times, "qkv", || {
                     if qkv_shared_f16 {
-                        m.matmul.cast_f16(stream, self.norm, self.x_f16, d, n)?;
                         m.matmul.launch_f16(stream, l.wq.ty, l.wq.ptr, self.x_f16, self.q, l.wq.rows, l.wq.cols, n)?;
                         m.matmul.launch_f16(stream, l.wk.ty, l.wk.ptr, self.x_f16, self.k, l.wk.rows, l.wk.cols, n)?;
                         m.matmul.launch_f16(stream, l.wv.ty, l.wv.ptr, self.x_f16, self.v, l.wv.rows, l.wv.cols, n)
@@ -877,15 +890,19 @@ impl GraphSession for CudaGraphSession {
                         m.ops.launch_rmsnorm(stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)
                     })?;
                 }
-                time_op(timer, stream, times, "add_rmsnorm", || {
-                    m.ops.launch_add_rmsnorm(stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)
-                })?;
                 let gate_up_shared_f16 =
                     m.matmul.will_use_f16_mma(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_f16_mma(l.up.ty, l.up.cols, n);
+                time_op(timer, stream, times, "add_rmsnorm", || {
+                    if gate_up_shared_f16 {
+                        m.ops
+                            .launch_add_rmsnorm_f16(stream, self.x, self.proj, l.ffn_norm, self.norm, self.x_f16, d as u32, m.eps, n as u32)
+                    } else {
+                        m.ops.launch_add_rmsnorm(stream, self.x, self.proj, l.ffn_norm, self.norm, d as u32, m.eps, n as u32)
+                    }
+                })?;
                 let gate_up_shared = m.matmul.will_use_q8(l.gate.ty, l.gate.cols, n) && m.matmul.will_use_q8(l.up.ty, l.up.cols, n);
                 time_op(timer, stream, times, "gate_up", || {
                     if gate_up_shared_f16 {
-                        m.matmul.cast_f16(stream, self.norm, self.x_f16, d, n)?;
                         m.matmul.launch_f16(stream, l.gate.ty, l.gate.ptr, self.x_f16, self.gate, l.gate.rows, l.gate.cols, n)?;
                         m.matmul.launch_f16(stream, l.up.ty, l.up.ptr, self.x_f16, self.up, l.up.rows, l.up.cols, n)
                     } else if gate_up_shared {
@@ -941,10 +958,19 @@ impl GraphSession for CudaGraphSession {
                         m.ops.launch_rmsnorm(stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)
                     })?;
                 }
+                let next_qkv_f16 = m.layers.get(li + 1).is_some_and(|nl| {
+                    m.matmul.will_use_f16_mma(nl.wq.ty, nl.wq.cols, n)
+                        && m.matmul.will_use_f16_mma(nl.wk.ty, nl.wk.cols, n)
+                        && m.matmul.will_use_f16_mma(nl.wv.ty, nl.wv.cols, n)
+                });
                 let next_norm = m.layers.get(li + 1).map_or(m.out_norm, |nl| nl.attn_norm);
                 let label = if li + 1 == m.layers.len() { "add_out_norm" } else { "add_rmsnorm" };
                 time_op(timer, stream, times, label, || {
-                    m.ops.launch_add_rmsnorm(stream, self.x, self.proj, next_norm, self.norm, d as u32, m.eps, n as u32)
+                    if next_qkv_f16 {
+                        m.ops.launch_add_rmsnorm_f16(stream, self.x, self.proj, next_norm, self.norm, self.x_f16, d as u32, m.eps, n as u32)
+                    } else {
+                        m.ops.launch_add_rmsnorm(stream, self.x, self.proj, next_norm, self.norm, d as u32, m.eps, n as u32)
+                    }
                 })?;
             }
             let (out_n, norm_ptr) = if all { (n, self.norm) } else { (1, self.norm + ((n - 1) * d * 4) as u64) };
@@ -1009,14 +1035,15 @@ mod tests {
 
     #[test]
     fn max_batch_respects_budget_and_override() {
-        assert_eq!(parse_max_batch(None), 512);
+        assert_eq!(parse_max_batch(None), 1024);
         assert_eq!(parse_max_batch(Some("64")), 64);
-        assert_eq!(parse_max_batch(Some("1024")), 512);
-        assert_eq!(parse_max_batch(Some("0")), 512);
-        assert_eq!(parse_max_batch(Some("invalid")), 512);
+        assert_eq!(parse_max_batch(Some("2048")), 1024);
+        assert_eq!(parse_max_batch(Some("0")), 1024);
+        assert_eq!(parse_max_batch(Some("invalid")), 1024);
 
-        let (b_big, _, _) = choose_max_batch(2 << 30, 64 << 20, 2048, 2048, 512, 8192, 128256, None).unwrap();
-        assert_eq!(b_big, 512);
+        let (b_big, scratch_big, _) = choose_max_batch(2 << 30, 64 << 20, 2048, 2048, 512, 8192, 128256, None).unwrap();
+        assert_eq!(b_big, 1024);
+        assert_eq!(scratch_big[10], MAX_ALL_BATCH * 128256 * 4);
 
         let (_, need_128) = session_scratch(128, 2048, 2048, 512, 8192, 128256).unwrap();
         let (b_tight, _, _) = choose_max_batch(need_128, 0, 2048, 2048, 512, 8192, 128256, None).unwrap();

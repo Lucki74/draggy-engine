@@ -246,6 +246,170 @@ DONE:
     .to_string()
 }
 
+/// PTX for fused `rmsnorm` (optionally with in-place residual `x += delta`) writing both
+/// `f32` `out` and `f16` `out_f16`. Grid is `n` blocks of 256 threads (32 bytes dynamic smem).
+fn norm_f16_ptx(with_add: bool) -> String {
+    let entry = if with_add { "add_rmsnorm_f16" } else { "rmsnorm_f16" };
+    let delta_param = if with_add { "\n    .param .u64 pdelta," } else { "" };
+    let delta_load = if with_add { "    ld.param.u64 %rd10, [pdelta];\n    add.u64 %rd11, %rd10, %rd4;\n" } else { "" };
+    let sum_body = if with_add {
+        "    add.u64 %rd9, %rd11, %rd7;\n    ld.global.f32 %f3, [%rd8];\n    ld.global.f32 %f8, [%rd9];\n    add.f32 %f3, %f3, %f8;\n    st.global.f32 [%rd8], %f3;"
+    } else {
+        "    ld.global.f32 %f3, [%rd8];"
+    };
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.extern .shared .align 16 .b8 smem[];
+
+.visible .entry {entry}(
+    .param .u64 px,{delta_param}
+    .param .u64 pw,
+    .param .u64 pout,
+    .param .u64 pout_f16,
+    .param .u32 pdim,
+    .param .f32 peps
+)
+{{
+    .reg .pred %p<4>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<10>;
+    .reg .b64 %rd<14>;
+    .reg .f32 %f<10>;
+
+    ld.param.u64 %rd1, [px];
+    ld.param.u64 %rd2, [pw];
+    ld.param.u64 %rd3, [pout];
+    ld.param.u64 %rd13, [pout_f16];
+    ld.param.u32 %r1, [pdim];
+    ld.param.f32 %f1, [peps];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    shr.u32 %r7, %r3, 5;
+    and.b32 %r8, %r3, 31;
+    mul.wide.u32 %rd4, %r2, %r1;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd6, %rd3, %rd4;
+{delta_load}
+    mul.wide.u32 %rd4, %r2, %r1;
+    shl.b64 %rd4, %rd4, 1;
+    add.u64 %rd13, %rd13, %rd4;
+
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r4, %r3;
+SUM_LOOP:
+    setp.ge.u32 %p1, %r4, %r1;
+    @%p1 bra SUM_DONE;
+    mul.wide.u32 %rd7, %r4, 4;
+    add.u64 %rd8, %rd5, %rd7;
+{sum_body}
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+    add.u32 %r4, %r4, 256;
+    bra SUM_LOOP;
+SUM_DONE:
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 16, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 8, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 4, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 2, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+
+    cvta.shared.u64 %rd12, smem;
+    setp.eq.u32 %p1, %r8, 0;
+    @!%p1 bra SKIP_SMEM_ST;
+    mul.wide.u32 %rd7, %r7, 4;
+    add.u64 %rd8, %rd12, %rd7;
+    st.f32 [%rd8], %f2;
+SKIP_SMEM_ST:
+    bar.sync 0;
+
+    setp.eq.u32 %p1, %r7, 0;
+    @!%p1 bra SKIP_REDUCE;
+    setp.lt.u32 %p2, %r8, 8;
+    mov.f32 %f2, 0f00000000;
+    @!%p2 bra SKIP_SMEM_LD;
+    mul.wide.u32 %rd7, %r8, 4;
+    add.u64 %rd8, %rd12, %rd7;
+    ld.f32 %f2, [%rd8];
+SKIP_SMEM_LD:
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 4, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 2, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    mov.b32 %r5, %f2;
+    shfl.sync.down.b32 %r6, %r5, 1, 31, -1;
+    mov.b32 %f3, %r6;
+    add.f32 %f2, %f2, %f3;
+    setp.eq.u32 %p2, %r8, 0;
+    @!%p2 bra SKIP_INV;
+    cvt.rn.f32.u32 %f4, %r1;
+    div.rn.f32 %f4, %f2, %f4;
+    add.f32 %f4, %f4, %f1;
+    sqrt.rn.f32 %f4, %f4;
+    div.rn.f32 %f5, 0f3F800000, %f4;
+    st.f32 [%rd12], %f5;
+SKIP_INV:
+SKIP_REDUCE:
+    bar.sync 0;
+    ld.f32 %f5, [%rd12];
+
+    mov.u32 %r4, %r3;
+OUT_LOOP:
+    setp.ge.u32 %p2, %r4, %r1;
+    @%p2 bra DONE;
+    mul.wide.u32 %rd7, %r4, 4;
+    add.u64 %rd8, %rd5, %rd7;
+    ld.global.f32 %f6, [%rd8];
+    add.u64 %rd9, %rd2, %rd7;
+    ld.global.f32 %f7, [%rd9];
+    mul.f32 %f6, %f6, %f5;
+    mul.f32 %f6, %f6, %f7;
+    add.u64 %rd8, %rd6, %rd7;
+    st.global.f32 [%rd8], %f6;
+    cvt.rn.f16.f32 %h0, %f6;
+    mul.wide.u32 %rd7, %r4, 2;
+    add.u64 %rd8, %rd13, %rd7;
+    st.global.u16 [%rd8], %h0;
+    add.u32 %r4, %r4, 256;
+    bra OUT_LOOP;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+/// PTX for fused `rmsnorm` writing both `f32` `out` and `f16` `out_f16`.
+pub fn ptx_rmsnorm_f16() -> String {
+    norm_f16_ptx(false)
+}
+
+/// PTX for fused `add_rmsnorm` writing both `f32` `out` and `f16` `out_f16`.
+pub fn ptx_add_rmsnorm_f16() -> String {
+    norm_f16_ptx(true)
+}
+
 /// PTX for in-place `rope(x, inv_freq, n_heads, head_dim, n_rot, pos0, mscale, halves)`.
 /// Grid is `n * n_heads` warps; `halves != 0` rotates `(i, i + n_rot/2)`, else `(2*i, 2*i+1)`.
 /// Reduces `pos * inv_freq` modulo `2*pi` in `f64` before `cos.approx.f32`/`sin.approx.f32`
@@ -684,6 +848,8 @@ pub struct Ops {
     api: Arc<GraphApi>,
     rmsnorm: *mut c_void,
     add_rmsnorm: *mut c_void,
+    rmsnorm_f16: *mut c_void,
+    add_rmsnorm_f16: *mut c_void,
     rope: *mut c_void,
     rope_dpos: *mut c_void,
     swiglu: *mut c_void,
@@ -721,6 +887,8 @@ impl Ops {
         Ok(Ops {
             rmsnorm: compile(&api, &ptx_rmsnorm(), "rmsnorm")?,
             add_rmsnorm: compile(&api, &ptx_add_rmsnorm(), "add_rmsnorm")?,
+            rmsnorm_f16: compile(&api, &ptx_rmsnorm_f16(), "rmsnorm_f16")?,
+            add_rmsnorm_f16: compile(&api, &ptx_add_rmsnorm_f16(), "add_rmsnorm_f16")?,
             rope: compile(&api, &ptx_rope(), "rope")?,
             rope_dpos: compile(&api, &ptx_rope_dpos(), "rope_dpos")?,
             swiglu: compile(&api, &ptx_swiglu(), "swiglu")?,
@@ -789,6 +957,70 @@ impl Ops {
         ];
         if (self.api.launch)(self.add_rmsnorm, n, 1, 1, 256, 1, 1, 32, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("add_rmsnorm launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches fused `rmsnorm` writing both `f32` `out` and `f16` `out_f16`.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `n * dim` (`x`, `out`, `out_f16`) and `dim` (`w`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rmsnorm_f16(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        w: DevPtr,
+        out: DevPtr,
+        out_f16: DevPtr,
+        dim: u32,
+        eps: f32,
+        n: u32,
+    ) -> Result<(), String> {
+        let (mut x, mut w, mut out, mut out_f16, mut dim, mut eps) = (x, w, out, out_f16, dim, eps);
+        let mut params: [*mut c_void; 6] = [
+            std::ptr::from_mut(&mut x).cast(),
+            std::ptr::from_mut(&mut w).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut out_f16).cast(),
+            std::ptr::from_mut(&mut dim).cast(),
+            std::ptr::from_mut(&mut eps).cast(),
+        ];
+        if (self.api.launch)(self.rmsnorm_f16, n, 1, 1, 256, 1, 1, 32, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("rmsnorm_f16 launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches fused `x += delta; out = rmsnorm(x, w, eps)` writing both `f32` `out` and `f16` `out_f16`.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `n * dim` (`x`, `delta`, `out`, `out_f16`) and `dim` (`w`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_add_rmsnorm_f16(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        delta: DevPtr,
+        w: DevPtr,
+        out: DevPtr,
+        out_f16: DevPtr,
+        dim: u32,
+        eps: f32,
+        n: u32,
+    ) -> Result<(), String> {
+        let (mut x, mut delta, mut w, mut out, mut out_f16, mut dim, mut eps) = (x, delta, w, out, out_f16, dim, eps);
+        let mut params: [*mut c_void; 7] = [
+            std::ptr::from_mut(&mut x).cast(),
+            std::ptr::from_mut(&mut delta).cast(),
+            std::ptr::from_mut(&mut w).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut out_f16).cast(),
+            std::ptr::from_mut(&mut dim).cast(),
+            std::ptr::from_mut(&mut eps).cast(),
+        ];
+        if (self.api.launch)(self.add_rmsnorm_f16, n, 1, 1, 256, 1, 1, 32, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("add_rmsnorm_f16 launch failed".into());
         }
         Ok(())
     }
@@ -984,8 +1216,11 @@ mod tests {
         check_ptx_common("geglu", &ptx_geglu());
         check_ptx_common("swiglu_f16", &ptx_swiglu_f16());
         check_ptx_common("geglu_f16", &ptx_geglu_f16());
-        for src in [ptx_swiglu_f16(), ptx_geglu_f16()] {
+        check_ptx_common("rmsnorm_f16", &ptx_rmsnorm_f16());
+        check_ptx_common("add_rmsnorm_f16", &ptx_add_rmsnorm_f16());
+        for src in [ptx_swiglu_f16(), ptx_geglu_f16(), ptx_rmsnorm_f16(), ptx_add_rmsnorm_f16()] {
             assert!(!src.contains("{{") && !src.contains("}}"));
+            assert!(!src.contains("shfl.sync.down.b32 %f"));
         }
         check_ptx_common("add", &ptx_add());
         check_ptx_common("scale", &ptx_scale());
@@ -1320,6 +1555,95 @@ mod tests {
                         }
                         pool.reset();
                     }
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_norm_f16_matches_f32_and_handles_odd_dims() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        let f16_to_f32 = |h: u16| -> f32 {
+            let s = ((h >> 15) as u32) << 31;
+            let e = ((h >> 10) & 0x1F) as i32;
+            let m = (h & 0x3FF) as u32;
+            if e == 0 {
+                f32::from_bits(s) + (m as f32) * 2f32.powi(-24)
+            } else if e == 31 {
+                f32::from_bits(s | 0x7F80_0000 | (m << 13))
+            } else {
+                f32::from_bits(s | (((e + 112) as u32) << 23) | (m << 13))
+            }
+        };
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 1 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = Ops::new(api.clone()).unwrap();
+                let mut seed = 4242u64;
+                for (n, dim) in [(1usize, 37usize), (4, 128), (7, 255), (3, 2048)] {
+                    let x: Vec<f32> = (0..n * dim).map(|_| lcg(&mut seed)).collect();
+                    let delta: Vec<f32> = (0..n * dim).map(|_| lcg(&mut seed)).collect();
+                    let w: Vec<f32> = (0..dim).map(|_| lcg(&mut seed)).collect();
+                    let eps = 1e-5f32;
+                    let dx_ref = pool.alloc(x.len() * 4).unwrap();
+                    let dx_fus = pool.alloc(x.len() * 4).unwrap();
+                    let dd = pool.alloc(delta.len() * 4).unwrap();
+                    let dw = pool.alloc(w.len() * 4).unwrap();
+                    let do_ref = pool.alloc(x.len() * 4).unwrap();
+                    let do_fus = pool.alloc(x.len() * 4).unwrap();
+                    let do_h = pool.alloc(x.len() * 2).unwrap();
+
+                    // rmsnorm_f16
+                    stream.htod_async(dx_ref, bytemuck_cast(&x)).unwrap();
+                    stream.htod_async(dx_fus, bytemuck_cast(&x)).unwrap();
+                    stream.htod_async(dw, bytemuck_cast(&w)).unwrap();
+                    ops.launch_rmsnorm(&stream, dx_ref, dw, do_ref, dim as u32, eps, n as u32).unwrap();
+                    ops.launch_rmsnorm_f16(&stream, dx_fus, dw, do_fus, do_h, dim as u32, eps, n as u32).unwrap();
+                    let (mut oref, mut ofus, mut oh) = (vec![0f32; x.len()], vec![0f32; x.len()], vec![0u8; x.len() * 2]);
+                    stream.dtoh_async(bytemuck_cast_mut(&mut oref), do_ref).unwrap();
+                    stream.dtoh_async(bytemuck_cast_mut(&mut ofus), do_fus).unwrap();
+                    stream.dtoh_async(&mut oh, do_h).unwrap();
+                    stream.sync().unwrap();
+                    for i in 0..x.len() {
+                        assert!((oref[i] - ofus[i]).abs() < 1e-5, "rmsnorm n={n} dim={dim} i={i}: {} vs {}", ofus[i], oref[i]);
+                        let h = u16::from_le_bytes([oh[i * 2], oh[i * 2 + 1]]);
+                        let tol = 1e-3 + oref[i].abs() * 2e-3;
+                        assert!((f16_to_f32(h) - oref[i]).abs() <= tol, "rmsnorm_f16 n={n} dim={dim} i={i}");
+                    }
+
+                    // add_rmsnorm_f16
+                    stream.htod_async(dx_ref, bytemuck_cast(&x)).unwrap();
+                    stream.htod_async(dx_fus, bytemuck_cast(&x)).unwrap();
+                    stream.htod_async(dd, bytemuck_cast(&delta)).unwrap();
+                    ops.launch_add_rmsnorm(&stream, dx_ref, dd, dw, do_ref, dim as u32, eps, n as u32).unwrap();
+                    ops.launch_add_rmsnorm_f16(&stream, dx_fus, dd, dw, do_fus, do_h, dim as u32, eps, n as u32).unwrap();
+                    stream.dtoh_async(bytemuck_cast_mut(&mut oref), do_ref).unwrap();
+                    stream.dtoh_async(bytemuck_cast_mut(&mut ofus), do_fus).unwrap();
+                    stream.dtoh_async(&mut oh, do_h).unwrap();
+                    stream.sync().unwrap();
+                    for i in 0..x.len() {
+                        assert!((oref[i] - ofus[i]).abs() < 1e-5, "add_rmsnorm n={n} dim={dim} i={i}: {} vs {}", ofus[i], oref[i]);
+                        let h = u16::from_le_bytes([oh[i * 2], oh[i * 2 + 1]]);
+                        let tol = 1e-3 + oref[i].abs() * 2e-3;
+                        assert!((f16_to_f32(h) - oref[i]).abs() <= tol, "add_rmsnorm_f16 n={n} dim={dim} i={i}");
+                    }
+                    pool.reset();
                 }
             }
             let _ = (api.ctx_destroy)(ctx);
