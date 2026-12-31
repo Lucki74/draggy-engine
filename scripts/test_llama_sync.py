@@ -74,13 +74,13 @@ class LlamaSyncTests(unittest.TestCase):
         self.assertEqual(len(summaries), 2)
         self.assertGreaterEqual(budget.spent_usd, 0.05)
 
-    def test_free_tier_falls_back_to_paid_tier(self) -> None:
+    def test_failed_tier_falls_back_to_next_tier(self) -> None:
         commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
         seen_models: list[str] = []
 
         def fake_post(_url: str, payload: dict, _key: str) -> dict:
             seen_models.append(payload["model"])
-            if payload["model"].endswith(":free"):
+            if payload["model"] == llama_sync.TIERS[0].model:
                 raise ValueError("rate limited")
             return {
                 "choices": [{"message": {"content": "bar summary"}}],
@@ -90,8 +90,8 @@ class LlamaSyncTests(unittest.TestCase):
         budget = llama_sync.BudgetTracker(0.05)
         summaries, stopped = llama_sync.triage_commits(commits, "test-key", budget, post_json=fake_post)
         self.assertFalse(stopped)
-        self.assertEqual(seen_models, ["z-ai/glm-5.3:free", "upstage/solar-mini-4-5"])
-        self.assertIn("[paid-triage]", summaries["a" * 40])
+        self.assertEqual(seen_models, [tier.model for tier in llama_sync.TIERS[:2]])
+        self.assertIn("[fallback]", summaries["a" * 40])
 
     def test_empty_reply_tries_next_tier_and_counts_failure(self) -> None:
         commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
