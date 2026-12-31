@@ -15,7 +15,7 @@ Commands, supported models, backends, settings, the HTTP server and the comparis
 | **Linux on ARM** | Built and tested in CI. The CPU has NEON kernels for Q4_K, Q5_K, Q6_K, IQ4_XS, Q8_0, Q4_0, F16 and F32 and runs plain code for the rest |
 | **macOS** | Not supported. The Metal code is in the tree but isn't built or tested |
 
-The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server). [PLAN.md](PLAN.md) has the full scope.
+The engine runs text models only. You use it from the terminal, or from a program on the same computer through its [HTTP server](#http-server).
 
 The goal is to run text models inside the [Draggy](https://github.com/Lucki74/draggy) desktop app. Draggy doesn't use it yet.
 
@@ -119,11 +119,31 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backe
 
 Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`. `vulkan-graph` also takes a part of the card's name, as in `vulkan-graph:4070`.
 
-On an AMD Ryzen 9 PRO 8945HS with 8 threads, the `cpu` backend reads a prompt of 512 tokens at 1,072 tokens per second and generates 63 per second, with Llama 3.2 1B Q4_K_M. llama.cpp's CPU build does 888 and 62 there with `--repack 0`, its fastest setting, and 652 and 60 by default. The answers of the two have a mean KL of 0.0029 over 2,295 tokens. [How correctness is checked](#how-correctness-is-checked) explains that number, and [PLAN.md](PLAN.md) has the ranges.
+On an AMD Ryzen 9 PRO 8945HS with 8 threads, the `cpu` backend reads a prompt of 512 tokens at 1,072 tokens per second and generates 63 per second, with Llama 3.2 1B Q4_K_M. llama.cpp's CPU build does 888 and 62 there with `--repack 0`, its fastest setting, and 652 and 60 by default. The answers of the two have a mean KL of 0.0029 over 2,295 tokens. [How correctness is checked](#how-correctness-is-checked) explains that number.
+
+The 95% ranges of those speeds were 1,061-1,073 and 62.1-64.0 for this engine, 878-953 and 49.3-63.3 for llama.cpp with `--repack 0`, and 644-667 and 55.9-62.3 for its default. With AVX2 alone the engine reads at 679 [669-691] and generates at 63.8 [61.0-64.1], and llama.cpp with `--repack 0` does 550 [542-555] and 60.4 [58.9-62.1]. llama.cpp's own AVX2 and Zen 4 builds have a mean KL of 0.0028 between them. Memory speed limits generation in both engines.
 
 On an NVIDIA card, `vulkan-graph` reads prompts slower at first. The driver compiles the fastest kernels the first time a model of that kind runs, and the engine switches to them when they are ready. On an RTX 4070 laptop that took about ten seconds. If you quit before that, the engine waits for the kernels it is compiling at that moment, which took about five seconds there.
 
 Every GPU backend except `vulkan-graph` takes over the matrix products and hands the results back to the CPU, which does the rest. Matrices the card has no room or kernel for stay on the CPU too. All that copying costs time, so a GPU isn't always faster here. Run `bench` with each backend to see what your machine does.
+
+### Graphics card speed
+
+These are medians of 5 runs with Llama 3.2 1B Q4_K_M on an RTX 4070 laptop with 8 GB, with 95% ranges in brackets. The kernels for `VK_NV_cooperative_matrix2` read a prompt of 512 tokens at 16,976 [15,914-19,094] tokens per second, and the integer kernels at 6,582 [6,412-6,905]. In the same run llama.cpp read it at 15,149 [14,802-16,039] on Vulkan and at 16,104 [15,335-18,117] on CUDA. The answers were as close to llama.cpp on the CPU as those of its own GPU builds.
+
+NVIDIA's driver took 34 seconds to compile those kernels one after the other. They now compile in the background on 8 threads while the integer kernels answer, which takes about 10 seconds on that laptop. The first token of a first start comes after 2,527 ms [2,485-2,757], and after 2,581 ms [2,510-2,603] without these kernels.
+
+With its kernels in the driver's cache, the engine gives the first token of a prompt of 512 after 1,712 ms [1,701-1,716]. A separate run, before the parts of a model loaded at the same time, took 2,386 ms [2,364-2,388].
+
+| Start of the program to the first text | Time |
+| --- | --- |
+| This engine | 1,722 ms [1,692-1,774] |
+| llama.cpp b13648, Vulkan, without its warm-up | 2,092 ms [2,070-7,812] |
+| llama.cpp b13648, Vulkan, with its warm-up | 2,269 ms [2,240-2,346] |
+| llama.cpp b13648, CUDA, without its warm-up | 1,655 ms [1,574-1,784] |
+| llama.cpp b13648, CUDA, with its warm-up | 1,669 ms [1,657-1,680] |
+
+The engine starts faster than the Vulkan build and about as fast as the CUDA build, which is slightly ahead in the median. Loading takes about 771 ms of the engine's time. The log doesn't cover the other 900 ms or so yet, and that figure is an estimate.
 
 ## Commands
 
@@ -264,17 +284,34 @@ Six more models were compared on the CPU of a laptop, an Intel Core i9-14900HX w
 | Qwen3 0.6B Instruct Q8_0 | 15, and one near tie | 0.0016 | 97.5% | 0.0017 |
 | Gemma 3 270M Q8_0 | 16 | 0.0016 | 96.1% | 0.0028 |
 
-The text columns cover 510 tokens of an earlier version of PLAN.md. Reading them in one batch and one by one gave the same results.
+The text columns cover 510 tokens of English text from one of the project's documents. Reading them in one batch and one by one gave the same results.
 
 Two of the six were repeated with the current code on an AMD Ryzen 9 PRO 8945HS, with the same text and the same llama.cpp. Qwen3-0.6B Q8_0 chose the same token in all 16 steps with a mean KL of 0.0014. In the text, 97.3% of the top choices were the same and the mean KL was 0.0016. Gemma 3 270M Q8_0 chose the same token in 14 steps, and the other two were near ties. Its mean KL was 0.0014. In the text it was 96.3% and 0.0027. The other four haven't been repeated.
 
-A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([PLAN.md](PLAN.md), section 14).
+A run passes when the tokens match, both engines agree on the next token at every step (near ties count as agreeing), and the mean KL is at most 0.02. A run over a text only checks the mean KL. These runs are done by hand and aren't part of CI. They don't replace the test before a release, which needs 2,000 tokens or more ([Replacing llama.cpp](#replacing-llamacpp)).
 
 CI compares thirty-one small models with answers recorded from llama.cpp. Four have the Qwen 3.5 types, two of those with experts, and two are Qwen4 models. Three have the MiniCPM5 type, three the LFM3 type, three the Muse Glimmer type, and two are Gemma 4 models. Three are NemoChonk models, one of which has a text long enough for its index. The other eleven are two Gemma 2 models, a Gemma 3, a Granite, a Mistral 3, two MiniCPM models, two Command models and two plain Llama models, one that splits numbers like NemoChonk and one with a SentencePiece vocabulary. The weights are made up, so they show that the math matches and not that the text is good.
 
 A model with experts can differ more from llama.cpp in quantized types than one without. A rounding difference in the last digit sometimes picks another expert. The math is still the same: with F32 and F16 weights the KL of made-up `qwen35moe` and `qwen4exp` models is 0.000003 at most. In Qwen4 such a difference can also change which parts of the text a token attends to. For BF16, llama.cpp also rounds the other side of each product to BF16 and this engine doesn't. In a made-up model with the weight types of the Qwen4 file above, that alone doubles the KL from 0.0025 to 0.0049. Two builds of llama.cpp for different processors are 0.0025 apart there. Both engines are equally far from the result without rounding.
 
 The ternary types TQ1_0 and TQ2_0 are only checked on single tensors, because in a small, fully ternary model the rounding differences grow until the comparison means nothing. MXFP4 has unit tests only.
+
+## Replacing llama.cpp
+
+The engine replaces llama.cpp only for a pair that passes this test, where a pair is one model file on one kind of hardware. The opponent is the llama.cpp build that Draggy ships on the day of the test, started with the arguments Draggy uses. Equal speed is enough if memory and first token are better, and faster is the aim. The numbers are proposals.
+
+| Check | Passes when |
+| --- | --- |
+| Generation speed | At least 0.97x llama.cpp. The aim is 1.03x or more |
+| Prompt reading at 512, 8,000 and 32,000 tokens | The same, at every length |
+| First token for a new prompt, a follow-up message and a cold start | At most 0.97x llama.cpp's time, with the whole 95% range below 1.00 |
+| Peak memory (RAM and video memory) | Lower than llama.cpp |
+| Same answers | See below |
+| Stability | 2 hours of mixed chats without a crash or a wrong stop |
+
+Run at least 10 pairs with a fresh process each time, and alternate which engine goes first. Take the ratio within each pair, then the median and a 95% bootstrap range. Both of two days have to pass.
+
+For the answers, first measure how far llama.cpp's CPU and GPU builds differ on the same file. Over at least 2,000 tokens of varied text, the engine's mean KL from llama.cpp may be at most twice that. Its top choice has to agree as often as between the two llama.cpp builds, minus at most 0.5 percentage points. No speed counts without this check.
 
 ## Tests
 

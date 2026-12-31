@@ -62,7 +62,7 @@ jobs:
                   'delta_', 'gate.rs', 'ngram.rs', 'block_index.rs', 'token_index.rs'), 'crates/infer-cli/src/models.rs']],
                 ['server', ['crates/infer-cli/src/serve/']],
                 ['ci', ['.github/']],
-                ['docs', ['README.md', 'PLAN.md', 'AGENTS.md', 'CONTRIBUTING.md']],
+                ['docs', ['README.md', 'REFERENCE.md', 'AGENTS.md', 'CONTRIBUTING.md']],
               ];
               const platforms = [
                 ['windows', /windows|win32|\.ps1$/i],
