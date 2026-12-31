@@ -115,7 +115,7 @@ Choose one with `--backend`, or set `DRAGGY_BACKEND`. For `chat`, `default_backe
 | `cuda` | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 | Loads the NVIDIA driver at run time, so you don't need the CUDA toolkit |
 | `vulkan` | The same, plus BF16 and Q5_0 | Uses Vulkan through [wgpu](https://github.com/gfx-rs/wgpu) |
 | `vulkan-graph` | F32, BF16, Q8_0, Q6_K, Q5_K, Q4_K. F16, Q4_1 and Q5_1 take the room of F32 on the card. Q4_0, Q5_0, Q3_K, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0 and TQ2_0 take that of Q8_0. Only Llama, Qwen 3 and Qwen 3.5 models | Runs the whole model on the GPU. If the model is a mixture of experts, the CPU computes those from RAM. Anything it can't run goes to `vulkan`, and the engine prints why |
-| `auto` | | Tries CUDA, then Vulkan, then the CPU |
+| `auto` | | Tries CUDA, then Vulkan, then the CPU. Skips Vulkan drivers that compute on the CPU, such as lavapipe |
 
 Add a number to pick a card, as in `cuda:1` or `vulkan-graph:0`. `vulkan-graph` also takes a part of the card's name, as in `vulkan-graph:4070`.
 
