@@ -26,6 +26,12 @@ pub fn skip() {
     UNKNOWN.store(true, Relaxed);
 }
 
+/// The model is loaded, so all of its weights are where they belong, whatever was counted of them.
+pub fn done() {
+    SHARE.store(1000, Relaxed);
+    UNKNOWN.store(false, Relaxed);
+}
+
 /// [`share`], or nothing when no copy counts it.
 pub fn known_share() -> Option<f64> {
     (!UNKNOWN.load(Relaxed)).then(share)

@@ -5,16 +5,26 @@
 
 use super::buf::{DevPtr, GraphApi, Stream};
 use super::gemv::{self, GemvFast};
+use super::matmul_f16_mma::{self, F16MmaMatmul};
+#[path = "matmul_f16_slab.rs"]
+mod matmul_f16_slab;
 use super::matmul_mma::{self, MmaMatmul};
+use super::matmul_mma_64::{self, Mma64Matmul};
 use super::matmul_mma_tiled::{self, MmaTiledMatmul};
 use crate::ptx;
 use infer_core::quant::GgmlType;
+use matmul_f16_slab::F16SlabMatmul;
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::sync::{Arc, Mutex};
 
 const MMA_MIN_N: usize = 16;
 const MMA_TILED_MIN_N: usize = 32;
+const MMA_64_MIN_N: usize = 64;
+const MMA_F16_MIN_N: usize = 64;
+const MMA_F16_128_MIN_N: usize = 128;
+const SLAB_Q6K_MIN_N: usize = 512;
+const SLAB_Q8_0_MIN_N: usize = 64;
 
 struct CompiledMatmul {
     funcs: HashMap<(GgmlType, usize), *mut c_void>,
@@ -33,6 +43,9 @@ pub struct MatmulOps {
     gemv: GemvFast,
     mma: MmaMatmul,
     mma_tiled: MmaTiledMatmul,
+    mma_64: Mma64Matmul,
+    f16_mma: F16MmaMatmul,
+    f16_slab: F16SlabMatmul,
     cache: Mutex<CompiledMatmul>,
 }
 
@@ -62,6 +75,9 @@ impl MatmulOps {
     pub fn with_mma(api: Arc<GraphApi>, cc: u32, use_dp4a: bool) -> MatmulOps {
         let mma = MmaMatmul::new(api.clone(), cc);
         let mma_tiled = MmaTiledMatmul::new(api.clone(), cc);
+        let mma_64 = Mma64Matmul::new(api.clone(), cc);
+        let f16_mma = F16MmaMatmul::new(api.clone(), cc);
+        let f16_slab = F16SlabMatmul::new(api.clone(), cc);
         let gemv = GemvFast::new(api.clone());
         let use_gemv = std::env::var_os("DRAGGY_NO_GEMV_FAST").is_none();
         MatmulOps {
@@ -71,6 +87,9 @@ impl MatmulOps {
             gemv,
             mma,
             mma_tiled,
+            mma_64,
+            f16_mma,
+            f16_slab,
             cache: Mutex::new(CompiledMatmul { funcs: HashMap::new(), funcs_dp4a: HashMap::new(), quant_fn: None }),
         }
     }
@@ -89,6 +108,108 @@ impl MatmulOps {
 
     pub fn use_mma_tiled(&self) -> bool {
         self.mma_tiled.is_available()
+    }
+
+    pub fn use_mma_64(&self) -> bool {
+        self.mma_64.is_available()
+    }
+
+    pub fn use_f16_mma(&self) -> bool {
+        self.f16_mma.is_available()
+    }
+
+    pub fn use_f16_slab(&self) -> bool {
+        self.f16_slab.is_available()
+    }
+
+    /// Returns whether `sm_80` FP16 Tensor Core `mm_f16_mma` or `Q8_0` slab is selected for `(ty, cols, n)`.
+    pub fn will_use_f16_mma(&self, ty: GgmlType, cols: usize, n: usize) -> bool {
+        let ok_cols = cols > 0 && cols % 256 == 0 && ptx::kernel(ty).is_some_and(|k| cols % k.be == 0);
+        let supported =
+            matmul_f16_mma::supports(ty) || (self.f16_slab.is_available() && matches!(ty, GgmlType::Q8_0) && n >= SLAB_Q8_0_MIN_N);
+        self.f16_mma.is_available() && n >= MMA_F16_MIN_N && ok_cols && supported
+    }
+
+    /// Casts `n * cols` `f32` activations into `f16` at `f16_dst` once so projection
+    /// groups (`Q/K/V`, `gate/up`) can reuse them.
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `n * cols * 4` (`x`) and `n * cols * 2` (`f16_dst`).
+    pub unsafe fn cast_f16(&self, stream: &Stream, x: DevPtr, f16_dst: DevPtr, cols: usize, n: usize) -> Result<(), String> {
+        self.f16_mma.cast_f32_to_f16(stream, x, f16_dst, n * cols)
+    }
+
+    /// Launches `y[t, r] = dot(w[r, :], x_f16[t, :])` using `sm_80` FP16 Tensor Cores
+    /// (`128x128x32` for `n >= 128`, `128x64x32` for `64 <= n < 128`).
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for `(rows, cols)`, `x_f16` (`n * cols * 2`), and `(n, rows)`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_f16(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevPtr,
+        x_f16: DevPtr,
+        y: DevPtr,
+        rows: usize,
+        cols: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        if rows == 0 || cols == 0 || n == 0 {
+            return Ok(());
+        }
+        let use_slab = (matches!(ty, GgmlType::Q6K) && n >= SLAB_Q6K_MIN_N) || (matches!(ty, GgmlType::Q8_0) && n >= SLAB_Q8_0_MIN_N);
+        if self.f16_slab.is_available() && use_slab && self.f16_slab.try_gemm_f16(stream, ty, w, x_f16, y, rows, cols, n)? {
+            return Ok(());
+        }
+        let use_128 = matches!(ty, GgmlType::Q6K) && n >= MMA_F16_128_MIN_N && (rows.div_ceil(128) * n.div_ceil(128) >= 36 || rows >= 2048);
+        if use_128 {
+            self.f16_mma.gemm_f16(stream, ty, w, x_f16, y, rows, cols, n)
+        } else {
+            self.f16_mma.gemm_f16_64(stream, ty, w, x_f16, y, rows, cols, n)
+        }
+    }
+
+    /// Like [`Self::launch`], preferring `sm_80` FP16 Tensor Core `Q4_K` GEMM for `n >= 64`
+    /// using `f16_scratch` (`n * cols * 2` bytes).
+    ///
+    /// # Safety
+    /// Device pointers must be valid and properly sized.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_with_f16(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevPtr,
+        x: DevPtr,
+        y: DevPtr,
+        q8_scratch: DevPtr,
+        f16_scratch: DevPtr,
+        rows: usize,
+        cols: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        if rows == 0 || n == 0 {
+            return Ok(());
+        }
+        if self.will_use_f16_mma(ty, cols, n) {
+            self.cast_f16(stream, x, f16_scratch, cols, n)?;
+            if matches!(ty, GgmlType::Q8_0) {
+                if self.f16_slab.try_gemm_f16(stream, ty, w, f16_scratch, y, rows, cols, n)? {
+                    return Ok(());
+                }
+            } else {
+                return self.launch_f16(stream, ty, w, f16_scratch, y, rows, cols, n);
+            }
+        }
+        self.launch(stream, ty, w, x, y, q8_scratch, rows, cols, n)
+    }
+
+    /// Returns whether `sm_80` 4-warp `64x64` INT8 Tensor Core `mm_mma_64` is selected for `(ty, cols, n)`.
+    pub fn will_use_mma_64(&self, ty: GgmlType, cols: usize, n: usize) -> bool {
+        let ok_cols = cols % 256 == 0 && ptx::kernel(ty).is_some_and(|k| cols % k.be == 0);
+        self.mma_64.is_available() && n >= MMA_64_MIN_N && ok_cols && matmul_mma_64::supports(ty)
     }
 
     /// Returns whether `sm_80` tiled `64x32` INT8 Tensor Core `mm_mma_tiled` is selected for `(ty, cols, n)`.
@@ -166,6 +287,9 @@ impl MatmulOps {
     ) -> Result<(), String> {
         if rows == 0 || n == 0 {
             return Ok(());
+        }
+        if self.will_use_mma_64(ty, cols, n) {
+            return self.mma_64.gemm_q8(stream, ty, w, q8_src, y, rows, cols, n);
         }
         if self.will_use_mma_tiled(ty, cols, n) {
             return self.mma_tiled.gemm_q8(stream, ty, w, q8_src, y, rows, cols, n);

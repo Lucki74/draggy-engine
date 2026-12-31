@@ -19,6 +19,7 @@ mod measure;
 mod ngrams;
 mod spirv;
 mod vk;
+mod widen;
 
 use attention::{attention_bytes, Attention, Heads, View};
 use check::Wrong;
@@ -41,6 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 pub use vk::Without;
 use vk::{Buffer, Gpu, Input, Kernel, Pipeline, Place, Recording, Slice, Step, Traits, Uploader, Use};
+use widen::{stored, stored_bytes};
 
 /// Tokens per submit, the micro-batch size llama.cpp uses by default.
 const BATCH: usize = 512;
@@ -86,6 +88,7 @@ pub fn open(sel: &str) -> Result<Arc<dyn GraphDevice>, String> {
             "few-tokens" => without.few_tokens = true,
             "host-inputs" => without.host_inputs = true,
             "host-logits" => without.host_logits = true,
+            "tile-limit" => without.tile_limit = true,
             "polling" => without.polling = true,
             _ => return Err(format!("DRAGGY_VULKAN_WITHOUT has no feature '{f}'")),
         }
@@ -450,8 +453,10 @@ impl Kernels {
             vec![vec![32, 32, 32, 16, 32, 32, 2, 2, 2, 1, 32, 0], vec![128, 64, 64, 16, 32, 32, 2, 4, 2, 1, 32, 0]]
         } else if t.int_matrix {
             let order = if t.wrong_order { 5 } else { 0 };
-            [(16, 16, 16), (64, 32, 16), (64, 64, 32), (if q6 { 64 } else { 128 }, 128, 32)]
+            let rows = if q6 { 64 } else { 128 };
+            [(16, 16, 16), (64, 32, 16), (64, 64, 32), (rows, 128, 32), (rows, 256, 32)]
                 .iter()
+                .filter(|size| t.long_tiles || size.1 <= 128)
                 .map(|&(rows, tokens, part)| {
                     let size = rows / part * (tokens / part) * 32;
                     vec![size, rows, tokens, 32, part, part, 2, 16, 16, 16, 32, order, t.offset_sums as u32]
@@ -473,10 +478,22 @@ impl Kernels {
             _ => (144, 144),
         };
         let (reads, push) = if floats { (Reads::Floats, 30) } else { (Reads::Bytes, 18) };
-        let fits = |c: &&Vec<u32>| c[0] <= t.invocations && c[1] * per_row + c[2] * per_token + 64 <= t.shared_bytes;
+        // The integer matrices for 256 tokens keep half as many columns in shared memory at once, so that these fit.
+        let short = match ty {
+            _ if !t.int_matrix => None,
+            GgmlType::Q4K => Some([spv!("mat_mul_q4_k_short"), spv!("mat_mul_q4_k_short_add"), spv!("mat_mul_q4_k_short_kv")]),
+            GgmlType::Q5K => Some([spv!("mat_mul_q5_k_short"), spv!("mat_mul_q5_k_short_add"), spv!("mat_mul_q5_k_short_kv")]),
+            GgmlType::Q8_0 => Some([spv!("mat_mul_q8_0_short"), spv!("mat_mul_q8_0_short_add"), spv!("mat_mul_q8_0_short_kv")]),
+            _ => None,
+        };
+        let short = |c: &Vec<u32>| short.filter(|_| c[2] == 256);
+        let fits = |c: &&Vec<u32>| {
+            let (per_row, per_token) = if short(c).is_some() { (96, 96) } else { (per_row, per_token) };
+            c[0] <= t.invocations && c[1] * per_row + c[2] * per_token + 64 <= t.shared_bytes
+        };
         let sub = t.subgroup.min(32);
         let tile = |c: &Vec<u32>| {
-            let [mul, mul_add, mul_kv] = spv;
+            let [mul, mul_add, mul_kv] = short(c).unwrap_or(spv);
             Ok(Tile {
                 rows: c[1] as usize,
                 tokens: c[2] as usize,
@@ -637,9 +654,9 @@ impl<'a> Packer<'a> {
     }
 
     fn mat(&mut self, w: &Weight<'a>) -> Result<Mat, String> {
-        let at = self.place(w.data.len())?;
+        let (at, ty) = (self.place(stored_bytes(w))?, stored(w.ty));
         self.weights.push((at.clone(), *w));
-        Ok(Mat { ty: w.ty, rows: w.rows, cols: w.cols, kind: vector_kind(&self.gpu.traits, w.ty, w.rows, w.cols), at })
+        Ok(Mat { ty, rows: w.rows, cols: w.cols, kind: vector_kind(&self.gpu.traits, ty, w.rows, w.cols), at })
     }
 }
 
@@ -686,16 +703,16 @@ fn copy_beside_check(
 /// Copies weights from the model file to the card, until `stop` is set.
 fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)], stop: &AtomicBool) -> Result<(), String> {
     let start = Instant::now();
-    let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..w.data.len()).step_by(PIECE).map(move |at| (to, w, at))).collect();
+    let pieces: Vec<_> = weights.iter().flat_map(|(to, w)| (0..stored_bytes(w)).step_by(PIECE).map(move |at| (to, w, at))).collect();
     let (copied, reading) = (AtomicUsize::new(0), AtomicU64::new(0));
-    loading::expect(weights.iter().map(|(_, w)| w.data.len() as u64).sum());
+    loading::expect(weights.iter().map(|(_, w)| stored_bytes(w) as u64).sum());
     let copy = |(up, handles): &mut (Uploader, Handles), i: usize| {
         let (to, w, at) = &pieces[i];
-        let len = PIECE.min(w.data.len() - at);
+        let len = PIECE.min(stored_bytes(w) - at);
         let own = if gpu.traits.own_handles { handles.of(w) } else { None };
         up.copy(to, *at as u64, len, |off, out| {
             let start = Instant::now();
-            let read = w.read(own, at + off, out).map_err(|e| format!("cannot read the model: {e}"));
+            let read = widen::read(w, own, at + off, out).map_err(|e| format!("cannot read the model: {e}"));
             reading.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             read
         })?;
@@ -747,8 +764,14 @@ impl Net {
         if d.layers.iter().any(one) {
             return Err("the whole-token graph does not support an n-gram convolution over one token".into());
         }
-        let mut mats: Vec<_> =
-            d.layers.iter().flat_map(weights).chain(hyper::weights(&d.out_entry)).chain([d.out]).map(|w| (w.ty, w.rows, w.cols)).collect();
+        let mut mats: Vec<_> = d
+            .layers
+            .iter()
+            .flat_map(weights)
+            .chain(hyper::weights(&d.out_entry))
+            .chain([d.out])
+            .map(|w| (stored(w.ty), w.rows, w.cols))
+            .collect();
         mats.sort_by_key(|(ty, rows, cols)| (ty.name(), *rows, *cols));
         mats.dedup();
         // The smallest kernels compute 16 rows per workgroup, and Vulkan promises 65535 workgroups.
@@ -783,9 +806,9 @@ impl Net {
             };
             let post = [l.attn_post_norm, l.ffn_post_norm].into_iter().flatten().map(|v| v.len());
             let floats = more.into_iter().chain([d.streams * d.n_embd; 2]).chain(post).map(|n| n * 4);
-            weights(l).into_iter().map(|w| w.data.len()).chain(floats)
+            weights(l).into_iter().map(|w| stored_bytes(&w)).chain(floats)
         });
-        let at_the_end = hyper::weights(&d.out_entry).into_iter().chain([d.out]).map(|w| w.data.len());
+        let at_the_end = hyper::weights(&d.out_entry).into_iter().chain([d.out]).map(|w| stored_bytes(&w));
         let views = d.views.iter().map(|v| v.inv_freq.len() * 4);
         p.left = sizes.chain(at_the_end).chain([d.streams * d.n_embd * 4]).chain(views).map(|n| p.padded(n)).sum();
         let mut layers = Vec::with_capacity(d.layers.len());
@@ -1641,6 +1664,43 @@ mod tests {
             let bad: Vec<_> = other.iter().filter(|(v, _)| modes.round_even && (modes.keep_small || !small(**v))).collect();
             assert!(bad.is_empty(), "{modes:?}: {bad:?}");
         }
+    }
+
+    /// Tiles of 256 tokens come only when asked for, and only where they fit into the shared memory. They are listed and
+    /// not compiled, as few cards have the matrices for them.
+    #[test]
+    fn long_tiles_need_the_switch_and_the_room() {
+        let name = std::env::var("DRAGGY_TEST_GPU").unwrap_or_default();
+        let gpu = match Gpu::open(&name, Without::default()) {
+            Err(e) if std::env::var("DRAGGY_TEST_GPU").is_err() => return eprintln!("skipped: {e}"),
+            done => done.unwrap(),
+        };
+        assert!(!gpu.traits.long_tiles);
+        assert!(Gpu::open(&name, Without { tile_limit: true, ..Default::default() }).unwrap().traits.long_tiles);
+        // The rows and tokens of each tile, and how many kernels are made for 256 tokens only.
+        let tiles = |ty, long_tiles, shared_bytes, invocations| {
+            let t = Traits { nv_matrix: false, int_matrix: true, long_tiles, shared_bytes, invocations, ..gpu.traits.clone() };
+            let list = List::new(&gpu, &t);
+            let sizes = Tiles::listed(&list, &[ty])?.by_type[&ty].iter().map(|t| (t.rows, t.tokens)).collect::<Vec<_>>();
+            let short = list.kernels.borrow().iter().filter(|(k, _)| k.name.contains("_short")).count();
+            Ok::<_, String>((sizes, short))
+        };
+        if let Err(e) = tiles(GgmlType::Q4K, false, 65_536, 1024) {
+            assert!(e.contains("SPIR-V capability"), "{e}");
+            return eprintln!("skipped: {e}");
+        }
+        for (ty, rows, short) in [(GgmlType::Q4K, 128, 3), (GgmlType::Q5K, 128, 3), (GgmlType::Q6K, 64, 0), (GgmlType::Q8_0, 128, 3)] {
+            let mut sizes = vec![(16, 16), (64, 32), (64, 64), (rows, 128)];
+            assert_eq!(tiles(ty, false, 65_536, 1024).unwrap(), (sizes.clone(), 0), "{}", ty.name());
+            // The tile of 128 tokens has one invocation for every 32 products of a row and a token.
+            assert_eq!(tiles(ty, true, 65_536, rows as u32 * 4).unwrap(), (sizes.clone(), 0), "{}", ty.name());
+            assert_eq!(tiles(ty, true, 32_768, 1024).unwrap(), (sizes[..3].to_vec(), 0), "{}", ty.name());
+            sizes.push((rows, 256));
+            assert_eq!(tiles(ty, true, 65_536, 1024).unwrap(), (sizes, short), "{}", ty.name());
+        }
+        // Enough room for 128 tokens and too little for 256.
+        let short_of_room = tiles(GgmlType::Q6K, true, 49_152, 1024).unwrap();
+        assert_eq!(short_of_room, (vec![(16, 16), (64, 32), (64, 64), (64, 128)], 0));
     }
 
     #[test]

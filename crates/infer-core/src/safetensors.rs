@@ -185,7 +185,9 @@ impl Checkpoint {
         let raw_idx = read_limited(path, MAX_HEADER).map_err(|e| in_file(&index, e))?;
         let idx: Value = serde_json::from_slice(&raw_idx).map_err(|e| in_file(&index, st_err(format!("header json: {e}"))))?;
         let wm = idx.get("weight_map").and_then(Value::as_object).ok_or_else(|| in_file(&index, st_err("no weight_map")))?;
-        let mut files: Vec<String> = Vec::new();
+        let mut files: Vec<&str> = Vec::new();
+        // An index can name hundreds of thousands of files, too many to search one by one.
+        let mut numbers: HashMap<&str, usize> = HashMap::new();
         let mut weight_map = HashMap::new();
         for (name, f) in wm {
             let f = f.as_str().ok_or_else(|| st_err("weight_map value is not a string"))?;
@@ -193,13 +195,10 @@ impl Checkpoint {
             if f.contains("..") || f.contains('\\') || Path::new(f).file_name() != Some(f.as_ref()) {
                 return Err(st_err(format!("shard name {f:?} is not a plain file name")));
             }
-            let i = match files.iter().position(|x| x == f) {
-                Some(i) => i,
-                None => {
-                    files.push(f.to_string());
-                    files.len() - 1
-                }
-            };
+            let i = *numbers.entry(f).or_insert_with(|| {
+                files.push(f);
+                files.len() - 1
+            });
             weight_map.insert(name.clone(), i);
         }
         let mut shards = Vec::new();
@@ -230,13 +229,13 @@ impl Checkpoint {
 }
 
 /// Reads a file up to `max` bytes, returning an error if it exceeds the limit.
-fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
     file.take(max.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > max {
-        return Err(st_err(format!("index file exceeds {max} bytes")));
+        return Err(st_err(format!("file exceeds {max} bytes")));
     }
     Ok(buf)
 }
@@ -287,6 +286,19 @@ mod tests {
         assert!(message().starts_with("part.safetensors: "), "{}", message());
         std::fs::write(dir.join("part.safetensors"), [1, 2, 3]).unwrap();
         assert!(message().starts_with("part.safetensors: "), "{}", message());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_index_of_very_many_files_is_read_at_once() {
+        let dir = std::env::temp_dir().join(format!("draggy-many-shards-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("model.safetensors.index.json");
+        let map: serde_json::Map<_, _> = (0..300_000).map(|i| (format!("t{i}"), format!("shard-{i:07}").into())).collect();
+        std::fs::write(&index, serde_json::json!({ "weight_map": map }).to_string()).unwrap();
+        let start = std::time::Instant::now();
+        assert!(Checkpoint::open(&index).is_err());
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

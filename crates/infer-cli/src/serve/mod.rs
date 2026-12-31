@@ -274,6 +274,45 @@ fn context(args: &ServeArgs, model: &Model, kv: KvType, on_cpu: bool, available:
     Ok(n_ctx)
 }
 
+/// Contexts below the largest are tried in multiples of this.
+const CTX_STEP: usize = 256;
+
+/// The largest context up to `most` that `make` has room for, found within an eighth, and what it made. The error is
+/// the one for `most`.
+fn largest<T>(most: usize, make: impl Fn(usize) -> Result<T>) -> Result<(usize, T)> {
+    let first = match make(most) {
+        Ok(made) => return Ok((most, made)),
+        Err(e) => e,
+    };
+    let down = |n: usize| n / CTX_STEP * CTX_STEP;
+    let (mut over, mut fits) = (most, down(most / 2));
+    // What a try makes is dropped at once, so that the next one has all of the memory.
+    while fits > 0 && make(fits).is_err() {
+        (over, fits) = (fits, down(fits / 2));
+    }
+    if fits == 0 {
+        return Err(first);
+    }
+    while over - fits > (fits / 8).max(CTX_STEP) {
+        // At least a step up, as half of the way can round down to `fits` again.
+        let between = down(fits + (over - fits) / 2).max(fits + CTX_STEP);
+        match make(between) {
+            Ok(_) => fits = between,
+            Err(_) => over = between,
+        }
+    }
+    Ok((fits, make(fits)?))
+}
+
+fn refused(e: Error, n_ctx: usize) -> Error {
+    if e.code != Code::Backend {
+        return e;
+    }
+    // The console and `/status` show the message alone, so the GPU's reason has to be in it.
+    let message = format!("{} with a context of {n_ctx} tokens: {}", e.message, e.detail);
+    Error::new(e.code, message).with_detail(e.detail)
+}
+
 fn no_room(need: u64, free: u64) -> Error {
     let message = format!(
         "not enough memory: {} MiB needed and {} MiB free. Choose a smaller context or model, or close other programs",
@@ -326,9 +365,18 @@ impl Server {
         let start = Instant::now();
         let model = load(&args.model)?;
         let defaults = defaults(args, &model);
-        let n_ctx = context(args, &model, kv, on_cpu || crate::no_gpu(), hardware::ram_available())?;
+        // A graph backend keeps the model and its cache on the card, so free RAM says nothing about the context.
+        let on_card = crate::runs_on().is_some_and(|(name, offload)| name != "cpu" && offload.is_none());
+        let ram = if on_card { u64::MAX } else { hardware::ram_available() };
+        let most = context(args, &model, kv, on_cpu || crate::no_gpu(), ram)?;
         // Only a session shows whether the cache fits on the GPU. Until there is one, the server is not ready.
-        let sess = worker::session(&model, n_ctx, kv)?;
+        let make = |n| worker::session(&model, n, kv);
+        // The plan doesn't count what the card has left, so a context nobody asked for may have to be smaller.
+        let made = if args.ctx_size == 0 { largest(most, make) } else { make(most).map(|sess| (most, sess)) };
+        let (n_ctx, sess) = made.map_err(|e| refused(e, most))?;
+        if n_ctx < most {
+            say(format_args!("there is no room for a context of {most} tokens, so it is {n_ctx}"));
+        }
         let renderer = model.template.clone().map(Renderer::new);
         let tool_renderer = model.tool_template.clone().map(Renderer::new);
         let format = tool_renderer.as_ref().or(renderer.as_ref()).and_then(|r| {
@@ -420,6 +468,10 @@ impl Server {
                 true => Ok(http::reply(&mut sock, 200, &json!({ "status": "ok" }).to_string())?),
                 false => Err(Refusal::loading()),
             },
+            // Neither does this, which llama-server has no path for. An embedding server has no replies to tell of.
+            Ok(head) if head.is("GET", "/status") && self.embeddings.is_none() => {
+                Ok(http::reply(&mut sock, 200, &self.status().to_string())?)
+            }
             Ok(head) => match self.place() {
                 Some(_place) => {
                     guest = None;
@@ -435,6 +487,19 @@ impl Server {
             http::close_after_refusal(&mut sock, &|| guest.may_stay());
         }
         Ok(())
+    }
+
+    /// What the model is doing.
+    fn status(&self) -> Value {
+        let n_ctx = self.loaded.get().map(|l| l.n_ctx);
+        let mut status = api::status(&self.path, n_ctx, self.failed.get(), &self.queue.activity(), self.queue.waiting());
+        if let (Some(_), Some((name, offload))) = (n_ctx, crate::runs_on()) {
+            status["backend"] = json!(name);
+            if let Some(offload) = offload {
+                status["offload"] = json!(offload);
+            }
+        }
+        status
     }
 
     /// A place among the requests that are served, if one is free.
@@ -501,7 +566,7 @@ impl Server {
     }
 
     /// Reports the load as it happens, in steps of at least a hundredth while weights are copied to a device, and ends
-    /// with it.
+    /// with it. The step that reaches 1 is sent however small it is, because a client reads it as the weights being in.
     fn follow_load(&self, sock: &mut TcpStream, chunked: bool, gone: &AtomicBool) -> io::Result<()> {
         let mut events = http::Events::start(sock, chunked)?;
         if !self.ready() {
@@ -524,7 +589,8 @@ impl Server {
                     return Ok(());
                 }
                 let share = loading::known_share();
-                if told.zip(share).map_or(told != share, |(told, share)| share - told >= 0.01) {
+                let news = |(told, share): (f64, f64)| share - told >= 0.01 || (share >= 1.0 && told < 1.0);
+                if told.zip(share).map_or(told != share, news) {
                     told = share;
                     events.send(&line(told))?;
                 }
@@ -909,6 +975,15 @@ mod tests {
         assert_eq!(most(model.file_bytes, least), 0);
         assert!(context(&args, &model, KvType::F16, true, least).unwrap() > 0);
         assert_eq!(context(&args, &model, KvType::F16, true, least - 5000).unwrap_err().code, Code::OutOfMemory);
+        // With the model on the card, free RAM doesn't limit the context.
+        assert_eq!(context(&args, &model, KvType::F16, false, u64::MAX).unwrap(), model.hp.n_ctx_train);
+    }
+
+    #[test]
+    fn a_refusal_of_the_gpu_says_why() {
+        let e = Error::new(Code::Backend, "the GPU cannot run this conversation").with_detail("out of VRAM");
+        assert_eq!(refused(e, 512).message, "the GPU cannot run this conversation with a context of 512 tokens: out of VRAM");
+        assert_eq!(refused(Error::new(Code::OutOfMemory, "no RAM"), 512).message, "no RAM");
     }
 
     #[test]
@@ -939,6 +1014,19 @@ mod tests {
             assert_eq!(context(&args, &model, KvType::F16, true, room).unwrap(), 64);
             assert_eq!(context(&args, &model, KvType::Q8_0, true, room - 1).is_ok(), smaller, "{}", sizes.head_dim);
         }
+    }
+
+    #[test]
+    fn a_context_that_is_too_large_for_the_card_is_made_smaller() {
+        let room = |limit: usize| move |n: usize| if n <= limit { Ok(n) } else { Err(Error::new(Code::Backend, n.to_string())) };
+        assert_eq!(largest(8192, room(8192)).unwrap().0, 8192);
+        let (n, made) = largest(131_072, room(50_000)).unwrap();
+        assert!(n == made && n <= 50_000 && n > 50_000 - 50_000 / 8, "{n}");
+        assert_eq!(largest(131_072, room(256)).unwrap().0, 256);
+        // A trained context that is no multiple of the step and less than two steps above what fits.
+        assert_eq!(largest(700, room(300)).unwrap().0, 256);
+        // Nothing has room, so the reason is the one for the context that was wanted.
+        assert_eq!(largest(1000, room(0)).unwrap_err().message, "1000");
     }
 
     #[test]
@@ -1056,10 +1144,19 @@ mod tests {
         assert!(next().contains(r#""value":0.25"#));
         loading::add(2);
         assert!(next().contains(r#""value":0.75"#));
+        loading::expect(1000);
+        loading::add(995);
+        assert!(next().contains(r#""value":0.995"#));
+        // Too small a step for the feed, if it were not the last one.
+        loading::add(5);
+        assert!(next().contains(r#""value":1.0"#));
         // Nothing says how far weights are that are not read ahead, so the line has no share.
         loading::skip();
         let line = next();
         assert!(line.contains(r#""status":"loading""#) && !line.contains("progress"), "{line}");
+        // Once the model is loaded there is nothing left to count.
+        loading::done();
+        assert!(next().contains(r#""value":1.0"#));
         server.stopping.store(true, Ordering::SeqCst);
         feed.join().unwrap().unwrap();
     }
@@ -1110,6 +1207,31 @@ mod tests {
         assert_eq!(event["data"]["error"]["engine_code"], Code::NotFound.as_str());
         assert!(event["data"]["error"]["message"].is_string());
         feed.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_status_says_what_the_model_does() {
+        let mut now = worker::Activity::default();
+        let of = |n_ctx, failed: Option<&Error>, now: &worker::Activity| api::status("x", n_ctx, failed, now, 1);
+        assert_eq!(of(None, None, &now)["state"], "loading");
+        let ready = of(Some(512), None, &now);
+        assert_eq!((&ready["state"], &ready["n_ctx"], &ready["queued"]), (&json!("ready"), &json!(512), &json!(1)));
+        assert!(ready["memory"]["process_bytes"].as_u64().unwrap() > 0);
+        assert!(ready.get("task").is_none() && ready.get("error").is_none());
+
+        let mut reply = worker::Progress { prompt: 9, cached: 2, processed: 5, generated: 0, started: Instant::now() };
+        now.reply = Some(reply);
+        let reading = of(Some(512), None, &now);
+        assert_eq!((&reading["state"], &reading["task"]["processed_tokens"]), (&json!("processing_prompt"), &json!(5)));
+        reply.generated = 3;
+        now.reply = Some(reply);
+        assert_eq!(of(Some(512), None, &now)["state"], "generating");
+
+        let lost = Error::new(Code::Backend, "made up");
+        (now.reply, now.error) = (None, Some(lost.clone()));
+        let after = of(Some(512), None, &now);
+        assert_eq!((&after["state"], &after["error"]["engine_code"]), (&json!("ready"), &json!(Code::Backend.as_str())));
+        assert_eq!(of(None, Some(&lost), &now)["state"], "error");
     }
 
     #[test]
@@ -1280,7 +1402,7 @@ mod tests {
                 if let Some(mut client) = client {
                     let mut got = String::new();
                     client.read_to_string(&mut got).unwrap();
-                    let rest = got.strip_prefix("3\r\n:\n\n\r\n").expect("a comment");
+                    let rest = got.strip_prefix(&"3\r\n:\n\n\r\n".repeat(2)).expect("two comments");
                     assert!(!rest.contains("\n:") && rest.contains("made up") && rest.ends_with("\r\n0\r\n\r\n"), "{got}");
                 }
             });
@@ -1337,6 +1459,9 @@ mod tests {
         assert_eq!((e.code, e.detail.as_str()), (Code::Backend, "no room"));
         let failures = replies.try_iter().filter(|e| matches!(e, Event::Failed(e) if e.detail == "lost")).count();
         assert_eq!(failures, 3, "each job had a session of its own");
+        let now = server.queue.activity();
+        assert!(now.reply.is_none());
+        assert_eq!(now.error.map(|e| e.detail).as_deref(), Some("lost"));
         // The last one still waits. It and a later one hear why there is no reply.
         server.finish(Err(e)).unwrap_err();
         assert!(matches!(replies.try_recv(), Ok(Event::Failed(e)) if e.detail == "no room"));

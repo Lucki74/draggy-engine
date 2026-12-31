@@ -23,6 +23,27 @@ use std::time::Instant;
 /// Requests that may wait for the model.
 const MAX_WAITING: usize = 32;
 
+/// What the worker does, for whoever asks.
+#[derive(Clone, Default)]
+pub struct Activity {
+    /// The reply that is being written.
+    pub reply: Option<Progress>,
+    /// Why the last reply failed. One that works clears it.
+    pub error: Option<Error>,
+}
+
+/// How far a reply is, in tokens.
+#[derive(Clone, Copy)]
+pub struct Progress {
+    pub prompt: usize,
+    /// Of the prompt, those that were in the cache already.
+    pub cached: usize,
+    /// Of the prompt, those that are in the cache now.
+    pub processed: usize,
+    pub generated: usize,
+    pub started: Instant,
+}
+
 /// What to generate, checked and tokenized.
 pub struct Task {
     pub prompt: Vec<u32>,
@@ -95,11 +116,16 @@ struct Waiting<J> {
 pub struct Queue<J = Job> {
     state: Mutex<Waiting<J>>,
     filled: Condvar,
+    activity: Mutex<Activity>,
 }
 
 impl<J> Default for Queue<J> {
     fn default() -> Self {
-        Queue { state: Mutex::new(Waiting { jobs: VecDeque::new(), running: None, stopping: None }), filled: Condvar::new() }
+        Queue {
+            state: Mutex::new(Waiting { jobs: VecDeque::new(), running: None, stopping: None }),
+            filled: Condvar::new(),
+            activity: Mutex::default(),
+        }
     }
 }
 
@@ -110,6 +136,16 @@ pub fn stopping() -> Error {
 impl<J: Waits> Queue<J> {
     fn state(&self) -> MutexGuard<'_, Waiting<J>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the worker does now.
+    pub fn activity(&self) -> Activity {
+        self.activity.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// How many jobs wait for the model.
+    pub fn waiting(&self) -> usize {
+        self.state().jobs.iter().filter(|j| !j.cancel().load(Ordering::Relaxed)).count()
     }
 
     pub fn push(&self, job: J) -> Result<()> {
@@ -192,6 +228,11 @@ struct Reply<'a> {
     call_grammar: Option<Grammar>,
     calls: Option<Reader>,
     failed: Option<Error>,
+    activity: &'a Mutex<Activity>,
+}
+
+fn note(activity: &Mutex<Activity>, what: impl FnOnce(&mut Activity)) {
+    what(&mut activity.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
 /// Whether a token is part of the text. Control tokens are not, except for the tags that `Split` and `Reader` need. Some
@@ -296,6 +337,7 @@ impl Steer for Reply<'_> {
     fn progress(&mut self, done: usize) {
         let cached = *self.cached.get_or_insert(done);
         let ms = self.started.elapsed().as_millis() as u64;
+        note(self.activity, |a| a.reply.iter_mut().for_each(|r| (r.cached, r.processed) = (cached, done)));
         let _ = self.events.send(Event::Prompt { total: self.total, cached, processed: done, ms });
     }
 
@@ -319,6 +361,7 @@ impl Steer for Reply<'_> {
         if self.failed.is_some() {
             return false;
         }
+        note(self.activity, |a| a.reply.iter_mut().for_each(|r| r.generated += 1));
         self.thought += self.split.is_reasoning() as usize;
         let piece = self.detok.push(tok, id, written(tok, self.format, self.marks, id));
         let (text, stopped) = self.stops.push(&piece);
@@ -343,6 +386,10 @@ const SLOTS: usize = 4;
 /// Tokens at the end of a prompt that the next turn of a chat may have in another form, where the template opens the answer.
 const OPENING: usize = 16;
 
+/// Tokens that may be lost from the end of a session before a shared prefix counts as another conversation.
+/// Matches llama.cpp `25c79c810` (`server: save the outgoing conversation to the prompt cache`).
+const DROPPED: usize = 256;
+
 /// A session and the length of the last prompt it was given.
 struct Slot {
     sess: Session,
@@ -354,10 +401,10 @@ fn shared(held: &[u32], prompt: &[u32]) -> usize {
 }
 
 /// Whether `prompt` can go on in a session that holds `held` without much being lost: it goes on where the last prompt
-/// of the session ended, or it keeps at least half of what the session holds.
+/// of the session ended, or it keeps at least half of what the session holds while dropping fewer than `DROPPED` tokens.
 fn goes_on(held: &[u32], asked: usize, prompt: &[u32]) -> bool {
     let shared = shared(held, prompt);
-    shared * 2 >= held.len() || (shared * 2 >= asked && shared + OPENING >= asked)
+    (shared * 2 >= held.len() && held.len().saturating_sub(shared) < DROPPED) || (shared * 2 >= asked && shared + OPENING >= asked)
 }
 
 /// Whether there is memory for one more session when there are `held`. A session on the graph backend has its cache on
@@ -413,31 +460,38 @@ pub fn run(
         }
         let events = job.events.clone();
         let started = Instant::now();
+        let prompt = job.task.prompt.len();
+        let reply = Progress { prompt, cached: 0, processed: 0, generated: 0, started };
+        note(&queue.activity, |a| a.reply = Some(reply));
         choose(&mut slots, &model, kv, &job.task.prompt);
         let Some(slot) = slots.last_mut() else { continue };
         slot.asked = job.task.prompt.len();
         let sess = &mut slot.sess;
-        let (error, broken) = match catch_unwind(AssertUnwindSafe(|| answer(sess, &model, &vocab, format, marks, draft, job))) {
-            Ok(Ok(Ok(stats))) => {
-                let what = if stats.stop == Stop::Cancelled { "cancelled after" } else { "generated" };
-                super::say(format_args!(
-                    "prompt {} tokens ({} from the cache) in {} ms, {what} {} tokens in {} ms",
-                    stats.prompt_tokens,
-                    stats.reused_tokens,
-                    stats.prefill.as_millis(),
-                    stats.new_tokens,
-                    stats.decode.as_millis()
-                ));
-                if stats.stop == Stop::Cancelled && queue.is_stopping() {
-                    let _ = events.send(Event::Failed(stopping()));
+        let (error, broken) =
+            match catch_unwind(AssertUnwindSafe(|| answer(sess, &model, &vocab, format, marks, draft, job, &queue.activity))) {
+                Ok(Ok(Ok(stats))) => {
+                    let what = if stats.stop == Stop::Cancelled { "cancelled after" } else { "generated" };
+                    super::say(format_args!(
+                        "prompt {} tokens ({} from the cache) in {} ms, {what} {} tokens in {} ms",
+                        stats.prompt_tokens,
+                        stats.reused_tokens,
+                        stats.prefill.as_millis(),
+                        stats.new_tokens,
+                        stats.decode.as_millis()
+                    ));
+                    note(&queue.activity, |a| a.reply = None);
+                    if stats.stop == Stop::Cancelled && queue.is_stopping() {
+                        let _ = events.send(Event::Failed(stopping()));
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Ok(Ok(Err(e))) => (e, false),
-            Ok(Err(e)) => (e, true),
-            Err(_) => (Error::new(Code::Backend, "the engine failed while it wrote this reply"), true),
-        };
+                Ok(Ok(Err(e))) => (e, false),
+                Ok(Err(e)) => (e, true),
+                Err(_) => (Error::new(Code::Backend, "the engine failed while it wrote this reply"), true),
+            };
         super::say(format_args!("reply failed after {} ms: {error}", started.elapsed().as_millis()));
+        // Before the client hears of it, so that whoever asks next gets the new state.
+        note(&queue.activity, |a| (a.reply, a.error) = (None, Some(error.clone())));
         let _ = events.send(Event::Failed(error.logged()));
         if broken {
             // What the cache holds now is unknown. The old one goes first, because there may be no room for two.
@@ -451,6 +505,7 @@ pub fn run(
 
 /// Writes one reply. The outer error is one of the model, and the inner one of the reply alone, which leaves the session as
 /// good as it was.
+#[allow(clippy::too_many_arguments)]
 fn answer(
     sess: &mut Session,
     model: &Model,
@@ -459,6 +514,7 @@ fn answer(
     marks: &'static Marks,
     draft: usize,
     job: Job,
+    activity: &Mutex<Activity>,
 ) -> Result<Result<GenStats>> {
     sess.cancel = job.cancel.clone();
     if !job.task.reuse {
@@ -490,6 +546,7 @@ fn answer(
         call_grammar: call_grammar.flatten(),
         calls,
         failed: None,
+        activity,
     };
     reply.check_budget();
     let mut sampler = Sampler::new(job.task.sampling);
@@ -522,6 +579,7 @@ fn finish(mut reply: Reply, mut stats: GenStats) -> Result<GenStats> {
     let rest = reply.calls.as_mut().and_then(Reader::finish);
     reply.report(rest);
     let cut = matches!(stats.stop, Stop::MaxTokens | Stop::ContextFull);
+    note(reply.activity, |a| (a.reply, a.error) = (None, None));
     let _ = reply.events.send(Event::Done { stats: stats.clone(), cut });
     Ok(stats)
 }
@@ -572,6 +630,13 @@ mod tests {
         assert!(!goes_on(&held, 90, &next(0)));
         assert!(!goes_on(&held, 90, &next(30)));
         assert!(!goes_on(&held, 10, &next(1)));
+        // Two long conversations sharing a system prompt stay above half kept, but dropping >= DROPPED tokens is a fork.
+        let long: Vec<u32> = (0..1300).collect();
+        let forked = |shared: u32| (0..shared).chain(5000..5300).collect::<Vec<u32>>();
+        assert!(goes_on(&long, 1300, &forked(1045)));
+        assert!(!goes_on(&long, 1300, &forked(1000)));
+        // Continuing right where the previous prompt ended still reuses the slot even when >= DROPPED reply tokens are dropped.
+        assert!(goes_on(&long, 1000, &forked(1000)));
     }
 
     #[test]

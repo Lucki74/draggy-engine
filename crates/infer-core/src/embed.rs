@@ -261,22 +261,23 @@ impl Embedder {
         self.embed_until(texts, &AtomicBool::new(false))
     }
 
-    /// Like `embed`, but gives up with `Code::Cancelled` once `cancel` is set. It looks after every 2,048 tokens or so.
+    /// Like `embed`, but gives up with `Code::Cancelled` once `cancel` is set. It looks within a text
+    /// too, as a long one can take hours.
     pub fn embed_until(&self, texts: &[Vec<u32>], cancel: &AtomicBool) -> Result<Vec<Vec<f32>>> {
         self.check(texts)?;
         let mut out = Vec::with_capacity(texts.len());
         let mut w = Worker::new();
         let mut rest = texts;
         while !rest.is_empty() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::new(Code::Cancelled, "cancelled"));
-            }
             let mut size = 0;
             let fits = |text: &&Vec<u32>| {
                 size += text.len();
                 size <= BATCH
             };
             let (batch, after) = rest.split_at(rest.iter().take_while(fits).count().max(1));
+            if batch[0].len() > BATCH {
+                self.has_room(batch[0].len())?;
+            }
             rest = after;
             let mut batch: Vec<&[u32]> = batch.iter().map(Vec::as_slice).collect();
             let wanted = batch.len();
@@ -284,7 +285,7 @@ impl Embedder {
             while batch.iter().map(|text| text.len()).sum::<usize>() < PACK_FROM {
                 batch.push(batch[0]);
             }
-            let vectors = self.forward(&mut w, &batch);
+            let vectors = self.forward(&mut w, &batch, cancel)?;
             out.extend(vectors.into_iter().take(wanted));
         }
         if out.iter().flatten().any(|v| !v.is_finite()) {
@@ -293,7 +294,7 @@ impl Embedder {
         Ok(out)
     }
 
-    fn forward(&self, w: &mut Worker, texts: &[&[u32]]) -> Vec<Vec<f32>> {
+    fn forward(&self, w: &mut Worker, texts: &[&[u32]], cancel: &AtomicBool) -> Result<Vec<Vec<f32>>> {
         let (d, head_dim) = (self.dim, self.dim / self.heads);
         // The text and the position of every token, and the rows of each text in the cache.
         let mut places: Vec<(usize, usize)> = Vec::new();
@@ -322,6 +323,9 @@ impl Embedder {
         let mut cache = Cache::new(KvType::F16, rows.last().map_or(0, |r| r.end), self.heads, head_dim);
         let [mut q, mut k, mut v, mut y, mut room] = [(); 5].map(|_| vec![0f32; n * d]);
         for l in &self.layers {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::new(Code::Cancelled, "cancelled"));
+            }
             let input = self.input(w, &x, &l.before[0], &mut room);
             let jobs = l.qkv.iter().zip([&mut q, &mut k, &mut v]).map(|(mat, out)| Job { mat, x: input, out });
             w.mul(jobs.collect());
@@ -344,6 +348,10 @@ impl Embedder {
             let sees = |t: usize| {
                 let (text, position) = places[t];
                 let Range { start, end } = rows[text].clone();
+                // The attention takes nearly all the time of a long text. With nothing to see it is soon over.
+                if cancel.load(Ordering::Relaxed) {
+                    return start..start;
+                }
                 match l.reach {
                     Some(reach) => start + position.saturating_sub(reach)..end.min((start + position).saturating_add(reach + 1)),
                     None => start..end,
@@ -357,6 +365,10 @@ impl Embedder {
             w.feed_forward(self.act, vec![([&l.gate, &l.up, &l.down], input, &mut y)]);
             self.add(w, &mut x, &y, &l.after[1]);
         }
+        // The last attention may have seen nothing.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::new(Code::Cancelled, "cancelled"));
+        }
         if let Some(norm) = &self.last_norm {
             w.tokens(&mut x, d, |cpu, _, x| self.normalise(cpu, x, norm));
         }
@@ -367,7 +379,25 @@ impl Embedder {
             from += text.len();
             self.pool(w, own)
         };
-        texts.iter().map(one).collect()
+        Ok(texts.iter().map(one).collect())
+    }
+
+    /// An error when there is too little memory for a text of `n` tokens, as a failed allocation would end the whole program.
+    /// The most tokens that the file allows can be any number.
+    fn has_room(&self, n: usize) -> Result<()> {
+        let ff = self.layers.iter().map(|l| l.gate.rows).max().unwrap_or(0);
+        // The six buffers of `forward`, keys and values as F16, sine and cosine for two kinds of layers, and in `Worker` the
+        // two halves of the feed-forward block and a copy of the input of a matrix.
+        let token = 6 * 4 * self.dim + 2 * 2 * self.dim + 2 * 4 * (self.dim / self.heads) + 2 * 4 * ff + 4 * self.dim.max(ff);
+        let need = (n as u64).saturating_mul(token as u64);
+        // 0 when the system doesn't say.
+        let free = crate::hardware::ram_available();
+        if free > 0 && need > free {
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            let message = format!("a text of {n} tokens needs {:.1} GiB of memory, and {:.1} GiB are free", gib(need), gib(free));
+            return Err(Error::new(Code::OutOfMemory, message));
+        }
+        Ok(())
     }
 
     fn normalise(&self, cpu: crate::cpu::Cpu, x: &mut [f32], norm: &Norm) {

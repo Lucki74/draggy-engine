@@ -2,6 +2,7 @@
 //! backend crates and is merged by the CLI.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use sysinfo::System;
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +91,49 @@ fn within_limit(free: u64, total: u64, limit: Option<(u64, u64)>) -> u64 {
         Some((most, held)) if most < total => free.min(most.saturating_sub(held)),
         _ => free,
     }
+}
+
+static DEVICE: AtomicU64 = AtomicU64::new(0);
+
+/// A backend allocated `bytes` on its device.
+pub fn device_took(bytes: u64) {
+    DEVICE.fetch_add(bytes, Relaxed);
+}
+
+/// A backend freed `bytes` again.
+pub fn device_gave(bytes: u64) {
+    DEVICE.fetch_sub(bytes, Relaxed);
+}
+
+/// What an offloading backend holds on its device. It gives all of it back when it goes.
+#[derive(Default)]
+pub struct DeviceHeld(u64);
+
+impl DeviceHeld {
+    pub fn took(&mut self, bytes: u64) {
+        self.0 += bytes;
+        device_took(bytes);
+    }
+
+    pub fn gave(&mut self, bytes: u64) {
+        self.0 -= bytes;
+        device_gave(bytes);
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for DeviceHeld {
+    fn drop(&mut self) {
+        device_gave(self.0);
+    }
+}
+
+/// Bytes that the backends hold on their devices. 0 when none runs the model.
+pub fn device_memory() -> u64 {
+    DEVICE.load(Relaxed)
 }
 
 /// Bytes of memory this program takes up now, or 0 if nobody can say.

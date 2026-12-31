@@ -1,6 +1,6 @@
 //! Says how much of a model its GPU backend took. What it declines runs on the CPU, which is much slower.
 
-use infer_core::accel::Accel;
+use infer_core::accel::{Accel, Product};
 use infer_core::quant::GgmlType;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -69,6 +69,10 @@ impl Accel for Counted {
 
     fn matmul(&self, id: u64, row0: usize, rows: usize, x: &[f32], n: usize, out: &mut [f32]) -> bool {
         self.inner.matmul(id, row0, rows, x, n, out)
+    }
+
+    fn matmul_all(&self, products: &mut [Product]) {
+        self.inner.matmul_all(products)
     }
 
     fn memory_budget(&self) -> Option<u64> {
