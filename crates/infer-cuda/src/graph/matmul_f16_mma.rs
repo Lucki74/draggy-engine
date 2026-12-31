@@ -1778,6 +1778,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_f16_mma_matches_cpu_and_benches() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -1963,6 +1964,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_f16_mma_q6k_matches_cpu_and_benches() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -2146,6 +2148,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_q4k_gate_up_glu_f16_matches_and_benches() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -2352,6 +2355,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_q50_single_pass_matches_cpu() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;

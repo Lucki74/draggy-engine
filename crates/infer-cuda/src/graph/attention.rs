@@ -4237,6 +4237,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_kv_f16_matches_cpu() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -4322,6 +4323,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_causal_gqa_fast_matches_cpu() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -4450,6 +4452,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_attention_matches_cpu() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -4550,6 +4553,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_rope_kv_write_matches_unfused() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -4682,6 +4686,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_gqa_prefill_matches_cpu() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -4822,6 +4827,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_gqa_decode_pack_matches_and_benches() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -5036,6 +5042,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_gqa_d256_matches_scalar() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -5161,6 +5168,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_rope_qkv_kv_write_and_cw_parity() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
@@ -5337,6 +5345,7 @@ mod tests {
 
     #[test]
     fn cuda_gpu_kv_q8_0_roundtrip_and_attention_parity() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(api) = GraphApi::load() else {
             eprintln!("no CUDA driver, skipping");
             return;
