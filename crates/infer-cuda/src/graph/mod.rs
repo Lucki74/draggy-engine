@@ -796,12 +796,11 @@ impl GraphSession for CudaGraphSession {
             for (li, l) in m.layers.iter().enumerate() {
                 let qkv_fused_gemv = n == 1
                     && m.use_fused_gemv
-                    && l.wq.ty == GgmlType::Q4K
-                    && l.wk.ty == GgmlType::Q4K
-                    && l.wv.ty == GgmlType::Q4K
-                    && l.wq.cols % 256 == 0
+                    && l.wk.ty == l.wq.ty
+                    && l.wv.ty == l.wq.ty
                     && l.wk.cols == l.wq.cols
-                    && l.wv.cols == l.wq.cols;
+                    && l.wv.cols == l.wq.cols
+                    && ((l.wq.ty == GgmlType::Q4K && l.wq.cols % 256 == 0) || (l.wq.ty == GgmlType::Q8_0 && l.wq.cols % 32 == 0));
                 let qkv_shared_f16 = m.matmul.will_use_f16_mma(l.wq.ty, l.wq.cols, n)
                     && m.matmul.will_use_f16_mma(l.wk.ty, l.wk.cols, n)
                     && m.matmul.will_use_f16_mma(l.wv.ty, l.wv.cols, n);
@@ -811,19 +810,8 @@ impl GraphSession for CudaGraphSession {
                 time_op(timer, stream, times, "qkv", || {
                     if qkv_fused_gemv {
                         m.gemv_fused.launch_qkv(
-                            stream,
-                            GgmlType::Q4K,
-                            l.wq.ptr,
-                            l.wk.ptr,
-                            l.wv.ptr,
-                            self.norm,
-                            self.q,
-                            self.k,
-                            self.v,
-                            l.wq.rows,
-                            l.wk.rows,
-                            l.wv.rows,
-                            l.wq.cols,
+                            stream, l.wq.ty, l.wq.ptr, l.wk.ptr, l.wv.ptr, self.norm, self.q, self.k, self.v, l.wq.rows, l.wk.rows,
+                            l.wv.rows, l.wq.cols,
                         )
                     } else if qkv_shared_f16 {
                         m.matmul.launch_f16(stream, l.wq.ty, l.wq.ptr, self.x_f16, self.q, l.wq.rows, l.wq.cols, n)?;
@@ -946,16 +934,15 @@ impl GraphSession for CudaGraphSession {
                 let gate_up_fused_gemv = n == 1
                     && m.use_fused_gemv
                     && !down_f16
-                    && l.gate.ty == GgmlType::Q4K
-                    && l.up.ty == GgmlType::Q4K
+                    && l.gate.ty == l.up.ty
                     && l.gate.rows == l.up.rows
                     && l.gate.cols == l.up.cols
-                    && l.gate.cols % 256 == 0;
+                    && ((l.gate.ty == GgmlType::Q4K && l.gate.cols % 256 == 0) || (l.gate.ty == GgmlType::Q8_0 && l.gate.cols % 32 == 0));
                 if gate_up_fused_gemv {
                     time_op(timer, stream, times, "gate_up_glu", || {
                         m.gemv_fused.launch_gate_up_glu(
                             stream,
-                            GgmlType::Q4K,
+                            l.gate.ty,
                             l.gate.ptr,
                             l.up.ptr,
                             self.norm,
