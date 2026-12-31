@@ -126,31 +126,37 @@ fn emit_sub_step(s: &mut String, sub: usize, bn128: bool) {
         let _ = writeln!(s, "    ld.global.v4.b32 {{%r50, %r51, %r52, %r53}}, [%rd5+{b_src_off}];");
     }
 
-    // 2) Branch-free Q4_K (dw, -mw) packed as f16x2.
+    // 2) Branch-free Q4_K (dw, -mw) extracted from hoisted scales (%r70..%r72).
     if sub < 4 {
-        let _ = writeln!(
-            s,
-            "    ld.global.u8 %r35, [%rd4+{}];\n\
-    ld.global.u8 %r36, [%rd4+{}];\n\
+        let sh = sub * 8;
+        if sh == 0 {
+            s.push_str(
+                "    and.b32 %r38, %r70, 63;\n\
+    and.b32 %r39, %r71, 63;\n",
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "    shr.u32 %r35, %r70, {sh};\n\
+    shr.u32 %r36, %r71, {sh};\n\
     and.b32 %r38, %r35, 63;\n\
-    and.b32 %r39, %r36, 63;",
-            sub + 4,
-            sub + 8
-        );
+    and.b32 %r39, %r36, 63;"
+            );
+        }
     } else {
+        let k = sub - 4;
+        let sh = k * 8;
+        let sh_top = sh + 6;
         let _ = writeln!(
             s,
-            "    ld.global.u8 %r35, [%rd4+{}];\n\
-    ld.global.u8 %r36, [%rd4+{sub}];\n\
-    ld.global.u8 %r37, [%rd4+{}];\n\
+            "    shr.u32 %r35, %r72, {sh};\n\
+    shr.u32 %r36, %r70, {sh_top};\n\
+    shr.u32 %r37, %r71, {sh_top};\n\
     and.b32 %r38, %r35, 15;\n\
-    shr.u32 %r36, %r36, 6;\n\
     bfi.b32 %r38, %r36, %r38, 4, 2;\n\
     shr.u32 %r39, %r35, 4;\n\
-    shr.u32 %r37, %r37, 6;\n\
-    bfi.b32 %r39, %r37, %r39, 4, 2;",
-            sub + 8,
-            sub + 4
+    and.b32 %r39, %r39, 15;\n\
+    bfi.b32 %r39, %r37, %r39, 4, 2;"
         );
     }
     s.push_str(
@@ -163,10 +169,12 @@ fn emit_sub_step(s: &mut String, sub: usize, bn128: bool) {
     cvt.rn.f16x2.f32 %r62, %f68, %f68;\n",
     );
 
-    // 3) Vectorized 16B load of packed Q4_K bytes + bit-exact f16x2 dequant + 16B st.v4.b32!
-    let _ = writeln!(s, "    ld.global.v4.b32 {{%r30, %r31, %r32, %r33}}, [%rd9+{q_off}];");
+    // 3) Load shared 16B packed Q4_K bytes ONCE per even/odd pair into %r64..%r67.
+    if !odd {
+        let _ = writeln!(s, "    ld.global.v4.b32 {{%r64, %r65, %r66, %r67}}, [%rd9+{q_off}];");
+    }
     for g4 in 0..2usize {
-        let w0 = 30 + g4 * 2;
+        let w0 = 64 + g4 * 2;
         let w1 = w0 + 1;
         let sm_off = g4 * 16;
         let sh0 = if odd { format!("    shr.u32 %r{w0}, %r{w0}, 4;\n") } else { String::new() };
@@ -285,7 +293,7 @@ fn build_ptx_q4k_f16(bn128: bool) -> String {
 {{
     .reg .pred %p<6>;
     .reg .b16 %h<4>;
-    .reg .b32 %r<64>;
+    .reg .b32 %r<76>;
     .reg .b64 %rd<32>;
     .reg .f32 %f<76>;
 
@@ -413,6 +421,9 @@ SUPER_LOOP:\n\
     @%p1 bra K_DONE;\n\
     ld.global.u16 %h1, [%rd4];\n\
     ld.global.u16 %h2, [%rd4+2];\n\
+    ld.global.b32 %r70, [%rd4+4];\n\
+    ld.global.b32 %r71, [%rd4+8];\n\
+    ld.global.b32 %r72, [%rd4+12];\n\
     cvt.f32.f16 %f65, %h1;\n\
     cvt.f32.f16 %f66, %h2;\n",
     );
@@ -513,43 +524,35 @@ fn emit_sub_step_q6k(s: &mut String, sub: usize, bn128: bool) {
     cvt.rn.f16x2.f32 %r61, %f67, %f67;"
     );
 
-    // 3) Strictly 2B-safe byte loads for ql/qh + exact f16x2 (q_raw|0x6400) - 0x6420 dequant + 16B st.v4.b32!
+    // 3) Vectorized 2B-aligned ld.global.u16 loads for ql/qh (16 loads vs 32 u8) + exact f16x2 dequant.
     for g8 in 0..2usize {
         let sm_off = g8 * 16;
         let out_regs = [43, 44, 45, 46];
         for (pair_i, &out_r) in out_regs.iter().enumerate() {
             let b0 = g8 * 8 + pair_i * 2;
-            let b1 = b0 + 1;
             let ql_s0 = if high_nib { "    shr.u32 %r30, %r30, 4;\n" } else { "" };
-            let ql_s1 = if high_nib { "    shr.u32 %r31, %r31, 4;\n" } else { "" };
             let qh_s0 = if qh_shift > 0 { format!("    shr.u32 %r32, %r32, {qh_shift};\n") } else { String::new() };
-            let qh_s1 = if qh_shift > 0 { format!("    shr.u32 %r33, %r33, {qh_shift};\n") } else { String::new() };
             let _ = writeln!(
                 s,
-                "    ld.global.u8 %r30, [%rd9+{}];\n\
-    ld.global.u8 %r31, [%rd9+{}];\n\
-    ld.global.u8 %r32, [%rd9+{}];\n\
-    ld.global.u8 %r33, [%rd9+{}];\n\
+                "    ld.global.u16 %r30, [%rd9+{}];\n\
+    ld.global.u16 %r32, [%rd9+{}];\n\
 {ql_s0}\
-{ql_s1}\
+    and.b32 %r31, %r30, 0x0F00;\n\
     and.b32 %r30, %r30, 15;\n\
-    and.b32 %r31, %r31, 15;\n\
+    shl.b32 %r31, %r31, 8;\n\
+    or.b32 %r30, %r30, %r31;\n\
 {qh_s0}\
-{qh_s1}\
+    and.b32 %r33, %r32, 0x0300;\n\
     and.b32 %r32, %r32, 3;\n\
-    and.b32 %r33, %r33, 3;\n\
+    shl.b32 %r33, %r33, 12;\n\
     shl.b32 %r32, %r32, 4;\n\
-    shl.b32 %r33, %r33, 4;\n\
+    or.b32 %r32, %r32, %r33;\n\
     or.b32 %r30, %r30, %r32;\n\
-    or.b32 %r31, %r31, %r33;\n\
-    bfi.b32 %r30, %r31, %r30, 16, 16;\n\
     or.b32 %r30, %r30, %r60;\n\
     sub.rn.f16x2 %r30, %r30, %r62;\n\
     mul.rn.f16x2 %r{out_r}, %r30, %r61;",
                 ql_off + b0,
-                ql_off + b1,
                 qh_off + b0,
-                qh_off + b1,
             );
         }
         let _ = writeln!(s, "    st.v4.b32 [%rd26+{sm_off}], {{%r43, %r44, %r45, %r46}};");

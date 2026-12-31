@@ -466,6 +466,133 @@ DONE:
     )
 }
 
+/// PTX for vectorized fused `swiglu_f16(gate, up, out_f16, count)` or `geglu_f16(...)`.
+/// Uses `ld.global.v4.f32`, `rcp.approx.f32`, `cvt.rn.f16.f32`, and `st.global.v2.b32`
+/// (`sm_52`-safe) with a scalar tail for non-multiple-of-4 `count`.
+fn glu_f16_ptx(gelu: bool) -> String {
+    let entry = if gelu { "geglu_f16" } else { "swiglu_f16" };
+    let neg_log2e = f32_hex(-std::f32::consts::LOG2_E);
+    let c3 = f32_hex(0.044_715_f32);
+    let neg_k = f32_hex(-2.0_f32 * (2.0_f32 / std::f32::consts::PI).sqrt() * std::f32::consts::LOG2_E);
+    let act_elem = |g: &str, u: &str, o: &str| {
+        if gelu {
+            format!(
+                "    mul.f32 %ft0, {g}, {g};\n\
+                 mul.f32 %ft0, %ft0, {g};\n\
+                 fma.rn.f32 %ft1, %ft0, {c3}, {g};\n\
+                 mul.f32 %ft1, %ft1, {neg_k};\n\
+                 ex2.approx.f32 %ft2, %ft1;\n\
+                 add.f32 %ft2, %ft2, 0f3F800000;\n\
+                 rcp.approx.f32 %ft2, %ft2;\n\
+                 mul.f32 %ft2, {g}, %ft2;\n\
+                 mul.f32 {o}, %ft2, {u};"
+            )
+        } else {
+            format!(
+                "    mul.f32 %ft0, {g}, {neg_log2e};\n\
+                 ex2.approx.f32 %ft0, %ft0;\n\
+                 add.f32 %ft0, %ft0, 0f3F800000;\n\
+                 rcp.approx.f32 %ft0, %ft0;\n\
+                 mul.f32 %ft0, {g}, %ft0;\n\
+                 mul.f32 {o}, %ft0, {u};"
+            )
+        }
+    };
+    let a0 = act_elem("%fg0", "%fu0", "%fo0");
+    let a1 = act_elem("%fg1", "%fu1", "%fo1");
+    let a2 = act_elem("%fg2", "%fu2", "%fo2");
+    let a3 = act_elem("%fg3", "%fu3", "%fo3");
+    let at = act_elem("%fg0", "%fu0", "%fo0");
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry {entry}(
+    .param .u64 pg,
+    .param .u64 pu,
+    .param .u64 pout,
+    .param .u32 pcount
+)
+{{
+    .reg .pred %p<3>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<7>;
+    .reg .f32 %fg<4>, %fu<4>, %fo<4>, %ft<3>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r4;
+    shl.b32 %r1, %r1, 2;
+    ld.param.u32 %r3, [pcount];
+    setp.ge.u32 %p1, %r1, %r3;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd1, [pg];
+    ld.param.u64 %rd2, [pu];
+    ld.param.u64 %rd3, [pout];
+
+    add.u32 %r5, %r1, 4;
+    setp.gt.u32 %p2, %r5, %r3;
+    @%p2 bra TAIL;
+
+    mul.wide.u32 %rd4, %r1, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd6, %rd2, %rd4;
+    ld.global.v4.f32 {{%fg0, %fg1, %fg2, %fg3}}, [%rd5];
+    ld.global.v4.f32 {{%fu0, %fu1, %fu2, %fu3}}, [%rd6];
+
+{a0}
+{a1}
+{a2}
+{a3}
+
+    cvt.rn.f16.f32 %h0, %fo0;
+    cvt.rn.f16.f32 %h1, %fo1;
+    cvt.rn.f16.f32 %h2, %fo2;
+    cvt.rn.f16.f32 %h3, %fo3;
+    mov.b32 %r6, {{%h0, %h1}};
+    mov.b32 %r7, {{%h2, %h3}};
+    mul.wide.u32 %rd4, %r1, 2;
+    add.u64 %rd5, %rd3, %rd4;
+    st.global.v2.b32 [%rd5], {{%r6, %r7}};
+    bra DONE;
+
+TAIL:
+    setp.ge.u32 %p1, %r1, %r3;
+    @%p1 bra DONE;
+    mul.wide.u32 %rd4, %r1, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd6, %rd2, %rd4;
+    ld.global.f32 %fg0, [%rd5];
+    ld.global.f32 %fu0, [%rd6];
+{at}
+    cvt.rn.f16.f32 %h0, %fo0;
+    mul.wide.u32 %rd4, %r1, 2;
+    add.u64 %rd5, %rd3, %rd4;
+    st.global.u16 [%rd5], %h0;
+    add.u32 %r1, %r1, 1;
+    bra TAIL;
+
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
+/// PTX for vectorized fused `swiglu` writing `f16` directly.
+pub fn ptx_swiglu_f16() -> String {
+    glu_f16_ptx(false)
+}
+
+/// PTX for vectorized fused `geglu` writing `f16` directly.
+pub fn ptx_geglu_f16() -> String {
+    glu_f16_ptx(true)
+}
+
 /// PTX for elementwise residual `add(a, b, out, count)`.
 pub fn ptx_add() -> String {
     r#".version 7.0
@@ -561,6 +688,8 @@ pub struct Ops {
     rope_dpos: *mut c_void,
     swiglu: *mut c_void,
     geglu: *mut c_void,
+    swiglu_f16: *mut c_void,
+    geglu_f16: *mut c_void,
     add: *mut c_void,
     scale: *mut c_void,
 }
@@ -596,6 +725,8 @@ impl Ops {
             rope_dpos: compile(&api, &ptx_rope_dpos(), "rope_dpos")?,
             swiglu: compile(&api, &ptx_swiglu(), "swiglu")?,
             geglu: compile(&api, &ptx_geglu(), "geglu")?,
+            swiglu_f16: compile(&api, &ptx_swiglu_f16(), "swiglu_f16")?,
+            geglu_f16: compile(&api, &ptx_geglu_f16(), "geglu_f16")?,
             add: compile(&api, &ptx_add(), "add")?,
             scale: compile(&api, &ptx_scale(), "scale")?,
             api,
@@ -758,6 +889,38 @@ impl Ops {
         Ok(())
     }
 
+    /// Launches vectorized fused `swiglu_f16` or `geglu_f16`, writing `count` `f16` values directly.
+    ///
+    /// # Safety
+    /// `gate`/`up` must hold at least `count` floats (16-byte aligned for the vectorized fast path);
+    /// `out_f16` must hold at least `count` `f16` values (8-byte aligned).
+    pub unsafe fn launch_glu_f16(
+        &self,
+        stream: &Stream,
+        gelu: bool,
+        gate: DevPtr,
+        up: DevPtr,
+        out_f16: DevPtr,
+        count: u32,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let func = if gelu { self.geglu_f16 } else { self.swiglu_f16 };
+        let (mut gate, mut up, mut out_f16, mut count) = (gate, up, out_f16, count);
+        let mut params: [*mut c_void; 4] = [
+            std::ptr::from_mut(&mut gate).cast(),
+            std::ptr::from_mut(&mut up).cast(),
+            std::ptr::from_mut(&mut out_f16).cast(),
+            std::ptr::from_mut(&mut count).cast(),
+        ];
+        let grid: c_uint = count.div_ceil(4).div_ceil(256).max(1);
+        if (self.api.launch)(func, grid, 1, 1, 256, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("glu_f16 launch failed".into());
+        }
+        Ok(())
+    }
+
     /// Launches residual `add` over `count` floats.
     ///
     /// # Safety
@@ -819,6 +982,11 @@ mod tests {
         check_ptx_common("rope", &ptx_rope());
         check_ptx_common("swiglu", &ptx_swiglu());
         check_ptx_common("geglu", &ptx_geglu());
+        check_ptx_common("swiglu_f16", &ptx_swiglu_f16());
+        check_ptx_common("geglu_f16", &ptx_geglu_f16());
+        for src in [ptx_swiglu_f16(), ptx_geglu_f16()] {
+            assert!(!src.contains("{{") && !src.contains("}}"));
+        }
         check_ptx_common("add", &ptx_add());
         check_ptx_common("scale", &ptx_scale());
     }
@@ -1085,6 +1253,73 @@ mod tests {
                         assert!((oref[i] - ofus[i]).abs() < 1e-5, "out n={n} dim={dim} i={i}: {} vs {}", ofus[i], oref[i]);
                     }
                     pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_glu_f16_matches_f32_and_handles_tails() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        let f16_to_f32 = |h: u16| -> f32 {
+            let s = ((h >> 15) as u32) << 31;
+            let e = ((h >> 10) & 0x1F) as i32;
+            let m = (h & 0x3FF) as u32;
+            if e == 0 {
+                f32::from_bits(s) + (m as f32) * 2f32.powi(-24)
+            } else if e == 31 {
+                f32::from_bits(s | 0x7F80_0000 | (m << 13))
+            } else {
+                f32::from_bits(s | (((e + 112) as u32) << 23) | (m << 13))
+            }
+        };
+        // SAFETY: driver calls on ordinal 0 with valid buffers; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 1 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = Ops::new(api.clone()).unwrap();
+                let mut seed = 9001u64;
+                for gelu in [false, true] {
+                    for count in [1usize, 3, 4, 7, 255, 1025, 8192] {
+                        let g: Vec<f32> = (0..count).map(|_| lcg(&mut seed) * 4.0).collect();
+                        let u: Vec<f32> = (0..count).map(|_| lcg(&mut seed) * 4.0).collect();
+                        let dg = pool.alloc(count * 4).unwrap();
+                        let du = pool.alloc(count * 4).unwrap();
+                        let do_f32 = pool.alloc(count * 4).unwrap();
+                        let do_f16 = pool.alloc(count * 2).unwrap();
+                        stream.htod_async(dg, bytemuck_cast(&g)).unwrap();
+                        stream.htod_async(du, bytemuck_cast(&u)).unwrap();
+                        ops.launch_glu(&stream, gelu, dg, du, do_f32, count as u32).unwrap();
+                        ops.launch_glu_f16(&stream, gelu, dg, du, do_f16, count as u32).unwrap();
+                        let mut got_f32 = vec![0f32; count];
+                        let mut got_f16_bytes = vec![0u8; count * 2];
+                        stream.dtoh_async(bytemuck_cast_mut(&mut got_f32), do_f32).unwrap();
+                        stream.dtoh_async(&mut got_f16_bytes, do_f16).unwrap();
+                        stream.sync().unwrap();
+                        for i in 0..count {
+                            let h = u16::from_le_bytes([got_f16_bytes[i * 2], got_f16_bytes[i * 2 + 1]]);
+                            let got = f16_to_f32(h);
+                            let want = got_f32[i];
+                            let tol = 1e-3 + want.abs() * 2e-3;
+                            assert!((got - want).abs() <= tol, "gelu={gelu} count={count} i={i}: {got} vs {want}");
+                        }
+                        pool.reset();
+                    }
                 }
             }
             let _ = (api.ctx_destroy)(ctx);

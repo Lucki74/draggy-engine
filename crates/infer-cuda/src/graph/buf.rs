@@ -32,6 +32,7 @@ pub struct GraphApi {
     pub stream_sync: unsafe extern "C" fn(*mut c_void) -> Res,
     pub module_load: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> Res,
     pub module_get_function: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> Res,
+    pub func_set_attr: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> Res,
     pub launch: unsafe extern "C" fn(
         *mut c_void,
         c_uint,
@@ -82,6 +83,7 @@ impl GraphApi {
                 stream_sync: sym!(lib, b"cuStreamSynchronize\0"),
                 module_load: sym!(lib, b"cuModuleLoadData\0"),
                 module_get_function: sym!(lib, b"cuModuleGetFunction\0"),
+                func_set_attr: sym!(lib, b"cuFuncSetAttribute\0"),
                 launch: sym!(lib, b"cuLaunchKernel\0"),
                 _lib: lib,
             })
