@@ -34,7 +34,7 @@ Llama 3.2 1B in Q4_K_M gets 0.0013. LFM3 1.7B gets 0.0035. My first try with the
 
 Before the engine replaces llama.cpp for a model, it needs to be about as fast, use less memory and give the first word sooner. That's checked per model and per kind of hardware. Even then, llama.cpp only leaves Draggy if everyone involved agrees.
 
-On my numbers so far, reading a prompt goes faster than llama.cpp at its best setting there, and writing is a tie. [PLAN.md](PLAN.md) has the graphics card results.
+On my numbers so far, reading a prompt goes faster than llama.cpp at its best setting there, and writing is a tie. [REFERENCE.md](REFERENCE.md#graphics-card-speed) has the graphics card results.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/media/speed-dark.svg">

@@ -110,7 +110,7 @@ try {
         $given = Get-Variable $name -ValueOnly
         if ($given) { Set-Variable $name (Resolve-Path -LiteralPath $given).ProviderPath }
     }
-    $text = $PSScriptRoot, (Join-Path $PSScriptRoot '..') | ForEach-Object { Join-Path $_ 'PLAN.md' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $text = $PSScriptRoot, (Join-Path $PSScriptRoot '..') | ForEach-Object { Join-Path $_ 'REFERENCE.md' } | Where-Object { Test-Path $_ } | Select-Object -First 1
 
     # The engine says how much of the file has to be in memory.
     $facts = Invoke-Engine 'The file' @('info', $Model)
