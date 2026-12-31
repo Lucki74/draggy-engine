@@ -458,6 +458,58 @@ fn a_request_in_between_leaves_a_chat_in_the_cache() {
     assert_eq!(cached("user", &chat), (total, total - 1));
 }
 
+// Draggy puts the user's extra llama-server arguments after its own, and llama-server lets the last of two win.
+#[test]
+fn takes_the_extra_arguments_that_llama_server_takes() {
+    let s = Server::start_with(256, "127.0.0.1", |mut c| {
+        c.args(["--jinja", "-b", "1024", "--min-p", "0.5"]);
+        c.args(["-fa", "on", "--flash-attn", "--mmap", "--no-mmap", "--mlock", "--warmup", "--no-warmup", "--no-webui"]);
+        c.args(["-cb", "--cont-batching", "-nocb", "--no-cont-batching", "--cache-ram", "0", "-v", "--verbose"]);
+        c.args(["--temp", "0.5", "--top-k", "7", "--top-p", "0.25", "--repeat-penalty", "1.5"]);
+        c
+    });
+    let params = s.get("/props").1["default_generation_settings"]["params"].clone();
+    for (name, value) in [("min_p", 0.5), ("temperature", 0.5), ("top_k", 7.0), ("top_p", 0.25), ("repeat_penalty", 1.5)] {
+        assert_eq!(params[name].as_f64(), Some(value), "{name}: {params}");
+    }
+
+    let s = Server::start_with(2048, "127.0.0.1", |mut c| {
+        c.args(["--temperature", "1", "-s", "3"]);
+        c
+    });
+    let tosses: Vec<String> = (0..20).map(|_| content(&s.chat("coin", json!({})).1).to_string()).collect();
+    assert!(tosses.iter().all(|t| t == &tosses[0]), "one seed, one reply: {tosses:?}");
+}
+
+#[test]
+fn template_arguments_from_the_command_line_hold_until_a_request_says_otherwise() {
+    let template = "{{ tone }} {% if enable_thinking %}think{% else %}plain{% endif %}";
+    let s = Server::start_model(256, &model_with(template), "127.0.0.1", |mut c| {
+        c.args(["--chat-template-kwargs", r#"{"tone":"calm","enable_thinking":true}"#]);
+        c
+    });
+    let prompt = |mut more: Value| {
+        more["messages"] = json!([{ "role": "user", "content": "hi" }]);
+        s.post("/apply-template", more).1["prompt"].as_str().unwrap().to_string()
+    };
+    assert_eq!(prompt(json!({})), "calm think");
+    assert_eq!(prompt(json!({ "chat_template_kwargs": { "tone": "loud" } })), "loud think");
+    assert_eq!(prompt(json!({ "chat_template_kwargs": { "enable_thinking": false } })), "calm plain");
+    assert_eq!(prompt(json!({ "reasoning_effort": "none" })), "calm plain");
+}
+
+#[test]
+fn values_that_no_request_could_send_are_refused_at_the_start() {
+    let dir = Dir::new();
+    let model = dir.0.join("tiny.gguf");
+    std::fs::write(&model, model_file()).unwrap();
+    for args in [["--repeat-penalty", "0"], ["--temp", "nan"], ["--chat-template-kwargs", "[1]"]] {
+        let out = command(&model, &args).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains(&format!("invalid value '{}'", args[1])), "{args:?}: {said}");
+    }
+}
+
 #[test]
 fn samples_as_asked() {
     let s = Server::start(2048);
