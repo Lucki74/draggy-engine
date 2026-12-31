@@ -24,7 +24,7 @@ pub struct Product<'a> {
 /// bits of a result differ between fewer rows and more.
 pub const PACK_FROM: usize = 3;
 /// The most rows a task takes with panels. It takes fewer where the panels would not fit the cache of a core, and where
-/// there are more threads than such tasks can keep busy.
+/// there are more threads than such tasks of a K-quant can keep busy.
 const PANEL_ROWS: usize = 64;
 const PANEL_BYTES: usize = 384 << 10;
 
@@ -312,9 +312,10 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
     let panel = if packed32.is_some() && n >= PACK_FROM { p.cols / 32 * std::mem::size_of::<packed32::Panel>() } else { panel };
     let step = match PANEL_BYTES.checked_div(panel) {
         Some(panels) => {
-            // Small enough that a fast core has more to take while a slow one is still at its first task.
-            let share = rows / (threads * 4) / PANEL * PANEL;
-            share.clamp(PANEL, (panels * PANEL).clamp(PANEL, PANEL_ROWS))
+            let most = (panels * PANEL).clamp(PANEL, PANEL_ROWS);
+            // Small enough that a fast core has more to take while a slow one is still at its first task. A task with
+            // blocks of 32 first prepares the whole prompt, so more of those would cost more than they save.
+            if kernel.is_some() { (rows / (threads * 4) / PANEL * PANEL).clamp(PANEL, most) } else { most }
         }
         None => (rows / (threads * 4)).clamp(8, 64),
     };
@@ -632,6 +633,23 @@ mod tests {
             assert!(many.1 >= 4 * 24, "{} tasks", many.1);
         }
         assert!(one.2 == few.2 && one.2 == many.2);
+    }
+
+    /// Every task with blocks of 32 prepares the whole prompt again, so smaller tasks made Q4_0 prompts 40 % slower.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn tasks_with_blocks_of_32_stay_large() {
+        let cpu = *Cpu::all().last().expect("there is always one level");
+        let (ty, rows, cols, n) = (GgmlType::Q4_0, 576, 576, 4);
+        let (w, x) = data(ty, rows, cols, n);
+        let fmt = act_format(ty);
+        let mut act = vec![0u8; n * fmt.row_bytes(cols)];
+        quantize(Cpu::all()[0], fmt, &x, &mut act);
+        let mut out = vec![0f32; n * rows];
+        let cut = cut(cpu, 24, Product { ty, cols, weights: &w, act: &act, out: &mut out }, &mut 0);
+        if cut.packed32.is_some() {
+            assert_eq!(cut.step, PANEL_ROWS);
+        }
     }
 
     /// A processor with AVX-VNNI would pass the tests above without the panels too.
