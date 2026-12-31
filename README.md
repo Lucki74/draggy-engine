@@ -51,7 +51,7 @@ cargo build --release -j 4
 ./target/release/draggy-engine chat
 ```
 
-That model is about 0.8 GB. Most of the well-known families load as GGUF: Llama, Mistral, Qwen, Gemma, Phi-3, Granite, MiniCPM, LFM3 and Command R7B. If yours doesn't, you get error `E2101`.
+That model is about 0.8 GB. On Windows, `./start.ps1` in PowerShell 7 builds the engine and opens the chat in one step. Most of the well-known families load as GGUF: Llama, Mistral, Qwen, Gemma, Phi-3, Granite, MiniCPM, LFM3 and Command R7B. If yours doesn't, you get error `E2101`.
 
 There's also a server for your own programs. It speaks the same format as llama.cpp's `llama-server`:
 
@@ -59,7 +59,9 @@ There's also a server for your own programs. It speaks the same format as llama.
 ./target/release/draggy-engine serve -m model.gguf --port 8080 -c 4096
 ```
 
-Everything runs on the CPU unless you say otherwise. `--backend vulkan-graph` moves the whole model to the graphics card for Llama, Qwen 3 and Qwen 3.5. It's new. There are `cuda` and `vulkan` backends too, which only do part of the work on the card and can end up slower than the CPU.
+With a Nomic Embed or ModernBERT embedding model and `--embedding`, the server turns texts into vectors for search by meaning.
+
+Everything runs on the CPU unless you say otherwise. `--backend vulkan-graph` moves the whole model to the graphics card for Llama, Qwen 3 and Qwen 3.5. On an NVIDIA card, `--backend cuda` now does the same for Llama and Qwen 3 models in common formats such as Q4_K_M, if they fit in the card's memory. Both are new. For other models, and always with `--backend vulkan`, only part of the work runs on the card, and that can end up slower than the CPU.
 
 [REFERENCE.md](REFERENCE.md) has every command, model family, backend and setting.
 
