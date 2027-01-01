@@ -4,12 +4,15 @@
 pub mod attention;
 pub mod buf;
 pub mod capture;
+pub mod deltanet;
 pub mod gemv;
+pub mod hyper;
 pub mod matmul;
 pub mod matmul_f16_mma;
 pub mod matmul_mma;
 pub mod matmul_mma_64;
 pub mod matmul_mma_tiled;
+pub mod ngram;
 pub mod ops;
 pub mod timing;
 
