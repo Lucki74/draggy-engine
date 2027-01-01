@@ -7,6 +7,437 @@
 use infer_core::quant::GgmlType;
 use std::fmt::Write;
 
+/// Shared 256-byte-aligned offsets inside the `34,304 B` device IQ lookup table buffer.
+pub const IQ_LUT_OFF_KSIGNS: usize = 0; // [u8; 128]
+pub const IQ_LUT_OFF_KV_IQ4NL: usize = 256; // [i8; 16]
+pub const IQ_LUT_OFF_IQ2XXS: usize = 512; // [u64; 256] (2,048 B)
+pub const IQ_LUT_OFF_IQ2XS: usize = 2_560; // [u64; 512] (4,096 B)
+pub const IQ_LUT_OFF_IQ2S: usize = 6_656; // [u64; 1024] (8,192 B)
+pub const IQ_LUT_OFF_IQ3XXS: usize = 14_848; // [u32; 256] (1,024 B)
+pub const IQ_LUT_OFF_IQ3S: usize = 15_872; // [u32; 512] (2,048 B)
+pub const IQ_LUT_OFF_IQ1S: usize = 17_920; // [u64; 2048] (16,384 B)
+pub const IQ_LUT_BYTES: usize = 34_304;
+
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../infer-core/src/iq_tables.rs"]
+mod iq_tables;
+
+/// Packs all `infer_core::iq_tables` codebooks into a single L2-resident byte buffer.
+pub fn build_iq_lut_bytes() -> Vec<u8> {
+    use iq_tables::*;
+    let mut buf = vec![0u8; IQ_LUT_BYTES];
+    buf[IQ_LUT_OFF_KSIGNS..IQ_LUT_OFF_KSIGNS + KSIGNS_IQ2XS.len()].copy_from_slice(&KSIGNS_IQ2XS);
+    for (i, &v) in KVALUES_IQ4NL.iter().enumerate() {
+        buf[IQ_LUT_OFF_KV_IQ4NL + i] = v as u8;
+    }
+    for (i, &v) in IQ2XXS_GRID.iter().enumerate() {
+        let o = IQ_LUT_OFF_IQ2XXS + i * 8;
+        buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, &v) in IQ2XS_GRID.iter().enumerate() {
+        let o = IQ_LUT_OFF_IQ2XS + i * 8;
+        buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, &v) in IQ2S_GRID.iter().enumerate() {
+        let o = IQ_LUT_OFF_IQ2S + i * 8;
+        buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, &v) in IQ3XXS_GRID.iter().enumerate() {
+        let o = IQ_LUT_OFF_IQ3XXS + i * 4;
+        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, &v) in IQ3S_GRID.iter().enumerate() {
+        let o = IQ_LUT_OFF_IQ3S + i * 4;
+        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, &v) in IQ1S_GRID.iter().enumerate() {
+        let o = IQ_LUT_OFF_IQ1S + i * 8;
+        buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    buf
+}
+
+/// Block geometry `(block_bytes, block_elems)` for all `IQ*` types supported by Wave 10 kernels.
+pub fn iq_geom(ty: GgmlType) -> Option<(usize, usize)> {
+    match ty {
+        GgmlType::Iq4Xs => Some((136, 256)),
+        GgmlType::Iq2Xxs => Some((66, 256)),
+        GgmlType::Iq2Xs => Some((74, 256)),
+        GgmlType::Iq2S => Some((82, 256)),
+        GgmlType::Iq3Xxs => Some((98, 256)),
+        GgmlType::Iq3S => Some((110, 256)),
+        GgmlType::Iq1M => Some((56, 256)),
+        _ => None,
+    }
+}
+
+/// Emits `sm_52`-safe PTX decoding 8 contiguous elements (`%f0..%f7`) for one lane of a 32-lane warp
+/// covering one 256-element `IQ*` super-block.
+///
+/// Expects caller registers:
+/// - `%rd4`: super-block base pointer
+/// - `%rd15`: device IQ LUT pointer (`build_iq_lut_bytes()`)
+/// - `%r7`: `ib = lane >> 2` (`0..7`)
+/// - `%r8`: `l = lane & 3` (`0..3`)
+///
+/// Clobbers: `%p<4>`, `%h<4>`, `%r<32>` (from `%r9` up), `%rd<15>` (from `%rd5` up), `%f<16>`.
+pub fn emit_iq_lane8_dequant(ty: GgmlType) -> Option<String> {
+    let mut s = String::with_capacity(2048);
+    let emit_sign8 = |s: &mut String, sg_r: &str, g_lo: &str, g_hi: &str, db: &str, ndb: &str| {
+        for j in 0..8usize {
+            let g_r = if j < 4 { g_lo } else { g_hi };
+            let sh = (j & 3) * 8;
+            let mask = 1u32 << j;
+            let _ = writeln!(
+                s,
+                "    shr.u32 %r28, {g_r}, {sh};\n\
+    and.b32 %r28, %r28, 255;\n\
+    cvt.rn.f32.u32 %f{j}, %r28;\n\
+    and.b32 %r29, {sg_r}, {mask};\n\
+    setp.ne.u32 %p1, %r29, 0;\n\
+    selp.f32 %f10, {ndb}, {db}, %p1;\n\
+    mul.f32 %f{j}, %f{j}, %f10;"
+            );
+        }
+    };
+    match ty {
+        GgmlType::Iq4Xs => {
+            s.push_str(
+                "    ld.global.u16 %h1, [%rd4];\n\
+    cvt.f32.f16 %f8, %h1;\n\
+    ld.global.u16 %r9, [%rd4+2];\n\
+    shr.u32 %r10, %r7, 1;\n\
+    add.u32 %r10, %r10, 4;\n\
+    cvt.u64.u32 %rd5, %r10;\n\
+    add.u64 %rd5, %rd4, %rd5;\n\
+    ld.global.u8 %r11, [%rd5];\n\
+    and.b32 %r12, %r7, 1;\n\
+    shl.b32 %r12, %r12, 2;\n\
+    shr.u32 %r11, %r11, %r12;\n\
+    and.b32 %r11, %r11, 15;\n\
+    shl.b32 %r13, %r7, 1;\n\
+    shr.u32 %r9, %r9, %r13;\n\
+    and.b32 %r9, %r9, 3;\n\
+    shl.b32 %r9, %r9, 4;\n\
+    or.b32 %r11, %r11, %r9;\n\
+    sub.s32 %r11, %r11, 32;\n\
+    cvt.rn.f32.s32 %f9, %r11;\n\
+    mul.f32 %f8, %f8, %f9;\n\
+    shr.u32 %r14, %r8, 1;\n\
+    and.b32 %r15, %r8, 1;\n\
+    shl.b32 %r16, %r14, 2;\n\
+    shl.b32 %r17, %r7, 4;\n\
+    shl.b32 %r18, %r15, 3;\n\
+    add.u32 %r17, %r17, %r18;\n\
+    add.u32 %r17, %r17, 8;\n\
+    cvt.u64.u32 %rd6, %r17;\n\
+    add.u64 %rd6, %rd4, %rd6;\n\
+    add.u64 %rd7, %rd15, 256;\n",
+            );
+            for j in 0..8usize {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.u8 %r28, [%rd6+{j}];\n\
+    shr.u32 %r28, %r28, %r16;\n\
+    and.b32 %r28, %r28, 15;\n\
+    cvt.u64.u32 %rd8, %r28;\n\
+    add.u64 %rd8, %rd7, %rd8;\n\
+    ld.global.s8 %r29, [%rd8];\n\
+    cvt.rn.f32.s32 %f{j}, %r29;\n\
+    mul.f32 %f{j}, %f{j}, %f8;"
+                );
+            }
+        }
+        GgmlType::Iq2Xxs => {
+            s.push_str(
+                "    ld.global.u16 %h1, [%rd4];\n\
+    cvt.f32.f16 %f8, %h1;\n\
+    shl.b32 %r9, %r7, 3;\n\
+    add.u32 %r9, %r9, 2;\n\
+    cvt.u64.u32 %rd5, %r9;\n\
+    add.u64 %rd5, %rd4, %rd5;\n\
+    ld.global.u16 %r10, [%rd5+4];\n\
+    ld.global.u16 %r11, [%rd5+6];\n\
+    bfi.b32 %r10, %r11, %r10, 16, 16;\n\
+    shr.u32 %r12, %r10, 28;\n\
+    cvt.rn.f32.u32 %f9, %r12;\n\
+    add.f32 %f9, %f9, 0f3F000000;\n\
+    mul.f32 %f9, %f9, 0f3E800000;\n\
+    mul.f32 %f8, %f8, %f9;\n\
+    neg.f32 %f9, %f8;\n\
+    cvt.u64.u32 %rd6, %r8;\n\
+    add.u64 %rd6, %rd5, %rd6;\n\
+    ld.global.u8 %r13, [%rd6];\n\
+    mul.lo.u32 %r14, %r8, 7;\n\
+    shr.u32 %r15, %r10, %r14;\n\
+    and.b32 %r15, %r15, 127;\n\
+    cvt.u64.u32 %rd7, %r15;\n\
+    add.u64 %rd7, %rd15, %rd7;\n\
+    ld.global.u8 %r16, [%rd7];\n\
+    mul.wide.u32 %rd8, %r13, 8;\n\
+    add.u64 %rd8, %rd15, %rd8;\n\
+    add.u64 %rd8, %rd8, 512;\n\
+    ld.global.v2.b32 {%r17, %r18}, [%rd8];\n",
+            );
+            emit_sign8(&mut s, "%r16", "%r17", "%r18", "%f8", "%f9");
+        }
+        GgmlType::Iq2Xs => {
+            s.push_str(
+                "    ld.global.u16 %h1, [%rd4];\n\
+    cvt.f32.f16 %f8, %h1;\n\
+    add.u32 %r9, %r7, 66;\n\
+    cvt.u64.u32 %rd5, %r9;\n\
+    add.u64 %rd5, %rd4, %rd5;\n\
+    ld.global.u8 %r10, [%rd5];\n\
+    shr.u32 %r11, %r8, 1;\n\
+    shl.b32 %r11, %r11, 2;\n\
+    shr.u32 %r10, %r10, %r11;\n\
+    and.b32 %r10, %r10, 15;\n\
+    cvt.rn.f32.u32 %f9, %r10;\n\
+    add.f32 %f9, %f9, 0f3F000000;\n\
+    mul.f32 %f9, %f9, 0f3E800000;\n\
+    mul.f32 %f8, %f8, %f9;\n\
+    neg.f32 %f9, %f8;\n\
+    shl.b32 %r12, %r7, 2;\n\
+    add.u32 %r12, %r12, %r8;\n\
+    shl.b32 %r12, %r12, 1;\n\
+    add.u32 %r12, %r12, 2;\n\
+    cvt.u64.u32 %rd6, %r12;\n\
+    add.u64 %rd6, %rd4, %rd6;\n\
+    ld.global.u16 %r13, [%rd6];\n\
+    and.b32 %r14, %r13, 511;\n\
+    shr.u32 %r15, %r13, 9;\n\
+    cvt.u64.u32 %rd7, %r15;\n\
+    add.u64 %rd7, %rd15, %rd7;\n\
+    ld.global.u8 %r16, [%rd7];\n\
+    mul.wide.u32 %rd8, %r14, 8;\n\
+    add.u64 %rd8, %rd15, %rd8;\n\
+    add.u64 %rd8, %rd8, 2560;\n\
+    ld.global.v2.b32 {%r17, %r18}, [%rd8];\n",
+            );
+            emit_sign8(&mut s, "%r16", "%r17", "%r18", "%f8", "%f9");
+        }
+        GgmlType::Iq2S => {
+            s.push_str(
+                "    ld.global.u16 %h1, [%rd4];\n\
+    cvt.f32.f16 %f8, %h1;\n\
+    add.u32 %r9, %r7, 74;\n\
+    cvt.u64.u32 %rd5, %r9;\n\
+    add.u64 %rd5, %rd4, %rd5;\n\
+    ld.global.u8 %r10, [%rd5];\n\
+    shr.u32 %r11, %r8, 1;\n\
+    shl.b32 %r11, %r11, 2;\n\
+    shr.u32 %r10, %r10, %r11;\n\
+    and.b32 %r10, %r10, 15;\n\
+    cvt.rn.f32.u32 %f9, %r10;\n\
+    add.f32 %f9, %f9, 0f3F000000;\n\
+    mul.f32 %f9, %f9, 0f3E800000;\n\
+    mul.f32 %f8, %f8, %f9;\n\
+    neg.f32 %f9, %f8;\n\
+    add.u32 %r12, %r7, 66;\n\
+    cvt.u64.u32 %rd6, %r12;\n\
+    add.u64 %rd6, %rd4, %rd6;\n\
+    ld.global.u8 %r13, [%rd6];\n\
+    shl.b32 %r14, %r8, 1;\n\
+    sub.u32 %r14, 8, %r14;\n\
+    shl.b32 %r13, %r13, %r14;\n\
+    and.b32 %r13, %r13, 0x300;\n\
+    shl.b32 %r15, %r7, 2;\n\
+    add.u32 %r15, %r15, %r8;\n\
+    add.u32 %r19, %r15, 2;\n\
+    cvt.u64.u32 %rd7, %r19;\n\
+    add.u64 %rd7, %rd4, %rd7;\n\
+    ld.global.u8 %r14, [%rd7];\n\
+    or.b32 %r14, %r14, %r13;\n\
+    add.u32 %r19, %r15, 34;\n\
+    cvt.u64.u32 %rd7, %r19;\n\
+    add.u64 %rd7, %rd4, %rd7;\n\
+    ld.global.u8 %r16, [%rd7];\n\
+    mul.wide.u32 %rd8, %r14, 8;\n\
+    add.u64 %rd8, %rd15, %rd8;\n\
+    add.u64 %rd8, %rd8, 6656;\n\
+    ld.global.v2.b32 {%r17, %r18}, [%rd8];\n",
+            );
+            emit_sign8(&mut s, "%r16", "%r17", "%r18", "%f8", "%f9");
+        }
+        GgmlType::Iq3Xxs => {
+            s.push_str(
+                "    ld.global.u16 %h1, [%rd4];\n\
+    cvt.f32.f16 %f8, %h1;\n\
+    shl.b32 %r9, %r7, 2;\n\
+    add.u32 %r9, %r9, 66;\n\
+    cvt.u64.u32 %rd5, %r9;\n\
+    add.u64 %rd5, %rd4, %rd5;\n\
+    ld.global.u16 %r10, [%rd5];\n\
+    ld.global.u16 %r11, [%rd5+2];\n\
+    bfi.b32 %r10, %r11, %r10, 16, 16;\n\
+    shr.u32 %r12, %r10, 28;\n\
+    cvt.rn.f32.u32 %f9, %r12;\n\
+    add.f32 %f9, %f9, 0f3F000000;\n\
+    mul.f32 %f9, %f9, 0f3F000000;\n\
+    mul.f32 %f8, %f8, %f9;\n\
+    neg.f32 %f9, %f8;\n\
+    mul.lo.u32 %r14, %r8, 7;\n\
+    shr.u32 %r15, %r10, %r14;\n\
+    and.b32 %r15, %r15, 127;\n\
+    cvt.u64.u32 %rd7, %r15;\n\
+    add.u64 %rd7, %rd15, %rd7;\n\
+    ld.global.u8 %r16, [%rd7];\n\
+    shl.b32 %r12, %r7, 3;\n\
+    shl.b32 %r13, %r8, 1;\n\
+    add.u32 %r12, %r12, %r13;\n\
+    add.u32 %r12, %r12, 2;\n\
+    cvt.u64.u32 %rd6, %r12;\n\
+    add.u64 %rd6, %rd4, %rd6;\n\
+    ld.global.u8 %r13, [%rd6];\n\
+    ld.global.u8 %r14, [%rd6+1];\n\
+    mul.wide.u32 %rd8, %r13, 4;\n\
+    add.u64 %rd8, %rd15, %rd8;\n\
+    add.u64 %rd8, %rd8, 14848;\n\
+    ld.global.b32 %r17, [%rd8];\n\
+    mul.wide.u32 %rd8, %r14, 4;\n\
+    add.u64 %rd8, %rd15, %rd8;\n\
+    add.u64 %rd8, %rd8, 14848;\n\
+    ld.global.b32 %r18, [%rd8];\n",
+            );
+            emit_sign8(&mut s, "%r16", "%r17", "%r18", "%f8", "%f9");
+        }
+        GgmlType::Iq3S => {
+            s.push_str(
+                "    ld.global.u16 %h1, [%rd4];\n\
+    cvt.f32.f16 %f8, %h1;\n\
+    shr.u32 %r9, %r7, 1;\n\
+    add.u32 %r9, %r9, 106;\n\
+    cvt.u64.u32 %rd5, %r9;\n\
+    add.u64 %rd5, %rd4, %rd5;\n\
+    ld.global.u8 %r10, [%rd5];\n\
+    and.b32 %r11, %r7, 1;\n\
+    shl.b32 %r11, %r11, 2;\n\
+    shr.u32 %r10, %r10, %r11;\n\
+    and.b32 %r10, %r10, 15;\n\
+    shl.b32 %r10, %r10, 1;\n\
+    add.u32 %r10, %r10, 1;\n\
+    cvt.rn.f32.u32 %f9, %r10;\n\
+    mul.f32 %f8, %f8, %f9;\n\
+    neg.f32 %f9, %f8;\n\
+    add.u32 %r12, %r7, 66;\n\
+    cvt.u64.u32 %rd6, %r12;\n\
+    add.u64 %rd6, %rd4, %rd6;\n\
+    ld.global.u8 %r13, [%rd6];\n\
+    shl.b32 %r14, %r8, 1;\n\
+    sub.u32 %r15, 8, %r14;\n\
+    shl.b32 %r15, %r13, %r15;\n\
+    and.b32 %r15, %r15, 256;\n\
+    sub.u32 %r19, 7, %r14;\n\
+    shl.b32 %r19, %r13, %r19;\n\
+    and.b32 %r19, %r19, 256;\n\
+    shl.b32 %r12, %r7, 3;\n\
+    add.u32 %r12, %r12, %r14;\n\
+    add.u32 %r12, %r12, 2;\n\
+    cvt.u64.u32 %rd6, %r12;\n\
+    add.u64 %rd6, %rd4, %rd6;\n\
+    ld.global.u8 %r13, [%rd6];\n\
+    ld.global.u8 %r14, [%rd6+1];\n\
+    or.b32 %r13, %r13, %r15;\n\
+    or.b32 %r14, %r14, %r19;\n\
+    shl.b32 %r12, %r7, 2;\n\
+    add.u32 %r12, %r12, %r8;\n\
+    add.u32 %r12, %r12, 74;\n\
+    cvt.u64.u32 %rd7, %r12;\n\
+    add.u64 %rd7, %rd4, %rd7;\n\
+    ld.global.u8 %r16, [%rd7];\n\
+    mul.wide.u32 %rd8, %r13, 4;\n\
+    add.u64 %rd8, %rd15, %rd8;\n\
+    add.u64 %rd8, %rd8, 15872;\n\
+    ld.global.b32 %r17, [%rd8];\n\
+    mul.wide.u32 %rd8, %r14, 4;\n\
+    add.u64 %rd8, %rd15, %rd8;\n\
+    add.u64 %rd8, %rd8, 15872;\n\
+    ld.global.b32 %r18, [%rd8];\n",
+            );
+            emit_sign8(&mut s, "%r16", "%r17", "%r18", "%f8", "%f9");
+        }
+        GgmlType::Iq1M => {
+            s.push_str(
+                "    ld.global.u16 %r9, [%rd4+48];\n\
+    ld.global.u16 %r10, [%rd4+50];\n\
+    ld.global.u16 %r11, [%rd4+52];\n\
+    ld.global.u16 %r12, [%rd4+54];\n\
+    shr.u32 %r13, %r9, 12;\n\
+    shr.u32 %r14, %r10, 8;\n\
+    and.b32 %r14, %r14, 0x00F0;\n\
+    shr.u32 %r15, %r11, 4;\n\
+    and.b32 %r15, %r15, 0x0F00;\n\
+    and.b32 %r16, %r12, 0xF000;\n\
+    or.b32 %r13, %r13, %r14;\n\
+    or.b32 %r13, %r13, %r15;\n\
+    or.b32 %r13, %r13, %r16;\n\
+    cvt.u16.u32 %h1, %r13;\n\
+    cvt.f32.f16 %f8, %h1;\n\
+    shr.u32 %r14, %r7, 1;\n\
+    shl.b32 %r14, %r14, 1;\n\
+    add.u32 %r14, %r14, 48;\n\
+    cvt.u64.u32 %rd5, %r14;\n\
+    add.u64 %rd5, %rd4, %rd5;\n\
+    ld.global.u16 %r15, [%rd5];\n\
+    and.b32 %r16, %r7, 1;\n\
+    mul.lo.u32 %r16, %r16, 6;\n\
+    shr.u32 %r15, %r15, %r16;\n\
+    shr.u32 %r16, %r8, 1;\n\
+    mul.lo.u32 %r17, %r16, 3;\n\
+    shr.u32 %r15, %r15, %r17;\n\
+    and.b32 %r15, %r15, 7;\n\
+    shl.b32 %r15, %r15, 1;\n\
+    add.u32 %r15, %r15, 1;\n\
+    cvt.rn.f32.u32 %f9, %r15;\n\
+    mul.f32 %f8, %f8, %f9;\n\
+    shl.b32 %r14, %r7, 1;\n\
+    add.u32 %r14, %r14, %r16;\n\
+    add.u32 %r14, %r14, 32;\n\
+    cvt.u64.u32 %rd6, %r14;\n\
+    add.u64 %rd6, %rd4, %rd6;\n\
+    ld.global.u8 %r15, [%rd6];\n\
+    and.b32 %r16, %r8, 1;\n\
+    setp.eq.u32 %p1, %r16, 0;\n\
+    shl.b32 %r17, %r15, 8;\n\
+    shl.b32 %r18, %r15, 4;\n\
+    selp.b32 %r17, %r17, %r18, %p1;\n\
+    and.b32 %r17, %r17, 0x700;\n\
+    shl.b32 %r14, %r7, 2;\n\
+    add.u32 %r14, %r14, %r8;\n\
+    cvt.u64.u32 %rd7, %r14;\n\
+    add.u64 %rd7, %rd4, %rd7;\n\
+    ld.global.u8 %r18, [%rd7];\n\
+    or.b32 %r18, %r18, %r17;\n\
+    selp.b32 %r19, 8, 128, %p1;\n\
+    and.b32 %r19, %r15, %r19;\n\
+    setp.ne.u32 %p2, %r19, 0;\n\
+    selp.f32 %f9, 0fBE000000, 0f3E000000, %p2;\n\
+    mul.wide.u32 %rd8, %r18, 8;\n\
+    add.u64 %rd8, %rd15, %rd8;\n\
+    add.u64 %rd8, %rd8, 17920;\n",
+            );
+            for j in 0..8usize {
+                let _ = writeln!(
+                    s,
+                    "    ld.global.s8 %r28, [%rd8+{j}];\n\
+    cvt.rn.f32.s32 %f{j}, %r28;\n\
+    add.f32 %f{j}, %f{j}, %f9;\n\
+    mul.f32 %f{j}, %f{j}, %f8;"
+                );
+            }
+        }
+        _ => return None,
+    }
+    Some(s)
+}
+
+/// Returns `true` when `ty` uses the device IQ lookup table buffer.
+pub fn is_iq_lut_type(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Iq4Xs | GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S | GgmlType::Iq3Xxs | GgmlType::Iq3S | GgmlType::Iq1M)
+}
+
 /// Tokens that one warp computes together when there are several.
 pub const TILE: usize = 8;
 

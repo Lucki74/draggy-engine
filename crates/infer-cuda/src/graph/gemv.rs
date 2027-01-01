@@ -23,7 +23,23 @@ fn to_rows_per_cta_2(src: &str) -> String {
 
 /// Returns `true` when `ty` has a vectorized multi-row `n = 1` GEMV kernel.
 pub fn supports(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
+    matches!(
+        ty,
+        GgmlType::Q4_0
+            | GgmlType::Q5_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Q8_0
+            | GgmlType::Bf16
+            | GgmlType::Iq4Xs
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
+            | GgmlType::Iq1M
+    )
 }
 
 /// Branchless `Q4_K` scale/min decode into `(%f4=dl_lo, %f5=ml_lo, %f6=dl_hi, %f7=ml_hi)`.
@@ -2224,16 +2240,294 @@ DONE:
     .to_string()
 }
 
+/// Generates `sm_52`-safe 1-warp/row GEMV (or indexed MoE GEMV with grid `(rows, n_active)`)
+/// for any `IQ*` 256-elem super-block type reusing `ptx::emit_iq_lane8_dequant`.
+pub fn ptx_gemv_iq(ty: GgmlType, moe: bool) -> Option<(String, &'static str)> {
+    use std::fmt::Write as _;
+    let (bs, _) = ptx::iq_geom(ty)?;
+    let body = ptx::emit_iq_lane8_dequant(ty)?;
+    let entry = if moe { "moe_gemv_iq" } else { "gemv_iq" };
+    let params = if moe {
+        r#"    .param .u64 pbase,
+    .param .u64 pexp_bytes,
+    .param .u64 pids,
+    .param .u64 pweights,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols,
+    .param .u64 plut"#
+    } else {
+        r#"    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols,
+    .param .u64 plut"#
+    };
+    let setup = if moe {
+        r#"    mov.u32 %r2, %ctaid.y;          // active slot (0..k-1)
+    ld.param.u64 %rd1, [pbase];
+    ld.param.u64 %rd2, [pexp_bytes];
+    ld.param.u64 %rd3, [pids];
+    mul.wide.u32 %rd4, %r2, 4;
+    add.u64 %rd3, %rd3, %rd4;
+    ld.global.u32 %r3, [%rd3];      // expert_id
+    mul.wide.u32 %rd4, %r3, 1;
+    mad.lo.u64 %rd1, %rd4, %rd2, %rd1; // expert weight base
+    mad.lo.u32 %r5, %r2, %r0, %r1;  // y_idx = slot * rows + row
+    ld.param.u64 %rd16, [pweights];
+    setp.eq.u64 %p3, %rd16, 0;
+    @%p3 mov.f32 %f14, 0f3F800000;
+    @%p3 bra W_DONE;
+    mul.wide.u32 %rd4, %r2, 4;
+    add.u64 %rd16, %rd16, %rd4;
+    ld.global.f32 %f14, [%rd16];
+W_DONE:"#
+    } else {
+        r#"    ld.param.u64 %rd1, [pw];
+    mov.u32 %r5, %r1;               // y_idx = row
+    mov.f32 %f14, 0f3F800000;"#
+    };
+    let mut s = String::with_capacity(body.len() + 2048);
+    let _ = writeln!(
+        s,
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry {entry}(
+{params}
+)
+{{
+    .reg .pred %p<5>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<34>;
+    .reg .b64 %rd<22>;
+    .reg .f32 %f<16>;
+
+    mov.u32 %r1, %ctaid.x;          // row
+    ld.param.u32 %r0, [prows];
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE;
+    ld.param.u32 %r32, [pcols];
+    mov.u32 %r4, %tid.x;            // lane (0..31)
+    shr.u32 %r7, %r4, 2;            // ib (0..7)
+    and.b32 %r8, %r4, 3;            // l (0..3)
+{setup}
+    ld.param.u64 %rd17, [px];
+    ld.param.u64 %rd18, [py];
+    ld.param.u64 %rd15, [plut];
+
+    shr.u32 %r33, %r32, 8;          // n_sb = cols / 256
+    mul.lo.u32 %r30, %r33, {bs};    // row_bytes
+    mul.wide.u32 %rd19, %r1, %r30;
+    add.u64 %rd19, %rd1, %rd19;     // row_ptr
+
+    shl.b32 %r31, %r4, 5;           // lane * 8 * 4B
+    cvt.u64.u32 %rd20, %r31;
+    add.u64 %rd20, %rd17, %rd20;    // x lane ptr
+
+    mov.f32 %f15, 0f00000000;       // acc
+    mov.u32 %r31, 0;                // sb idx
+SB_LOOP:
+    setp.ge.u32 %p0, %r31, %r33;
+    @%p0 bra SB_DONE;
+    mov.u64 %rd4, %rd19;
+{body}
+    ld.global.v4.f32 {{%f8, %f9, %f10, %f11}}, [%rd20];
+    fma.rn.f32 %f15, %f0, %f8, %f15;
+    fma.rn.f32 %f15, %f1, %f9, %f15;
+    fma.rn.f32 %f15, %f2, %f10, %f15;
+    fma.rn.f32 %f15, %f3, %f11, %f15;
+    ld.global.v4.f32 {{%f8, %f9, %f10, %f11}}, [%rd20+16];
+    fma.rn.f32 %f15, %f4, %f8, %f15;
+    fma.rn.f32 %f15, %f5, %f9, %f15;
+    fma.rn.f32 %f15, %f6, %f10, %f15;
+    fma.rn.f32 %f15, %f7, %f11, %f15;
+    add.u64 %rd19, %rd19, {bs};
+    add.u64 %rd20, %rd20, 1024;
+    add.u32 %r31, %r31, 1;
+    bra SB_LOOP;
+SB_DONE:
+    mov.b32 %r28, %f15;
+    shfl.sync.down.b32 %r29, %r28, 16, 31, -1;
+    mov.b32 %f12, %r29;
+    add.f32 %f15, %f15, %f12;
+    mov.b32 %r28, %f15;
+    shfl.sync.down.b32 %r29, %r28, 8, 31, -1;
+    mov.b32 %f12, %r29;
+    add.f32 %f15, %f15, %f12;
+    mov.b32 %r28, %f15;
+    shfl.sync.down.b32 %r29, %r28, 4, 31, -1;
+    mov.b32 %f12, %r29;
+    add.f32 %f15, %f15, %f12;
+    mov.b32 %r28, %f15;
+    shfl.sync.down.b32 %r29, %r28, 2, 31, -1;
+    mov.b32 %f12, %r29;
+    add.f32 %f15, %f15, %f12;
+    mov.b32 %r28, %f15;
+    shfl.sync.down.b32 %r29, %r28, 1, 31, -1;
+    mov.b32 %f12, %r29;
+    add.f32 %f15, %f15, %f12;
+    setp.eq.u32 %p0, %r4, 0;
+    @!%p0 bra DONE;
+    mul.f32 %f15, %f15, %f14;
+    mul.wide.u32 %rd21, %r5, 4;
+    add.u64 %rd21, %rd18, %rd21;
+    st.global.f32 [%rd21], %f15;
+DONE:
+    ret;
+}}"#
+    );
+    Some((s, entry))
+}
+
+/// Generates `sm_52`-safe 1-warp/row GEMV (or indexed MoE GEMV) for `BF16` weights.
+pub fn ptx_gemv_bf16(moe: bool) -> (String, &'static str) {
+    let entry = if moe { "moe_gemv_bf16" } else { "gemv_bf16" };
+    let params = if moe {
+        r#"    .param .u64 pbase,
+    .param .u64 pexp_bytes,
+    .param .u64 pids,
+    .param .u64 pweights,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols"#
+    } else {
+        r#"    .param .u64 pw,
+    .param .u64 px,
+    .param .u64 py,
+    .param .u32 prows,
+    .param .u32 pcols"#
+    };
+    let setup = if moe {
+        r#"    mov.u32 %r2, %ctaid.y;
+    ld.param.u64 %rd1, [pbase];
+    ld.param.u64 %rd2, [pexp_bytes];
+    ld.param.u64 %rd3, [pids];
+    mul.wide.u32 %rd4, %r2, 4;
+    add.u64 %rd3, %rd3, %rd4;
+    ld.global.u32 %r3, [%rd3];
+    mul.wide.u32 %rd4, %r3, 1;
+    mad.lo.u64 %rd1, %rd4, %rd2, %rd1;
+    mad.lo.u32 %r5, %r2, %r0, %r1;
+    ld.param.u64 %rd5, [pweights];
+    setp.eq.u64 %p1, %rd5, 0;
+    @%p1 mov.f32 %f4, 0f3F800000;
+    @%p1 bra BW_DONE;
+    mul.wide.u32 %rd4, %r2, 4;
+    add.u64 %rd5, %rd5, %rd4;
+    ld.global.f32 %f4, [%rd5];
+BW_DONE:"#
+    } else {
+        r#"    ld.param.u64 %rd1, [pw];
+    mov.u32 %r5, %r1;
+    mov.f32 %f4, 0f3F800000;"#
+    };
+    let s = format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry {entry}(
+{params}
+)
+{{
+    .reg .pred %p<3>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    ld.param.u32 %r0, [prows];
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE;
+    ld.param.u32 %r6, [pcols];
+    mov.u32 %r4, %tid.x;
+{setup}
+    ld.param.u64 %rd6, [px];
+    ld.param.u64 %rd7, [py];
+    mul.wide.u32 %rd8, %r1, %r6;
+    shl.b64 %rd8, %rd8, 1;
+    add.u64 %rd8, %rd1, %rd8;
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r7, %r4;
+BLOOP:
+    setp.ge.u32 %p0, %r7, %r6;
+    @%p0 bra BDONE;
+    mul.wide.u32 %rd9, %r7, 2;
+    add.u64 %rd9, %rd8, %rd9;
+    ld.global.u16 %r8, [%rd9];
+    shl.b32 %r8, %r8, 16;
+    mov.b32 %f1, %r8;
+    mul.wide.u32 %rd9, %r7, 4;
+    add.u64 %rd9, %rd6, %rd9;
+    ld.global.f32 %f2, [%rd9];
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u32 %r7, %r7, 32;
+    bra BLOOP;
+BDONE:
+    mov.b32 %r8, %f0;
+    shfl.sync.down.b32 %r9, %r8, 16, 31, -1;
+    mov.b32 %f1, %r9;
+    add.f32 %f0, %f0, %f1;
+    mov.b32 %r8, %f0;
+    shfl.sync.down.b32 %r9, %r8, 8, 31, -1;
+    mov.b32 %f1, %r9;
+    add.f32 %f0, %f0, %f1;
+    mov.b32 %r8, %f0;
+    shfl.sync.down.b32 %r9, %r8, 4, 31, -1;
+    mov.b32 %f1, %r9;
+    add.f32 %f0, %f0, %f1;
+    mov.b32 %r8, %f0;
+    shfl.sync.down.b32 %r9, %r8, 2, 31, -1;
+    mov.b32 %f1, %r9;
+    add.f32 %f0, %f0, %f1;
+    mov.b32 %r8, %f0;
+    shfl.sync.down.b32 %r9, %r8, 1, 31, -1;
+    mov.b32 %f1, %r9;
+    add.f32 %f0, %f0, %f1;
+    setp.eq.u32 %p0, %r4, 0;
+    @!%p0 bra DONE;
+    mul.f32 %f0, %f0, %f4;
+    mul.wide.u32 %rd9, %r5, 4;
+    add.u64 %rd9, %rd7, %rd9;
+    st.global.f32 [%rd9], %f0;
+DONE:
+    ret;
+}}"#
+    );
+    (s, entry)
+}
+
 /// Lazily compiles and launches multi-row `n = 1` GEMV kernels.
 pub struct GemvFast {
     api: Arc<GraphApi>,
+    iq_lut: Mutex<Option<DevPtr>>,
     funcs: Mutex<HashMap<(GgmlType, u32), *mut c_void>>,
     funcs_add: Mutex<HashMap<(GgmlType, u32), *mut c_void>>,
     funcs_add_norm: Mutex<HashMap<(GgmlType, u32), *mut c_void>>,
+    moe_funcs: Mutex<HashMap<GgmlType, *mut c_void>>,
     gate_up_fn: Mutex<Option<*mut c_void>>,
     qkv_fn: Mutex<Option<*mut c_void>>,
     gate_up_q8_fn: Mutex<Option<*mut c_void>>,
     qkv_q8_fn: Mutex<Option<*mut c_void>>,
+}
+
+impl Drop for GemvFast {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.iq_lut.lock() {
+            if let Some(ptr) = g.take() {
+                // SAFETY: `ptr` came from `cuMemAlloc_v2` on this context.
+                unsafe {
+                    let _ = (self.api.mem_free)(ptr);
+                }
+                infer_core::hardware::device_gave(ptx::IQ_LUT_BYTES as u64);
+            }
+        }
+    }
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -2258,14 +2552,115 @@ impl GemvFast {
     pub fn new(api: Arc<GraphApi>) -> GemvFast {
         GemvFast {
             api,
+            iq_lut: Mutex::new(None),
             funcs: Mutex::new(HashMap::new()),
             funcs_add: Mutex::new(HashMap::new()),
             funcs_add_norm: Mutex::new(HashMap::new()),
+            moe_funcs: Mutex::new(HashMap::new()),
             gate_up_fn: Mutex::new(None),
             qkv_fn: Mutex::new(None),
             gate_up_q8_fn: Mutex::new(None),
             qkv_q8_fn: Mutex::new(None),
         }
+    }
+
+    unsafe fn ensure_iq_lut(&self) -> Result<DevPtr, String> {
+        let mut g = self.iq_lut.lock().map_err(|_| "gemv iq_lut poisoned".to_string())?;
+        if let Some(p) = *g {
+            return Ok(p);
+        }
+        let bytes = ptx::build_iq_lut_bytes();
+        let mut p: DevPtr = 0;
+        if (self.api.mem_alloc)(&mut p, bytes.len()) != 0 {
+            return Err(format!("cuMemAlloc_v2({}) failed for IQ LUT", bytes.len()));
+        }
+        if (self.api.htod)(p, bytes.as_ptr().cast(), bytes.len()) != 0 {
+            let _ = (self.api.mem_free)(p);
+            return Err("cuMemcpyHtoD failed for IQ LUT".into());
+        }
+        infer_core::hardware::device_took(bytes.len() as u64);
+        *g = Some(p);
+        Ok(p)
+    }
+
+    /// Launches indexed MoE GEMV over `n_active` experts in a single kernel launch (grid `(rows, n_active)`).
+    /// Supports all `IQ*` types (`cols % 256 == 0`) and `BF16`.
+    /// `active_weights == 0` skips scaling.
+    ///
+    /// # Safety
+    /// All device pointers must be valid and sized for the active expert indices and `rows`/`cols`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_moe_gemv(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        experts_base: DevPtr,
+        expert_bytes: u64,
+        active_ids: DevPtr,
+        active_weights: DevPtr,
+        x: DevPtr,
+        out: DevPtr,
+        rows: usize,
+        cols: usize,
+        n_active: usize,
+    ) -> Result<(), String> {
+        if rows == 0 || n_active == 0 {
+            return Ok(());
+        }
+        let is_iq = ptx::is_iq_lut_type(ty);
+        if is_iq && !cols.is_multiple_of(256) {
+            return Err(format!("IQ MoE GEMV requires cols % 256 == 0, got {cols}"));
+        }
+        let func = {
+            let mut map = self.moe_funcs.lock().map_err(|_| "gemv moe cache poisoned".to_string())?;
+            if let Some(&f) = map.get(&ty) {
+                f
+            } else {
+                let (src, entry) = if is_iq {
+                    ptx_gemv_iq(ty, true).ok_or_else(|| format!("no MoE GEMV PTX for {ty:?}"))?
+                } else if matches!(ty, GgmlType::Bf16) {
+                    ptx_gemv_bf16(true)
+                } else {
+                    return Err(format!("no MoE GEMV kernel for {ty:?}"));
+                };
+                let f = load_entry(&self.api, &src, entry)?;
+                map.insert(ty, f);
+                f
+            }
+        };
+        let (mut bp, mut eb, mut ip, mut wp, mut xp, mut op) = (experts_base, expert_bytes, active_ids, active_weights, x, out);
+        let (mut rows_u, mut cols_u) = (rows as u32, cols as u32);
+        let rc = if is_iq {
+            let mut lp = self.ensure_iq_lut()?;
+            let mut params: [*mut c_void; 9] = [
+                std::ptr::from_mut(&mut bp).cast(),
+                std::ptr::from_mut(&mut eb).cast(),
+                std::ptr::from_mut(&mut ip).cast(),
+                std::ptr::from_mut(&mut wp).cast(),
+                std::ptr::from_mut(&mut xp).cast(),
+                std::ptr::from_mut(&mut op).cast(),
+                std::ptr::from_mut(&mut rows_u).cast(),
+                std::ptr::from_mut(&mut cols_u).cast(),
+                std::ptr::from_mut(&mut lp).cast(),
+            ];
+            (self.api.launch)(func, rows as u32, n_active as u32, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut())
+        } else {
+            let mut params: [*mut c_void; 8] = [
+                std::ptr::from_mut(&mut bp).cast(),
+                std::ptr::from_mut(&mut eb).cast(),
+                std::ptr::from_mut(&mut ip).cast(),
+                std::ptr::from_mut(&mut wp).cast(),
+                std::ptr::from_mut(&mut xp).cast(),
+                std::ptr::from_mut(&mut op).cast(),
+                std::ptr::from_mut(&mut rows_u).cast(),
+                std::ptr::from_mut(&mut cols_u).cast(),
+            ];
+            (self.api.launch)(func, rows as u32, n_active as u32, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut())
+        };
+        if rc != 0 {
+            return Err(format!("moe_gemv launch failed for {ty:?}"));
+        }
+        Ok(())
     }
 
     /// Launches `y[r] = dot(w[r, :], x[:])` for `n = 1` decode token.
@@ -2284,6 +2679,63 @@ impl GemvFast {
         cols: usize,
     ) -> Result<(), String> {
         if rows == 0 {
+            return Ok(());
+        }
+        if ptx::is_iq_lut_type(ty) {
+            if !cols.is_multiple_of(256) {
+                return Err(format!("cols {cols} not divisible by 256 for {ty:?}"));
+            }
+            let func = {
+                let mut map = self.funcs.lock().map_err(|_| "gemv cache poisoned".to_string())?;
+                if let Some(&f) = map.get(&(ty, 1)) {
+                    f
+                } else {
+                    let (src, entry) = ptx_gemv_iq(ty, false).ok_or_else(|| format!("no GemvFast IQ PTX for {ty:?}"))?;
+                    let f = load_entry(&self.api, &src, entry)?;
+                    map.insert((ty, 1), f);
+                    f
+                }
+            };
+            let mut lp = self.ensure_iq_lut()?;
+            let (mut w_ptr, mut x_ptr, mut y_ptr) = (w, x, y);
+            let (mut rows_u, mut cols_u) = (rows as u32, cols as u32);
+            let mut params: [*mut c_void; 6] = [
+                std::ptr::from_mut(&mut w_ptr).cast(),
+                std::ptr::from_mut(&mut x_ptr).cast(),
+                std::ptr::from_mut(&mut y_ptr).cast(),
+                std::ptr::from_mut(&mut rows_u).cast(),
+                std::ptr::from_mut(&mut cols_u).cast(),
+                std::ptr::from_mut(&mut lp).cast(),
+            ];
+            if (self.api.launch)(func, rows as u32, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+                return Err(format!("gemv_iq launch failed for {ty:?}"));
+            }
+            return Ok(());
+        }
+        if matches!(ty, GgmlType::Bf16) {
+            let func = {
+                let mut map = self.funcs.lock().map_err(|_| "gemv cache poisoned".to_string())?;
+                if let Some(&f) = map.get(&(ty, 1)) {
+                    f
+                } else {
+                    let (src, entry) = ptx_gemv_bf16(false);
+                    let f = load_entry(&self.api, &src, entry)?;
+                    map.insert((ty, 1), f);
+                    f
+                }
+            };
+            let (mut w_ptr, mut x_ptr, mut y_ptr) = (w, x, y);
+            let (mut rows_u, mut cols_u) = (rows as u32, cols as u32);
+            let mut params: [*mut c_void; 5] = [
+                std::ptr::from_mut(&mut w_ptr).cast(),
+                std::ptr::from_mut(&mut x_ptr).cast(),
+                std::ptr::from_mut(&mut y_ptr).cast(),
+                std::ptr::from_mut(&mut rows_u).cast(),
+                std::ptr::from_mut(&mut cols_u).cast(),
+            ];
+            if (self.api.launch)(func, rows as u32, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+                return Err("gemv_bf16 launch failed".into());
+            }
             return Ok(());
         }
         let k = ptx::kernel(ty).ok_or_else(|| format!("unsupported weight type {ty:?}"))?;
@@ -3436,6 +3888,160 @@ mod tests {
                             "bench 16x Q4K wo_add+rmsnorm 2048x2048: sep {sep_ms:.4} ms -> fused {fus_ms:.4} ms ({:.2}x)",
                             sep_ms / fus_ms
                         );
+                    }
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_iq_gemv_and_moe_match_cpu() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0; pool/stream dropped before ctx destroy.
+        unsafe {
+            assert_eq!((api.init)(0), 0);
+            let mut dev = 0;
+            assert_eq!((api.device_get)(&mut dev, 0), 0);
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 64 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let gemv = GemvFast::new(api.clone());
+                let mut seed = 0xABCD_1234u64;
+                let mut next = || -> u32 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (seed >> 33) as u32
+                };
+                for ty in [
+                    GgmlType::Iq4Xs,
+                    GgmlType::Iq2Xxs,
+                    GgmlType::Iq2Xs,
+                    GgmlType::Iq2S,
+                    GgmlType::Iq3Xxs,
+                    GgmlType::Iq3S,
+                    GgmlType::Iq1M,
+                    GgmlType::Bf16,
+                ] {
+                    let (bs, be) = if matches!(ty, GgmlType::Bf16) { (2usize, 1usize) } else { ptx::iq_geom(ty).unwrap() };
+                    for cols in [256usize, 512, 2048] {
+                        let rows = 13usize;
+                        let rb = (cols / be) * bs;
+                        let mut w: Vec<u8> = (0..rows * rb).map(|_| next() as u8).collect();
+                        w[0..rb].fill(0); // all-zero edge row
+                        for r in 1..rows {
+                            if matches!(ty, GgmlType::Bf16) {
+                                for c in 0..cols {
+                                    let bf = 0x3C00u16 + (next() % 0x0400) as u16;
+                                    let sgn = ((next() & 1) as u16) << 15;
+                                    let at = r * rb + c * 2;
+                                    w[at..at + 2].copy_from_slice(&(bf | sgn).to_le_bytes());
+                                }
+                            } else {
+                                for b in 0..cols / be {
+                                    let at = r * rb + b * bs;
+                                    if matches!(ty, GgmlType::Iq1M) {
+                                        for (i, nib) in [0x0000u16, 0x0000, 0x8000, 0x3000].into_iter().enumerate() {
+                                            let o = at + 48 + i * 2;
+                                            let cur = u16::from_le_bytes([w[o], w[o + 1]]) & 0x0FFF;
+                                            w[o..o + 2].copy_from_slice(&(cur | nib).to_le_bytes());
+                                        }
+                                    } else {
+                                        let h = 0x2800u16 + (next() % 0x0600) as u16;
+                                        w[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                        let x: Vec<f32> = (0..cols).map(|_| (next() % 2000) as f32 / 1000.0 - 1.0).collect();
+                        let dw = pool.alloc(w.len()).unwrap();
+                        let dx = pool.alloc(x.len() * 4).unwrap();
+                        let dy = pool.alloc(rows * 4).unwrap();
+                        let xb = std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), x.len() * 4);
+                        stream.htod_async(dw, &w).unwrap();
+                        stream.htod_async(dx, xb).unwrap();
+                        gemv.launch(&stream, ty, dw, dx, dy, rows, cols).unwrap();
+                        let mut got = vec![0f32; rows];
+                        let gb = std::slice::from_raw_parts_mut(got.as_mut_ptr().cast::<u8>(), rows * 4);
+                        stream.dtoh_async(gb, dy).unwrap();
+                        stream.sync().unwrap();
+                        let mut wf = vec![0f32; cols];
+                        for r in 0..rows {
+                            dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut wf);
+                            let want: f64 = wf.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
+                            let tol = 5e-4 * (1.0 + want.abs());
+                            assert!((got[r] as f64 - want).abs() <= tol, "gemv {ty:?} cols={cols} r={r}: got={} want={want}", got[r]);
+                        }
+                        pool.reset();
+                    }
+                    // Indexed MoE GEMV test (12 experts, k=8 active, with and without scaling weights).
+                    let (n_exp, k_act, rows, cols) = (12usize, 8usize, 9usize, 256usize);
+                    let rb = (cols / be) * bs;
+                    let exp_bytes = rows * rb;
+                    let mut w: Vec<u8> = (0..n_exp * exp_bytes).map(|_| next() as u8).collect();
+                    for e in 0..n_exp {
+                        for r in 0..rows {
+                            if matches!(ty, GgmlType::Bf16) {
+                                for c in 0..cols {
+                                    let bf = 0x3C00u16 + (next() % 0x0400) as u16;
+                                    let at = e * exp_bytes + r * rb + c * 2;
+                                    w[at..at + 2].copy_from_slice(&bf.to_le_bytes());
+                                }
+                            } else {
+                                let at = e * exp_bytes + r * rb;
+                                if matches!(ty, GgmlType::Iq1M) {
+                                    for (i, nib) in [0x0000u16, 0x0000, 0x8000, 0x3000].into_iter().enumerate() {
+                                        let o = at + 48 + i * 2;
+                                        let cur = u16::from_le_bytes([w[o], w[o + 1]]) & 0x0FFF;
+                                        w[o..o + 2].copy_from_slice(&(cur | nib).to_le_bytes());
+                                    }
+                                } else {
+                                    let h = 0x2800u16 + (next() % 0x0600) as u16;
+                                    w[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                    let ids: [u32; 8] = [11, 0, 5, 3, 9, 2, 7, 1];
+                    let ws: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 0.1, 0.3, 0.6, 0.9];
+                    let x: Vec<f32> = (0..cols).map(|_| (next() % 2000) as f32 / 1000.0 - 1.0).collect();
+                    let dw = pool.alloc(w.len()).unwrap();
+                    let dids = pool.alloc(k_act * 4).unwrap();
+                    let dws = pool.alloc(k_act * 4).unwrap();
+                    let dx = pool.alloc(cols * 4).unwrap();
+                    let dout = pool.alloc(k_act * rows * 4).unwrap();
+                    stream.htod_async(dw, &w).unwrap();
+                    stream.htod_async(dids, std::slice::from_raw_parts(ids.as_ptr().cast(), k_act * 4)).unwrap();
+                    stream.htod_async(dws, std::slice::from_raw_parts(ws.as_ptr().cast(), k_act * 4)).unwrap();
+                    stream.htod_async(dx, std::slice::from_raw_parts(x.as_ptr().cast(), cols * 4)).unwrap();
+                    for use_w in [false, true] {
+                        let wptr = if use_w { dws } else { 0 };
+                        gemv.launch_moe_gemv(&stream, ty, dw, exp_bytes as u64, dids, wptr, dx, dout, rows, cols, k_act).unwrap();
+                        let mut got = vec![0f32; k_act * rows];
+                        let gb = std::slice::from_raw_parts_mut(got.as_mut_ptr().cast::<u8>(), k_act * rows * 4);
+                        stream.dtoh_async(gb, dout).unwrap();
+                        stream.sync().unwrap();
+                        let mut wf = vec![0f32; cols];
+                        for (slot, &eid) in ids.iter().enumerate() {
+                            let scale = if use_w { ws[slot] as f64 } else { 1.0 };
+                            for r in 0..rows {
+                                let base = eid as usize * exp_bytes + r * rb;
+                                dequantize_row(ty, &w[base..base + rb], &mut wf);
+                                let want = wf.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * scale;
+                                let tol = 5e-4 * (1.0 + want.abs());
+                                assert!(
+                                    (got[slot * rows + r] as f64 - want).abs() <= tol,
+                                    "moe_gemv {ty:?} use_w={use_w} slot={slot} r={r}: got={} want={want}",
+                                    got[slot * rows + r]
+                                );
+                            }
+                        }
                     }
                     pool.reset();
                 }
