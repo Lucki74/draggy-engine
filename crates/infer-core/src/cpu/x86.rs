@@ -423,8 +423,8 @@ unsafe fn scale_iq3s(w: *const u8, i: usize) -> i16 {
     1 + 2 * i16::from(*w.add(106 + i / 2) >> (i % 2 * 4) & 15)
 }
 
-/// For the seven sign bits of eight IQ3_XXS weights, a byte per weight: -1 where negative and 1 elsewhere.
-static SIGNS_IQ3XXS: [u64; 128] = {
+/// For the seven sign bits of eight weights, a byte per weight: -1 where negative and 1 elsewhere.
+static SIGNS_BY_SEVEN: [u64; 128] = {
     let mut table = [0; 128];
     let mut i = 0;
     while i < 128 {
@@ -463,7 +463,7 @@ pub unsafe fn dot_iq3<const SMALL: bool>(w: *const u8, a: *const u8, blocks: usi
                 (sizes_iq3s(w, j), _mm256_or_si256(negative, _mm256_set1_epi8(1)), scale_iq3s(w, j))
             } else {
                 let aux = (w.add(66 + j * 4) as *const u32).read_unaligned();
-                let at = |l: usize| SIGNS_IQ3XXS[(aux >> (7 * l) & 127) as usize] as i64;
+                let at = |l: usize| SIGNS_BY_SEVEN[(aux >> (7 * l) & 127) as usize] as i64;
                 (sizes_iq3xxs(w, j), _mm256_setr_epi64x(at(0), at(1), at(2), at(3)), 1 + 2 * (aux >> 28) as i16)
             };
             let v = _mm256_loadu_si256(a.add(4 + j * 32) as *const __m256i);
@@ -524,6 +524,63 @@ pub unsafe fn unpack_iq2xxs(w: *const u8, b: &mut Block) {
     iq_scales(b, scales, half_at(w) * 0.125);
 }
 
+/// The sizes of the 32 weights that four places in the IQ2_XS table stand for.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sizes_iq2xs(places: [u16; 4]) -> __m256i {
+    let at = |l: usize| IQ2XS_GRID[(places[l] & 511) as usize] as i64;
+    _mm256_setr_epi64x(at(0), at(1), at(2), at(3))
+}
+
+/// As `sizes_iq2xs` for IQ2_S, whose places have two high bits in a byte of their own.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sizes_iq2s(w: *const u8, i: usize) -> __m256i {
+    let high = u32::from(*w.add(66 + i));
+    let at = |l: usize| IQ2S_GRID[*w.add(2 + i * 4 + l) as usize | (high << (8 - 2 * l) & 0x300) as usize] as i64;
+    _mm256_setr_epi64x(at(0), at(1), at(2), at(3))
+}
+
+/// The two scales in a byte of an IQ2 block, each for 16 weights.
+#[inline(always)]
+fn scales_iq2(byte: u8) -> (i16, i16) {
+    (1 + 2 * i16::from(byte & 15), 1 + 2 * i16::from(byte >> 4))
+}
+
+/// A row of IQ2_XS weights, or of IQ2_S weights when `SMALL`, times one activation row, as `dot_iq3` does it.
+///
+/// # Safety
+/// Needs AVX2, FMA and F16C. `w` and `a` hold `blocks` weight and Q8_K blocks.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_iq2<const SMALL: bool>(w: *const u8, a: *const u8, blocks: usize) -> f32 {
+    let size = if SMALL { 82 } else { 74 };
+    let mut total = _mm256_setzero_ps();
+    for i in 0..blocks {
+        let (w, a) = (w.add(i * size), a.add(i * 292));
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1024) as *const i8);
+        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(1088) as *const i8);
+        let mut acc = _mm256_setzero_si256();
+        for j in 0..8 {
+            let (sizes, signs, byte) = if SMALL {
+                let negative = minus_of((w.add(34 + j * 4) as *const u32).read_unaligned());
+                (sizes_iq2s(w, j), _mm256_or_si256(negative, _mm256_set1_epi8(1)), *w.add(74 + j))
+            } else {
+                let places: [u16; 4] = (w.add(2 + j * 8) as *const [u16; 4]).read_unaligned();
+                let at = |l: usize| SIGNS_BY_SEVEN[(places[l] >> 9) as usize] as i64;
+                (sizes_iq2xs(places), _mm256_setr_epi64x(at(0), at(1), at(2), at(3)), *w.add(66 + j))
+            };
+            let (low, high) = scales_iq2(byte);
+            let scale = _mm256_set_m128i(_mm_set1_epi16(high), _mm_set1_epi16(low));
+            let v = _mm256_loadu_si256(a.add(4 + j * 32) as *const __m256i);
+            let pairs = _mm256_maddubs_epi16(sizes, _mm256_sign_epi8(v, signs));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, scale));
+        }
+        let d = (a as *const f32).read_unaligned() * half_at(w) * 0.125;
+        total = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(acc), total);
+    }
+    sum(total)
+}
+
 /// # Safety
 /// Needs AVX2 and F16C. `w` holds an IQ2_XS block of 74 bytes.
 #[inline]
@@ -532,12 +589,10 @@ pub unsafe fn unpack_iq2xs(w: *const u8, b: &mut Block) {
     let q = b.q.0.as_mut_ptr() as *mut __m256i;
     let mut scales = [0; 16];
     for i in 0..8 {
-        let v: [u16; 4] = (w.add(2 + i * 8) as *const [u16; 4]).read_unaligned();
-        let at = |l: usize| IQ2XS_GRID[(v[l] & 511) as usize] as i64;
-        let signs = u32::from_le_bytes(v.map(|v| KSIGNS_IQ2XS[(v >> 9) as usize]));
-        store_signed(q.add(i), _mm256_setr_epi64x(at(0), at(1), at(2), at(3)), signs);
-        let s = i16::from(*w.add(66 + i));
-        (scales[i * 2], scales[i * 2 + 1]) = (1 + 2 * (s & 15), 1 + 2 * (s >> 4));
+        let places: [u16; 4] = (w.add(2 + i * 8) as *const [u16; 4]).read_unaligned();
+        let signs = u32::from_le_bytes(places.map(|v| KSIGNS_IQ2XS[(v >> 9) as usize]));
+        store_signed(q.add(i), sizes_iq2xs(places), signs);
+        (scales[i * 2], scales[i * 2 + 1]) = scales_iq2(*w.add(66 + i));
     }
     iq_scales(b, scales, half_at(w) * 0.125);
 }
@@ -550,13 +605,8 @@ pub unsafe fn unpack_iq2s(w: *const u8, b: &mut Block) {
     let q = b.q.0.as_mut_ptr() as *mut __m256i;
     let mut scales = [0; 16];
     for i in 0..8 {
-        // The two high bits of the four places in the table.
-        let high = u32::from(*w.add(66 + i));
-        let at = |l: usize| IQ2S_GRID[*w.add(2 + i * 4 + l) as usize | (high << (8 - 2 * l) & 0x300) as usize] as i64;
-        let v = _mm256_setr_epi64x(at(0), at(1), at(2), at(3));
-        store_signed(q.add(i), v, (w.add(34 + i * 4) as *const u32).read_unaligned());
-        let s = i16::from(*w.add(74 + i));
-        (scales[i * 2], scales[i * 2 + 1]) = (1 + 2 * (s & 15), 1 + 2 * (s >> 4));
+        store_signed(q.add(i), sizes_iq2s(w, i), (w.add(34 + i * 4) as *const u32).read_unaligned());
+        (scales[i * 2], scales[i * 2 + 1]) = scales_iq2(*w.add(74 + i));
     }
     iq_scales(b, scales, half_at(w) * 0.125);
 }
@@ -689,8 +739,6 @@ dot!(dot_q3k, unpack_q3k, 110);
 dot!(dot_q6k, unpack_q6k, 210);
 dot!(dot_q2k, unpack_q2k, 84);
 dot!(dot_iq2xxs, unpack_iq2xxs, 66);
-dot!(dot_iq2xs, unpack_iq2xs, 74);
-dot!(dot_iq2s, unpack_iq2s, 82);
 
 /// The same with 512-bit registers.
 macro_rules! dot_512 {
