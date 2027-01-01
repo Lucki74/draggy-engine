@@ -16,8 +16,8 @@ use crate::gate::{self, Gate};
 use crate::gemma4::{self, Gemma4};
 use crate::gguf::{Gguf, ReadAhead, Value};
 use crate::graph::{
-    part, Decoder, DecoderAttention, DecoderEntry, DecoderFfn, DecoderLayer, DecoderMixer, DecoderView, GraphDevice, GraphModel,
-    GraphSession, GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderAttention, DecoderEntry, DecoderExperts, DecoderFfn, DecoderLayer, DecoderMixer, DecoderShared, DecoderView,
+    GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known::{self, all_but_each};
@@ -89,6 +89,7 @@ pub struct Hparams {
     /// Mixture of experts: 0 for dense models.
     pub n_expert: usize,
     pub n_expert_used: usize,
+    pub nextn_predict_layers: usize,
 }
 
 impl Hparams {
@@ -665,6 +666,7 @@ struct Extra {
     logit_scale: f32,
     n_expert: usize,
     n_expert_used: usize,
+    nextn_predict_layers: usize,
     moe_sigmoid: bool,
     moe_norm: bool,
     moe_scale: f32,
@@ -708,6 +710,7 @@ impl Default for Extra {
             logit_scale: 1.0,
             n_expert: 0,
             n_expert_used: 0,
+            nextn_predict_layers: 0,
             moe_sigmoid: false,
             moe_norm: true,
             moe_scale: 1.0,
@@ -829,6 +832,7 @@ impl Meta {
             "qwen35" | "qwen35moe" | "qwen4exp" => {
                 // The last layers may guess tokens further ahead. The model runs without them.
                 let ahead = g.get_u64(&k("nextn_predict_layers")).unwrap_or(0) as usize;
+                x.nextn_predict_layers = ahead;
                 n_layer = blocks.saturating_sub(ahead);
                 if n_layer == 0 {
                     return Err(Error::new(Code::UnsupportedArch, "the file only holds layers that help another model guess ahead"));
@@ -1243,6 +1247,7 @@ impl Model {
             logit_scale: x.logit_scale,
             n_expert: x.n_expert,
             n_expert_used: x.n_expert_used,
+            nextn_predict_layers: x.nextn_predict_layers,
         };
         if x.n_expert > 0 && (x.n_expert_used == 0 || x.n_expert_used > x.n_expert) {
             return Err(Error::new(Code::GgufCorrupt, "invalid expert counts"));
@@ -1541,7 +1546,6 @@ impl Model {
                 (a.bq.is_some() || a.bk.is_some() || a.bv.is_some(), "attention biases"),
                 (a.sinks.is_some(), "attention sinks"),
                 (matches!(a.gate, Some(Gate::Own(_))), "a matrix for the gate on the attention output"),
-                (a.index.is_some(), "sparse attention"),
             ];
             extras.iter().find(|(has, _)| *has).map_or(Ok(()), |(_, what)| Err(unsupported(what)))
         };
@@ -1551,9 +1555,6 @@ impl Model {
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     attention(a)?;
-                    if l.attn_norm.streams() > 1 {
-                        return Err(unsupported("full attention with hyper-connections"));
-                    }
                     DecoderMixer::Attention(DecoderAttention {
                         wq: a.wq.weight(),
                         wk: a.wk.weight(),
@@ -1563,15 +1564,41 @@ impl Model {
                         view: hp.layer_is_local(i) as usize,
                         q_norm: a.q_norm.as_deref(),
                         k_norm: a.k_norm.as_deref(),
+                        index: a.index.as_ref().map(Index::weights),
                     })
                 }
                 Mixer::Linear(net) => DecoderMixer::Linear(net.weights()),
                 Mixer::Convolution(_) => return Err(unsupported("short convolutions")),
             };
-            let ffn = match &l.ffn {
-                Ffn::Dense { gate, up, down } => DecoderFfn::Dense { gate: gate.weight(), up: up.weight(), down: down.weight() },
-                Ffn::Moe(moe) if moe.shared.is_some() => return Err(unsupported("shared experts")),
-                Ffn::Moe(_) => DecoderFfn::Experts,
+            let (ffn, shared, experts) = match &l.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    (DecoderFfn::Dense { gate: gate.weight(), up: up.weight(), down: down.weight() }, None, None)
+                }
+                Ffn::Moe(moe) => (
+                    DecoderFfn::Experts,
+                    moe.shared.as_ref().map(|s| DecoderShared {
+                        gate: s.gate.weight(),
+                        up: s.up.weight(),
+                        down: s.down.weight(),
+                        gate_s: s.gate_inp.as_deref(),
+                    }),
+                    Some(DecoderExperts {
+                        router: moe.router.weight(),
+                        gate: moe.gate.all.weight(),
+                        up: moe.up.all.weight(),
+                        down: moe.down.all.weight(),
+                        expert_rows: moe.gate.rows,
+                        expert_step: moe.gate.step,
+                        n_expert: hp.n_expert,
+                        n_expert_used: hp.n_expert_used,
+                        sigmoid: moe.route.sigmoid,
+                        bias: moe.route.bias.as_deref(),
+                        norm_w: moe.route.norm_w,
+                        scale: moe.route.scale,
+                        n_group: moe.route.n_group,
+                        group_used: moe.route.group_used,
+                    }),
+                ),
             };
             if l.attn_norm.streams() > 1 && (l.attn_post_norm.is_some() || l.ffn_post_norm.is_some()) {
                 return Err(unsupported("output norms with hyper-connections"));
@@ -1582,6 +1609,8 @@ impl Model {
                 attn_post_norm: l.attn_post_norm.as_deref(),
                 ffn_entry: l.ffn_norm.as_ref().ok_or_else(|| unsupported(SHARED))?.weights().ok_or_else(centred)?,
                 ffn,
+                shared,
+                experts,
                 ffn_post_norm: l.ffn_post_norm.as_deref(),
             });
         }
@@ -1607,6 +1636,7 @@ impl Model {
             layers,
             out_entry: self.out_norm.weights().ok_or_else(centred)?,
             out: self.out.weight(),
+            nextn_predict_layers: hp.nextn_predict_layers,
         })
     }
 
@@ -2547,6 +2577,7 @@ mod tests {
             logit_scale: 1.0,
             n_expert: ne,
             n_expert_used: 2,
+            nextn_predict_layers: 0,
         };
         let xn: Vec<f32> = (0..2 * d).map(|i| (i as f32 - 3.0) * 0.2).collect();
         let mut out = vec![0f32; 2 * d];
@@ -2665,6 +2696,7 @@ mod tests {
             logit_scale: 1.0,
             n_expert: ne,
             n_expert_used: 2,
+            nextn_predict_layers: 0,
         }
     }
 
@@ -2739,6 +2771,7 @@ mod tests {
             logit_scale: 1.0,
             n_expert: 0,
             n_expert_used: 0,
+            nextn_predict_layers: 0,
         };
         let local: Vec<bool> = (0..12).map(|i| hp.layer_is_local(i)).collect();
         assert_eq!(local, [true, true, true, true, true, false, true, true, true, true, true, false]);
