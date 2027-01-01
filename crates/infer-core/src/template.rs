@@ -230,7 +230,7 @@ fn sorted(v: serde_json::Value, depth: usize) -> std::result::Result<serde_json:
 /// always apply. The marks for the space around them stay.
 fn without_generation_blocks(src: &str) -> String {
     let tag = Regex::new(r"\{%([-+]?)\s*(end)?generation\s*([-+]?)%\}").expect("the pattern is valid");
-    let replaced = tag.replace_all(src, |c: &Captures| {
+    let replaced = tag.replace_all(src, |c: &Captures<str>| {
         let inside = if c.get(2).is_some() { "endif" } else { "if true" };
         format!("{{%{} {inside} {}%}}", &c[1], &c[3])
     });
