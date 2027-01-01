@@ -1,0 +1,504 @@
+//! `sm_52`-safe PTX emitters and launchers for hyper-connection stream operations
+//! (`hyper_repeat`, `hyper_low`, `hyper_mix`, `hyper_share`).
+//! Arithmetic matches `infer-vulkan/shaders/ggml/hyper_connection.comp` and `llama.cpp`'s `qwen4exp.cpp`.
+
+use super::buf::{DevPtr, GraphApi, Stream};
+use std::ffi::{c_uint, c_void, CString};
+use std::sync::Arc;
+
+const HEADER: &str = ".version 7.0\n.target sm_52\n.address_size 64\n\n";
+const BLOCK: u32 = 256;
+
+/// PTX for `hyper_repeat(inp, out, count, embd, streams)`:
+/// `out[i] = inp[(i / (streams * embd)) * embd + i % embd]`.
+pub fn ptx_hyper_repeat() -> String {
+    format!(
+        "{HEADER}.visible .entry hyper_repeat(
+    .param .u64 pinp,
+    .param .u64 pout,
+    .param .u32 pcount,
+    .param .u32 pembd,
+    .param .u32 pstreams
+)
+{{
+    .reg .pred %p0;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<6>;
+    .reg .f32 %f0;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [pcount];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [pinp];
+    ld.param.u64 %rd1, [pout];
+    ld.param.u32 %r5, [pembd];
+    ld.param.u32 %r6, [pstreams];
+    mul.lo.u32 %r7, %r5, %r6;
+    div.u32 %r8, %r3, %r7;
+    rem.u32 %r9, %r3, %r5;
+    mad.lo.u32 %r8, %r8, %r5, %r9;
+
+    mul.wide.u32 %rd2, %r8, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.f32 %f0, [%rd3];
+    mul.wide.u32 %rd4, %r3, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    st.global.f32 [%rd5], %f0;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
+/// PTX for in-place `hyper_low(data, count, streams)`:
+/// `v = data[i] / streams; data[i] = v * sigmoid(v)`.
+pub fn ptx_hyper_low() -> String {
+    format!(
+        "{HEADER}.visible .entry hyper_low(
+    .param .u64 pdata,
+    .param .u32 pcount,
+    .param .u32 pstreams
+)
+{{
+    .reg .pred %p0;
+    .reg .u32 %r<6>;
+    .reg .u64 %rd<3>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [pcount];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [pdata];
+    ld.param.u32 %r5, [pstreams];
+    mul.wide.u32 %rd1, %r3, 4;
+    add.u64 %rd2, %rd0, %rd1;
+    ld.global.f32 %f0, [%rd2];
+    cvt.rn.f32.u32 %f1, %r5;
+    div.rn.f32 %f2, %f0, %f1;
+    mul.f32 %f3, %f2, 0fBFB8AA3B;
+    ex2.approx.f32 %f3, %f3;
+    add.f32 %f3, %f3, 0f3F800000;
+    div.rn.f32 %f4, 0f3F800000, %f3;
+    mul.f32 %f5, %f2, %f4;
+    st.global.f32 [%rd2], %f5;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
+/// PTX for `hyper_mix(normed, gates, out, count, embd, streams)`:
+/// `first = (i / embd) * streams * embd + i % embd; out[i] = sum_s(normed[first + s*embd] * sigmoid(gates[first + s*embd])) / streams`.
+pub fn ptx_hyper_mix() -> String {
+    format!(
+        "{HEADER}.visible .entry hyper_mix(
+    .param .u64 pnormed,
+    .param .u64 pgates,
+    .param .u64 pout,
+    .param .u32 pcount,
+    .param .u32 pembd,
+    .param .u32 pstreams
+)
+{{
+    .reg .pred %p<2>;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<9>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [pcount];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [pnormed];
+    ld.param.u64 %rd1, [pgates];
+    ld.param.u64 %rd2, [pout];
+    ld.param.u32 %r5, [pembd];
+    ld.param.u32 %r6, [pstreams];
+
+    div.u32 %r7, %r3, %r5;
+    rem.u32 %r8, %r3, %r5;
+    mul.lo.u32 %r7, %r7, %r6;
+    mad.lo.u32 %r9, %r7, %r5, %r8;
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r10, 0;
+LOOP:
+    setp.ge.u32 %p1, %r10, %r6;
+    @%p1 bra LOOP_END;
+    mad.lo.u32 %r11, %r10, %r5, %r9;
+    mul.wide.u32 %rd3, %r11, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    add.u64 %rd5, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    ld.global.f32 %f2, [%rd5];
+    mul.f32 %f3, %f2, 0fBFB8AA3B;
+    ex2.approx.f32 %f3, %f3;
+    add.f32 %f3, %f3, 0f3F800000;
+    div.rn.f32 %f4, 0f3F800000, %f3;
+    fma.rn.f32 %f0, %f1, %f4, %f0;
+    add.u32 %r10, %r10, 1;
+    bra LOOP;
+LOOP_END:
+    cvt.rn.f32.u32 %f5, %r6;
+    div.rn.f32 %f0, %f0, %f5;
+    mul.wide.u32 %rd6, %r3, 4;
+    add.u64 %rd7, %rd2, %rd6;
+    st.global.f32 [%rd7], %f0;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
+/// PTX for `hyper_share(x, block, weights, out, count, embd, streams)`:
+/// `stream = i / embd; out[i] = x[i] + block[(stream / streams) * embd + i % embd] * 2.0 * sigmoid(weights[stream] / streams)`.
+pub fn ptx_hyper_share() -> String {
+    format!(
+        "{HEADER}.visible .entry hyper_share(
+    .param .u64 px,
+    .param .u64 pblock,
+    .param .u64 pweights,
+    .param .u64 pout,
+    .param .u32 pcount,
+    .param .u32 pembd,
+    .param .u32 pstreams
+)
+{{
+    .reg .pred %p0;
+    .reg .u32 %r<11>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<8>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [pcount];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [px];
+    ld.param.u64 %rd1, [pblock];
+    ld.param.u64 %rd2, [pweights];
+    ld.param.u64 %rd3, [pout];
+    ld.param.u32 %r5, [pembd];
+    ld.param.u32 %r6, [pstreams];
+
+    div.u32 %r7, %r3, %r5;
+    rem.u32 %r8, %r3, %r5;
+    div.u32 %r9, %r7, %r6;
+    mad.lo.u32 %r10, %r9, %r5, %r8;
+
+    mul.wide.u32 %rd4, %r3, 4;
+    add.u64 %rd5, %rd0, %rd4;
+    ld.global.f32 %f0, [%rd5];
+
+    mul.wide.u32 %rd6, %r10, 4;
+    add.u64 %rd7, %rd1, %rd6;
+    ld.global.f32 %f1, [%rd7];
+
+    mul.wide.u32 %rd8, %r7, 4;
+    add.u64 %rd9, %rd2, %rd8;
+    ld.global.f32 %f2, [%rd9];
+
+    cvt.rn.f32.u32 %f3, %r6;
+    div.rn.f32 %f4, %f2, %f3;
+    mul.f32 %f4, %f4, 0fBFB8AA3B;
+    ex2.approx.f32 %f4, %f4;
+    add.f32 %f4, %f4, 0f3F800000;
+    div.rn.f32 %f5, 0f40000000, %f4;
+    fma.rn.f32 %f6, %f1, %f5, %f0;
+
+    add.u64 %rd10, %rd3, %rd4;
+    st.global.f32 [%rd10], %f6;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
+unsafe fn compile(api: &GraphApi, ptx: &str, entry: &str) -> Result<*mut c_void, String> {
+    let src = CString::new(ptx).map_err(|e| e.to_string())?;
+    let name = CString::new(entry).map_err(|e| e.to_string())?;
+    let mut module = std::ptr::null_mut();
+    if (api.module_load)(&mut module, src.as_ptr().cast()) != 0 {
+        return Err(format!("cuModuleLoadData failed for {entry}"));
+    }
+    let mut func = std::ptr::null_mut();
+    if (api.module_get_function)(&mut func, module, name.as_ptr()) != 0 {
+        return Err(format!("cuModuleGetFunction failed for {entry}"));
+    }
+    Ok(func)
+}
+
+/// Compiled hyper-connection kernels bound to a CUDA context.
+pub struct HyperOps {
+    api: Arc<GraphApi>,
+    repeat: *mut c_void,
+    low: *mut c_void,
+    mix: *mut c_void,
+    share: *mut c_void,
+}
+
+// SAFETY: CUDA function handles are immutable once loaded on the context.
+unsafe impl Send for HyperOps {}
+unsafe impl Sync for HyperOps {}
+
+impl HyperOps {
+    /// Compiles all hyper-connection kernels on the current CUDA context.
+    ///
+    /// # Safety
+    /// A valid CUDA context must be current on the calling thread.
+    pub unsafe fn new(api: Arc<GraphApi>) -> Result<HyperOps, String> {
+        Ok(HyperOps {
+            repeat: compile(&api, &ptx_hyper_repeat(), "hyper_repeat")?,
+            low: compile(&api, &ptx_hyper_low(), "hyper_low")?,
+            mix: compile(&api, &ptx_hyper_mix(), "hyper_mix")?,
+            share: compile(&api, &ptx_hyper_share(), "hyper_share")?,
+            api,
+        })
+    }
+
+    /// Launches `hyper_repeat` for `n` tokens with `streams` streams of length `embd`.
+    ///
+    /// # Safety
+    /// `inp` must hold `n * embd` f32s and `out` must hold `n * streams * embd` f32s.
+    pub unsafe fn launch_repeat(&self, stream: &Stream, inp: DevPtr, out: DevPtr, n: u32, embd: u32, streams: u32) -> Result<(), String> {
+        let count = n * streams * embd;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&inp as *const u64).cast::<c_void>().cast_mut(),
+            (&out as *const u64).cast::<c_void>().cast_mut(),
+            (&count as *const u32).cast::<c_void>().cast_mut(),
+            (&embd as *const u32).cast::<c_void>().cast_mut(),
+            (&streams as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_x: c_uint = count.div_ceil(BLOCK);
+        let rc = (self.api.launch)(self.repeat, grid_x, 1, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("hyper_repeat launch failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Launches in-place `hyper_low` over `count` elements.
+    ///
+    /// # Safety
+    /// `data` must hold `count` f32s.
+    pub unsafe fn launch_low(&self, stream: &Stream, data: DevPtr, count: u32, streams: u32) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&data as *const u64).cast::<c_void>().cast_mut(),
+            (&count as *const u32).cast::<c_void>().cast_mut(),
+            (&streams as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_x: c_uint = count.div_ceil(BLOCK);
+        let rc = (self.api.launch)(self.low, grid_x, 1, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("hyper_low launch failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Launches `hyper_mix` for `n` tokens with `streams` streams of length `embd`.
+    ///
+    /// # Safety
+    /// `normed`/`gates` must hold `n * streams * embd` f32s and `out` must hold `n * embd` f32s.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_mix(
+        &self,
+        stream: &Stream,
+        normed: DevPtr,
+        gates: DevPtr,
+        out: DevPtr,
+        n: u32,
+        embd: u32,
+        streams: u32,
+    ) -> Result<(), String> {
+        let count = n * embd;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&normed as *const u64).cast::<c_void>().cast_mut(),
+            (&gates as *const u64).cast::<c_void>().cast_mut(),
+            (&out as *const u64).cast::<c_void>().cast_mut(),
+            (&count as *const u32).cast::<c_void>().cast_mut(),
+            (&embd as *const u32).cast::<c_void>().cast_mut(),
+            (&streams as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_x: c_uint = count.div_ceil(BLOCK);
+        let rc = (self.api.launch)(self.mix, grid_x, 1, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("hyper_mix launch failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Launches `hyper_share` for `m` tokens with `streams` streams of length `embd`.
+    ///
+    /// # Safety
+    /// `x`/`out` must hold `m * streams * embd` f32s, `block` `m * embd`, and `weights` `m * streams`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_share(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        block: DevPtr,
+        weights: DevPtr,
+        out: DevPtr,
+        m: u32,
+        embd: u32,
+        streams: u32,
+    ) -> Result<(), String> {
+        let count = m * streams * embd;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&x as *const u64).cast::<c_void>().cast_mut(),
+            (&block as *const u64).cast::<c_void>().cast_mut(),
+            (&weights as *const u64).cast::<c_void>().cast_mut(),
+            (&out as *const u64).cast::<c_void>().cast_mut(),
+            (&count as *const u32).cast::<c_void>().cast_mut(),
+            (&embd as *const u32).cast::<c_void>().cast_mut(),
+            (&streams as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_x: c_uint = count.div_ceil(BLOCK);
+        let rc = (self.api.launch)(self.share, grid_x, 1, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("hyper_share launch failed: {rc}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::buf::DevPool;
+
+    fn sigmoid(x: f32) -> f32 {
+        1.0 / (1.0 + (-x).exp())
+    }
+
+    #[test]
+    fn ptx_hyper_well_formed() {
+        for ptx in [ptx_hyper_repeat(), ptx_hyper_low(), ptx_hyper_mix(), ptx_hyper_share()] {
+            assert!(ptx.contains(".version 7.0"));
+            assert!(ptx.contains(".target sm_52"));
+            assert!(!ptx.contains("{{") && !ptx.contains("}}"));
+        }
+    }
+
+    #[test]
+    fn cuda_hyper_matches_cpu_reference() {
+        let Ok(api) = GraphApi::load() else { return };
+        let api = Arc::new(api);
+        // SAFETY: minimal test context creation; skips cleanly when no GPU is present.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            if (api.ctx_create)(&mut ctx, 0, dev) != 0 {
+                return;
+            }
+            let ops = HyperOps::new(api.clone()).unwrap();
+            let stream = Stream::new(api.clone(), ctx).unwrap();
+
+            let streams = 4usize;
+            let embd = 128usize;
+            let rank = 256usize;
+            for n in [1usize, 16usize] {
+                let inp: Vec<f32> = (0..n * embd).map(|i| ((i * 17 % 101) as f32 - 50.0) * 0.03).collect();
+                let gates: Vec<f32> = (0..n * streams * embd).map(|i| ((i * 13 % 97) as f32 - 48.0) * 0.05).collect();
+                let low_in: Vec<f32> = (0..n * rank).map(|i| ((i * 11 % 89) as f32 - 44.0) * 0.08).collect();
+                let weights: Vec<f32> = (0..n * streams).map(|i| ((i * 7 % 53) as f32 - 26.0) * 0.1).collect();
+                let block: Vec<f32> = (0..n * embd).map(|i| ((i * 19 % 71) as f32 - 35.0) * 0.04).collect();
+
+                let need = (n * (streams * embd * 4 + embd * 2 + rank + streams)) * 4 + 4096;
+                let mut pool = DevPool::new(api.clone(), ctx, need).unwrap();
+                let d_inp = pool.alloc(inp.len() * 4).unwrap();
+                let d_rep = pool.alloc(n * streams * embd * 4).unwrap();
+                let d_low = pool.alloc(low_in.len() * 4).unwrap();
+                let d_gates = pool.alloc(gates.len() * 4).unwrap();
+                let d_mix = pool.alloc(n * embd * 4).unwrap();
+                let d_blk = pool.alloc(block.len() * 4).unwrap();
+                let d_w = pool.alloc(weights.len() * 4).unwrap();
+                let d_out = pool.alloc(n * streams * embd * 4).unwrap();
+
+                assert_eq!((api.htod)(d_inp, inp.as_ptr().cast(), inp.len() * 4), 0);
+                assert_eq!((api.htod)(d_low, low_in.as_ptr().cast(), low_in.len() * 4), 0);
+                assert_eq!((api.htod)(d_gates, gates.as_ptr().cast(), gates.len() * 4), 0);
+                assert_eq!((api.htod)(d_blk, block.as_ptr().cast(), block.len() * 4), 0);
+                assert_eq!((api.htod)(d_w, weights.as_ptr().cast(), weights.len() * 4), 0);
+
+                ops.launch_repeat(&stream, d_inp, d_rep, n as u32, embd as u32, streams as u32).unwrap();
+                ops.launch_low(&stream, d_low, (n * rank) as u32, streams as u32).unwrap();
+                ops.launch_mix(&stream, d_rep, d_gates, d_mix, n as u32, embd as u32, streams as u32).unwrap();
+                ops.launch_share(&stream, d_rep, d_blk, d_w, d_out, n as u32, embd as u32, streams as u32).unwrap();
+                stream.sync().unwrap();
+
+                let mut got_rep = vec![0.0f32; n * streams * embd];
+                let mut got_low = vec![0.0f32; n * rank];
+                let mut got_mix = vec![0.0f32; n * embd];
+                let mut got_out = vec![0.0f32; n * streams * embd];
+                assert_eq!((api.dtoh)(got_rep.as_mut_ptr().cast(), d_rep, got_rep.len() * 4), 0);
+                assert_eq!((api.dtoh)(got_low.as_mut_ptr().cast(), d_low, got_low.len() * 4), 0);
+                assert_eq!((api.dtoh)(got_mix.as_mut_ptr().cast(), d_mix, got_mix.len() * 4), 0);
+                assert_eq!((api.dtoh)(got_out.as_mut_ptr().cast(), d_out, got_out.len() * 4), 0);
+
+                for i in 0..got_rep.len() {
+                    let want = inp[(i / (streams * embd)) * embd + i % embd];
+                    assert!((got_rep[i] - want).abs() < 1e-6, "repeat n={n} i={i}: {} vs {want}", got_rep[i]);
+                }
+                for i in 0..got_low.len() {
+                    let v = low_in[i] / streams as f32;
+                    let want = v * sigmoid(v);
+                    assert!((got_low[i] - want).abs() < 1e-5, "low n={n} i={i}: {} vs {want}", got_low[i]);
+                }
+                for (i, &got) in got_mix.iter().enumerate() {
+                    let first = (i / embd) * streams * embd + i % embd;
+                    let want =
+                        (0..streams).map(|s| got_rep[first + s * embd] * sigmoid(gates[first + s * embd])).sum::<f32>() / streams as f32;
+                    assert!((got - want).abs() < 1e-5, "mix n={n} i={i}: {got} vs {want}");
+                }
+                for i in 0..got_out.len() {
+                    let st = i / embd;
+                    let want = got_rep[i] + block[(st / streams) * embd + i % embd] * 2.0 * sigmoid(weights[st] / streams as f32);
+                    assert!((got_out[i] - want).abs() < 1e-5, "share n={n} i={i}: {} vs {want}", got_out[i]);
+                }
+            }
+            drop(stream);
+            drop(ops);
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+}
