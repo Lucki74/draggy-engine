@@ -43,7 +43,7 @@ impl GraphCaptureApi {
     pub fn load() -> Option<GraphCaptureApi> {
         let names: &[&str] = if cfg!(windows) { &["nvcuda.dll"] } else { &["libcuda.so.1", "libcuda.so"] };
         // SAFETY: loading the vendor driver runs its initializers, which is expected.
-        let lib = names.iter().find_map(|n| unsafe { Library::new(n).ok() })?;
+        let lib = names.iter().find_map(|n| unsafe { Library::new(*n).ok() })?;
         // SAFETY: signatures match CUDA driver API headers (`cuda.h`).
         unsafe {
             let begin_capture = *lib.get(b"cuStreamBeginCapture_v2\0").or_else(|_| lib.get(b"cuStreamBeginCapture\0")).ok()?;

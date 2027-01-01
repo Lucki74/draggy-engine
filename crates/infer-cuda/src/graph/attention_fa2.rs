@@ -57,7 +57,7 @@ pub fn supports(p: &AttnParams) -> bool {
 /// A valid CUDA context should be current; returns `0` if querying fails.
 pub unsafe fn query_current_cc(api: &GraphApi) -> u32 {
     let names: &[&str] = if cfg!(windows) { &["nvcuda.dll"] } else { &["libcuda.so.1", "libcuda.so"] };
-    let Ok(lib) = names.iter().find_map(|n| libloading::Library::new(n).ok()).ok_or(()) else {
+    let Ok(lib) = names.iter().find_map(|n| libloading::Library::new(*n).ok()).ok_or(()) else {
         return 0;
     };
     let Ok(get_dev): Result<libloading::Symbol<unsafe extern "C" fn(*mut c_int) -> c_int>, _> = lib.get(b"cuCtxGetDevice\0") else {

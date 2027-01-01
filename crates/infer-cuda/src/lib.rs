@@ -61,7 +61,7 @@ impl Api {
         let names: &[&str] = if cfg!(windows) { &["nvcuda.dll"] } else { &["libcuda.so.1", "libcuda.so"] };
         // SAFETY: loading the vendor driver runs its initializers, which is the point.
         let lib =
-            names.iter().find_map(|n| unsafe { Library::new(n).ok() }).ok_or_else(|| "NVIDIA driver (nvcuda) not found".to_string())?;
+            names.iter().find_map(|n| unsafe { Library::new(*n).ok() }).ok_or_else(|| "NVIDIA driver (nvcuda) not found".to_string())?;
         // SAFETY: each symbol is a documented CUDA driver entry point and the signatures
         // above match cuda.h. The `_v2` names are the ones cuda.h maps the plain names to.
         unsafe {

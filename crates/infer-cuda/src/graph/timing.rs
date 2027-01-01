@@ -31,7 +31,7 @@ impl EventApi {
     pub fn load() -> Option<EventApi> {
         let names: &[&str] = if cfg!(windows) { &["nvcuda.dll"] } else { &["libcuda.so.1", "libcuda.so"] };
         // SAFETY: loading the vendor driver runs its initializers, which is expected.
-        let lib = names.iter().find_map(|n| unsafe { Library::new(n).ok() })?;
+        let lib = names.iter().find_map(|n| unsafe { Library::new(*n).ok() })?;
         // SAFETY: signatures match CUDA driver API headers (`cuda.h`).
         unsafe {
             let event_create = *lib.get(b"cuEventCreate\0").ok()?;
