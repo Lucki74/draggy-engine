@@ -91,6 +91,10 @@ pub struct DecoderLayer<'a> {
     pub attn_post_norm: Option<&'a [f32]>,
     pub ffn_entry: DecoderEntry<'a>,
     pub ffn: DecoderFfn<'a>,
+    /// Optional always-on shared expert added to routed MoE outputs.
+    pub shared: Option<DecoderShared<'a>>,
+    /// Raw routed-expert weights and routing parameters for MoE layers.
+    pub experts: Option<DecoderExperts<'a>>,
     /// The same for the feed-forward network or the experts.
     pub ffn_post_norm: Option<&'a [f32]>,
 }
@@ -130,6 +134,48 @@ pub struct DecoderAttention<'a> {
     pub q_norm: Option<&'a [f32]>,
     /// The same for the keys.
     pub k_norm: Option<&'a [f32]>,
+    /// Optional sparse-attention block indexer weights and parameters.
+    pub index: Option<DecoderIndexer<'a>>,
+}
+
+/// Sparse-attention block indexer weights and hyperparameters (e.g. `Qwen4` full attention).
+pub struct DecoderIndexer<'a> {
+    pub heads: usize,
+    pub dim: usize,
+    pub block: usize,
+    pub keep: usize,
+    pub q: Weight<'a>,
+    pub k: Weight<'a>,
+    pub q_norm: &'a [f32],
+    pub k_norm: &'a [f32],
+    pub turns: &'a [f32],
+}
+
+/// Always-on shared expert weights whose output is added to routed MoE experts.
+pub struct DecoderShared<'a> {
+    pub gate: Weight<'a>,
+    pub up: Weight<'a>,
+    pub down: Weight<'a>,
+    /// Optional sigmoid gate vector applied to the shared expert output.
+    pub gate_s: Option<&'a [f32]>,
+}
+
+/// Routed MoE expert weight slices and routing hyperparameters (supports mmap'd CPU experts and GPU caching).
+pub struct DecoderExperts<'a> {
+    pub router: Weight<'a>,
+    pub gate: Weight<'a>,
+    pub up: Weight<'a>,
+    pub down: Weight<'a>,
+    pub expert_rows: usize,
+    pub expert_step: usize,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub sigmoid: bool,
+    pub bias: Option<&'a [f32]>,
+    pub norm_w: bool,
+    pub scale: f32,
+    pub n_group: usize,
+    pub group_used: usize,
 }
 
 /// How the heads of some layers see the text.
@@ -210,6 +256,8 @@ pub struct Decoder<'a> {
     pub layers: Vec<DecoderLayer<'a>>,
     pub out_entry: DecoderEntry<'a>,
     pub out: Weight<'a>,
+    /// Trailing MTP prediction layers excluded from `layers` (e.g. `blk.40` when `nextn_predict_layers = 1`).
+    pub nextn_predict_layers: usize,
 }
 
 /// Why a model cannot run on a device, in plain words.

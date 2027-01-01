@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::compare::{largest_gap, WholeTokens};
+use common::compare::largest_gap;
 use common::*;
 use infer_core::accel::Accel;
 use infer_core::generate::generate_with;
@@ -459,18 +459,32 @@ fn a_cancelled_run_leaves_the_memory_alone() {
 
 #[test]
 fn whole_token_backends_never_get_what_they_lack() {
-    let refused = |s: &Sizes, says: &str| {
+    use infer_core::graph::{Decoder, DecoderMixer, GraphDevice, GraphModel};
+    struct Inspect;
+    impl GraphDevice for Inspect {
+        fn load(&self, dec: &Decoder) -> std::result::Result<Arc<dyn GraphModel>, LoadError> {
+            let has_shared = dec.layers.iter().any(|l| l.shared.is_some());
+            let has_experts = dec.layers.iter().any(|l| l.experts.is_some());
+            let has_index = dec.layers.iter().any(|l| matches!(&l.mixer, DecoderMixer::Attention(a) if a.index.is_some()));
+            let has_hyper_attn = dec.streams > 1 && dec.layers.iter().any(|l| matches!(&l.mixer, DecoderMixer::Attention(_)));
+            Err(LoadError::Unsupported(format!(
+                "shared={has_shared} experts={has_experts} index={has_index} hyper_attn={has_hyper_attn} nextn={}",
+                dec.nextn_predict_layers
+            )))
+        }
+    }
+    let inspect = |s: &Sizes, want: &str| {
         let mut m = open(&model(s).bytes(), None).unwrap();
-        let Err(LoadError::Unsupported(why)) = m.use_graph(&WholeTokens) else { panic!("no refusal") };
-        assert!(why.contains(says), "{why}");
+        let Err(LoadError::Unsupported(info)) = m.use_graph(&Inspect) else { panic!("expected Inspect") };
+        assert_eq!(info, want, "{info}");
         m
     };
-    for (name, s, says) in [
-        ("experts", experts(), "shared experts"),
-        ("sparse", sparse(), "shared experts"),
-        ("joined_sparse", joined_sparse(), "sparse attention"),
+    for (name, s, want) in [
+        ("experts", experts(), "shared=true experts=true index=false hyper_attn=false nextn=1"),
+        ("sparse", sparse(), "shared=true experts=true index=true hyper_attn=true nextn=1"),
+        ("joined_sparse", joined_sparse(), "shared=false experts=false index=true hyper_attn=true nextn=0"),
     ] {
-        let m = refused(&s, says);
+        let m = inspect(&s, want);
         // It still runs on the CPU.
         let most = if s.q8 { LIMIT_Q8 } else { LIMIT_F32 };
         assert!(divergence(&Arc::new(m), &recorded(name)).abs() < most, "{name}");
@@ -478,7 +492,7 @@ fn whole_token_backends_never_get_what_they_lack() {
     // Only the first layer would have an index, and it has linear attention.
     let mut s = joined_sparse();
     s.qwen4.as_mut().unwrap().ratios = vec![2, 0, 0, 0];
-    refused(&s, "full attention with hyper-connections");
+    inspect(&s, "shared=false experts=false index=false hyper_attn=true nextn=0");
 }
 
 #[test]

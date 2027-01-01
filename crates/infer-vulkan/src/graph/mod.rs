@@ -744,6 +744,15 @@ fn copy_weights(gpu: &Arc<Gpu>, weights: &[(Slice, Weight)], stop: &AtomicBool) 
 
 impl Net {
     fn load(gpu: &Arc<Gpu>, d: &Decoder) -> Result<Loaded, String> {
+        if d.layers.iter().any(|l| matches!(&l.mixer, DecoderMixer::Attention(a) if a.index.is_some())) {
+            return Err("the model uses sparse attention, which the whole-token graph does not support".into());
+        }
+        if d.streams > 1 && d.layers.iter().any(|l| matches!(&l.mixer, DecoderMixer::Attention(_))) {
+            return Err("the model uses full attention with hyper-connections, which the whole-token graph does not support".into());
+        }
+        if d.layers.iter().any(|l| l.shared.is_some()) {
+            return Err("the model uses shared experts, which the whole-token graph does not support".into());
+        }
         let mut t = gpu.traits.clone();
         t.float_matrix &= attention_bytes(d.head_dim as u32, !t.direct_reads) <= t.shared_bytes;
         // Without float matrices attention works in pieces of 32.

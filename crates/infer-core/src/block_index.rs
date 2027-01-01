@@ -130,6 +130,21 @@ impl Index {
         }
     }
 
+    /// Exposes this indexer's weights and hyperparameters to whole-token graph backends.
+    pub fn weights(&self) -> crate::graph::DecoderIndexer<'_> {
+        crate::graph::DecoderIndexer {
+            heads: self.heads,
+            dim: self.dim,
+            block: self.block,
+            keep: self.keep,
+            q: self.q.weight(),
+            k: self.k.weight(),
+            q_norm: &self.q_norm,
+            k_norm: &self.k_norm,
+            turns: &self.turns,
+        }
+    }
+
     /// Bytes that a session keeps for each token.
     pub fn bytes_per_token(&self) -> u64 {
         ((self.dim + self.dim.div_ceil(self.block)) * size_of::<u16>()) as u64
