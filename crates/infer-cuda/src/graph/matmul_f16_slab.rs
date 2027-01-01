@@ -60,12 +60,102 @@ pub fn supports(ty: GgmlType) -> bool {
             | GgmlType::Q5_0
             | GgmlType::Q5_1
             | GgmlType::Q5K
+            | GgmlType::Iq4Xs
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
+            | GgmlType::Iq1M
     )
 }
 
 /// Returns whether `ty` requires `cols % 256 == 0` (256-elem super-blocks) vs `cols % 32 == 0`.
 pub fn needs_cols_256(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+    matches!(
+        ty,
+        GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Iq4Xs
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
+            | GgmlType::Iq1M
+    )
+}
+
+/// Pass 1 PTX: dequantize an `IQ*` 256-elem super-block type `[rows, cols]` -> `f16` `[rows, cols]`.
+/// `1` warp (`32` lanes) = `1` super-block; `128` thr/CTA = `4` super-blocks/CTA; `16 B` `st.global.v4.b32`.
+pub fn ptx_dequant_iq_f16(ty: GgmlType) -> Option<(String, &'static str)> {
+    let (bs, _) = ptx::iq_geom(ty)?;
+    let body = ptx::emit_iq_lane8_dequant(ty)?;
+    let entry = match ty {
+        GgmlType::Iq4Xs => "dequant_iq4_xs_f16",
+        GgmlType::Iq2Xxs => "dequant_iq2_xxs_f16",
+        GgmlType::Iq2Xs => "dequant_iq2_xs_f16",
+        GgmlType::Iq2S => "dequant_iq2_s_f16",
+        GgmlType::Iq3Xxs => "dequant_iq3_xxs_f16",
+        GgmlType::Iq3S => "dequant_iq3_s_f16",
+        GgmlType::Iq1M => "dequant_iq1_m_f16",
+        _ => return None,
+    };
+    let mut s = String::with_capacity(body.len() + 1024);
+    let _ = writeln!(
+        s,
+        r#".version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry {entry}(
+    .param .u64 pw,
+    .param .u64 pdst,
+    .param .u32 ptotal_sb,
+    .param .u64 plut
+)
+{{
+    .reg .pred %p<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<16>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    shr.u32 %r3, %r2, 5;           // warp_in_cta (0..3)
+    and.b32 %r4, %r2, 31;          // lane (0..31)
+    shl.b32 %r5, %r1, 2;
+    add.u32 %r5, %r5, %r3;         // sb_idx
+    ld.param.u32 %r6, [ptotal_sb];
+    setp.ge.u32 %p1, %r5, %r6;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd1, [pw];
+    ld.param.u64 %rd2, [pdst];
+    ld.param.u64 %rd15, [plut];
+    mul.wide.u32 %rd3, %r5, {bs};
+    add.u64 %rd4, %rd1, %rd3;      // sb base ptr
+
+    shr.u32 %r7, %r4, 2;           // ib = lane >> 2 (0..7)
+    and.b32 %r8, %r4, 3;           // l = lane & 3 (0..3)
+{body}
+    cvt.rn.f16x2.f32 %r20, %f1, %f0;
+    cvt.rn.f16x2.f32 %r21, %f3, %f2;
+    cvt.rn.f16x2.f32 %r22, %f5, %f4;
+    cvt.rn.f16x2.f32 %r23, %f7, %f6;
+    mul.wide.u32 %rd6, %r5, 512;   // sb * 256 * 2B
+    shl.b32 %r17, %r4, 4;          // lane * 8 * 2B
+    cvt.u64.u32 %rd7, %r17;
+    add.u64 %rd8, %rd2, %rd6;
+    add.u64 %rd8, %rd8, %rd7;
+    st.global.v4.b32 [%rd8], {{%r20, %r21, %r22, %r23}};
+DONE:
+    ret;
+}}"#
+    );
+    Some((s, entry))
 }
 
 /// Returns `true` when pure `f16`-accumulator slab GEMM is enabled (`DRAGGY_CUDA_NO_HALF_SUMS=1` selects `K=256` `f32` fold).
@@ -1318,6 +1408,7 @@ TAIL_LOOP:\n",
 #[derive(Default)]
 struct SlabCache {
     slab: Option<DevPtr>,
+    iq_lut: Option<DevPtr>,
     dequant_fns: HashMap<GgmlType, *mut c_void>,
     gemm_fn: Option<*mut c_void>,
     gemm_fn_64: Option<*mut c_void>,
@@ -1347,6 +1438,13 @@ impl Drop for F16SlabMatmul {
                     let _ = (self.api.mem_free)(ptr);
                 }
                 infer_core::hardware::device_gave(SLAB_BYTES as u64);
+            }
+            if let Some(ptr) = st.iq_lut.take() {
+                // SAFETY: `ptr` came from `cuMemAlloc_v2` on the current context, freed before `CudaCtx::drop`.
+                unsafe {
+                    let _ = (self.api.mem_free)(ptr);
+                }
+                infer_core::hardware::device_gave(ptx::IQ_LUT_BYTES as u64);
             }
         }
     }
@@ -1395,8 +1493,8 @@ impl F16SlabMatmul {
         if !self.is_available() || !supports(ty) {
             return Ok(false);
         }
-        let k = match ptx::kernel(ty) {
-            Some(k) if cols > 0 && cols % 32 == 0 && cols % k.be == 0 && (!needs_cols_256(ty) || cols % 256 == 0) => k,
+        let (bs, be) = match ptx::kernel(ty).map(|k| (k.bs, k.be)).or_else(|| ptx::iq_geom(ty)) {
+            Some((bs, be)) if cols > 0 && cols % 32 == 0 && cols % be == 0 && (!needs_cols_256(ty) || cols % 256 == 0) => (bs, be),
             _ => return Ok(false),
         };
         let use_64 = matches!(ty, GgmlType::Q4K) || (matches!(ty, GgmlType::Q8_0) && n < 256) || n < 128;
@@ -1459,7 +1557,7 @@ impl F16SlabMatmul {
         } else {
             (gemm_fn, SMEM_BYTES, 128usize)
         };
-        self.launch_slabs(stream, ty, k, slab, dq_fn, gemm_fn, smem_bytes, tile_n, w, x_f16, y, rows, cols, n)?;
+        self.launch_slabs(stream, ty, bs, be, slab, dq_fn, gemm_fn, smem_bytes, tile_n, w, x_f16, y, rows, cols, n)?;
         Ok(true)
     }
 
@@ -1503,8 +1601,21 @@ impl F16SlabMatmul {
                 GgmlType::Q5_0 => (ptx_dequant_q5_0_f16(), "dequant_q5_0_f16"),
                 GgmlType::Q5_1 => (ptx_dequant_q5_1_f16(), "dequant_q5_1_f16"),
                 GgmlType::Bf16 => (ptx_dequant_bf16_f16(), "dequant_bf16_f16"),
-                _ => return Err(format!("no f16 slab dequant kernel for {ty:?}")),
+                _ => ptx_dequant_iq_f16(ty).ok_or_else(|| format!("no f16 slab dequant kernel for {ty:?}"))?,
             };
+            if ptx::is_iq_lut_type(ty) && st.iq_lut.is_none() {
+                let bytes = ptx::build_iq_lut_bytes();
+                let mut p: DevPtr = 0;
+                if (self.api.mem_alloc)(&mut p, bytes.len()) != 0 {
+                    return Err(format!("cuMemAlloc_v2({}) failed for IQ LUT", bytes.len()));
+                }
+                if (self.api.htod)(p, bytes.as_ptr().cast(), bytes.len()) != 0 {
+                    let _ = (self.api.mem_free)(p);
+                    return Err("cuMemcpyHtoD failed for IQ LUT".into());
+                }
+                infer_core::hardware::device_took(bytes.len() as u64);
+                st.iq_lut = Some(p);
+            }
             let f = load_entry(&self.api, &src, entry)?;
             st.dequant_fns.insert(ty, f);
             f
@@ -1661,7 +1772,7 @@ impl F16SlabMatmul {
         let (slab, dq_fn, gemm_fn) = self.ensure_ready(ty)?;
         let (gemm_fn, smem_bytes, tile_n) =
             if matches!(ty, GgmlType::Q4K) { (self.ensure_gemm_64()?, SMEM_BYTES_64, 64usize) } else { (gemm_fn, SMEM_BYTES, 128usize) };
-        self.launch_slabs(stream, ty, k, slab, dq_fn, gemm_fn, smem_bytes, tile_n, w, x_f16, y, rows, cols, n)
+        self.launch_slabs(stream, ty, k.bs, k.be, slab, dq_fn, gemm_fn, smem_bytes, tile_n, w, x_f16, y, rows, cols, n)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1669,7 +1780,8 @@ impl F16SlabMatmul {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        k: ptx::Kernel,
+        bs: usize,
+        be: usize,
         slab: DevPtr,
         dq_fn: *mut c_void,
         gemm_fn: *mut c_void,
@@ -1682,19 +1794,28 @@ impl F16SlabMatmul {
         cols: usize,
         n: usize,
     ) -> Result<(), String> {
-        let row_bytes = (cols / k.be) * k.bs;
+        let row_bytes = (cols / be) * bs;
         let m_slab = slab_rows(rows, cols);
         if m_slab == 0 {
             return Err(format!("cols {cols} exceeds f16 slab size ({SLAB_BYTES} B)"));
         }
+        let iq_lut = if ptx::is_iq_lut_type(ty) {
+            self.cache.lock().map_err(|_| "f16 slab cache poisoned".to_string())?.iq_lut.unwrap_or(0)
+        } else {
+            0
+        };
         let mut row0 = 0usize;
         while row0 < rows {
             let slab_r = (rows - row0).min(m_slab);
             let w_ptr = w + (row0 * row_bytes) as u64;
             let (total_units, dq_grid) = dequant_launch_dims(ty, slab_r, cols);
-            let (mut wp, mut dp, mut sb_u) = (w_ptr, slab, total_units);
-            let mut dq_params: [*mut c_void; 3] =
-                [std::ptr::from_mut(&mut wp).cast(), std::ptr::from_mut(&mut dp).cast(), std::ptr::from_mut(&mut sb_u).cast()];
+            let (mut wp, mut dp, mut sb_u, mut lut_p) = (w_ptr, slab, total_units, iq_lut);
+            let mut dq_params: [*mut c_void; 4] = [
+                std::ptr::from_mut(&mut wp).cast(),
+                std::ptr::from_mut(&mut dp).cast(),
+                std::ptr::from_mut(&mut sb_u).cast(),
+                std::ptr::from_mut(&mut lut_p).cast(),
+            ];
             if (self.api.launch)(dq_fn, dq_grid, 1, 1, 128, 1, 1, 0, stream.raw(), dq_params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
                 return Err(format!("dequant slab launch failed for {ty:?}"));
             }
@@ -2148,6 +2269,115 @@ mod tests {
                                 assert!(
                                     (g - want).abs() < 2e-3 * (1.0 + abs_sum),
                                     "multi-slab {ty:?} cols={cols} t={t} r={r}: gpu {g} ref {want} abs_sum {abs_sum}"
+                                );
+                            }
+                        }
+                        pool.reset();
+                    }
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn cuda_gpu_iq_dequant_f16_matches_cpu() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: driver calls on ordinal 0; pool/stream/slab dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let (mut major, mut minor) = (0, 0);
+            if (api.device_get_attribute)(&mut major, 75, dev) != 0 || (api.device_get_attribute)(&mut minor, 76, dev) != 0 {
+                return;
+            }
+            let cc = (major as u32) * 10 + (minor as u32);
+            if !is_available(cc) {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 64 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let slabm = F16SlabMatmul::new(api.clone(), cc);
+                let mut seed = 0x1337_C0DEu64;
+                for ty in
+                    [GgmlType::Iq4Xs, GgmlType::Iq2Xxs, GgmlType::Iq2Xs, GgmlType::Iq2S, GgmlType::Iq3Xxs, GgmlType::Iq3S, GgmlType::Iq1M]
+                {
+                    let (bs, be) = ptx::iq_geom(ty).unwrap();
+                    let (slab, dq_fn, _) = slabm.ensure_ready(ty).unwrap();
+                    let iq_lut = slabm.cache.lock().unwrap().iq_lut.unwrap();
+                    for cols in [256usize, 512, 2048] {
+                        let rows = 13usize; // odd rows
+                        let sbs = (rows * (cols / be)) as u32;
+                        let rb = (cols / be) * bs;
+                        let mut w: Vec<u8> = (0..rows * rb).map(|_| lcg(&mut seed) as u8).collect();
+                        // Row 0: all-zero edge block check.
+                        w[0..rb].fill(0);
+                        // Keep f16 scales finite & well-scaled for non-zero rows.
+                        for r in 1..rows {
+                            for b in 0..cols / be {
+                                let at = r * rb + b * bs;
+                                if matches!(ty, GgmlType::Iq1M) {
+                                    // Put exponent 0x3800 (~0.5) into top nibbles of sc[0..4] (at+48..at+56).
+                                    for (i, nib) in [0x0000u16, 0x0000, 0x8000, 0x3000].into_iter().enumerate() {
+                                        let o = at + 48 + i * 2;
+                                        let cur = u16::from_le_bytes([w[o], w[o + 1]]) & 0x0FFF;
+                                        w[o..o + 2].copy_from_slice(&(cur | nib).to_le_bytes());
+                                    }
+                                } else {
+                                    let h = 0x2800u16 + (lcg(&mut seed) % 0x0600) as u16;
+                                    w[at..at + 2].copy_from_slice(&h.to_le_bytes());
+                                }
+                            }
+                        }
+                        let dw = pool.alloc(w.len()).unwrap();
+                        stream.htod_async(dw, &w).unwrap();
+                        let grid = sbs.div_ceil(4);
+                        let (mut wp, mut dp, mut sb_u, mut lp) = (dw, slab, sbs, iq_lut);
+                        let mut params: [*mut c_void; 4] = [
+                            std::ptr::from_mut(&mut wp).cast(),
+                            std::ptr::from_mut(&mut dp).cast(),
+                            std::ptr::from_mut(&mut sb_u).cast(),
+                            std::ptr::from_mut(&mut lp).cast(),
+                        ];
+                        assert_eq!(
+                            (api.launch)(dq_fn, grid, 1, 1, 128, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()),
+                            0
+                        );
+                        let mut raw = vec![0u8; rows * cols * 2];
+                        stream.dtoh_async(&mut raw, slab).unwrap();
+                        stream.sync().unwrap();
+                        let mut wf = vec![0f32; cols];
+                        for r in 0..rows {
+                            dequantize_row(ty, &w[r * rb..(r + 1) * rb], &mut wf);
+                            for (c, &want) in wf.iter().enumerate().take(cols) {
+                                let i = r * cols + c;
+                                let h = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                                let hs = ((h >> 15) as u32) << 31;
+                                let he = ((h >> 10) & 0x1F) as i32;
+                                let hm = (h & 0x3FF) as u32;
+                                let got = if he == 0 {
+                                    f32::from_bits(hs)
+                                } else if he == 31 {
+                                    f32::from_bits(hs | 0x7F80_0000 | (hm << 13))
+                                } else {
+                                    f32::from_bits(hs | (((he + 112) as u32) << 23) | (hm << 13))
+                                };
+                                let tol = 1e-3 * (1.0 + want.abs());
+                                assert!(
+                                    (got - want).abs() <= tol,
+                                    "iq dequant {ty:?} cols={cols} r={r} c={c}: got={got} want={want} tol={tol}"
                                 );
                             }
                         }
