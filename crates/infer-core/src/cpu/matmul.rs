@@ -583,9 +583,9 @@ mod tests {
 
     /// Activations that are all zero but one show each weight with its sign and scale, which a sum of 256 can hide.
     #[test]
-    fn single_iq3_rows_give_every_weight() {
+    fn single_iq_rows_give_every_weight() {
         let pool = Pool::new(1);
-        for ty in [GgmlType::Iq3Xxs, GgmlType::Iq3S] {
+        for ty in [GgmlType::Iq2Xs, GgmlType::Iq2S, GgmlType::Iq3Xxs, GgmlType::Iq3S] {
             // Random blocks, enough to hold every place in the tables and every pattern of signs.
             let (w, _) = data(ty, 200, 256, 1);
             for place in 0..256 {
