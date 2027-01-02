@@ -1460,95 +1460,102 @@ impl Model {
                 ffn,
             });
         }
-        // Load trailing `blk.{n_layer}` MTP prediction block for `qwen4exp` when present in the GGUF.
+        // Load trailing `blk.{n_layer}` MTP prediction block for `qwen4exp` when all its tensors are present.
         let mtp = if arch == "qwen4exp" && src.has(&format!("blk.{n_layer}.nextn.eh_proj.weight")) && x.n_expert > 0 {
-            let b = |name: &str| format!("blk.{n_layer}.{name}");
-            let hc = x.hyper.map_or(1, |s| s.streams);
-            let mtp_enorm = src.f32_tensor(&b("nextn.enorm.weight"), n_embd)?;
-            let mtp_hnorm = src.f32_tensor(&b("nextn.hnorm.weight"), hc * n_embd)?;
-            let eh_proj = off(src.mat(&b("nextn.eh_proj.weight"), 2 * n_embd, n_embd)?);
-            let hc_head = entry("", &b("nextn.hc_head"), false)?;
-            let mtp_kvd = src.dim1(&b("attn_k.weight")).ok_or_else(|| missing(&b("attn_k.weight")))?;
-            let mtp_q_rows = src.dim1(&b("attn_q.weight")).ok_or_else(|| missing(&b("attn_q.weight")))?;
-            let mtp_hd = match &src {
-                Src::Gguf(g) => {
-                    g.tensor(&b("attn_q_norm.weight")).and_then(|t| t.dims.first().copied()).map(|v| v as usize).unwrap_or(head_dim)
-                }
-                Src::St(_) => head_dim,
+            let load_mtp = || -> Result<MtpBlock> {
+                let b = |name: &str| format!("blk.{n_layer}.{name}");
+                let hc = x.hyper.map_or(1, |s| s.streams);
+                let mtp_enorm = src.f32_tensor(&b("nextn.enorm.weight"), n_embd)?;
+                let mtp_hnorm = src.f32_tensor(&b("nextn.hnorm.weight"), hc * n_embd)?;
+                let eh_proj = off(src.mat(&b("nextn.eh_proj.weight"), 2 * n_embd, n_embd)?);
+                let hc_head = entry("", &b("nextn.hc_head"), false)?;
+                let mtp_kvd = src.dim1(&b("attn_k.weight")).ok_or_else(|| missing(&b("attn_k.weight")))?;
+                let mtp_q_rows = src.dim1(&b("attn_q.weight")).ok_or_else(|| missing(&b("attn_q.weight")))?;
+                let mtp_hd = match &src {
+                    Src::Gguf(g) => {
+                        g.tensor(&b("attn_q_norm.weight")).and_then(|t| t.dims.first().copied()).map(|v| v as usize).unwrap_or(head_dim)
+                    }
+                    Src::St(_) => head_dim,
+                };
+                let mtp_n_head_kv = mtp_kvd / mtp_hd;
+                let mtp_n_head = mtp_q_rows / (2 * mtp_hd);
+                let mtp_qd = mtp_n_head * mtp_hd;
+                let wq = off(src.mat(&b("attn_q.weight"), n_embd, mtp_q_rows)?);
+                let wk = off(src.mat(&b("attn_k.weight"), n_embd, mtp_kvd)?);
+                let wv = off(src.mat(&b("attn_v.weight"), n_embd, mtp_kvd)?);
+                let wo = off(src.mat(&b("attn_output.weight"), mtp_qd, n_embd)?);
+                let q_norm = Some(src.f32_tensor(&b("attn_q_norm.weight"), mtp_hd)?);
+                let k_norm = Some(src.f32_tensor(&b("attn_k_norm.weight"), mtp_hd)?);
+                let index = match &x.index {
+                    Some(plan) if src.has(&b("indexer.k_proj.weight")) => {
+                        let turns = rope_frequencies(rope_base, n_rot, None, scaling).0;
+                        Some(Index::load(&src, n_layer, plan, n_embd, turns, off)?)
+                    }
+                    _ => None,
+                };
+                let ne = x.n_expert;
+                let mtp_n_ff = src.dim1(&b("ffn_gate_exps.weight")).unwrap_or(n_ff);
+                let stacked = |name: &str, cols, rows| src.mat3(&b(name), cols, rows, ne).map(|m| Experts::stacked(off(m), rows));
+                let shared_ff = src.dim1(&b("ffn_gate_shexp.weight"));
+                let mtp_ffn = Ffn::Moe(Moe {
+                    router: src.mat(&b("ffn_gate_inp.weight"), n_embd, ne)?,
+                    gate: stacked("ffn_gate_exps.weight", n_embd, mtp_n_ff)?,
+                    up: stacked("ffn_up_exps.weight", n_embd, mtp_n_ff)?,
+                    down: stacked("ffn_down_exps.weight", mtp_n_ff, n_embd)?,
+                    route: Routing {
+                        sigmoid: x.moe_sigmoid,
+                        bias: src.opt_f32(&b("exp_probs_b.bias"), ne)?,
+                        norm_w: x.moe_norm,
+                        scale: x.moe_scale,
+                        n_group: x.moe_groups,
+                        group_used: x.moe_groups_used,
+                    },
+                    shared: match shared_ff {
+                        Some(ffs) => Some(Shared {
+                            gate: off(src.mat(&b("ffn_gate_shexp.weight"), n_embd, ffs)?),
+                            up: off(src.mat(&b("ffn_up_shexp.weight"), n_embd, ffs)?),
+                            down: off(src.mat(&b("ffn_down_shexp.weight"), ffs, n_embd)?),
+                            gate_inp: src.opt_f32(&b("ffn_gate_inp_shexp.weight"), n_embd)?,
+                        }),
+                        None => None,
+                    },
+                });
+                Ok(MtpBlock {
+                    enorm: mtp_enorm,
+                    hnorm: mtp_hnorm,
+                    eh_proj,
+                    hc_head,
+                    layer: Layer {
+                        attn_norm: entry(&b("attn_norm.weight"), &b("hc_attn"), true)?,
+                        mixer: Mixer::Attention(FullAttention {
+                            gate: Some(Gate::InQuery),
+                            wq,
+                            wk,
+                            wv,
+                            wo,
+                            bq: None,
+                            bk: None,
+                            bv: None,
+                            q_norm,
+                            k_norm,
+                            sinks: None,
+                            index,
+                        }),
+                        ffn_norm: Some(entry(&b("ffn_norm.weight"), &b("hc_ffn"), true)?),
+                        attn_post_norm: None,
+                        ffn_post_norm: None,
+                        ffn: mtp_ffn,
+                    },
+                    n_head: mtp_n_head,
+                    n_head_kv: mtp_n_head_kv,
+                    head_dim: mtp_hd,
+                })
             };
-            let mtp_n_head_kv = mtp_kvd / mtp_hd;
-            let mtp_n_head = mtp_q_rows / (2 * mtp_hd);
-            let mtp_qd = mtp_n_head * mtp_hd;
-            let wq = off(src.mat(&b("attn_q.weight"), n_embd, mtp_q_rows)?);
-            let wk = off(src.mat(&b("attn_k.weight"), n_embd, mtp_kvd)?);
-            let wv = off(src.mat(&b("attn_v.weight"), n_embd, mtp_kvd)?);
-            let wo = off(src.mat(&b("attn_output.weight"), mtp_qd, n_embd)?);
-            let q_norm = Some(src.f32_tensor(&b("attn_q_norm.weight"), mtp_hd)?);
-            let k_norm = Some(src.f32_tensor(&b("attn_k_norm.weight"), mtp_hd)?);
-            let index = match &x.index {
-                Some(plan) if src.has(&b("indexer.k_proj.weight")) => {
-                    let turns = rope_frequencies(rope_base, n_rot, None, scaling).0;
-                    Some(Index::load(&src, n_layer, plan, n_embd, turns, off)?)
-                }
-                _ => None,
-            };
-            let ne = x.n_expert;
-            let mtp_n_ff = src.dim1(&b("ffn_gate_exps.weight")).unwrap_or(n_ff);
-            let stacked = |name: &str, cols, rows| src.mat3(&b(name), cols, rows, ne).map(|m| Experts::stacked(off(m), rows));
-            let shared_ff = src.dim1(&b("ffn_gate_shexp.weight"));
-            let mtp_ffn = Ffn::Moe(Moe {
-                router: src.mat(&b("ffn_gate_inp.weight"), n_embd, ne)?,
-                gate: stacked("ffn_gate_exps.weight", n_embd, mtp_n_ff)?,
-                up: stacked("ffn_up_exps.weight", n_embd, mtp_n_ff)?,
-                down: stacked("ffn_down_exps.weight", mtp_n_ff, n_embd)?,
-                route: Routing {
-                    sigmoid: x.moe_sigmoid,
-                    bias: src.opt_f32(&b("exp_probs_b.bias"), ne)?,
-                    norm_w: x.moe_norm,
-                    scale: x.moe_scale,
-                    n_group: x.moe_groups,
-                    group_used: x.moe_groups_used,
-                },
-                shared: match shared_ff {
-                    Some(ffs) => Some(Shared {
-                        gate: off(src.mat(&b("ffn_gate_shexp.weight"), n_embd, ffs)?),
-                        up: off(src.mat(&b("ffn_up_shexp.weight"), n_embd, ffs)?),
-                        down: off(src.mat(&b("ffn_down_shexp.weight"), ffs, n_embd)?),
-                        gate_inp: src.opt_f32(&b("ffn_gate_inp_shexp.weight"), n_embd)?,
-                    }),
-                    None => None,
-                },
-            });
-            Some(Box::new(MtpBlock {
-                enorm: mtp_enorm,
-                hnorm: mtp_hnorm,
-                eh_proj,
-                hc_head,
-                layer: Layer {
-                    attn_norm: entry(&b("attn_norm.weight"), &b("hc_attn"), true)?,
-                    mixer: Mixer::Attention(FullAttention {
-                        gate: Some(Gate::InQuery),
-                        wq,
-                        wk,
-                        wv,
-                        wo,
-                        bq: None,
-                        bk: None,
-                        bv: None,
-                        q_norm,
-                        k_norm,
-                        sinks: None,
-                        index,
-                    }),
-                    ffn_norm: Some(entry(&b("ffn_norm.weight"), &b("hc_ffn"), true)?),
-                    attn_post_norm: None,
-                    ffn_post_norm: None,
-                    ffn: mtp_ffn,
-                },
-                n_head: mtp_n_head,
-                n_head_kv: mtp_n_head_kv,
-                head_dim: mtp_hd,
-            }))
+            match load_mtp() {
+                Ok(mb) => Some(Box::new(mb)),
+                Err(e) if e.code == Code::MissingTensor => None,
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };
