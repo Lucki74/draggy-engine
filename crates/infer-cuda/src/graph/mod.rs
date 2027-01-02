@@ -1167,6 +1167,14 @@ impl ModelHandle {
             } else {
                 (None, 0)
             };
+            let nm_bytes = if m.ext_layers.is_empty() { 4 } else { (max_batch * m.n_embd * 4).max(4) };
+            let (norm_mixed_pool, norm_mixed) = if !m.ext_layers.is_empty() {
+                let mut np = DevPool::new(m.api.clone(), m.ctx.raw, align_up(nm_bytes, ALIGN).unwrap_or(nm_bytes))?;
+                let p = np.alloc(nm_bytes).ok_or("out of VRAM for hyper norm_mixed")?;
+                (Some(np), p)
+            } else {
+                (None, 0)
+            };
             Ok(Box::new(CudaGraphSession {
                 captured: None,
                 captured_htod: false,
@@ -1185,6 +1193,9 @@ impl ModelHandle {
                 inj_buf,
                 sc_pool,
                 sc_buf,
+                norm_mixed_pool,
+                norm_mixed,
+                cold_counts: std::collections::HashMap::new(),
                 pinned_pos,
                 pinned_in,
                 pinned_rows,
@@ -1266,6 +1277,10 @@ struct CudaGraphSession {
     #[allow(dead_code)]
     sc_pool: Option<DevPool>,
     sc_buf: DevPtr,
+    #[allow(dead_code)]
+    norm_mixed_pool: Option<DevPool>,
+    norm_mixed: DevPtr,
+    cold_counts: std::collections::HashMap<moe_cache::ExpertKey, u16>,
     pinned_pos: Option<PinnedBuf<u32>>,
     pinned_in: Option<PinnedBuf<f32>>,
     pinned_rows: Option<PinnedBuf<f32>>,
@@ -1368,8 +1383,17 @@ impl CudaGraphSession {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn mm_ext(&self, ty: GgmlType, w: DevPtr, x: DevPtr, y: DevPtr, rows: usize, cols: usize, n: usize) -> Result<(), String> {
+        self.model.matmul.launch_with_f16(&self.stream, ty, w, x, y, self.q8, self.x_f16, rows, cols, n)
+    }
+
     unsafe fn launch_norm_streams(&self, x: DevPtr, scales: DevPtr, out: DevPtr, d: usize, n: usize) -> Result<(), String> {
         let m = &*self.model;
+        if let Some(hp) = m.hyper.as_ref() {
+            return hp.launch_norm_streams(&self.stream, x, scales, out, d as u32, m.streams as u32, n as u32, m.eps);
+        }
         for t in 0..n {
             for s in 0..m.streams {
                 let x_ptr = x + ((t * m.streams + s) * d * 4) as u64;
@@ -1381,24 +1405,21 @@ impl CudaGraphSession {
         Ok(())
     }
 
-    unsafe fn apply_hyper_entry(&self, h: &DevHyper, n: usize, inject_out: Option<DevPtr>) -> Result<(), String> {
+    unsafe fn apply_hyper_entry(&self, h: &DevHyper, n: usize, inject_out: Option<DevPtr>) -> Result<DevPtr, String> {
         let m = &*self.model;
         let hp = m.hyper.as_ref().ok_or("missing HyperOps for hyper entry")?;
         let d = m.n_embd;
-        // Per-stream RMSNorm matching `infer-core/src/hyper.rs::norm_streams` (each stream has its own `d` scales).
+        // Single-launch batched per-stream RMSNorm matching `infer-core/src/hyper.rs::norm_streams`.
         self.launch_norm_streams(self.x, h.norm, self.norm, d, n)?;
-        m.matmul.launch(&self.stream, h.down.ty, h.down.ptr, self.norm, self.proj, self.q8, h.down.rows, h.down.cols, n)?;
+        self.mm_ext(h.down.ty, h.down.ptr, self.norm, self.proj, h.down.rows, h.down.cols, n)?;
         if let (Some(inj), Some(w_dst)) = (h.inject, inject_out) {
-            m.matmul.launch(&self.stream, inj.ty, inj.ptr, self.norm, w_dst, self.q8, inj.rows, inj.cols, n)?;
+            self.mm_ext(inj.ty, inj.ptr, self.norm, w_dst, inj.rows, inj.cols, n)?;
         }
         hp.launch_low(&self.stream, self.proj, (n * h.down.rows) as u32, m.streams as u32)?;
-        m.matmul.launch(&self.stream, h.up.ty, h.up.ptr, self.proj, self.attn_out, self.q8, h.up.rows, h.up.cols, n)?;
-        // Write mixed `n * d` output into `self.gate` (no aliasing with `norm`/`attn_out`), then copy into `self.norm`.
-        hp.launch_mix(&self.stream, self.norm, self.attn_out, self.gate, n as u32, d as u32, m.streams as u32)?;
-        let mut tmp = vec![0.0f32; n * d];
-        self.stream.dtoh_async(f32_bytes_mut(&mut tmp), self.gate)?;
-        self.stream.sync()?;
-        self.stream.htod_async(self.norm, f32_bytes(&tmp))
+        self.mm_ext(h.up.ty, h.up.ptr, self.proj, self.attn_out, h.up.rows, h.up.cols, n)?;
+        // Write mixed `n * d` output straight to dedicated `self.norm_mixed` (zero host sync!).
+        hp.launch_mix(&self.stream, self.norm, self.attn_out, self.norm_mixed, n as u32, d as u32, m.streams as u32)?;
+        Ok(self.norm_mixed)
     }
 
     unsafe fn reset_delta_states(&mut self) -> Result<(), String> {
@@ -1449,6 +1470,7 @@ impl CudaGraphSession {
         let mut x_host = vec![0.0f32; n * d];
         let mut exp_host = vec![0.0f32; n * d];
         let mut router_host = Vec::new();
+        let mut out_norm_src = self.norm;
         for (li, l) in m.ext_layers.iter().enumerate() {
             // Run n-gram addition on `self.x` BEFORE `mixer_entry`, matching `infer-core/src/model.rs`.
             if let ExtMixer::Linear(lin) = &l.mixer {
@@ -1513,19 +1535,23 @@ impl CudaGraphSession {
                 }
             }
             let mut mixer_inj: Option<DevPtr> = None;
-            match &l.mixer_entry {
-                DevEntry::Norm(wn) => m.ops.launch_rmsnorm(&self.stream, self.x, *wn, self.norm, d as u32, m.eps, n as u32)?,
+            let cur_norm = match &l.mixer_entry {
+                DevEntry::Norm(wn) => {
+                    m.ops.launch_rmsnorm(&self.stream, self.x, *wn, self.norm, d as u32, m.eps, n as u32)?;
+                    self.norm
+                }
                 DevEntry::Hyper(h) => {
                     let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
-                    self.apply_hyper_entry(h, n, dst)?;
+                    let ptr = self.apply_hyper_entry(h, n, dst)?;
                     mixer_inj = dst;
+                    ptr
                 }
-            }
+            };
             match &l.mixer {
                 ExtMixer::Attention { wq, wk, wv, wo, gated, q_norm, k_norm, view, index } => {
-                    m.matmul.launch(&self.stream, wq.ty, wq.ptr, self.norm, self.q, self.q8, wq.rows, wq.cols, n)?;
-                    m.matmul.launch(&self.stream, wk.ty, wk.ptr, self.norm, self.k, self.q8, wk.rows, wk.cols, n)?;
-                    m.matmul.launch(&self.stream, wv.ty, wv.ptr, self.norm, self.v, self.q8, wv.rows, wv.cols, n)?;
+                    self.mm_ext(wq.ty, wq.ptr, cur_norm, self.q, wq.rows, wq.cols, n)?;
+                    self.mm_ext(wk.ty, wk.ptr, cur_norm, self.k, wk.rows, wk.cols, n)?;
+                    self.mm_ext(wv.ty, wv.ptr, cur_norm, self.v, wv.rows, wv.cols, n)?;
                     let vinfo = &m.views[*view];
                     let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
                     if *gated {
@@ -1618,7 +1644,7 @@ impl CudaGraphSession {
                         let sc_buf = self.sc_buf;
                         // 1. Always write projected token keys into persistent `idx_st.tok_ptr[pos..pos+n]`.
                         let tok_dst = idx_st.tok_ptr + (pos * idx.dim * 4) as u64;
-                        m.matmul.launch(&self.stream, idx.k.ty, idx.k.ptr, self.norm, tok_dst, self.q8, idx.k.rows, idx.k.cols, n)?;
+                        self.mm_ext(idx.k.ty, idx.k.ptr, cur_norm, tok_dst, idx.k.rows, idx.k.cols, n)?;
                         // 2. Mean-pool completed blocks `[pos / block .. (pos + n) / block)`, then apply `k_norm` + RoPE.
                         let b_start = pos / idx.block.max(1);
                         let b_end = (pos + n) / idx.block.max(1);
@@ -1654,8 +1680,8 @@ impl CudaGraphSession {
                         // 3. Score ALL completed blocks `0..b_end` when `b_end > idx.keep`; trailing partial block always attended.
                         let n_blocks = (pos + n).div_ceil(idx.block.max(1));
                         if b_end > idx.keep && idx.block > 0 {
-                            let norm_last = self.norm + ((n - 1) * d * 4) as u64;
-                            m.matmul.launch(&self.stream, idx.q.ty, idx.q.ptr, norm_last, q_buf, self.q8, idx.q.rows, idx.q.cols, 1)?;
+                            let norm_last = cur_norm + ((n - 1) * d * 4) as u64;
+                            self.mm_ext(idx.q.ty, idx.q.ptr, norm_last, q_buf, idx.q.rows, idx.q.cols, 1)?;
                             m.ops.launch_rmsnorm(&self.stream, q_buf, idx.q_norm, q_buf, idim, m.eps, iheads)?;
                             m.ops.launch_rope(
                                 &self.stream,
@@ -1701,7 +1727,7 @@ impl CudaGraphSession {
                     } else {
                         m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
                     }
-                    m.matmul.launch(&self.stream, wo.ty, wo.ptr, self.attn_out, self.proj, self.q8, wo.rows, wo.cols, n)?;
+                    self.mm_ext(wo.ty, wo.ptr, self.attn_out, self.proj, wo.rows, wo.cols, n)?;
                 }
                 ExtMixer::Linear(lin) => {
                     let dn = m.deltanet.as_ref().ok_or("missing DeltaNetOps for linear attention layer")?;
@@ -1711,40 +1737,10 @@ impl CudaGraphSession {
                     let vh = lin.shape.value_heads;
                     let qk_ch = 2 * kh * hd;
                     let ch = qk_ch + vh * hd;
-                    m.matmul.launch(&self.stream, lin.qkv.ty, lin.qkv.ptr, self.norm, self.q, self.q8, lin.qkv.rows, lin.qkv.cols, n)?;
-                    m.matmul.launch(
-                        &self.stream,
-                        lin.gate.ty,
-                        lin.gate.ptr,
-                        self.norm,
-                        self.gate,
-                        self.q8,
-                        lin.gate.rows,
-                        lin.gate.cols,
-                        n,
-                    )?;
-                    m.matmul.launch(
-                        &self.stream,
-                        lin.beta.ty,
-                        lin.beta.ptr,
-                        self.norm,
-                        self.k,
-                        self.q8,
-                        lin.beta.rows,
-                        lin.beta.cols,
-                        n,
-                    )?;
-                    m.matmul.launch(
-                        &self.stream,
-                        lin.alpha.ty,
-                        lin.alpha.ptr,
-                        self.norm,
-                        self.v,
-                        self.q8,
-                        lin.alpha.rows,
-                        lin.alpha.cols,
-                        n,
-                    )?;
+                    self.mm_ext(lin.qkv.ty, lin.qkv.ptr, cur_norm, self.q, lin.qkv.rows, lin.qkv.cols, n)?;
+                    self.mm_ext(lin.gate.ty, lin.gate.ptr, cur_norm, self.gate, lin.gate.rows, lin.gate.cols, n)?;
+                    self.mm_ext(lin.beta.ty, lin.beta.ptr, cur_norm, self.k, lin.beta.rows, lin.beta.cols, n)?;
+                    self.mm_ext(lin.alpha.ty, lin.alpha.ptr, cur_norm, self.v, lin.alpha.rows, lin.alpha.cols, n)?;
                     let conv_mem = ds.conv_mem.as_ref().map_or(0, |(_, p)| *p);
                     dn.launch_conv(
                         &self.stream,
@@ -1777,7 +1773,7 @@ impl CudaGraphSession {
                         scale,
                     )?;
                     dn.launch_gate(&self.stream, self.up, lin.norm, self.gate, vh as u32, n as u32, 0, m.eps, lin.sigmoid_gate)?;
-                    m.matmul.launch(&self.stream, lin.out.ty, lin.out.ptr, self.gate, self.proj, self.q8, lin.out.rows, lin.out.cols, n)?;
+                    self.mm_ext(lin.out.ty, lin.out.ptr, self.gate, self.proj, lin.out.rows, lin.out.cols, n)?;
                 }
             }
             if let Some(pn) = l.attn_post_norm {
@@ -1787,52 +1783,36 @@ impl CudaGraphSession {
                 hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
             }
             let mut ffn_inj: Option<DevPtr> = None;
-            match &l.ffn_entry {
+            let ffn_norm = match &l.ffn_entry {
                 DevEntry::Norm(wn) => {
-                    m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *wn, self.norm, d as u32, m.eps, n as u32)?
+                    m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *wn, self.norm, d as u32, m.eps, n as u32)?;
+                    self.norm
                 }
                 DevEntry::Hyper(h) => {
                     let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
-                    self.apply_hyper_entry(h, n, dst)?;
+                    let ptr = self.apply_hyper_entry(h, n, dst)?;
                     ffn_inj = dst;
+                    ptr
                 }
-            }
+            };
             match &l.ffn {
                 ExtFfn::Dense { gate, up, down } => {
-                    m.matmul.launch(&self.stream, gate.ty, gate.ptr, self.norm, self.gate, self.q8, gate.rows, gate.cols, n)?;
-                    m.matmul.launch(&self.stream, up.ty, up.ptr, self.norm, self.up, self.q8, up.rows, up.cols, n)?;
+                    self.mm_ext(gate.ty, gate.ptr, ffn_norm, self.gate, gate.rows, gate.cols, n)?;
+                    self.mm_ext(up.ty, up.ptr, ffn_norm, self.up, up.rows, up.cols, n)?;
                     m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * gate.rows) as u32)?;
-                    m.matmul.launch(&self.stream, down.ty, down.ptr, self.ffn_mid, self.proj, self.q8, down.rows, down.cols, n)?;
+                    self.mm_ext(down.ty, down.ptr, self.ffn_mid, self.proj, down.rows, down.cols, n)?;
                 }
                 ExtFfn::Experts => {
-                    let has_shared = if let Some(sh) = &l.shared {
-                        m.matmul.launch(
-                            &self.stream,
-                            sh.gate.ty,
-                            sh.gate.ptr,
-                            self.norm,
-                            self.gate,
-                            self.q8,
-                            sh.gate.rows,
-                            sh.gate.cols,
-                            n,
-                        )?;
-                        m.matmul.launch(&self.stream, sh.up.ty, sh.up.ptr, self.norm, self.up, self.q8, sh.up.rows, sh.up.cols, n)?;
+                    // Only launch GPU `shared` when the `n == 1` cache split path can use it;
+                    // `infer-core`'s `moe_ffn` fallback already includes `shared`.
+                    let has_shared = if let Some(sh) = l.shared.as_ref().filter(|_| n == 1 && self.moe_cache.is_some()) {
+                        self.mm_ext(sh.gate.ty, sh.gate.ptr, ffn_norm, self.gate, sh.gate.rows, sh.gate.cols, n)?;
+                        self.mm_ext(sh.up.ty, sh.up.ptr, ffn_norm, self.up, sh.up.rows, sh.up.cols, n)?;
                         m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * sh.gate.rows) as u32)?;
-                        m.matmul.launch(
-                            &self.stream,
-                            sh.down.ty,
-                            sh.down.ptr,
-                            self.ffn_mid,
-                            self.proj,
-                            self.q8,
-                            sh.down.rows,
-                            sh.down.cols,
-                            n,
-                        )?;
+                        self.mm_ext(sh.down.ty, sh.down.ptr, self.ffn_mid, self.proj, sh.down.rows, sh.down.cols, n)?;
                         if let Some(gs) = sh.gate_s {
                             let mut gs_host = vec![0.0f32; d];
-                            self.stream.dtoh_async(f32_bytes_mut(&mut x_host), self.norm)?;
+                            self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
                             self.stream.dtoh_async(f32_bytes_mut(&mut gs_host), gs)?;
                             self.stream.sync()?;
                             for t in 0..n {
@@ -1853,7 +1833,7 @@ impl CudaGraphSession {
                                 &self.stream,
                                 moe.router.ty,
                                 moe.router.ptr,
-                                self.norm,
+                                ffn_norm,
                                 self.gate,
                                 self.q8,
                                 moe.router.rows,
@@ -1915,7 +1895,7 @@ impl CudaGraphSession {
                                         cache_stride,
                                         q8_ptr,
                                         0,
-                                        self.norm,
+                                        ffn_norm,
                                         self.gate,
                                         l.expert_rows,
                                         l.embd,
@@ -1928,7 +1908,7 @@ impl CudaGraphSession {
                                         cache_stride,
                                         q8_ptr,
                                         0,
-                                        self.norm,
+                                        ffn_norm,
                                         self.up,
                                         l.expert_rows,
                                         l.embd,
@@ -1970,7 +1950,7 @@ impl CudaGraphSession {
                                         .iter()
                                         .map(|&e| (e, picked.iter().find(|&&(id, _)| id == e).map_or(0.0, |&(_, w)| w)))
                                         .collect();
-                                    self.stream.dtoh_async(f32_bytes_mut(&mut x_host[..d]), self.norm)?;
+                                    self.stream.dtoh_async(f32_bytes_mut(&mut x_host[..d]), ffn_norm)?;
                                     self.stream.sync()?;
                                     let mut handles = Handles::default();
                                     let cold = qwen4::run_cold_experts_beside(
@@ -1995,9 +1975,14 @@ impl CudaGraphSession {
                                     } else {
                                         self.stream.htod_async(self.proj, f32_bytes(&gpu_vec))?;
                                     }
-                                    // Best-effort async SLRU promotion; ignore full/transient errors so decode never aborts.
+                                    // 2Q admission filter + non-blocking async SLRU promotion: only DMA experts seen >= 2 times.
                                     for (expert, bundle) in cold.bundles {
-                                        let _ = cache.promote_async(moe_cache::ExpertKey::new(li as u16, expert), &bundle);
+                                        let key = moe_cache::ExpertKey::new(li as u16, expert);
+                                        let seen = self.cold_counts.entry(key).or_insert(0);
+                                        *seen = seen.saturating_add(1);
+                                        if *seen >= 2 {
+                                            let _ = cache.try_promote_async(key, &bundle);
+                                        }
                                     }
                                 }
                                 if let Some(pn) = l.ffn_post_norm {
@@ -2018,7 +2003,7 @@ impl CudaGraphSession {
                                             m.eps,
                                             n as u32,
                                         )?,
-                                        Some(DevEntry::Hyper(h)) => self.apply_hyper_entry(h, n, None)?,
+                                        Some(DevEntry::Hyper(h)) => out_norm_src = self.apply_hyper_entry(h, n, None)?,
                                         None => {}
                                     }
                                 }
@@ -2026,7 +2011,7 @@ impl CudaGraphSession {
                             }
                         }
                     }
-                    self.stream.dtoh_async(f32_bytes_mut(&mut x_host), self.norm)?;
+                    self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
                     self.stream.sync()?;
                     exp_host.fill(0.0);
                     experts(li, &x_host, &mut exp_host)?;
@@ -2045,13 +2030,13 @@ impl CudaGraphSession {
                     Some(DevEntry::Norm(on)) => {
                         m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *on, self.norm, d as u32, m.eps, n as u32)?
                     }
-                    Some(DevEntry::Hyper(h)) => self.apply_hyper_entry(h, n, None)?,
+                    Some(DevEntry::Hyper(h)) => out_norm_src = self.apply_hyper_entry(h, n, None)?,
                     None => {}
                 }
             }
         }
-        let (out_n, norm_ptr) = if all { (n, self.norm) } else { (1, self.norm + ((n - 1) * d * 4) as u64) };
-        m.matmul.launch(&self.stream, m.out.ty, m.out.ptr, norm_ptr, self.logits, self.q8, m.out.rows, m.out.cols, out_n)?;
+        let (out_n, norm_ptr) = if all { (n, out_norm_src) } else { (1, out_norm_src + ((n - 1) * d * 4) as u64) };
+        self.mm_ext(m.out.ty, m.out.ptr, norm_ptr, self.logits, m.out.rows, m.out.cols, out_n)?;
         let start = logits.len();
         logits.resize(start + out_n * m.n_vocab, 0.0);
         self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;

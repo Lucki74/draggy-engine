@@ -191,6 +191,8 @@ pub fn select_top_k_experts(
 }
 
 /// Reads a single routed expert's packed `[gate | up | down]` weights from host-mmap'd storage.
+/// Prefers zero-syscall slice copies from `Weight::data` when mapped in-bounds, falling back to
+/// `Weight::read` otherwise.
 pub fn read_expert_bundle(
     desc: &DecoderExperts<'_>,
     handles: &mut Handles,
@@ -209,16 +211,20 @@ pub fn read_expert_bundle(
     let gate_at = idx.checked_mul(gate_step).ok_or("expert gate offset overflow")?;
     let up_at = idx.checked_mul(up_step).ok_or("expert up offset overflow")?;
     let down_at = idx.checked_mul(down_step).ok_or("expert down offset overflow")?;
-    let gf = handles.of(&desc.gate);
-    desc.gate
-        .read(gf, gate_at, &mut out[layout.gate_off..layout.gate_off + layout.gate_bytes])
-        .map_err(|e| format!("read expert {idx} gate: {e}"))?;
-    let uf = handles.of(&desc.up);
-    desc.up.read(uf, up_at, &mut out[layout.up_off..layout.up_off + layout.up_bytes]).map_err(|e| format!("read expert {idx} up: {e}"))?;
-    let df = handles.of(&desc.down);
-    desc.down
-        .read(df, down_at, &mut out[layout.down_off..layout.down_off + layout.down_bytes])
-        .map_err(|e| format!("read expert {idx} down: {e}"))?;
+
+    let copy_part = |w: &infer_core::graph::Weight<'_>, at: usize, dst: &mut [u8], h: &mut Handles, name: &str| -> Result<(), String> {
+        if let Some(end) = at.checked_add(dst.len()) {
+            if let Some(src) = w.data.get(at..end) {
+                dst.copy_from_slice(src);
+                return Ok(());
+            }
+        }
+        let f = h.of(w);
+        w.read(f, at, dst).map_err(|e| format!("read expert {idx} {name}: {e}"))
+    };
+    copy_part(&desc.gate, gate_at, &mut out[layout.gate_off..layout.gate_off + layout.gate_bytes], handles, "gate")?;
+    copy_part(&desc.up, up_at, &mut out[layout.up_off..layout.up_off + layout.up_bytes], handles, "up")?;
+    copy_part(&desc.down, down_at, &mut out[layout.down_off..layout.down_off + layout.down_bytes], handles, "down")?;
     Ok(())
 }
 
