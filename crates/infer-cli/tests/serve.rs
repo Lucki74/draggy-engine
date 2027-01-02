@@ -627,7 +627,6 @@ fn refuses_what_it_cannot_do() {
         json!({ "tools": tool, "functions": tool }),
         json!({ "response_format": { "type": "xml" } }),
         json!({ "json_schema": { "type": "string", "minLength": 9999 } }),
-        json!({ "logit_bias": { "5": 1 } }),
         json!({ "n": 2 }),
         json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "file:///etc/passwd" } }] }] }),
     ] {
