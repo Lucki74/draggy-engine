@@ -733,15 +733,16 @@ fn run() -> Result<()> {
                         .ok_or_else(|| Error::new(Code::NotFound, "no models found; pass a model file or run `models pull`"))?
                 }
             };
-            let m = match std::io::stderr().is_terminal() {
-                true => STDERR.while_loading(infer_core::loading::share, || load_model(&path)),
-                false => load_model(&path),
-            }?;
+            // Before the model, which can take minutes.
             let dir = config::data_dir();
             config::ensure_dir(&dir)?;
             let store = store::Store::open(&dir.join("chats.db"))?;
             let last = if resume { store.conversations()?.into_iter().next().map(|c| c.id) } else { None };
-            let mut chat = chat::Chat::new(m, store, cfg)?;
+            let m = match std::io::stderr().is_terminal() {
+                true => STDERR.while_loading(infer_core::loading::share, || load_model(&path)),
+                false => load_model(&path),
+            }?;
+            let mut chat = chat::Chat::new(m, store, cfg);
             if let Some(id) = last {
                 chat.open(id)?;
             }

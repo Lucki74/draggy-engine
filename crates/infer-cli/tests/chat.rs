@@ -27,6 +27,10 @@ fn chat(name: &str, runs: &[&str]) -> Vec<Output> {
 }
 
 fn chat_with(template: &str, name: &str, runs: &[&str]) -> Vec<Output> {
+    chat_in(template, name, runs).1
+}
+
+fn chat_in(template: &str, name: &str, runs: &[&str]) -> (Dir, Vec<Output>) {
     let dir = Dir(std::env::temp_dir().join(format!("draggy-engine-chat-{name}-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let model = dir.0.join("tiny.gguf");
@@ -39,7 +43,8 @@ fn chat_with(template: &str, name: &str, runs: &[&str]) -> Vec<Output> {
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
         child.wait_with_output().unwrap()
     };
-    runs.iter().map(run).collect()
+    let outputs = runs.iter().map(run).collect();
+    (dir, outputs)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -56,6 +61,42 @@ fn goes_on_after_a_message_without_a_reply() {
     // The message is not in the stored chat either.
     assert_eq!(text(&runs[1].stdout).trim(), "Hello world", "{}", text(&runs[1].stderr));
     assert!(runs[1].status.success());
+}
+
+/// The reply says whether the model read a message before this one.
+#[test]
+fn resume_goes_on_with_the_last_chat_that_has_messages() {
+    let template = "<|{{ 'about' if messages|length > 1 else 'hello' }}|>";
+    let runs = chat_with(template, "resume", &["hi\n", "", "/new\n", "hi\n"]);
+    let out: Vec<String> = runs.iter().map(|r| text(&r.stdout)).collect();
+    assert_eq!(out, ["Hello world\n", "", "", "Type <|message|> now\n"], "{}", text(&runs[3].stderr));
+}
+
+/// Not before, but with the system prompt from before.
+#[test]
+fn a_conversation_is_saved_with_its_first_answer() {
+    let (dir, runs) = chat_in(STRICT, "saved", &["", "/system be kind\nbad\n", "/system be kind\nsay hello\nhello\n"]);
+    assert_eq!(text(&runs[2].stdout), "Hello world\n".repeat(2), "{}", text(&runs[2].stderr));
+    let db = rusqlite::Connection::open(dir.0.join("chats.db")).unwrap();
+    let mut rows = db.prepare("SELECT title, system, model != '', (SELECT COUNT(*) FROM messages) FROM conversations").unwrap();
+    let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+    let rows: Vec<(String, String, bool, i64)> = rows.map(|r| r.unwrap()).collect();
+    assert_eq!(rows, [("say hello".into(), "be kind".into(), true, 4)]);
+}
+
+/// Loading the model can take minutes. Here neither of the two can be read.
+#[test]
+fn a_broken_database_is_noticed_before_the_model_loads() {
+    let dir = Dir(std::env::temp_dir().join(format!("draggy-engine-chat-database-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let model = dir.0.join("tiny.gguf");
+    for file in [&model, &dir.0.join("chats.db")] {
+        std::fs::write(file, "neither a model nor a database ".repeat(40)).unwrap();
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_draggy-engine"));
+    command.args(["chat", "--plain"]).arg(&model).env("DRAGGY_ENGINE_HOME", &dir.0);
+    let out = command.stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success() && text(&out.stderr).contains("chat database error"), "{}", text(&out.stderr));
 }
 
 #[test]

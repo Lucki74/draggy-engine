@@ -30,7 +30,7 @@ pub fn run(chat: &mut Chat, input: impl BufRead, mut out: impl Write, mut err: i
         match t {
             "/quit" | "/exit" => break,
             "/new" => {
-                chat.new_chat()?;
+                chat.new_chat();
                 writeln!(err, "new chat")?;
                 continue;
             }
