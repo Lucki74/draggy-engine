@@ -1270,6 +1270,10 @@ struct Qwen4Phase {
     moe_cb_ms: f64,
     moe_promote_ms: f64,
     lm_head_ms: f64,
+    mx_dn_ms: f64,
+    mx_qnorm_ms: f64,
+    mx_idx_ms: f64,
+    mx_gqa_ms: f64,
     hits: u64,
     misses: u64,
     promotes: u64,
@@ -1291,8 +1295,8 @@ impl Qwen4Phase {
             + self.lm_head_ms;
         let hit_pct = if self.hits + self.misses > 0 { 100.0 * self.hits as f64 / (self.hits + self.misses) as f64 } else { 0.0 };
         eprintln!(
-            "[qwen4-prof] {label}: calls={} tok={} total={tot:.1}ms | hyper={:.1} ngram={:.1} mixer={:.1} shared={:.1} route={:.1} cold={:.1} cb={:.1} prom={:.1} lm={:.1} | hits={} misses={} ({hit_pct:.1}%) promotes={}",
-            self.calls, self.tokens, self.hyper_ms, self.ngram_ms, self.mixer_ms, self.moe_shared_ms, self.moe_route_ms, self.moe_cold_ms, self.moe_cb_ms, self.moe_promote_ms, self.lm_head_ms, self.hits, self.misses, self.promotes
+            "[qwen4-prof] {label}: calls={} tok={} total={tot:.1}ms | hyper={:.1} ngram={:.1} mixer={:.1} (dn={:.1} qnorm={:.1} idx={:.1} gqa={:.1}) shared={:.1} route={:.1} cold={:.1} cb={:.1} prom={:.1} lm={:.1} | hits={} misses={} ({hit_pct:.1}%) promotes={}",
+            self.calls, self.tokens, self.hyper_ms, self.ngram_ms, self.mixer_ms, self.mx_dn_ms, self.mx_qnorm_ms, self.mx_idx_ms, self.mx_gqa_ms, self.moe_shared_ms, self.moe_route_ms, self.moe_cold_ms, self.moe_cb_ms, self.moe_promote_ms, self.lm_head_ms, self.hits, self.misses, self.promotes
         );
     }
 }
@@ -1577,6 +1581,10 @@ impl CudaGraphSession {
         let mut p_cold = 0.0f64;
         let mut p_cb = 0.0f64;
         let mut p_prom = 0.0f64;
+        let mut p_mx_dn = 0.0f64;
+        let mut p_mx_qnorm = 0.0f64;
+        let mut p_mx_idx = 0.0f64;
+        let mut p_mx_gqa = 0.0f64;
         let mut p_hits = 0u64;
         let mut p_misses = 0u64;
         let mut p_promotes = 0u64;
@@ -1683,26 +1691,44 @@ impl CudaGraphSession {
                     let vinfo = &m.views[*view];
                     let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
                     if *gated {
-                        // Gated Q stores `[q; gate]` per head (`2 * head_dim` stride): norm & RoPE only the `q` half.
+                        // Single-launch batched gated Q norm + RoPE (stride `2 * head_dim`, `[q; gate]`).
+                        let t_qn = lap(is_prof, &self.stream);
                         let hd = m.head_dim;
-                        for t in 0..n {
-                            for h in 0..m.n_head {
-                                let qh = self.q + ((t * m.n_head + h) * 2 * hd * 4) as u64;
-                                if let Some(qn) = q_norm {
-                                    m.ops.launch_rmsnorm(&self.stream, qh, *qn, qh, hd as u32, m.eps, 1)?;
+                        if let Some(idx_ops) = m.indexer.as_ref() {
+                            idx_ops.launch_gated_q_norm_rope(
+                                &self.stream,
+                                self.q,
+                                q_norm.unwrap_or(0),
+                                vinfo.inv_freq,
+                                m.n_head as u32,
+                                hd as u32,
+                                vinfo.n_rot as u32,
+                                pos as u32,
+                                vinfo.rope_mscale,
+                                m.eps,
+                                m.halves,
+                                n as u32,
+                            )?;
+                        } else {
+                            for t in 0..n {
+                                for h in 0..m.n_head {
+                                    let qh = self.q + ((t * m.n_head + h) * 2 * hd * 4) as u64;
+                                    if let Some(qn) = q_norm {
+                                        m.ops.launch_rmsnorm(&self.stream, qh, *qn, qh, hd as u32, m.eps, 1)?;
+                                    }
+                                    m.ops.launch_rope(
+                                        &self.stream,
+                                        qh,
+                                        vinfo.inv_freq,
+                                        1,
+                                        hd as u32,
+                                        vinfo.n_rot as u32,
+                                        (pos + t) as u32,
+                                        vinfo.rope_mscale,
+                                        m.halves,
+                                        1,
+                                    )?;
                                 }
-                                m.ops.launch_rope(
-                                    &self.stream,
-                                    qh,
-                                    vinfo.inv_freq,
-                                    1,
-                                    hd as u32,
-                                    vinfo.n_rot as u32,
-                                    (pos + t) as u32,
-                                    vinfo.rope_mscale,
-                                    m.halves,
-                                    1,
-                                )?;
                             }
                         }
                         if let Some(kn) = k_norm {
@@ -1725,6 +1751,7 @@ impl CudaGraphSession {
                             self.kv.n_ctx() as u32,
                             self.kv.is_f16(),
                         )?;
+                        end_lap(t_qn, &self.stream, &mut p_mx_qnorm);
                     } else {
                         if let Some(qn) = q_norm {
                             m.ops.launch_rmsnorm(&self.stream, self.q, *qn, self.q, m.head_dim as u32, m.eps, (n * m.n_head) as u32)?;
@@ -1764,6 +1791,7 @@ impl CudaGraphSession {
                         gated: *gated,
                     };
                     if let Some(idx) = index {
+                        let t_ix = lap(is_prof, &self.stream);
                         let idx_ops = m.indexer.as_ref().ok_or("missing IndexerOps for sparse attention layer")?;
                         let idx_st = self.idx_states.get(li).and_then(Option::as_ref).ok_or("missing IndexerLayerState")?;
                         let idim = idx.dim as u32;
@@ -1832,25 +1860,80 @@ impl CudaGraphSession {
                             let mut mask = indexer::select_top_blocks(&scores[..b_end], idx.keep, last_blk.min(b_end - 1));
                             mask.resize(n_blocks, 0);
                             mask[last_blk] = 1;
-                            let mask_bytes = std::slice::from_raw_parts(mask.as_ptr().cast::<u8>(), std::mem::size_of_val(mask.as_slice()));
-                            if mask_bytes.len() > self.q8_bytes {
+                            // `causal_gqa_sparse_ptx` reads `pmask` as `u8` (`n * n_blocks` bytes).
+                            let mut mask_u8: Vec<u8> = Vec::with_capacity(n * n_blocks);
+                            for _ in 0..n {
+                                for &mbit in &mask {
+                                    mask_u8.push(u8::from(mbit != 0));
+                                }
+                            }
+                            if mask_u8.len() > self.q8_bytes {
                                 return Err("sparse block mask exceeds q8 scratch buffer".into());
                             }
-                            self.stream.htod_async(self.q8, mask_bytes)?;
-                            m.attn.launch_gqa_sparse_with(
-                                &self.stream,
-                                self.q,
-                                kc,
-                                vc,
-                                self.attn_out,
-                                self.q8,
-                                idx.block as u32,
-                                n_blocks as u32,
-                                params,
-                                self.kv.is_f16(),
-                            )?;
+                            self.stream.htod_async(self.q8, &mask_u8)?;
+                            end_lap(t_ix, &self.stream, &mut p_mx_idx);
+                            let t_gq = lap(is_prof, &self.stream);
+                            if m.head_dim == 256 && m.attn_softcap == 0.0 && vinfo.window == 0 {
+                                idx_ops.launch_gqa_sparse_d256(
+                                    &self.stream,
+                                    self.q,
+                                    kc,
+                                    vc,
+                                    self.attn_out,
+                                    self.q8,
+                                    idx.block as u32,
+                                    n_blocks as u32,
+                                    m.n_head as u32,
+                                    m.n_head_kv as u32,
+                                    pos as u32,
+                                    n as u32,
+                                    self.kv.n_ctx() as u32,
+                                    m.attn_scale,
+                                    *gated,
+                                    self.kv.is_f16(),
+                                )?;
+                            } else {
+                                m.attn.launch_gqa_sparse_with(
+                                    &self.stream,
+                                    self.q,
+                                    kc,
+                                    vc,
+                                    self.attn_out,
+                                    self.q8,
+                                    idx.block as u32,
+                                    n_blocks as u32,
+                                    params,
+                                    self.kv.is_f16(),
+                                )?;
+                            }
+                            end_lap(t_gq, &self.stream, &mut p_mx_gqa);
                         } else {
-                            m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
+                            end_lap(t_ix, &self.stream, &mut p_mx_idx);
+                            let t_gq = lap(is_prof, &self.stream);
+                            if m.head_dim == 256 && m.attn_softcap == 0.0 && vinfo.window == 0 {
+                                // `block_mask = 0` disables masking; pass `block_size = 16` so block loop advances.
+                                idx_ops.launch_gqa_sparse_d256(
+                                    &self.stream,
+                                    self.q,
+                                    kc,
+                                    vc,
+                                    self.attn_out,
+                                    0,
+                                    16,
+                                    0,
+                                    m.n_head as u32,
+                                    m.n_head_kv as u32,
+                                    pos as u32,
+                                    n as u32,
+                                    self.kv.n_ctx() as u32,
+                                    m.attn_scale,
+                                    *gated,
+                                    self.kv.is_f16(),
+                                )?;
+                            } else {
+                                m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
+                            }
+                            end_lap(t_gq, &self.stream, &mut p_mx_gqa);
                         }
                     } else {
                         m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
@@ -1858,6 +1941,7 @@ impl CudaGraphSession {
                     self.mm_ext(wo.ty, wo.ptr, self.attn_out, self.proj, wo.rows, wo.cols, n)?;
                 }
                 ExtMixer::Linear(lin) => {
+                    let t_dn = lap(is_prof, &self.stream);
                     let dn = m.deltanet.as_ref().ok_or("missing DeltaNetOps for linear attention layer")?;
                     let ds = self.delta_states.get(li).and_then(Option::as_ref).ok_or("missing DeltaNet state buffer")?;
                     let hd = lin.shape.head_dim;
@@ -1902,6 +1986,7 @@ impl CudaGraphSession {
                     )?;
                     dn.launch_gate(&self.stream, self.up, lin.norm, self.gate, vh as u32, n as u32, 0, m.eps, lin.sigmoid_gate)?;
                     self.mm_ext(lin.out.ty, lin.out.ptr, self.gate, self.proj, lin.out.rows, lin.out.cols, n)?;
+                    end_lap(t_dn, &self.stream, &mut p_mx_dn);
                 }
             }
             if let Some(pn) = l.attn_post_norm {
@@ -2243,6 +2328,10 @@ impl CudaGraphSession {
             ph.moe_cb_ms += p_cb;
             ph.moe_promote_ms += p_prom;
             ph.lm_head_ms += p_lm;
+            ph.mx_dn_ms += p_mx_dn;
+            ph.mx_qnorm_ms += p_mx_qnorm;
+            ph.mx_idx_ms += p_mx_idx;
+            ph.mx_gqa_ms += p_mx_gqa;
             ph.hits += p_hits;
             ph.misses += p_misses;
             ph.promotes += p_promotes;
