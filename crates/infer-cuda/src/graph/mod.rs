@@ -24,8 +24,8 @@ use attention::{kv_total_bytes_for, AttentionOps, AttnParams, KvCache};
 use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, DoneEvent, GraphApi, PinnedBuf, Stream, ALIGN};
 use capture::{CapturedDecode, DeviceScalarU32, GraphCaptureApi};
 use infer_core::graph::{
-    part, Decoder, DecoderEntry, DecoderFfn, DecoderHyper, DecoderIndexer, DecoderLinear, DecoderMixer, DecoderShared, Experts,
-    GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderEntry, DecoderExperts, DecoderFfn, DecoderHyper, DecoderIndexer, DecoderLinear, DecoderMixer, DecoderShared,
+    Experts, GraphDevice, GraphModel, GraphSession, GraphStats, Handles, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use infer_core::loading;
 use infer_core::quant::GgmlType;
@@ -1313,6 +1313,7 @@ impl CudaGraphSession {
         all: bool,
         logits: &mut Vec<f32>,
         experts: &mut Experts,
+        host_experts: &[Option<DecoderExperts<'_>>],
     ) -> Result<(), String> {
         if pos == 0 && !self.delta_states.is_empty() {
             self.reset_delta_states()?;
@@ -1695,8 +1696,10 @@ impl CudaGraphSession {
                                 moe.group_used,
                             );
                             let ids: Vec<u16> = picked.iter().map(|&(e, _)| e).collect();
-                            let (hits, _misses) = cache.partition(li as u16, &ids);
-                            if !hits.is_empty() && hits.len() == ids.len() {
+                            let (hits, misses) = cache.partition(li as u16, &ids);
+                            let host_desc = host_experts.get(li).and_then(Option::as_ref);
+                            let can_split = !hits.is_empty() && (misses.is_empty() || host_desc.is_some());
+                            if can_split {
                                 let slot_ids: Vec<u32> = hits.iter().map(|h| h.slot).collect();
                                 let weights: Vec<f32> =
                                     hits.iter().map(|h| picked.iter().find(|&&(e, _)| e == h.expert).map_or(0.0, |&(_, w)| w)).collect();
@@ -1707,25 +1710,108 @@ impl CudaGraphSession {
                                 if w_off.checked_add(w_bytes.len()).is_none_or(|end| end > self.q8_bytes) {
                                     return Err("MoE slot/weight staging exceeds q8 scratch buffer".into());
                                 }
-                                self.stream.htod_async(self.q8, id_bytes)?;
-                                self.stream.htod_async(self.q8 + w_off as u64, w_bytes)?;
-                                // `gemv::launch_moe_gemv` overwrites (`st.global.f32`) every output element.
-                                self.launch_cached_moe_hits(
-                                    moe,
-                                    self.q8,
-                                    self.q8 + w_off as u64,
-                                    self.norm,
-                                    self.gate,
-                                    self.up,
-                                    self.attn_out,
-                                    hits.len(),
-                                )?;
-                                if has_shared {
-                                    m.ops.launch_add(&self.stream, self.proj, self.attn_out, self.proj, d as u32)?;
-                                } else {
-                                    self.stream.dtoh_async(f32_bytes_mut(&mut exp_host[..d]), self.attn_out)?;
+                                let gpu_hits_out = self.attn_out;
+                                let q8_ptr = self.q8;
+                                let stream_ref = &self.stream;
+                                let model_ref = &*self.model;
+                                let cache_base = cache.base_ptr();
+                                let cache_stride = cache.table().slot_stride() as u64;
+                                let run_gpu_hits = || -> Result<(), String> {
+                                    stream_ref.htod_async(q8_ptr, id_bytes)?;
+                                    stream_ref.htod_async(q8_ptr + w_off as u64, w_bytes)?;
+                                    // `gemv::launch_moe_gemv` overwrites (`st.global.f32`) every output element.
+                                    let l = &moe.layout;
+                                    model_ref.gemv_fused.launch_moe_gemv(
+                                        stream_ref,
+                                        l.gate_ty,
+                                        cache_base + l.gate_off as u64,
+                                        cache_stride,
+                                        q8_ptr,
+                                        0,
+                                        self.norm,
+                                        self.gate,
+                                        l.expert_rows,
+                                        l.embd,
+                                        hits.len(),
+                                    )?;
+                                    model_ref.gemv_fused.launch_moe_gemv(
+                                        stream_ref,
+                                        l.up_ty,
+                                        cache_base + l.up_off as u64,
+                                        cache_stride,
+                                        q8_ptr,
+                                        0,
+                                        self.norm,
+                                        self.up,
+                                        l.expert_rows,
+                                        l.embd,
+                                        hits.len(),
+                                    )?;
+                                    model_ref.ops.launch_glu(
+                                        stream_ref,
+                                        model_ref.gelu,
+                                        self.gate,
+                                        self.up,
+                                        self.gate,
+                                        (hits.len() * l.expert_rows) as u32,
+                                    )?;
+                                    model_ref.gemv_fused.launch_moe_gemv(
+                                        stream_ref,
+                                        l.down_ty,
+                                        cache_base + l.down_off as u64,
+                                        cache_stride,
+                                        q8_ptr,
+                                        q8_ptr + w_off as u64,
+                                        self.gate,
+                                        gpu_hits_out,
+                                        l.embd,
+                                        l.expert_rows,
+                                        hits.len(),
+                                    )
+                                };
+                                if misses.is_empty() {
+                                    run_gpu_hits()?;
+                                    if has_shared {
+                                        m.ops.launch_add(&self.stream, self.proj, gpu_hits_out, self.proj, d as u32)?;
+                                    } else {
+                                        self.stream.dtoh_async(f32_bytes_mut(&mut exp_host[..d]), gpu_hits_out)?;
+                                        self.stream.sync()?;
+                                        self.stream.htod_async(self.proj, f32_bytes(&exp_host[..d]))?;
+                                    }
+                                } else if let Some(desc) = host_desc {
+                                    let miss_pairs: Vec<(u16, f32)> = misses
+                                        .iter()
+                                        .map(|&e| (e, picked.iter().find(|&&(id, _)| id == e).map_or(0.0, |&(_, w)| w)))
+                                        .collect();
+                                    self.stream.dtoh_async(f32_bytes_mut(&mut x_host[..d]), self.norm)?;
                                     self.stream.sync()?;
-                                    self.stream.htod_async(self.proj, f32_bytes(&exp_host[..d]))?;
+                                    let mut handles = Handles::default();
+                                    let cold = qwen4::run_cold_experts_beside(
+                                        desc,
+                                        &mut handles,
+                                        &moe.layout,
+                                        &x_host[..d],
+                                        &miss_pairs,
+                                        m.gelu,
+                                        run_gpu_hits,
+                                    )?;
+                                    // Sum GPU hit output + CPU cold output (+ shared if present).
+                                    let mut gpu_vec = vec![0.0f32; d];
+                                    self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), gpu_hits_out)?;
+                                    self.stream.sync()?;
+                                    for (a, &b) in gpu_vec.iter_mut().zip(cold.sum.iter()) {
+                                        *a += b;
+                                    }
+                                    if has_shared {
+                                        self.stream.htod_async(gpu_hits_out, f32_bytes(&gpu_vec))?;
+                                        m.ops.launch_add(&self.stream, self.proj, gpu_hits_out, self.proj, d as u32)?;
+                                    } else {
+                                        self.stream.htod_async(self.proj, f32_bytes(&gpu_vec))?;
+                                    }
+                                    // Best-effort async SLRU promotion; ignore full/transient errors so decode never aborts.
+                                    for (expert, bundle) in cold.bundles {
+                                        let _ = cache.promote_async(moe_cache::ExpertKey::new(li as u16, expert), &bundle);
+                                    }
                                 }
                                 if let Some(pn) = l.ffn_post_norm {
                                     m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
@@ -1823,6 +1909,38 @@ impl GraphSession for CudaGraphSession {
         }
     }
 
+    fn forward_with_experts(
+        &mut self,
+        n: usize,
+        pos: usize,
+        all: bool,
+        logits: &mut Vec<f32>,
+        experts: &mut Experts,
+        host_experts: &[Option<DecoderExperts<'_>>],
+    ) -> Result<(), String> {
+        // SAFETY: `self.model` (`Arc<LoadedModel>`) keeps context and weights alive; serialized by `m.lock`.
+        unsafe {
+            if n == 0 {
+                return Ok(());
+            }
+            if n > self.max_batch(all) {
+                return Err(format!("batch {n} exceeds max_batch {} (all={all})", self.max_batch(all)));
+            }
+            if pos + n > self.kv.n_ctx() {
+                return Err(format!("position {} exceeds n_ctx {}", pos + n, self.kv.n_ctx()));
+            }
+            if !self.model.ext_layers.is_empty() {
+                let model = self.model.clone();
+                let _guard = model.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
+                if (model.api.ctx_set_current)(model.ctx.raw) != 0 {
+                    return Err("cuCtxSetCurrent failed".into());
+                }
+                return self.forward_extended(n, pos, all, logits, experts, host_experts);
+            }
+            self.forward(n, pos, all, logits, experts)
+        }
+    }
+
     fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String> {
         // SAFETY: `self.model` (`Arc<LoadedModel>`) keeps context and weights alive; serialized by `m.lock`.
         unsafe {
@@ -1841,7 +1959,7 @@ impl GraphSession for CudaGraphSession {
                 if (model.api.ctx_set_current)(model.ctx.raw) != 0 {
                     return Err("cuCtxSetCurrent failed".into());
                 }
-                return self.forward_extended(n, pos, all, logits, experts);
+                return self.forward_extended(n, pos, all, logits, experts, &[]);
             }
             let m = &*self.model;
             let _guard = m.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;

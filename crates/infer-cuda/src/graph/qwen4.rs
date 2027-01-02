@@ -438,4 +438,27 @@ mod tests {
         let expected = 1.0 / (1.0 + (-2.0f32).exp());
         assert!((s - expected).abs() < 1e-6);
     }
+
+    #[test]
+    fn partial_hit_miss_split_and_slru_promotion() {
+        let mut table = super::super::moe_cache::SlotTable::new(3 * 512, 512, 16).unwrap();
+        let k0 = super::super::moe_cache::ExpertKey::new(0, 0);
+        let k1 = super::super::moe_cache::ExpertKey::new(0, 1);
+        let k2 = super::super::moe_cache::ExpertKey::new(0, 2);
+        let k3 = super::super::moe_cache::ExpertKey::new(0, 3);
+        table.allocate(k0, 256, false).unwrap();
+        table.allocate(k1, 256, false).unwrap();
+        // Partial hit: [0, 1] hit, [2, 3] miss.
+        let (hits, misses) = table.partition(0x2000, 0, &[0, 2, 1, 3]);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(misses, vec![2, 3]);
+        // Simulate async SLRU promotion of misses without crashing when cache fills up.
+        assert!(table.allocate(k2, 256, true).is_some());
+        table.mark_all_ready();
+        assert!(table.allocate(k3, 256, true).is_some());
+        table.mark_all_ready();
+        assert_eq!(table.len(), 3);
+        assert_eq!(table.stats().2, 1); // 1 eviction
+        assert!(table.get(k3).is_some());
+    }
 }

@@ -401,6 +401,20 @@ pub trait GraphSession: Send {
     /// cutting a conversation short needs no call. The queries of all the tokens have the same factor by
     /// `QueryGrowth`. `experts` runs once for each layer that has them, in order.
     fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String>;
+    /// Like [`Self::forward`], additionally passing borrowed host-side [`DecoderExperts`] descriptors
+    /// so hybrid MoE backends can partition hits/misses, overlap CPU cold experts with GPU hits,
+    /// and asynchronously promote cold expert bundles without retaining borrowed lifetimes.
+    fn forward_with_experts(
+        &mut self,
+        n: usize,
+        pos: usize,
+        all: bool,
+        logits: &mut Vec<f32>,
+        experts: &mut Experts,
+        _host_experts: &[Option<DecoderExperts<'_>>],
+    ) -> Result<(), String> {
+        self.forward(n, pos, all, logits, experts)
+    }
     /// The session holds `n` tokens now, those of the runs since the last call included. What linear attention remembers
     /// can't be cut like the cache: until this call, a `forward` at the old position starts from the old memory, as
     /// after a run that failed halfway.
