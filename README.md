@@ -22,7 +22,7 @@ llama.cpp is very good, and I'm not going to beat it everywhere. When a model fi
 
 Models that don't fit are another matter. A mixture of experts only uses a few of its parts for each token, so the busy parts could sit on the graphics card and the rest in RAM, or on the SSD if RAM is full too. That's where I think an engine could be clearly faster. My target is Qwen4-35B-A3B on my own PC, which has a card with 8 GB and 32 GB of RAM.
 
-The `cuda` backend now runs Qwen4-35B-A3B IQ3_XXS with dense layers and a cached slice of experts on the card while the CPU computes misses. On an RTX 4070 Laptop GPU that reached 26.0 tokens/s during generation with 0.0134 mean KL over 16 steps against llama.cpp CPU. That work is still in progress. `vulkan-graph` can already leave the experts of a model to the CPU while the card does the rest, but not for Qwen4.
+The `cuda` backend now runs Qwen4-35B-A3B IQ3_XXS with dense layers and a cached slice of experts on the card while the CPU computes misses. On an RTX 4070 Laptop GPU that reached 31.9 tokens/s during generation with F16 KV (29.5 tokens/s factual and 24.4 tokens/s prose over 128 tokens) and 0.0126 mean KL over 16 steps against llama.cpp CPU. That work is still in progress. `vulkan-graph` can already leave the experts of a model to the CPU while the card does the rest, but not for Qwen4.
 
 There are smaller things to win on the way: a faster start, faster prompt reading and less memory.
 
