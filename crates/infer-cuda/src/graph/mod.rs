@@ -2000,6 +2000,7 @@ impl CudaGraphSession {
             self.launch_norm_streams(self.x, h.norm, self.norm, d, n)?;
         }
         let wide = m.streams * d;
+        static NO_HYPER_FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let can_fuse_q8 = n == 1
             && m.streams <= 4
             && h.down.ty == GgmlType::Q8_0
@@ -2011,7 +2012,7 @@ impl CudaGraphSession {
             && h.down.rows <= 512
             && h.down.rows.is_multiple_of(32)
             && h.inject.is_none_or(|inj| inj.ty == GgmlType::Q8_0 && inj.cols == wide)
-            && std::env::var_os("DRAGGY_CUDA_NO_HYPER_FUSE").is_none();
+            && !*NO_HYPER_FUSE.get_or_init(|| std::env::var_os("DRAGGY_CUDA_NO_HYPER_FUSE").is_some());
         if can_fuse_q8 {
             let (inj_ptr, w_dst, n_inj) = match (h.inject, inject_out) {
                 (Some(inj), Some(dst)) => (inj.ptr, dst, inj.rows as u32),
