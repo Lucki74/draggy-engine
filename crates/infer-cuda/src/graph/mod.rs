@@ -2064,9 +2064,11 @@ impl CudaGraphSession {
                 ExtFfn::Experts => {
                     // Only launch GPU `shared` when the `n == 1` cache split path OR `n > 1` static-resident
                     // layer path can use it; `infer-core`'s `moe_ffn` fallback already includes `shared`.
+                    // GPU-resident `n > 1` prefill MoE is opt-in (`DRAGGY_CUDA_GPU_PREFILL_MOE=1`) until the
+                    // `step 7+` KL drift (`0.1188` vs `0.0134` default) is root-caused.
                     let is_static_full = li < self.static_full_layers
                         && self.moe_cache.is_some()
-                        && std::env::var_os("DRAGGY_CUDA_NO_GPU_PREFILL_MOE").is_none();
+                        && std::env::var_os("DRAGGY_CUDA_GPU_PREFILL_MOE").is_some();
                     let t_sh = lap(is_prof, &self.stream);
                     let has_shared = if let Some(sh) = l.shared.as_ref().filter(|_| (n == 1 || is_static_full) && self.moe_cache.is_some())
                     {
