@@ -119,6 +119,33 @@ impl SlotTable {
         (!meta.in_flight).then_some((slot, meta.logical_bytes))
     }
 
+    /// Updates the stored frequency of a resident `key` if present.
+    pub fn set_freq(&mut self, key: ExpertKey, freq: u32) {
+        if let Some(&slot) = self.index.get(&key) {
+            if let Some(meta) = self.slots[slot as usize].as_mut() {
+                meta.freq = freq;
+            }
+        }
+    }
+
+    /// Returns the lowest `(key, freq)` among ready resident slots when the table is full.
+    pub fn min_resident_freq(&self) -> Option<(ExpertKey, u32)> {
+        if self.index.len() < self.max_slots {
+            return None;
+        }
+        self.slots.iter().flatten().filter(|m| !m.in_flight).min_by_key(|m| (m.freq, m.last_used)).map(|m| (m.key, m.freq))
+    }
+
+    /// Clears all resident entries and resets cache statistics.
+    pub fn clear(&mut self) {
+        self.clock = 0;
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+        self.slots.fill(None);
+        self.index.clear();
+    }
+
     /// Looks up `key`, updating its recency/frequency on hit.
     /// In-flight slots (still being DMA'd) are reported as misses so compute never reads partial data.
     pub fn get(&mut self, key: ExpertKey) -> Option<(u32, usize)> {
@@ -243,9 +270,51 @@ impl MoeExpertCache {
         self.pool.capacity()
     }
 
+    /// Updates the stored frequency of a resident `key`.
+    pub fn set_freq(&mut self, key: ExpertKey, freq: u32) {
+        self.table.set_freq(key, freq);
+    }
+
+    /// Returns the coldest ready resident `(key, freq)` when the cache is full.
+    pub fn min_resident_freq(&self) -> Option<(ExpertKey, u32)> {
+        self.table.min_resident_freq()
+    }
+
+    /// Returns all currently resident keys (including in-flight slots).
+    pub fn resident_keys(&self) -> Vec<ExpertKey> {
+        self.table.index.keys().copied().collect()
+    }
+
+    /// Waits for pending DMA promotions and clears all cached slots.
+    ///
+    /// # Safety
+    /// The CUDA context passed to [`Self::new`] must be current on the calling thread.
+    pub unsafe fn clear(&mut self) -> Result<(), String> {
+        self.finish_promotions()?;
+        self.table.clear();
+        Ok(())
+    }
+
     /// Splits a layer's routed experts into GPU hits and CPU cold misses.
     pub fn partition(&mut self, layer: u16, experts: &[u16]) -> (Vec<ExpertHit>, Vec<u16>) {
         self.table.partition(self.base_ptr, layer, experts)
+    }
+
+    /// Returns `true` when `copy_stream` has no in-flight DMA promotion (non-blocking).
+    /// Marks previously in-flight slots ready if their event has completed.
+    ///
+    /// # Safety
+    /// The CUDA context passed to [`Self::new`] must be current on the calling thread.
+    pub unsafe fn is_copy_ready(&mut self) -> bool {
+        if let Some(ev) = self.copy_event.as_ref() {
+            if self.table.slots.iter().any(|s| s.is_some_and(|m| m.in_flight)) {
+                if !ev.is_ready() {
+                    return false;
+                }
+                self.table.mark_all_ready();
+            }
+        }
+        true
     }
 
     /// Attempts to queue an asynchronous promotion without blocking if a previous DMA is still in flight.
