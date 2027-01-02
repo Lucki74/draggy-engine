@@ -434,6 +434,7 @@ struct DevShared {
 struct DevMoe {
     router: DevWeight,
     bias: Option<DevPtr>,
+    bias_host: Option<Vec<f32>>,
     layout: qwen4::ExpertLayout,
     n_expert: usize,
     n_expert_used: usize,
@@ -880,6 +881,7 @@ impl GraphDevice for CudaGraphDevice {
                         Some(DevMoe {
                             router: upload_w(&mut pool, &exp.router)?,
                             bias: upload_opt_f32(&mut pool, exp.bias)?,
+                            bias_host: exp.bias.map(|b| b.to_vec()),
                             layout,
                             n_expert: exp.n_expert,
                             n_expert_used: exp.n_expert_used,
@@ -1059,6 +1061,7 @@ impl GraphDevice for CudaGraphDevice {
                                         Some(b) => Some(up_b(&mut dp, f32_bytes(b))?),
                                         None => None,
                                     },
+                                    bias_host: ed.bias.map(|b| b.to_vec()),
                                     layout,
                                     n_expert: ed.n_expert,
                                     n_expert_used: ed.n_expert_used,
@@ -1417,6 +1420,10 @@ impl ModelHandle {
                 (None, 0)
             };
             let max_used = m.ext_layers.iter().filter_map(|l| l.moe.as_ref()).map(|e| e.n_expert_used).max().unwrap_or(1).max(1);
+            let max_ne = m.ext_layers.iter().filter_map(|l| l.moe.as_ref()).map(|e| e.n_expert).max().unwrap_or(0);
+            let pinned_router = if max_ne > 0 { PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, max_ne) } else { None };
+            let pinned_cold_in = if max_ne > 0 { PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, m.n_embd) } else { None };
+            let pinned_cold_out = if max_ne > 0 { PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, max_used * m.n_embd) } else { None };
             let moe_pair_bytes = if m.ext_layers.is_empty() { 4 } else { (max_batch * max_used * 4).max(4) };
             let nm_bytes = if m.ext_layers.is_empty() { 4 } else { (max_batch * m.n_embd * 4).max(4) };
             let (norm_mixed_pool, norm_mixed, moe_idx_buf, moe_w_buf) = if !m.ext_layers.is_empty() {
@@ -1542,6 +1549,9 @@ impl ModelHandle {
                 pinned_in,
                 pinned_rows,
                 pinned_logits,
+                pinned_router,
+                pinned_cold_in,
+                pinned_cold_out,
                 model: self.0.clone(),
                 kv,
                 d_pos,
@@ -1693,6 +1703,9 @@ struct CudaGraphSession {
     pinned_in: Option<PinnedBuf<f32>>,
     pinned_rows: Option<PinnedBuf<f32>>,
     pinned_logits: Option<PinnedBuf<f32>>,
+    pinned_router: Option<PinnedBuf<f32>>,
+    pinned_cold_in: Option<PinnedBuf<f32>>,
+    pinned_cold_out: Option<PinnedBuf<f32>>,
     model: Arc<LoadedModel>,
     kv: KvCache,
     d_pos: DeviceScalarU32,
@@ -1718,6 +1731,21 @@ struct CudaGraphSession {
     host_rows: Vec<f32>,
     stats: GraphStats,
     times: Times,
+}
+
+/// Spin-polls `cuEventQuery` when `use_polling` is enabled, falling back to `cuStreamSynchronize`.
+///
+/// # Safety
+/// The owning CUDA context must be current on the calling thread.
+#[inline]
+unsafe fn stream_sync_poll(stream: &Stream, use_polling: bool, done_event: Option<&DoneEvent>) -> Result<(), String> {
+    if use_polling {
+        if let Some(ev) = done_event {
+            ev.record(stream)?;
+            return ev.wait_poll();
+        }
+    }
+    stream.sync()
 }
 
 impl CudaGraphSession {
@@ -1811,6 +1839,15 @@ impl CudaGraphSession {
             }
         }
         Ok(())
+    }
+
+    /// Spin-polls `cuEventQuery` when `use_polling` is enabled, falling back to `cuStreamSynchronize`.
+    ///
+    /// # Safety
+    /// The owning CUDA context must be current on the calling thread.
+    #[inline]
+    unsafe fn sync_poll(&self) -> Result<(), String> {
+        stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())
     }
 
     /// Runs the 27 consecutive `pos`-independent pure-GPU launches of a DeltaNet layer
@@ -2010,6 +2047,7 @@ impl CudaGraphSession {
         let mut batch_cold_scratch = qwen4::BatchColdScratch::default();
         let mut picked_per_tok: Vec<Vec<(u16, f32)>> = Vec::new();
         let mut gpu_vec = Vec::<f32>::new();
+        let mut cold_handles = Handles::default();
         let mut out_norm_src = self.norm;
         let is_prof = self.prof.is_some();
         let mut p_hyper = 0.0f64;
@@ -2339,7 +2377,7 @@ impl CudaGraphSession {
                                 idx_ops.launch_scores(&self.stream, q_buf, idx_st.blk_ptr, sc_buf, iheads, idim, b_end as u32, scale)?;
                                 let mut scores = vec![0.0f32; n_blocks];
                                 self.stream.dtoh_async(f32_bytes_mut(&mut scores[..b_end]), sc_buf)?;
-                                self.stream.sync()?;
+                                self.sync_poll()?;
                                 let last_blk = (pos + n - 1) / idx.block;
                                 let mut mask = indexer::select_top_blocks(&scores[..b_end], idx.keep, last_blk.min(b_end - 1));
                                 mask.resize(n_blocks, 0);
@@ -2570,11 +2608,13 @@ impl CudaGraphSession {
                     let is_static_full = li < self.static_full_layers
                         && self.moe_cache.is_some()
                         && (mtp_gpu_verify || std::env::var_os("DRAGGY_CUDA_GPU_PREFILL_MOE").is_some());
+                    let defer_shared =
+                        n == 1 && !router_ready && l.shared.is_some() && l.moe.is_some() && self.moe_cache.is_some() && m.hyper.is_some();
                     let t_sh = lap(is_prof, &self.stream);
                     let has_shared = if let Some(sh) =
                         l.shared.as_ref().filter(|_| (n == 1 || is_static_full || mtp_gpu_verify) && self.moe_cache.is_some())
                     {
-                        if !router_ready {
+                        if !router_ready && !defer_shared {
                             self.mm_ext(sh.gate.ty, sh.gate.ptr, ffn_norm, self.gate, sh.gate.rows, sh.gate.cols, n)?;
                             self.mm_ext(sh.up.ty, sh.up.ptr, ffn_norm, self.up, sh.up.rows, sh.up.cols, n)?;
                             m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * sh.gate.rows) as u32)?;
@@ -2586,7 +2626,7 @@ impl CudaGraphSession {
                                     let mut gs_host = vec![0.0f32; d];
                                     self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
                                     self.stream.dtoh_async(f32_bytes_mut(&mut gs_host), gs)?;
-                                    self.stream.sync()?;
+                                    self.sync_poll()?;
                                     for t in 0..n {
                                         let factor = qwen4::sigmoid_dot_gate(&x_host[t * d..(t + 1) * d], &gs_host);
                                         let dst = self.proj + (t * d * 4) as u64;
@@ -2618,23 +2658,23 @@ impl CudaGraphSession {
                                     1,
                                 )?;
                             }
-                            router_host.resize(moe.n_expert, 0.0);
-                            self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
-                            self.stream.sync()?;
-                            let bias_opt = if let Some(b_ptr) = moe.bias {
-                                let mut b = vec![0.0f32; moe.n_expert];
-                                self.stream.dtoh_async(f32_bytes_mut(&mut b), b_ptr)?;
-                                self.stream.sync()?;
-                                Some(b)
+                            let ne = moe.n_expert;
+                            let r_slice: &[f32] = if let Some(p) = self.pinned_router.as_mut() {
+                                self.stream.dtoh_async(f32_bytes_mut(&mut p.as_mut_slice()[..ne]), self.gate)?;
+                                stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                &p.as_slice()[..ne]
                             } else {
-                                None
+                                router_host.resize(ne, 0.0);
+                                self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
+                                stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                &router_host[..ne]
                             };
                             let picked = qwen4::select_top_k_experts(
-                                &router_host,
-                                moe.n_expert,
+                                r_slice,
+                                ne,
                                 moe.n_expert_used,
                                 moe.sigmoid,
-                                bias_opt.as_deref(),
+                                moe.bias_host.as_deref(),
                                 moe.norm_w,
                                 moe.scale,
                                 moe.n_group,
@@ -2664,6 +2704,53 @@ impl CudaGraphSession {
                                 let model_ref = &*self.model;
                                 let cache_base = cache.base_ptr();
                                 let cache_stride = cache.table().slot_stride() as u64;
+                                let run_deferred_shared = || -> Result<(), String> {
+                                    if !defer_shared {
+                                        return Ok(());
+                                    }
+                                    let Some(sh) = l.shared.as_ref() else {
+                                        return Ok(());
+                                    };
+                                    model_ref.matmul.launch_with_f16(
+                                        stream_ref,
+                                        sh.gate.ty,
+                                        sh.gate.ptr,
+                                        ffn_norm,
+                                        self.gate,
+                                        q8_ptr,
+                                        self.x_f16,
+                                        sh.gate.rows,
+                                        sh.gate.cols,
+                                        1,
+                                    )?;
+                                    model_ref.matmul.launch_with_f16(
+                                        stream_ref, sh.up.ty, sh.up.ptr, ffn_norm, self.up, q8_ptr, self.x_f16, sh.up.rows, sh.up.cols, 1,
+                                    )?;
+                                    model_ref.ops.launch_glu(
+                                        stream_ref,
+                                        model_ref.gelu,
+                                        self.gate,
+                                        self.up,
+                                        self.ffn_mid,
+                                        sh.gate.rows as u32,
+                                    )?;
+                                    model_ref.matmul.launch_with_f16(
+                                        stream_ref,
+                                        sh.down.ty,
+                                        sh.down.ptr,
+                                        self.ffn_mid,
+                                        self.proj,
+                                        q8_ptr,
+                                        self.x_f16,
+                                        sh.down.rows,
+                                        sh.down.cols,
+                                        1,
+                                    )?;
+                                    if let (Some(gs), Some(hp)) = (sh.gate_s, model_ref.hyper.as_ref()) {
+                                        hp.launch_shared_sigmoid_gate(stream_ref, ffn_norm, gs, self.proj, d as u32, 1)?;
+                                    }
+                                    Ok(())
+                                };
                                 let run_gpu_hits = || -> Result<(), String> {
                                     stream_ref.htod_async(q8_ptr, id_bytes)?;
                                     stream_ref.htod_async(q8_ptr + w_off as u64, w_bytes)?;
@@ -2725,62 +2812,99 @@ impl CudaGraphSession {
                                     Ok(())
                                 };
                                 if misses.is_empty() {
+                                    run_deferred_shared()?;
                                     run_gpu_hits()?;
-                                    let mut gpu_vec = vec![0.0f32; hits.len() * d];
-                                    self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), gpu_hits_out)?;
-                                    self.stream.sync()?;
-                                    exp_host[..d].fill(0.0);
-                                    for a in 0..hits.len() {
-                                        for (acc, &v) in exp_host[..d].iter_mut().zip(&gpu_vec[a * d..(a + 1) * d]) {
-                                            *acc += v;
-                                        }
-                                    }
-                                    if has_shared {
-                                        self.stream.htod_async(gpu_hits_out, f32_bytes(&exp_host[..d]))?;
-                                        m.ops.launch_add(&self.stream, self.proj, gpu_hits_out, self.proj, d as u32)?;
+                                    if let Some(hp) = m.hyper.as_ref() {
+                                        hp.launch_moe_sum_rows(
+                                            &self.stream,
+                                            gpu_hits_out,
+                                            self.proj,
+                                            hits.len() as u32,
+                                            d as u32,
+                                            has_shared,
+                                        )?;
                                     } else {
-                                        self.stream.htod_async(self.proj, f32_bytes(&exp_host[..d]))?;
+                                        let n_out = hits.len() * d;
+                                        let out_slice: &[f32] = if let Some(p) = self.pinned_cold_out.as_mut() {
+                                            self.stream.dtoh_async(f32_bytes_mut(&mut p.as_mut_slice()[..n_out]), gpu_hits_out)?;
+                                            stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                            &p.as_slice()[..n_out]
+                                        } else {
+                                            gpu_vec.resize(n_out, 0.0);
+                                            self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), gpu_hits_out)?;
+                                            stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                            &gpu_vec[..n_out]
+                                        };
+                                        exp_host[..d].fill(0.0);
+                                        for a in 0..hits.len() {
+                                            for (acc, &v) in exp_host[..d].iter_mut().zip(&out_slice[a * d..(a + 1) * d]) {
+                                                *acc += v;
+                                            }
+                                        }
+                                        if has_shared {
+                                            self.stream.htod_async(gpu_hits_out, f32_bytes(&exp_host[..d]))?;
+                                            m.ops.launch_add(&self.stream, self.proj, gpu_hits_out, self.proj, d as u32)?;
+                                        } else {
+                                            self.stream.htod_async(self.proj, f32_bytes(&exp_host[..d]))?;
+                                        }
                                     }
                                 } else if let Some(desc) = host_desc {
                                     let miss_pairs: Vec<(u16, f32)> = misses
                                         .iter()
                                         .map(|&e| (e, picked.iter().find(|&&(id, _)| id == e).map_or(0.0, |&(_, w)| w)))
                                         .collect();
-                                    self.stream.dtoh_async(f32_bytes_mut(&mut x_host[..d]), ffn_norm)?;
-                                    self.stream.sync()?;
-                                    let mut handles = Handles::default();
+                                    let x_slice: &[f32] = if let Some(p) = self.pinned_cold_in.as_mut() {
+                                        self.stream.dtoh_async(f32_bytes_mut(&mut p.as_mut_slice()[..d]), ffn_norm)?;
+                                        stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                        &p.as_slice()[..d]
+                                    } else {
+                                        self.stream.dtoh_async(f32_bytes_mut(&mut x_host[..d]), ffn_norm)?;
+                                        stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                        &x_host[..d]
+                                    };
                                     let t_cd = lap(is_prof, &self.stream);
                                     if hits.is_empty() {
                                         qwen4::run_cold_experts_beside_with(
                                             desc,
-                                            &mut handles,
+                                            &mut cold_handles,
                                             &moe.layout,
-                                            &x_host[..d],
+                                            x_slice,
                                             &miss_pairs,
                                             m.gelu,
                                             &mut cold_scratch,
-                                            || Ok(()),
+                                            run_deferred_shared,
                                         )?;
                                     } else {
                                         qwen4::run_cold_experts_beside_with(
                                             desc,
-                                            &mut handles,
+                                            &mut cold_handles,
                                             &moe.layout,
-                                            &x_host[..d],
+                                            x_slice,
                                             &miss_pairs,
                                             m.gelu,
                                             &mut cold_scratch,
-                                            run_gpu_hits,
+                                            || {
+                                                run_deferred_shared()?;
+                                                run_gpu_hits()
+                                            },
                                         )?;
                                     }
                                     end_lap(t_cd, &self.stream, &mut p_cold);
                                     // Sum ALL GPU hit outputs (when any) + CPU cold output (+ shared if present).
                                     if !hits.is_empty() {
-                                        gpu_vec.resize(hits.len() * d, 0.0);
-                                        self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), gpu_hits_out)?;
-                                        self.stream.sync()?;
+                                        let n_out = hits.len() * d;
+                                        let out_slice: &[f32] = if let Some(p) = self.pinned_cold_out.as_mut() {
+                                            self.stream.dtoh_async(f32_bytes_mut(&mut p.as_mut_slice()[..n_out]), gpu_hits_out)?;
+                                            stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                            &p.as_slice()[..n_out]
+                                        } else {
+                                            gpu_vec.resize(n_out, 0.0);
+                                            self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), gpu_hits_out)?;
+                                            stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                            &gpu_vec[..n_out]
+                                        };
                                         for a in 0..hits.len() {
-                                            for (acc, &v) in cold_scratch.sum.iter_mut().zip(&gpu_vec[a * d..(a + 1) * d]) {
+                                            for (acc, &v) in cold_scratch.sum.iter_mut().zip(&out_slice[a * d..(a + 1) * d]) {
                                                 *acc += v;
                                             }
                                         }
@@ -2805,7 +2929,8 @@ impl CudaGraphSession {
                                             let seen = self.cold_counts.entry(key).or_insert(0);
                                             *seen = seen.saturating_add(1);
                                             if *seen >= min_seen
-                                                && qwen4::read_expert_bundle(desc, &mut handles, expert, &moe.layout, &mut prom_buf).is_ok()
+                                                && qwen4::read_expert_bundle(desc, &mut cold_handles, expert, &moe.layout, &mut prom_buf)
+                                                    .is_ok()
                                                 && cache.try_promote_async(key, &prom_buf).ok().flatten().is_some()
                                             {
                                                 p_promotes += 1;
@@ -2859,15 +2984,7 @@ impl CudaGraphSession {
                                 self.mm_ext(moe.router.ty, moe.router.ptr, ffn_norm, self.gate, moe.router.rows, moe.router.cols, n)?;
                                 router_host.resize(n * ne, 0.0);
                                 self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
-                                self.stream.sync()?;
-                                let bias_opt = if let Some(b_ptr) = moe.bias {
-                                    let mut b = vec![0.0f32; ne];
-                                    self.stream.dtoh_async(f32_bytes_mut(&mut b), b_ptr)?;
-                                    self.stream.sync()?;
-                                    Some(b)
-                                } else {
-                                    None
-                                };
+                                self.sync_poll()?;
                                 let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
                                 for t in 0..n {
                                     let picked = qwen4::select_top_k_experts(
@@ -2875,7 +2992,7 @@ impl CudaGraphSession {
                                         ne,
                                         moe.n_expert_used,
                                         moe.sigmoid,
-                                        bias_opt.as_deref(),
+                                        moe.bias_host.as_deref(),
                                         moe.norm_w,
                                         moe.scale,
                                         moe.n_group,
@@ -3000,15 +3117,7 @@ impl CudaGraphSession {
                                 router_host.resize(n * ne, 0.0);
                                 self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
                                 self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
-                                self.stream.sync()?;
-                                let bias_opt = if let Some(b_ptr) = moe.bias {
-                                    let mut b = vec![0.0f32; ne];
-                                    self.stream.dtoh_async(f32_bytes_mut(&mut b), b_ptr)?;
-                                    self.stream.sync()?;
-                                    Some(b)
-                                } else {
-                                    None
-                                };
+                                self.sync_poll()?;
                                 picked_per_tok.clear();
                                 for t in 0..n {
                                     picked_per_tok.push(qwen4::select_top_k_experts(
@@ -3016,7 +3125,7 @@ impl CudaGraphSession {
                                         ne,
                                         moe.n_expert_used,
                                         moe.sigmoid,
-                                        bias_opt.as_deref(),
+                                        moe.bias_host.as_deref(),
                                         moe.norm_w,
                                         moe.scale,
                                         moe.n_group,
@@ -3114,8 +3223,19 @@ impl CudaGraphSession {
         self.mm_ext(m.out.ty, m.out.ptr, norm_ptr, self.logits, m.out.rows, m.out.cols, out_n)?;
         let start = logits.len();
         logits.resize(start + out_n * m.n_vocab, 0.0);
-        self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
-        self.stream.sync()?;
+        if out_n == 1 {
+            if let Some(p) = self.pinned_logits.as_mut() {
+                self.stream.dtoh_async(f32_bytes_mut(&mut p.as_mut_slice()[..m.n_vocab]), self.logits)?;
+                stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                logits[start..].copy_from_slice(&p.as_slice()[..m.n_vocab]);
+            } else {
+                self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
+                self.sync_poll()?;
+            }
+        } else {
+            self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
+            self.sync_poll()?;
+        }
         let mut p_lm = 0.0f64;
         end_lap(t_lm, &self.stream, &mut p_lm);
         if let Some(prof) = self.prof.as_mut() {
@@ -4283,21 +4403,13 @@ impl GraphSession for CudaGraphSession {
             )?;
             let mut router_host = vec![0.0f32; ne];
             self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
-            self.stream.sync()?;
-            let bias_opt = if let Some(b_ptr) = moe.bias {
-                let mut b = vec![0.0f32; ne];
-                self.stream.dtoh_async(f32_bytes_mut(&mut b), b_ptr)?;
-                self.stream.sync()?;
-                Some(b)
-            } else {
-                None
-            };
+            self.sync_poll()?;
             let picked = qwen4::select_top_k_experts(
                 &router_host,
                 ne,
                 moe.n_expert_used,
                 moe.sigmoid,
-                bias_opt.as_deref(),
+                moe.bias_host.as_deref(),
                 moe.norm_w,
                 moe.scale,
                 moe.n_group,
