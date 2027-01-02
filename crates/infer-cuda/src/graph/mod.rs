@@ -1241,7 +1241,8 @@ fn kv_format(head_dim: usize, q8_kv: bool, f16_kv: bool) -> (bool, bool) {
 impl ModelHandle {
     fn build_session(&self, n_ctx: usize, f16_kv: Option<bool>, q8_kv: bool) -> Result<Box<dyn GraphSession>, String> {
         let m = &self.0;
-        let (q8_ok, f16) = kv_format(m.head_dim, q8_kv, f16_kv.unwrap_or_else(attention::use_f16_kv));
+        let default_f16 = if !m.ext_layers.is_empty() { std::env::var_os("DRAGGY_KV_F32").is_none() } else { attention::use_f16_kv() };
+        let (q8_ok, f16) = kv_format(m.head_dim, q8_kv, f16_kv.unwrap_or(default_f16));
         if q8_kv && !q8_ok {
             log::warn!("cuda: heads of {} values can't have a q8_0 cache, so it is f16", m.head_dim);
         }
@@ -1623,6 +1624,7 @@ struct Qwen4Phase {
     hits: u64,
     misses: u64,
     promotes: u64,
+    miss_hist: [u64; 9],
 }
 
 impl Qwen4Phase {
@@ -1641,8 +1643,8 @@ impl Qwen4Phase {
             + self.lm_head_ms;
         let hit_pct = if self.hits + self.misses > 0 { 100.0 * self.hits as f64 / (self.hits + self.misses) as f64 } else { 0.0 };
         eprintln!(
-            "[qwen4-prof] {label}: calls={} tok={} total={tot:.1}ms | hyper={:.1} ngram={:.1} mixer={:.1} (dn={:.1} qnorm={:.1} idx={:.1} gqa={:.1}) shared={:.1} route={:.1} cold={:.1} cb={:.1} prom={:.1} lm={:.1} | hits={} misses={} ({hit_pct:.1}%) promotes={}",
-            self.calls, self.tokens, self.hyper_ms, self.ngram_ms, self.mixer_ms, self.mx_dn_ms, self.mx_qnorm_ms, self.mx_idx_ms, self.mx_gqa_ms, self.moe_shared_ms, self.moe_route_ms, self.moe_cold_ms, self.moe_cb_ms, self.moe_promote_ms, self.lm_head_ms, self.hits, self.misses, self.promotes
+            "[qwen4-prof] {label}: calls={} tok={} total={tot:.1}ms | hyper={:.1} ngram={:.1} mixer={:.1} (dn={:.1} qnorm={:.1} idx={:.1} gqa={:.1}) shared={:.1} route={:.1} cold={:.1} cb={:.1} prom={:.1} lm={:.1} | hits={} misses={} ({hit_pct:.1}%) promotes={} hist={:?}",
+            self.calls, self.tokens, self.hyper_ms, self.ngram_ms, self.mixer_ms, self.mx_dn_ms, self.mx_qnorm_ms, self.mx_idx_ms, self.mx_gqa_ms, self.moe_shared_ms, self.moe_route_ms, self.moe_cold_ms, self.moe_cb_ms, self.moe_promote_ms, self.lm_head_ms, self.hits, self.misses, self.promotes, self.miss_hist
         );
     }
 }
@@ -2078,6 +2080,7 @@ impl CudaGraphSession {
         let mut p_hits = 0u64;
         let mut p_misses = 0u64;
         let mut p_promotes = 0u64;
+        let mut p_hist = [0u64; 9];
         let lap = |on: bool, st: &Stream| -> Option<std::time::Instant> {
             if on {
                 let _ = st.sync();
@@ -2703,6 +2706,7 @@ impl CudaGraphSession {
                             let (hits, misses) = cache.partition(li as u16, &ids);
                             p_hits += hits.len() as u64;
                             p_misses += misses.len() as u64;
+                            p_hist[misses.len().min(8)] += 1;
                             end_lap(t_rt, &self.stream, &mut p_route);
                             let host_desc = host_experts.get(li).and_then(Option::as_ref);
                             let can_split = (!hits.is_empty() && misses.is_empty()) || host_desc.is_some();
@@ -3338,6 +3342,9 @@ impl CudaGraphSession {
             ph.hits += p_hits;
             ph.misses += p_misses;
             ph.promotes += p_promotes;
+            for (dst, &s) in ph.miss_hist.iter_mut().zip(&p_hist) {
+                *dst += s;
+            }
         }
         if self.lfu_mode && !self.lfu_seeded && n > 1 && !host_experts.is_empty() {
             if let Some(cache) = self.moe_cache.as_mut() {
