@@ -330,6 +330,12 @@ fn by_chunk(rows: &Range<usize>) -> bool {
     !rows.is_empty() && rows.end.div_ceil(CHUNK) - rows.start / CHUNK >= SPLIT
 }
 
+/// The first place from `from` on where `rows` rows of their own can lie so that they give the same bits as rows from 0 on.
+pub fn place(from: usize, rows: usize) -> usize {
+    let late = CHUNK - BLOCK;
+    from.next_multiple_of(if by_chunk(&(late..late + rows)) { CHUNK } else { BLOCK })
+}
+
 /// One head of one token: its query, the cached rows it sees, and its sums so far.
 struct Query<'a> {
     q: &'a [f32],
@@ -352,7 +358,7 @@ impl Attention<'_> {
     }
 
     /// Like `run`, but `rows` says which cached rows each token sees, counted from the first query, and `window` is not used.
-    /// Rows that start at a multiple of `BLOCK` give the same bits wherever they lie in the cache.
+    /// Rows that start where `place` says give the same bits wherever they lie in the cache.
     pub fn run_over(&self, cpu: Cpu, pool: &Pool, q: &[f32], rows: impl Fn(usize) -> Range<usize> + Sync, out: &mut [f32]) {
         let (heads, dim, cached) = (self.heads, self.cache.dim, self.cache.heads);
         let n = q.len() / (heads * dim);
