@@ -246,12 +246,22 @@ pub struct ColdExpertResult<R> {
     pub gpu: R,
 }
 
+/// Reusable flat buffers for `run_cold_experts_beside_with`, eliminating ~32 heap allocations per layer.
+#[derive(Default)]
+pub struct ColdScratch {
+    x_gate_q: Vec<u8>,
+    x_up_q: Vec<u8>,
+    gate_outs: Vec<f32>,
+    up_outs: Vec<f32>,
+    down_acts: Vec<u8>,
+    down_outs: Vec<f32>,
+    mid: Vec<f32>,
+    pub sum: Vec<f32>,
+}
+
 /// Evaluates cold MoE experts on the CPU pool **in parallel** with `gpu_work()` (GPU cache hits
 /// and always-on shared expert), reading **zero-copy straight from `Weight::data` mmap slices**
 /// whenever in-bounds (falling back to `Weight::read` only when a slice is out of bounds).
-///
-/// Only experts present in `promote_mask` have their packed `[gate | up | down]` bundle returned
-/// for async cache promotion — avoiding ~1.35 MB `memcpy` + heap alloc per cold miss.
 #[allow(clippy::too_many_arguments)]
 pub fn run_cold_experts_beside<R>(
     desc: &DecoderExperts<'_>,
@@ -262,10 +272,28 @@ pub fn run_cold_experts_beside<R>(
     gelu: bool,
     gpu_work: impl FnOnce() -> Result<R, String>,
 ) -> Result<ColdExpertResult<R>, String> {
+    let mut scratch = ColdScratch::default();
+    let gpu = run_cold_experts_beside_with(desc, handles, layout, x_tok, misses, gelu, &mut scratch, gpu_work)?;
+    Ok(ColdExpertResult { sum: scratch.sum, bundles: Vec::new(), gpu })
+}
+
+/// Allocation-free hot-path variant of [`run_cold_experts_beside`] writing the weighted sum into `scratch.sum`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cold_experts_beside_with<R>(
+    desc: &DecoderExperts<'_>,
+    handles: &mut Handles,
+    layout: &ExpertLayout,
+    x_tok: &[f32],
+    misses: &[(u16, f32)],
+    gelu: bool,
+    scratch: &mut ColdScratch,
+    gpu_work: impl FnOnce() -> Result<R, String>,
+) -> Result<R, String> {
     if misses.is_empty() {
-        let gpu = gpu_work()?;
-        return Ok(ColdExpertResult { sum: Vec::new(), bundles: Vec::new(), gpu });
+        scratch.sum.clear();
+        return gpu_work();
     }
+    let m_cnt = misses.len();
     let embd = layout.embd;
     let rows = layout.expert_rows;
     let gate_step = desc.gate.data.len() / desc.n_expert;
@@ -273,7 +301,7 @@ pub fn run_cold_experts_beside<R>(
     let down_step = desc.down.data.len() / desc.n_expert;
 
     // Fast path: zero-copy mmap slices (no 1.35 MB `memcpy` or `Vec<u8>` alloc per cold miss!).
-    let mut direct_slices: Vec<(&[u8], &[u8], &[u8])> = Vec::with_capacity(misses.len());
+    let mut direct_slices: Vec<(&[u8], &[u8], &[u8])> = Vec::with_capacity(m_cnt);
     let mut all_mapped = true;
     for &(expert, _) in misses {
         let idx = expert as usize;
@@ -294,7 +322,7 @@ pub fn run_cold_experts_beside<R>(
     let fallback_bundles: Vec<(u16, Vec<u8>)> = if all_mapped {
         Vec::new()
     } else {
-        let mut bs = Vec::with_capacity(misses.len());
+        let mut bs = Vec::with_capacity(m_cnt);
         for &(expert, _) in misses {
             let mut buf = Vec::with_capacity(layout.slot_bytes);
             read_expert_bundle(desc, handles, expert, layout, &mut buf)?;
@@ -308,83 +336,88 @@ pub fn run_cold_experts_beside<R>(
     let gate_fmt = act_format(layout.gate_ty);
     let up_fmt = act_format(layout.up_ty);
     let down_fmt = act_format(layout.down_ty);
-    let mut x_gate_q = vec![0u8; gate_fmt.row_bytes(embd)];
-    quantize_act(gate_fmt, x_tok, &mut x_gate_q);
-    let x_up_q_storage;
+    scratch.x_gate_q.resize(gate_fmt.row_bytes(embd), 0);
+    quantize_act(gate_fmt, x_tok, &mut scratch.x_gate_q);
     let x_up_q: &[u8] = if up_fmt == gate_fmt {
-        &x_gate_q
+        &scratch.x_gate_q
     } else {
-        let mut tmp = vec![0u8; up_fmt.row_bytes(embd)];
-        quantize_act(up_fmt, x_tok, &mut tmp);
-        x_up_q_storage = tmp;
-        &x_up_q_storage
+        scratch.x_up_q.resize(up_fmt.row_bytes(embd), 0);
+        quantize_act(up_fmt, x_tok, &mut scratch.x_up_q);
+        &scratch.x_up_q
     };
 
-    let mut gate_outs: Vec<Vec<f32>> = misses.iter().map(|_| vec![0.0f32; rows]).collect();
-    let mut up_outs: Vec<Vec<f32>> = misses.iter().map(|_| vec![0.0f32; rows]).collect();
-    let mut list: Vec<Product<'_>> = Vec::with_capacity(misses.len() * 2);
+    scratch.gate_outs.resize(m_cnt * rows, 0.0);
+    scratch.up_outs.resize(m_cnt * rows, 0.0);
+    let mut list: Vec<Product<'_>> = Vec::with_capacity(m_cnt * 2);
+    let g_chunks = scratch.gate_outs.chunks_exact_mut(rows);
+    let u_chunks = scratch.up_outs.chunks_exact_mut(rows);
     if all_mapped {
-        for (&(g_w, u_w, _), (g_out, u_out)) in direct_slices.iter().zip(gate_outs.iter_mut().zip(up_outs.iter_mut())) {
-            list.push(Product { ty: layout.gate_ty, cols: embd, weights: g_w, act: &x_gate_q, out: g_out.as_mut_slice() });
-            list.push(Product { ty: layout.up_ty, cols: embd, weights: u_w, act: x_up_q, out: u_out.as_mut_slice() });
+        for (&(g_w, u_w, _), (g_out, u_out)) in direct_slices.iter().zip(g_chunks.zip(u_chunks)) {
+            list.push(Product { ty: layout.gate_ty, cols: embd, weights: g_w, act: &scratch.x_gate_q, out: g_out });
+            list.push(Product { ty: layout.up_ty, cols: embd, weights: u_w, act: x_up_q, out: u_out });
         }
     } else {
-        for ((_, buf), (g_out, u_out)) in fallback_bundles.iter().zip(gate_outs.iter_mut().zip(up_outs.iter_mut())) {
+        for ((_, buf), (g_out, u_out)) in fallback_bundles.iter().zip(g_chunks.zip(u_chunks)) {
             list.push(Product {
                 ty: layout.gate_ty,
                 cols: embd,
                 weights: &buf[layout.gate_off..layout.gate_off + layout.gate_bytes],
-                act: &x_gate_q,
-                out: g_out.as_mut_slice(),
+                act: &scratch.x_gate_q,
+                out: g_out,
             });
             list.push(Product {
                 ty: layout.up_ty,
                 cols: embd,
                 weights: &buf[layout.up_off..layout.up_off + layout.up_bytes],
                 act: x_up_q,
-                out: u_out.as_mut_slice(),
+                out: u_out,
             });
         }
     }
     let gpu_res = products_beside(cpu, pool, list, gpu_work)?;
 
-    let mut down_acts: Vec<Vec<u8>> = Vec::with_capacity(misses.len());
-    let mut mid = vec![0.0f32; rows];
-    for (g_out, u_out) in gate_outs.iter().zip(up_outs.iter()) {
-        for ((m, &g), &u) in mid.iter_mut().zip(g_out.iter()).zip(u_out.iter()) {
+    let act_stride = down_fmt.row_bytes(rows);
+    scratch.down_acts.resize(m_cnt * act_stride, 0);
+    scratch.mid.resize(rows, 0.0);
+    for e in 0..m_cnt {
+        let g_out = &scratch.gate_outs[e * rows..(e + 1) * rows];
+        let u_out = &scratch.up_outs[e * rows..(e + 1) * rows];
+        for ((m, &g), &u) in scratch.mid.iter_mut().zip(g_out.iter()).zip(u_out.iter()) {
             *m = (if gelu { gelu_tanh(g) } else { silu(g) }) * u;
         }
-        let mut q = vec![0u8; down_fmt.row_bytes(rows)];
-        quantize_act(down_fmt, &mid, &mut q);
-        down_acts.push(q);
+        quantize_act(down_fmt, &scratch.mid, &mut scratch.down_acts[e * act_stride..(e + 1) * act_stride]);
     }
 
-    let mut down_outs: Vec<Vec<f32>> = misses.iter().map(|_| vec![0.0f32; embd]).collect();
-    let mut down_list: Vec<Product<'_>> = Vec::with_capacity(misses.len());
+    scratch.down_outs.resize(m_cnt * embd, 0.0);
+    let mut down_list: Vec<Product<'_>> = Vec::with_capacity(m_cnt);
+    let d_acts = scratch.down_acts.chunks_exact(act_stride);
+    let d_chunks = scratch.down_outs.chunks_exact_mut(embd);
     if all_mapped {
-        for (&(_, _, d_w), (act, d_out)) in direct_slices.iter().zip(down_acts.iter().zip(down_outs.iter_mut())) {
-            down_list.push(Product { ty: layout.down_ty, cols: rows, weights: d_w, act: act.as_slice(), out: d_out.as_mut_slice() });
+        for (&(_, _, d_w), (act, d_out)) in direct_slices.iter().zip(d_acts.zip(d_chunks)) {
+            down_list.push(Product { ty: layout.down_ty, cols: rows, weights: d_w, act, out: d_out });
         }
     } else {
-        for (((_, buf), act), d_out) in fallback_bundles.iter().zip(down_acts.iter()).zip(down_outs.iter_mut()) {
+        for ((_, buf), (act, d_out)) in fallback_bundles.iter().zip(d_acts.zip(d_chunks)) {
             down_list.push(Product {
                 ty: layout.down_ty,
                 cols: rows,
                 weights: &buf[layout.down_off..layout.down_off + layout.down_bytes],
-                act: act.as_slice(),
-                out: d_out.as_mut_slice(),
+                act,
+                out: d_out,
             });
         }
     }
     products(cpu, pool, down_list);
 
-    let mut acc = vec![0.0f32; embd];
-    for (&(_, w), d_out) in misses.iter().zip(down_outs.iter()) {
-        for (a, &v) in acc.iter_mut().zip(d_out.iter()) {
+    scratch.sum.clear();
+    scratch.sum.resize(embd, 0.0);
+    for (e, &(_, w)) in misses.iter().enumerate() {
+        let d_out = &scratch.down_outs[e * embd..(e + 1) * embd];
+        for (a, &v) in scratch.sum.iter_mut().zip(d_out.iter()) {
             *a += w * v;
         }
     }
-    Ok(ColdExpertResult { sum: acc, bundles: fallback_bundles, gpu: gpu_res })
+    Ok(gpu_res)
 }
 
 /// Computes `(conv_mem_bytes, state_bytes)` for one DeltaNet layer.

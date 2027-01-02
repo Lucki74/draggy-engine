@@ -1583,6 +1583,8 @@ impl CudaGraphSession {
         let mut x_host = vec![0.0f32; n * d];
         let mut exp_host = vec![0.0f32; n * d];
         let mut router_host = Vec::new();
+        let mut cold_scratch = qwen4::ColdScratch::default();
+        let mut gpu_vec = Vec::<f32>::new();
         let mut out_norm_src = self.norm;
         let is_prof = self.prof.is_some();
         let mut p_hyper = 0.0f64;
@@ -2207,48 +2209,46 @@ impl CudaGraphSession {
                                     self.stream.sync()?;
                                     let mut handles = Handles::default();
                                     let t_cd = lap(is_prof, &self.stream);
-                                    let cold = if hits.is_empty() {
-                                        qwen4::run_cold_experts_beside(
+                                    if hits.is_empty() {
+                                        qwen4::run_cold_experts_beside_with(
                                             desc,
                                             &mut handles,
                                             &moe.layout,
                                             &x_host[..d],
                                             &miss_pairs,
                                             m.gelu,
+                                            &mut cold_scratch,
                                             || Ok(()),
-                                        )?
+                                        )?;
                                     } else {
-                                        qwen4::run_cold_experts_beside(
+                                        qwen4::run_cold_experts_beside_with(
                                             desc,
                                             &mut handles,
                                             &moe.layout,
                                             &x_host[..d],
                                             &miss_pairs,
                                             m.gelu,
+                                            &mut cold_scratch,
                                             run_gpu_hits,
-                                        )?
-                                    };
+                                        )?;
+                                    }
                                     end_lap(t_cd, &self.stream, &mut p_cold);
                                     // Sum ALL GPU hit outputs (when any) + CPU cold output (+ shared if present).
-                                    let mut sum_vec = vec![0.0f32; d];
                                     if !hits.is_empty() {
-                                        let mut gpu_vec = vec![0.0f32; hits.len() * d];
+                                        gpu_vec.resize(hits.len() * d, 0.0);
                                         self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), gpu_hits_out)?;
                                         self.stream.sync()?;
                                         for a in 0..hits.len() {
-                                            for (acc, &v) in sum_vec.iter_mut().zip(&gpu_vec[a * d..(a + 1) * d]) {
+                                            for (acc, &v) in cold_scratch.sum.iter_mut().zip(&gpu_vec[a * d..(a + 1) * d]) {
                                                 *acc += v;
                                             }
                                         }
                                     }
-                                    for (a, &b) in sum_vec.iter_mut().zip(cold.sum.iter()) {
-                                        *a += b;
-                                    }
                                     if has_shared {
-                                        self.stream.htod_async(gpu_hits_out, f32_bytes(&sum_vec))?;
+                                        self.stream.htod_async(gpu_hits_out, f32_bytes(&cold_scratch.sum))?;
                                         m.ops.launch_add(&self.stream, self.proj, gpu_hits_out, self.proj, d as u32)?;
                                     } else {
-                                        self.stream.htod_async(self.proj, f32_bytes(&sum_vec))?;
+                                        self.stream.htod_async(self.proj, f32_bytes(&cold_scratch.sum))?;
                                     }
                                     // Dynamic 2Q promotion is opt-in (`DRAGGY_CUDA_DYNAMIC_PROMOTE=1`) because static
                                     // full-layer placement keeps layers `0..K` 100% resident with zero PCIe thrash.
