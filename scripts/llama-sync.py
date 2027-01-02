@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import http.client
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -31,6 +33,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_PIN_FILE = Path(".llama-upstream")
 DEFAULT_BUDGET_USD = 0.10
+MIN_THROUGHPUT_TOK_S = 50
 REPLY_TOKENS = 1000
 MAX_FIX_PASSES = 1
 # These caps keep each call well under the daily budget, however large the commit is.
@@ -167,6 +170,192 @@ class PipelineResult:
             "budget_usd": self.budget_usd,
             "summaries": self.summaries,
         }
+
+
+FORBIDDEN_EXACT_PATHS = frozenset({"PLAN.md", "Cargo.lock"})
+FORBIDDEN_PREFIXES = (".github/", ".git/")
+SECRET_NAME_RE = re.compile(r"(^\.env($|\.)|secret|credential|\.pem$|\.key$)", re.IGNORECASE)
+
+
+def extract_patch_paths(patch: str) -> list[str]:
+    """Return unique target paths referenced in a unified git diff."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4:
+                for tok in (parts[2], parts[3]):
+                    norm = tok[2:] if tok.startswith(("a/", "b/")) else tok
+                    if norm and norm != "/dev/null" and norm not in seen:
+                        seen.add(norm)
+                        paths.append(norm)
+        elif line.startswith(("--- ", "+++ ")):
+            tok = line[4:].split("\t", 1)[0].strip()
+            norm = tok[2:] if tok.startswith(("a/", "b/")) else tok
+            if norm and norm != "/dev/null" and norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
+    return paths
+
+
+def validate_patch_paths(paths: Iterable[str]) -> tuple[bool, str]:
+    """Reject empty, escaping, workflow, lockfile, PLAN.md, or secret-like paths."""
+    plist = list(paths)
+    if not plist:
+        return False, "no valid diff paths found"
+    for raw in plist:
+        if "\\" in raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+            return False, f"disallowed absolute or backslash path: {raw}"
+        parts = raw.split("/")
+        if any(seg in ("", ".", "..") for seg in parts):
+            return False, f"disallowed relative path segment: {raw}"
+        if any(raw.startswith(pref) for pref in FORBIDDEN_PREFIXES):
+            return False, f"forbidden directory: {raw}"
+        if raw in FORBIDDEN_EXACT_PATHS:
+            return False, f"forbidden file: {raw}"
+        if SECRET_NAME_RE.search(parts[-1]) or SECRET_NAME_RE.search(raw):
+            return False, f"secret-like path rejected: {raw}"
+    return True, ""
+
+
+def sanitize_pr_title(title: str) -> str:
+    """Make a single-line PR title without commas or control characters."""
+    flat = " ".join(title.split()).replace(",", "").replace("`", "").strip()
+    return flat[:120] if flat else "Sync upstream llama.cpp changes"
+
+
+def build_draft_pr_body(base_sha: str, head_sha: str, result: PipelineResult) -> str:
+    """Format a draft PR body matching .github/PULL_REQUEST_TEMPLATE.md."""
+    summary = (result.pr_body or result.reader_notes or "Automated upstream llama.cpp sync.").strip()
+    notes = result.review_notes.strip() or "No extra review notes."
+    return (
+        "## What and why\n"
+        f"{summary}\n\n"
+        "## Changes\n"
+        f"- Upstream range: `{base_sha[:12]}..{head_sha[:12]}`\n"
+        f"- Review verdict: `{result.review_verdict or 'PASS'}` (fix passes: {result.fix_passes}/{MAX_FIX_PASSES})\n"
+        f"- Draft only, CI-gated, no auto-merge.\n\n"
+        "## AI\n"
+        "- [x] Made with AI\n"
+        f"Model: {DEFAULT_CODER_MODEL} / {DEFAULT_REVIEWER_MODEL}\n"
+        "Tool: llama-sync OpenRouter pipeline\n\n"
+        "## Anything else\n"
+        f"Review notes: {inert(notes)}\n"
+    )
+
+
+def apply_check_and_open_draft_pr(
+    result: PipelineResult,
+    repo_root: Path,
+    base_sha: str,
+    head_sha: str,
+    *,
+    open_pr: bool = False,
+    base_branch: str = "main",
+    check_cmd: list[str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    now_utc: datetime | None = None,
+) -> tuple[bool, str]:
+    """Validate, apply on a dated branch, run non-GPU check, and open a draft PR.
+
+    Returns `(opened, detail)`. Never pushes or opens a PR when `open_pr` is False,
+    when patch validation fails, or when `check_cmd` exits non-zero.
+    """
+    if not open_pr:
+        return False, "skipped (open_pr disabled)"
+    if result.failed_stage or result.stopped_on_budget:
+        return False, "skipped (pipeline incomplete)"
+    patch = result.patch.strip()
+    if not patch or patch.upper() == "NO_PATCH":
+        return False, "skipped (no patch proposed)"
+    if result.review_verdict == "FIX":
+        return False, "skipped (reviewer did not pass)"
+
+    paths = extract_patch_paths(patch)
+    ok, reason = validate_patch_paths(paths)
+    if not ok:
+        return False, f"patch rejected: {reason}"
+
+    apply_check = runner(
+        ["git", "-C", str(repo_root), "apply", "--check", "-"],
+        input=patch + "\n",
+        text=True,
+        capture_output=True,
+    )
+    if apply_check.returncode != 0:
+        return False, f"git apply --check failed: {(apply_check.stderr or '').strip()[:200]}"
+
+    instant = datetime.now(timezone.utc) if now_utc is None else now_utc
+    short_hash = hashlib.sha256(patch.encode("utf-8")).hexdigest()[:8]
+    branch = f"llama-sync/{instant.strftime('%Y-%m-%d')}-{short_hash}"
+
+    checkout = runner(
+        ["git", "-C", str(repo_root), "checkout", "-b", branch],
+        text=True,
+        capture_output=True,
+    )
+    if checkout.returncode != 0:
+        return False, f"git checkout failed: {(checkout.stderr or '').strip()[:200]}"
+
+    applied = runner(
+        ["git", "-C", str(repo_root), "apply", "-"],
+        input=patch + "\n",
+        text=True,
+        capture_output=True,
+    )
+    if applied.returncode != 0:
+        return False, f"git apply failed: {(applied.stderr or '').strip()[:200]}"
+
+    cmd = check_cmd if check_cmd is not None else ["cargo", "check", "--workspace"]
+    check = runner(cmd, cwd=str(repo_root), text=True, capture_output=True)
+    if check.returncode != 0:
+        runner(["git", "-C", str(repo_root), "checkout", "--", "."], text=True, capture_output=True)
+        return False, f"check failed ({' '.join(cmd)}): rc={check.returncode}"
+
+    title = sanitize_pr_title(result.pr_title)
+    body = build_draft_pr_body(base_sha, head_sha, result)
+
+    add = runner(["git", "-C", str(repo_root), "add", "--", *paths], text=True, capture_output=True)
+    if add.returncode != 0:
+        return False, f"git add failed: {(add.stderr or '').strip()[:200]}"
+
+    commit = runner(["git", "-C", str(repo_root), "commit", "-m", title], text=True, capture_output=True)
+    if commit.returncode != 0:
+        return False, f"git commit failed: {(commit.stderr or '').strip()[:200]}"
+
+    push = runner(["git", "-C", str(repo_root), "push", "-u", "origin", branch], text=True, capture_output=True)
+    if push.returncode != 0:
+        return False, f"git push failed: {(push.stderr or '').strip()[:200]}"
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+        tf.write(body)
+        body_path = Path(tf.name)
+    try:
+        pr = runner(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--draft",
+                "--base",
+                base_branch,
+                "--head",
+                branch,
+                "--title",
+                title,
+                "--body-file",
+                str(body_path),
+            ],
+            cwd=str(repo_root),
+            text=True,
+            capture_output=True,
+        )
+    finally:
+        body_path.unlink(missing_ok=True)
+    if pr.returncode != 0:
+        return False, f"gh pr create failed: {(pr.stderr or '').strip()[:200]}"
+    return True, (pr.stdout or "").strip()
 
 
 def _last_sunday(year: int, month: int) -> datetime:
@@ -361,7 +550,12 @@ def _call_stage(
     payload: dict = {
         "model": tier.model,
         "max_tokens": tier.max_tokens,
-        "provider": {"sort": "throughput", "allow_fallbacks": True},
+        # OpenRouter provider routing: prefer >= 50 tok/s (p50) while allowing fallbacks.
+        "provider": {
+            "sort": "throughput",
+            "preferred_min_throughput": MIN_THROUGHPUT_TOK_S,
+            "allow_fallbacks": True,
+        },
         "messages": [{"role": "user", "content": prompt}],
     }
     if tier.reasoning_effort:
@@ -528,7 +722,11 @@ def triage_commits(
             payload = {
                 "model": tier.model,
                 "max_tokens": tier.max_tokens,
-                "provider": {"sort": "throughput", "allow_fallbacks": True},
+                "provider": {
+                    "sort": "throughput",
+                    "preferred_min_throughput": MIN_THROUGHPUT_TOK_S,
+                    "allow_fallbacks": True,
+                },
                 "messages": [{"role": "user", "content": prompt}],
             }
             if tier.reasoning_effort:
@@ -674,6 +872,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET_USD, help="Max daily USD spend.")
     parser.add_argument("--mode", choices=("triage", "pipeline"), default="pipeline")
     parser.add_argument("--dry-run", action="store_true", help="Write report without LLM calls or mutations.")
+    parser.add_argument("--open-pr", action="store_true", help="Apply validated patch, run check, and open a draft PR.")
+    parser.add_argument("--repo-root", type=Path, default=Path("."), help="Target repository root for draft PR apply.")
+    parser.add_argument("--base-branch", default="main", help="Base branch for draft PRs.")
     parser.add_argument("--out", type=Path, default=None, help="Optional markdown output path.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON pipeline result path.")
     args = parser.parse_args(argv)
@@ -714,8 +915,19 @@ def main(argv: list[str] | None = None) -> int:
     change = functools.partial(load_change, args.repo) if args.repo is not None else None
     if args.mode == "pipeline":
         result = run_pipeline(matched, api_key, budget, change=change)
+        pr_opened, pr_detail = apply_check_and_open_draft_pr(
+            result,
+            args.repo_root,
+            base_sha,
+            head_sha,
+            open_pr=args.open_pr,
+            base_branch=args.base_branch,
+        )
         if args.json_out is not None:
-            args.json_out.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
+            payload = result.to_dict()
+            payload["pr_opened"] = pr_opened
+            payload["pr_detail"] = pr_detail
+            args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         report = render_report(
             base_sha,
             head_sha,
@@ -724,6 +936,8 @@ def main(argv: list[str] | None = None) -> int:
             spent_usd=result.spent_usd,
             pipeline=result,
         )
+        if args.open_pr:
+            report += f"\nDraft PR: {inert(pr_detail)}\n"
     else:
         failed: list[str] = []
         summaries, stopped = triage_commits(matched, api_key, budget, failed=failed, change=change)
