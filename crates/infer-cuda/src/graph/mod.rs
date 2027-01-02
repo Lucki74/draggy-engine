@@ -2511,23 +2511,49 @@ impl CudaGraphSession {
                                 let t_gq = lap(is_prof, &self.stream);
                                 if m.head_dim == 256 && m.attn_softcap == 0.0 && vinfo.window == 0 {
                                     if self.kv.is_q8_0() {
-                                        idx_ops.launch_gqa_sparse_d256_q8_0(
-                                            &self.stream,
-                                            self.q,
-                                            kc,
-                                            vc,
-                                            self.attn_out,
-                                            self.q8,
-                                            idx.block as u32,
-                                            n_blocks as u32,
-                                            m.n_head as u32,
-                                            m.n_head_kv as u32,
-                                            pos as u32,
-                                            n as u32,
-                                            self.kv.n_ctx() as u32,
-                                            m.attn_scale,
-                                            *gated,
-                                        )?;
+                                        let split_k: u32 = std::env::var("DRAGGY_GQA_SPLIT_K")
+                                            .ok()
+                                            .and_then(|s| s.parse().ok())
+                                            .unwrap_or(4)
+                                            .min(n_blocks.max(1) as u32);
+                                        if n == 1 && split_k > 1 && idx_ops.has_q8_0_splitk() {
+                                            idx_ops.launch_gqa_sparse_d256_q8_0_splitk(
+                                                &self.stream,
+                                                self.q,
+                                                kc,
+                                                vc,
+                                                self.attn_out,
+                                                self.ffn_mid,
+                                                self.q8,
+                                                idx.block as u32,
+                                                n_blocks as u32,
+                                                m.n_head as u32,
+                                                m.n_head_kv as u32,
+                                                pos as u32,
+                                                self.kv.n_ctx() as u32,
+                                                m.attn_scale,
+                                                *gated,
+                                                split_k,
+                                            )?;
+                                        } else {
+                                            idx_ops.launch_gqa_sparse_d256_q8_0(
+                                                &self.stream,
+                                                self.q,
+                                                kc,
+                                                vc,
+                                                self.attn_out,
+                                                self.q8,
+                                                idx.block as u32,
+                                                n_blocks as u32,
+                                                m.n_head as u32,
+                                                m.n_head_kv as u32,
+                                                pos as u32,
+                                                n as u32,
+                                                self.kv.n_ctx() as u32,
+                                                m.attn_scale,
+                                                *gated,
+                                            )?;
+                                        }
                                     } else {
                                         idx_ops.launch_gqa_sparse_d256(
                                             &self.stream,
