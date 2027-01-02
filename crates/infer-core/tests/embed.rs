@@ -113,8 +113,11 @@ fn a_vector_does_not_depend_on_its_company() {
     for (name, g, _) in ALL {
         let m = load(&g()).unwrap();
         let mut texts: Vec<Vec<u32>> = recorded(name).into_iter().map(|r| r.tokens).collect();
-        // Lengths around the blocks of the attention and the groups of rows of the matrix kernels, and the longest text.
-        texts.extend([1, 2, 3, 4, 5, 7, 8, 9, 63, 64, 65, 127, 128, 129, 700, 2048].map(|n| (0..n).map(|i| 5 + i * 7 % 60).collect()));
+        // Lengths around the blocks of the attention and the groups of rows of the matrix kernels, the longest text, and a
+        // long one behind a short one.
+        texts.extend(
+            [1, 2, 3, 4, 5, 7, 8, 9, 63, 64, 65, 127, 128, 129, 700, 2048, 100, 1700].map(|n| (0..n).map(|i| 5 + i * 7 % 60).collect()),
+        );
         let alone: Vec<Vec<f32>> = texts.iter().map(|t| m.embed(std::slice::from_ref(t)).unwrap().remove(0)).collect();
         for turn in [0, 1, 5, 13, 20] {
             texts.rotate_left(turn);

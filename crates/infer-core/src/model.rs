@@ -882,6 +882,8 @@ impl Meta {
                 } else {
                     x.windowed = all_but_each(6, n_layer);
                     x.local_base = Some(10000.0);
+                    // Google's own files have none, some models trained from them do.
+                    x.final_softcap = f("final_logit_softcapping").unwrap_or(0.0);
                     // the 27B model scales queries by n_embd / n_head instead of the head size
                     if n_layer == 62 {
                         x.attn_scale = Some(1.0 / ((n_embd / n_head) as f32).sqrt());

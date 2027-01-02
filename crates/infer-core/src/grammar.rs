@@ -731,9 +731,11 @@ impl Matcher {
             vocab.ends.iter().for_each(|id| allow(&mut bits, *id));
         }
         let bits: Arc<[u64]> = bits.into();
-        if self.masks.len() < MAX_MASKS {
-            self.masks.insert(key, bits.clone());
+        // Those of the states that come again are soon back.
+        if self.masks.len() == MAX_MASKS {
+            self.masks.clear();
         }
+        self.masks.insert(key, bits.clone());
         Ok(bits)
     }
 
@@ -873,6 +875,17 @@ mod tests {
         let mut logits = vec![1.0; 64];
         assert!(m.mask(&other, &mut logits).unwrap());
         assert_eq!(logits.iter().filter(|l| l.is_finite()).count(), 1);
+    }
+
+    #[test]
+    fn a_long_text_still_keeps_masks() {
+        let vocab = pairs();
+        let mut m = Matcher::new(Grammar::parse("root ::= \"a\"{200} [b-y]*").unwrap()).unwrap();
+        for _ in 0..200 {
+            m.mask(&vocab, &mut [0.0; 676]).unwrap();
+            assert!(m.masks.contains_key(&(vocab.number, m.at)) && m.masks.len() <= MAX_MASKS);
+            assert!(m.advance(b"a").unwrap());
+        }
     }
 
     #[test]

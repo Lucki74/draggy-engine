@@ -2,7 +2,7 @@
 //! The type `nomic-bert` is here, and what `modern-bert` has of its own in `modern_bert.rs`. Follows llama.cpp's
 //! `src/models/bert.cpp`, and its pooling and normalisation (MIT).
 
-use crate::cpu::attention::{Attention, Cache, KvType, BLOCK};
+use crate::cpu::attention::{self, Attention, Cache, KvType};
 use crate::cpu::math::{self, Act};
 use crate::cpu::matmul::PACK_FROM;
 use crate::error::{Code, Error, Result};
@@ -301,7 +301,7 @@ impl Embedder {
         let mut rows: Vec<Range<usize>> = Vec::with_capacity(texts.len());
         for (i, text) in texts.iter().enumerate() {
             places.extend((0..text.len()).map(|position| (i, position)));
-            let start = rows.last().map_or(0, |r| r.end.next_multiple_of(BLOCK));
+            let start = rows.last().map_or(0, |r| attention::place(r.end, text.len()));
             rows.push(start..start + text.len());
         }
         let n = places.len();

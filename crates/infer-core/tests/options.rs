@@ -131,6 +131,22 @@ fn every_option_counts() {
     }
 }
 
+/// The recorded answers of Gemma 2 show that the cap itself is right.
+#[test]
+fn a_gemma3_file_may_cap_its_scores() {
+    let scores = |cap: Option<f32>| {
+        let mut g = gemma3();
+        if let Some(cap) = cap {
+            g.set("gemma3.final_logit_softcapping", Meta::F32(cap));
+        }
+        Session::new(load(&g), 64).forward(&[5, 6, 7], false).unwrap()
+    };
+    let (free, capped) = (scores(None), scores(Some(2.0)));
+    assert!(free.iter().any(|v| v.abs() > 2.0));
+    assert!(free.iter().zip(&capped).all(|(f, c)| (2.0 * (f / 2.0).tanh() - c).abs() < 1e-5));
+    assert_eq!(scores(Some(0.0)), free);
+}
+
 #[test]
 fn minicpm_files_that_would_run_wrong_are_refused() {
     let refusal = |change: &dyn Fn(&mut Gguf)| {

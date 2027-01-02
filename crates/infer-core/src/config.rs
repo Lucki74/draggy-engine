@@ -173,7 +173,6 @@ pub fn export_data(dest: &Path) -> Result<u64> {
 }
 
 fn export(src: &Path, models: &Path, dest: &Path) -> Result<u64> {
-    ensure_dir(dest)?;
     let mut n = 0;
     fn walk(src: &Path, dst: &Path, skip: &Path, n: &mut u64) -> Result<()> {
         for e in std::fs::read_dir(src)? {
@@ -195,16 +194,22 @@ fn export(src: &Path, models: &Path, dest: &Path) -> Result<u64> {
     }
     if src.exists() {
         // A folder in there would be copied into itself without end, and copying a file onto itself can empty it.
-        if std::fs::canonicalize(dest)?.starts_with(std::fs::canonicalize(src)?) {
-            let what = format!("export to a folder outside {}", src.display());
-            return Err(Error::new(Code::Invalid, what));
-        }
+        let src_folder = std::fs::canonicalize(src)?;
+        let outside = |folder: &Path| match folder.starts_with(&src_folder) {
+            true => Err(Error::new(Code::Invalid, format!("export to a folder outside {}", src.display()))),
+            false => Ok(()),
+        };
+        // The part of the way that is there says it without leaving a new folder behind.
+        let there = std::path::absolute(dest)?.ancestors().find_map(|p| std::fs::canonicalize(p).ok());
+        there.as_deref().map_or(Ok(()), outside)?;
+        ensure_dir(dest)?;
+        outside(&std::fs::canonicalize(dest)?)?;
         walk(src, dest, models, &mut n)?;
     }
     Ok(n)
 }
 
-/// Deletes everything the program stored, including downloaded models.
+/// Deletes the data folder. The downloaded models are in there, unless `models_dir` keeps them somewhere else.
 pub fn wipe_data() -> Result<()> {
     let d = data_dir();
     if d.exists() {
@@ -226,6 +231,7 @@ mod export_tests {
         for inside in [data.clone(), data.join("backup")] {
             assert_eq!(export(&data, &data.join("models"), &inside).unwrap_err().code, Code::Invalid);
         }
+        assert!(!data.join("backup").exists());
         assert_eq!(std::fs::read_to_string(data.join("config.json")).unwrap(), "{}");
         assert_eq!(export(&data, &data.join("models"), &out).unwrap(), 1);
         std::fs::remove_dir_all(&root).unwrap();
