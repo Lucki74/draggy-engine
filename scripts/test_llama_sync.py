@@ -168,6 +168,161 @@ class LlamaSyncTests(unittest.TestCase):
         self.assertTrue(llama_sync.is_paris_midnight(datetime(2027, 7, 15, 22, 0, tzinfo=timezone.utc)))
         self.assertFalse(llama_sync.is_paris_midnight(datetime(2027, 7, 15, 23, 0, tzinfo=timezone.utc)))
 
+    def test_throughput_floor_sent_in_provider_payload(self) -> None:
+        commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
+        providers: list[dict] = []
+
+        def fake_post(_url: str, payload: dict, _key: str) -> dict:
+            providers.append(payload["provider"])
+            return {"choices": [{"message": {"content": "PASS"}}], "usage": {"cost": 0.001}}
+
+        budget = llama_sync.BudgetTracker(0.10)
+        llama_sync.run_pipeline(commits, "test-key", budget, post_json=fake_post)
+        self.assertGreaterEqual(len(providers), 4)
+        for p in providers:
+            self.assertEqual(p["sort"], "throughput")
+            self.assertEqual(p["preferred_min_throughput"], 50)
+
+    def test_validate_patch_paths_blocks_unsafe_targets(self) -> None:
+        bad = [
+            [],
+            ["../outside.rs"],
+            ["/etc/passwd"],
+            ["C:/Windows/win.ini"],
+            ["a\\b.rs"],
+            [".github/workflows/ci.yml"],
+            [".github/CODEOWNERS"],
+            [".git/config"],
+            [".cargo/config.toml"],
+            ["PLAN.md"],
+            ["Cargo.lock"],
+            ["Cargo.toml"],
+            ["crates/infer-core/Cargo.toml"],
+            ["crates/infer-core/build.rs"],
+            ["crates/infer-core/src/build.rs"],
+            ["scripts/llama-sync.py"],
+            [".env"],
+            [".env.local"],
+            ["keys/server.pem"],
+            ["config/credentials.json"],
+        ]
+        for paths in bad:
+            ok, _reason = llama_sync.validate_patch_paths(paths)
+            self.assertFalse(ok, f"expected rejection for {paths}")
+        ok, reason = llama_sync.validate_patch_paths(["crates/infer-core/src/tokenizer.rs"])
+        self.assertTrue(ok, reason)
+
+    def test_validate_patch_content_blocks_header_bypasses(self) -> None:
+        bypasses = [
+            'diff --git "a/.github/workflows/ci.yml" "b/.github/workflows/ci.yml"\n',
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\nnew file mode 120000\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\nnew file mode 100755\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\nGIT binary patch\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\nrename from a\nrename to b\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\ncopy from a\ncopy to b\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\n--- a/crates/infer-core/src/a.rs\t2027-01-01\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\n--- a/crates/infer-core/build.rs\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\n+++ b/crates/infer-core/Cargo.toml\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\n+++ b/.cargo/config.toml\n",
+        ]
+        for patch in bypasses:
+            ok, _paths, _reason = llama_sync.validate_patch_content(patch)
+            self.assertFalse(ok, f"expected header bypass rejection for: {patch!r}")
+        good = (
+            "diff --git a/crates/infer-core/src/tokenizer.rs b/crates/infer-core/src/tokenizer.rs\n"
+            "--- a/crates/infer-core/src/tokenizer.rs\n"
+            "+++ b/crates/infer-core/src/tokenizer.rs\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        )
+        ok, paths, reason = llama_sync.validate_patch_content(good)
+        self.assertTrue(ok, reason)
+        self.assertEqual(paths, ["crates/infer-core/src/tokenizer.rs"])
+
+    def test_sanitize_pr_title_strips_commas_and_newlines(self) -> None:
+        self.assertEqual(
+            llama_sync.sanitize_pr_title("Sync foo, bar\nbaz"),
+            "Sync foo bar baz",
+        )
+        self.assertEqual(llama_sync.sanitize_pr_title("   "), "Sync upstream llama.cpp changes")
+
+    def test_apply_check_and_open_draft_pr_dry_run_and_guards(self) -> None:
+        valid_patch = (
+            "diff --git a/crates/infer-core/src/model.rs b/crates/infer-core/src/model.rs\n"
+            "--- a/crates/infer-core/src/model.rs\n"
+            "+++ b/crates/infer-core/src/model.rs\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        )
+        res = llama_sync.PipelineResult(
+            summaries={},
+            patch=valid_patch,
+            pr_title="Sync model, tweak",
+            review_verdict="PASS",
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/o/r/pull/1\n", stderr="")
+
+        # Dry-run (default) must invoke nothing.
+        opened, _detail = llama_sync.apply_check_and_open_draft_pr(
+            res, Path("."), "a" * 40, "b" * 40, open_pr=False, runner=fake_run
+        )
+        self.assertFalse(opened)
+        self.assertEqual(calls, [])
+
+        # Forbidden path rejected before git apply.
+        bad_res = llama_sync.PipelineResult(
+            summaries={},
+            patch="diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n",
+            pr_title="Bad",
+            review_verdict="PASS",
+        )
+        opened, detail = llama_sync.apply_check_and_open_draft_pr(
+            bad_res, Path("."), "a" * 40, "b" * 40, open_pr=True, runner=fake_run
+        )
+        self.assertFalse(opened)
+        self.assertIn("patch rejected", detail)
+        self.assertEqual(calls, [])
+
+        # Failing check aborts before push and gh pr create.
+        def failing_check(cmd: list[str], **_kw) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            rc = 1 if cmd[0] == "cargo" else 0
+            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+
+        opened, detail = llama_sync.apply_check_and_open_draft_pr(
+            res,
+            Path("."),
+            "a" * 40,
+            "b" * 40,
+            open_pr=True,
+            runner=failing_check,
+            now_utc=datetime(2027, 1, 2, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertFalse(opened)
+        self.assertIn("check failed", detail)
+        self.assertFalse(any(c[0] == "gh" for c in calls))
+
+        # Happy path opens a draft PR only with --body-file.
+        calls.clear()
+        opened, detail = llama_sync.apply_check_and_open_draft_pr(
+            res,
+            Path("."),
+            "a" * 40,
+            "b" * 40,
+            open_pr=True,
+            runner=fake_run,
+            now_utc=datetime(2027, 1, 2, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertTrue(opened)
+        self.assertIn("pull/1", detail)
+        gh_cmd = next(c for c in calls if c[0] == "gh")
+        self.assertIn("--draft", gh_cmd)
+        self.assertIn("--body-file", gh_cmd)
+        self.assertNotIn("--auto", gh_cmd)
+        self.assertIn("llama-sync/2027-01-02-", gh_cmd[gh_cmd.index("--head") + 1])
+
     def test_budget_cap_stops_further_calls(self) -> None:
         commits = [
             llama_sync.UpstreamCommit("1" * 40, "model: add one", ("src/models/one.cpp",)),

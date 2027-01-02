@@ -3,7 +3,7 @@ name: Upstream llama.cpp sync
 # Daily check for new model-surface commits in ggml-org/llama.cpp at 00:00 Europe/Paris (DST-safe).
 # Pre-filters commits by path with zero LLM cost, runs the 4-stage OpenRouter pipeline
 # (reader, DeepSeek coder, PR writer, reviewer/fixer with max 1 fix pass) under a $0.10/day cap,
-# skips LLM calls when OPENROUTER_API_KEY is unset, and only ever targets draft PRs (never auto-merges).
+# skips LLM calls when OPENROUTER_API_KEY is unset, and only ever opens draft PRs (never auto-merges).
 on:
   schedule:
     # 22:00 UTC matches 00:00 Europe/Paris in summer (CEST, UTC+2).
@@ -24,8 +24,10 @@ jobs:
     steps:
       - name: Check Europe/Paris midnight guard
         id: guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "$EVENT_NAME" = "schedule" ]; then
             paris_hour="$(TZ=Europe/Paris date +%H)"
             if [ "$paris_hour" != "00" ]; then
               echo "Skipping: Europe/Paris hour is ${paris_hour}, waiting for 00."
@@ -38,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.guard.outputs.run == 'true'
         with:
-          persist-credentials: false
+          persist-credentials: true
 
       - name: Fetch upstream llama.cpp metadata
         if: steps.guard.outputs.run == 'true'
@@ -51,16 +53,24 @@ jobs:
         if: steps.guard.outputs.run == 'true'
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          OPEN_PR: ${{ vars.LLAMA_SYNC_OPEN_PR }}
           LLAMA_SYNC_READER_MODEL: ${{ vars.LLAMA_SYNC_READER_MODEL }}
           LLAMA_SYNC_CODER_MODEL: ${{ vars.LLAMA_SYNC_CODER_MODEL }}
           LLAMA_SYNC_WRITER_MODEL: ${{ vars.LLAMA_SYNC_WRITER_MODEL }}
           LLAMA_SYNC_REVIEWER_MODEL: ${{ vars.LLAMA_SYNC_REVIEWER_MODEL }}
         run: |
+          open_flag=""
+          if [ "$OPEN_PR" = "true" ]; then
+            open_flag="--open-pr"
+          fi
           python3 scripts/llama-sync.py \
             --pin-file .llama-upstream \
             --repo /tmp/llama-cpp \
+            --repo-root . \
             --mode pipeline \
             --budget 0.10 \
+            $open_flag \
             --out /tmp/llama-sync-report.md \
             --json-out /tmp/llama-sync-result.json
           tee -a "$GITHUB_STEP_SUMMARY" < /tmp/llama-sync-report.md
