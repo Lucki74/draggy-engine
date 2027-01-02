@@ -247,8 +247,11 @@ pub struct ColdExpertResult<R> {
 }
 
 /// Evaluates cold MoE experts on the CPU pool **in parallel** with `gpu_work()` (GPU cache hits
-/// and always-on shared expert), returning the weighted sum vector of length `embd` and any
-/// raw expert bundles loaded (ready for async promotion into `MoeExpertCache`).
+/// and always-on shared expert), reading **zero-copy straight from `Weight::data` mmap slices**
+/// whenever in-bounds (falling back to `Weight::read` only when a slice is out of bounds).
+///
+/// Only experts present in `promote_mask` have their packed `[gate | up | down]` bundle returned
+/// for async cache promotion — avoiding ~1.35 MB `memcpy` + heap alloc per cold miss.
 #[allow(clippy::too_many_arguments)]
 pub fn run_cold_experts_beside<R>(
     desc: &DecoderExperts<'_>,
@@ -265,12 +268,40 @@ pub fn run_cold_experts_beside<R>(
     }
     let embd = layout.embd;
     let rows = layout.expert_rows;
-    let mut bundles: Vec<(u16, Vec<u8>)> = Vec::with_capacity(misses.len());
+    let gate_step = desc.gate.data.len() / desc.n_expert;
+    let up_step = desc.up.data.len() / desc.n_expert;
+    let down_step = desc.down.data.len() / desc.n_expert;
+
+    // Fast path: zero-copy mmap slices (no 1.35 MB `memcpy` or `Vec<u8>` alloc per cold miss!).
+    let mut direct_slices: Vec<(&[u8], &[u8], &[u8])> = Vec::with_capacity(misses.len());
+    let mut all_mapped = true;
     for &(expert, _) in misses {
-        let mut buf = Vec::with_capacity(layout.slot_bytes);
-        read_expert_bundle(desc, handles, expert, layout, &mut buf)?;
-        bundles.push((expert, buf));
+        let idx = expert as usize;
+        if idx >= desc.n_expert {
+            return Err(format!("expert index {idx} out of range {}", desc.n_expert));
+        }
+        let g = desc.gate.data.get(idx * gate_step..idx * gate_step + layout.gate_bytes);
+        let u = desc.up.data.get(idx * up_step..idx * up_step + layout.up_bytes);
+        let d = desc.down.data.get(idx * down_step..idx * down_step + layout.down_bytes);
+        if let (Some(g), Some(u), Some(d)) = (g, u, d) {
+            direct_slices.push((g, u, d));
+        } else {
+            all_mapped = false;
+            break;
+        }
     }
+
+    let fallback_bundles: Vec<(u16, Vec<u8>)> = if all_mapped {
+        Vec::new()
+    } else {
+        let mut bs = Vec::with_capacity(misses.len());
+        for &(expert, _) in misses {
+            let mut buf = Vec::with_capacity(layout.slot_bytes);
+            read_expert_bundle(desc, handles, expert, layout, &mut buf)?;
+            bs.push((expert, buf));
+        }
+        bs
+    };
 
     let cpu = Cpu::get();
     let pool = cpu::pool();
@@ -292,21 +323,28 @@ pub fn run_cold_experts_beside<R>(
     let mut gate_outs: Vec<Vec<f32>> = misses.iter().map(|_| vec![0.0f32; rows]).collect();
     let mut up_outs: Vec<Vec<f32>> = misses.iter().map(|_| vec![0.0f32; rows]).collect();
     let mut list: Vec<Product<'_>> = Vec::with_capacity(misses.len() * 2);
-    for ((_, buf), (g_out, u_out)) in bundles.iter().zip(gate_outs.iter_mut().zip(up_outs.iter_mut())) {
-        list.push(Product {
-            ty: layout.gate_ty,
-            cols: embd,
-            weights: &buf[layout.gate_off..layout.gate_off + layout.gate_bytes],
-            act: &x_gate_q,
-            out: g_out.as_mut_slice(),
-        });
-        list.push(Product {
-            ty: layout.up_ty,
-            cols: embd,
-            weights: &buf[layout.up_off..layout.up_off + layout.up_bytes],
-            act: x_up_q,
-            out: u_out.as_mut_slice(),
-        });
+    if all_mapped {
+        for (&(g_w, u_w, _), (g_out, u_out)) in direct_slices.iter().zip(gate_outs.iter_mut().zip(up_outs.iter_mut())) {
+            list.push(Product { ty: layout.gate_ty, cols: embd, weights: g_w, act: &x_gate_q, out: g_out.as_mut_slice() });
+            list.push(Product { ty: layout.up_ty, cols: embd, weights: u_w, act: x_up_q, out: u_out.as_mut_slice() });
+        }
+    } else {
+        for ((_, buf), (g_out, u_out)) in fallback_bundles.iter().zip(gate_outs.iter_mut().zip(up_outs.iter_mut())) {
+            list.push(Product {
+                ty: layout.gate_ty,
+                cols: embd,
+                weights: &buf[layout.gate_off..layout.gate_off + layout.gate_bytes],
+                act: &x_gate_q,
+                out: g_out.as_mut_slice(),
+            });
+            list.push(Product {
+                ty: layout.up_ty,
+                cols: embd,
+                weights: &buf[layout.up_off..layout.up_off + layout.up_bytes],
+                act: x_up_q,
+                out: u_out.as_mut_slice(),
+            });
+        }
     }
     let gpu_res = products_beside(cpu, pool, list, gpu_work)?;
 
@@ -323,14 +361,20 @@ pub fn run_cold_experts_beside<R>(
 
     let mut down_outs: Vec<Vec<f32>> = misses.iter().map(|_| vec![0.0f32; embd]).collect();
     let mut down_list: Vec<Product<'_>> = Vec::with_capacity(misses.len());
-    for (((_, buf), act), d_out) in bundles.iter().zip(down_acts.iter()).zip(down_outs.iter_mut()) {
-        down_list.push(Product {
-            ty: layout.down_ty,
-            cols: rows,
-            weights: &buf[layout.down_off..layout.down_off + layout.down_bytes],
-            act: act.as_slice(),
-            out: d_out.as_mut_slice(),
-        });
+    if all_mapped {
+        for (&(_, _, d_w), (act, d_out)) in direct_slices.iter().zip(down_acts.iter().zip(down_outs.iter_mut())) {
+            down_list.push(Product { ty: layout.down_ty, cols: rows, weights: d_w, act: act.as_slice(), out: d_out.as_mut_slice() });
+        }
+    } else {
+        for (((_, buf), act), d_out) in fallback_bundles.iter().zip(down_acts.iter()).zip(down_outs.iter_mut()) {
+            down_list.push(Product {
+                ty: layout.down_ty,
+                cols: rows,
+                weights: &buf[layout.down_off..layout.down_off + layout.down_bytes],
+                act: act.as_slice(),
+                out: d_out.as_mut_slice(),
+            });
+        }
     }
     products(cpu, pool, down_list);
 
@@ -340,7 +384,7 @@ pub fn run_cold_experts_beside<R>(
             *a += w * v;
         }
     }
-    Ok(ColdExpertResult { sum: acc, bundles, gpu: gpu_res })
+    Ok(ColdExpertResult { sum: acc, bundles: fallback_bundles, gpu: gpu_res })
 }
 
 /// Computes `(conv_mem_bytes, state_bytes)` for one DeltaNet layer.
