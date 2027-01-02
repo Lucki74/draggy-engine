@@ -305,7 +305,8 @@ fn cut<'a>(cpu: Cpu, threads: usize, many: usize, p: Product<'a>, tasks: &mut us
     let n = p.act.len() / act_bytes;
     assert!(p.weights.len() == rows * row_bytes && p.act.len() == n * act_bytes && p.out.len() == n * rows);
     let kernel = Kernel::new(cpu, p.ty);
-    let panels = n >= PACK_FROM && kernel.is_some_and(|k| k.packs());
+    let pack_from = if p.ty == GgmlType::Iq3Xxs { 6 } else { PACK_FROM };
+    let panels = n >= pack_from && kernel.is_some_and(|k| k.packs());
     #[cfg(target_arch = "x86_64")]
     let packed32 = Packed32::new(cpu, p.ty);
     let panel = if panels { p.cols / 256 * std::mem::size_of::<Panel>() } else { 0 };
