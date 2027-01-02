@@ -2007,6 +2007,8 @@ impl CudaGraphSession {
         let mut exp_host = vec![0.0f32; n * d];
         let mut router_host = Vec::new();
         let mut cold_scratch = qwen4::ColdScratch::default();
+        let mut batch_cold_scratch = qwen4::BatchColdScratch::default();
+        let mut picked_per_tok: Vec<Vec<(u16, f32)>> = Vec::new();
         let mut gpu_vec = Vec::<f32>::new();
         let mut out_norm_src = self.norm;
         let is_prof = self.prof.is_some();
@@ -2996,6 +2998,7 @@ impl CudaGraphSession {
                                 self.mm_ext(moe.router.ty, moe.router.ptr, ffn_norm, self.gate, moe.router.rows, moe.router.cols, n)?;
                                 router_host.resize(n * ne, 0.0);
                                 self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
+                                self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
                                 self.stream.sync()?;
                                 let bias_opt = if let Some(b_ptr) = moe.bias {
                                     let mut b = vec![0.0f32; ne];
@@ -3005,7 +3008,7 @@ impl CudaGraphSession {
                                 } else {
                                     None
                                 };
-                                let mut picked_per_tok = Vec::with_capacity(n);
+                                picked_per_tok.clear();
                                 for t in 0..n {
                                     picked_per_tok.push(qwen4::select_top_k_experts(
                                         &router_host[t * ne..(t + 1) * ne],
@@ -3021,10 +3024,8 @@ impl CudaGraphSession {
                                 }
                                 end_lap(t_rt, &self.stream, &mut p_route);
                                 let t_cd = lap(is_prof, &self.stream);
-                                self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
-                                self.stream.sync()?;
                                 let mut handles = Handles::default();
-                                qwen4::run_cold_batch_dedup(
+                                qwen4::run_cold_batch_dedup_with(
                                     desc,
                                     &mut handles,
                                     &moe.layout,
@@ -3032,6 +3033,8 @@ impl CudaGraphSession {
                                     &picked_per_tok,
                                     m.gelu,
                                     &mut exp_host,
+                                    &mut batch_cold_scratch,
+                                    || Ok(()),
                                 )?;
                                 end_lap(t_cd, &self.stream, &mut p_cold);
                                 if has_shared {
