@@ -1486,11 +1486,37 @@ impl CudaGraphSession {
     }
 
     unsafe fn apply_hyper_entry(&self, h: &DevHyper, n: usize, inject_out: Option<DevPtr>) -> Result<DevPtr, String> {
+        self.apply_hyper_entry_fused(h, n, inject_out, None)
+    }
+
+    unsafe fn apply_hyper_entry_fused(
+        &self,
+        h: &DevHyper,
+        n: usize,
+        inject_out: Option<DevPtr>,
+        share_weights: Option<DevPtr>,
+    ) -> Result<DevPtr, String> {
         let m = &*self.model;
         let hp = m.hyper.as_ref().ok_or("missing HyperOps for hyper entry")?;
         let d = m.n_embd;
-        // Single-launch batched per-stream RMSNorm matching `infer-core/src/hyper.rs::norm_streams`.
-        self.launch_norm_streams(self.x, h.norm, self.norm, d, n)?;
+        // Single-launch fused `hyper_share + norm_streams` when `share_weights` is provided,
+        // otherwise standalone batched per-stream RMSNorm.
+        if let Some(w_ptr) = share_weights {
+            hp.launch_share_norm_streams(
+                &self.stream,
+                self.x,
+                self.proj,
+                w_ptr,
+                h.norm,
+                self.norm,
+                d as u32,
+                m.streams as u32,
+                n as u32,
+                m.eps,
+            )?;
+        } else {
+            self.launch_norm_streams(self.x, h.norm, self.norm, d, n)?;
+        }
         self.mm_ext(h.down.ty, h.down.ptr, self.norm, self.proj, h.down.rows, h.down.cols, n)?;
         if let (Some(inj), Some(w_dst)) = (h.inject, inject_out) {
             self.mm_ext(inj.ty, inj.ptr, self.norm, w_dst, inj.rows, inj.cols, n)?;
@@ -2006,8 +2032,11 @@ impl CudaGraphSession {
             if let Some(pn) = l.attn_post_norm {
                 m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
             }
-            if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), mixer_inj) {
-                hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
+            let fuse_attn_share = matches!(&l.ffn_entry, DevEntry::Hyper(_)) && mixer_inj.is_some() && m.hyper.is_some();
+            if !fuse_attn_share {
+                if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), mixer_inj) {
+                    hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
+                }
             }
             end_lap(t_mx, &self.stream, &mut p_mixer);
             let t_hy2 = lap(is_prof, &self.stream);
@@ -2019,7 +2048,7 @@ impl CudaGraphSession {
                 }
                 DevEntry::Hyper(h) => {
                     let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
-                    let ptr = self.apply_hyper_entry(h, n, dst)?;
+                    let ptr = self.apply_hyper_entry_fused(h, n, dst, fuse_attn_share.then_some(mixer_inj).flatten())?;
                     ffn_inj = dst;
                     ptr
                 }
