@@ -35,6 +35,8 @@ pub struct SamplerParams {
     pub mirostat_tau: f32,
     pub mirostat_eta: f32,
     pub seed: Option<u64>,
+    /// Per-token logit biases in `[-100, 100]` applied before sampling.
+    pub logit_bias: Vec<(u32, f32)>,
 }
 
 impl Default for SamplerParams {
@@ -61,6 +63,7 @@ impl Default for SamplerParams {
             mirostat_tau: 5.0,
             mirostat_eta: 0.1,
             seed: None,
+            logit_bias: Vec::new(),
         }
     }
 }
@@ -242,9 +245,22 @@ impl Sampler {
         }
     }
 
+    fn apply_logit_bias(&self, logits: &mut [f32]) {
+        for &(id, bias) in &self.p.logit_bias {
+            if let Some(l) = logits.get_mut(id as usize) {
+                if bias <= -100.0 {
+                    *l = f32::NEG_INFINITY;
+                } else if bias.is_finite() {
+                    *l += bias.clamp(-100.0, 100.0);
+                }
+            }
+        }
+    }
+
     pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
         self.apply_penalties(logits);
         self.apply_dry(logits);
+        self.apply_logit_bias(logits);
         if self.p.temperature <= 0.0 {
             return argmax(logits);
         }
@@ -397,6 +413,19 @@ mod tests {
     fn greedy_picks_max() {
         let mut s = Sampler::new(SamplerParams::greedy());
         assert_eq!(s.sample(&mut [0.1, 3.0, 0.5]), 1);
+    }
+
+    #[test]
+    fn logit_bias_forces_and_bans_tokens() {
+        let mut ban = Sampler::new(SamplerParams { logit_bias: vec![(1, -100.0)], ..SamplerParams::greedy() });
+        assert_eq!(ban.sample(&mut [0.1, 500.0, 0.5]), 2);
+
+        let mut force = Sampler::new(SamplerParams { logit_bias: vec![(0, 100.0)], ..SamplerParams::greedy() });
+        assert_eq!(force.sample(&mut [0.1, 3.0, 0.5]), 0);
+
+        let mut safe =
+            Sampler::new(SamplerParams { logit_bias: vec![(99, 100.0), (1, f32::NAN), (2, f32::INFINITY)], ..SamplerParams::greedy() });
+        assert_eq!(safe.sample(&mut [0.1, 3.0, 0.5]), 1);
     }
 
     #[test]
