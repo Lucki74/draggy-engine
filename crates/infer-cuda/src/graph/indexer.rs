@@ -858,6 +858,311 @@ DONE:
     )
 }
 
+/// Returns PTX 7.0 (`sm_61`) source for `dp4a`-accelerated sparse GQA (`head_dim == 256`, `Q8_0` KV).
+/// Each warp (32 lanes) maps 4 lanes per 32-element `Q8_0` block (`blk = lane >> 2`, `sub = lane & 3`):
+/// - Pre-quantizes `Q` once per block in registers via 4-lane `shfl.sync.bfly.b32` (offsets `2`, `1`).
+/// - Uses 2-byte-aligned `ld.global.u16` pairs (safe for 34-byte `Q8_0` block stride!) packed into `i32`
+///   for `dp4a.s32.s32` dot products on `K`, and `bfe.s32` signed unpacking for `V`.
+pub fn ptx_gqa_sparse_d256_q8_0_dp4a() -> String {
+    let pack_q = |idx_start: usize, dst_reg: &str| -> String {
+        let mut s = String::new();
+        for j in 0..4 {
+            let i = idx_start + j;
+            s.push_str(&format!(
+                "    mul.f32 %ft, %fq{i}, %finv_dq;\n    cvt.rni.s32.f32 %qt{j}, %ft;\n    max.s32 %qt{j}, %qt{j}, -127;\n    min.s32 %qt{j}, %qt{j}, 127;\n    and.b32 %qt{j}, %qt{j}, 255;\n"
+            ));
+        }
+        s.push_str(&format!(
+            "    shl.b32 %qt1, %qt1, 8;\n    shl.b32 %qt2, %qt2, 16;\n    shl.b32 %qt3, %qt3, 24;\n    or.b32 {dst_reg}, %qt0, %qt1;\n    or.b32 {dst_reg}, {dst_reg}, %qt2;\n    or.b32 {dst_reg}, {dst_reg}, %qt3;\n"
+        ));
+        s
+    };
+    let pq0 = pack_q(0, "%qq0");
+    let pq1 = pack_q(4, "%qq1");
+    let acc_v: String = (0..4)
+        .map(|j| {
+            let i0 = j * 2;
+            let i1 = j * 2 + 1;
+            let off = 2 + j * 2;
+            format!(
+                "    ld.global.u16 %h{j}, [%rd11+{off}];\n    cvt.u32.u16 %vt, %h{j};\n    bfe.s32 %vs0, %vt, 0, 8;\n    bfe.s32 %vs1, %vt, 8, 8;\n    cvt.rn.f32.s32 %fv0, %vs0;\n    cvt.rn.f32.s32 %fv1, %vs1;\n    mul.f32 %fv0, %fv0, %dv;\n    mul.f32 %fv1, %fv1, %dv;\n    mul.f32 %fa{i0}, %fa{i0}, %f14;\n    fma.rn.f32 %fa{i0}, %fv0, %f15, %fa{i0};\n    mul.f32 %fa{i1}, %fa{i1}, %f14;\n    fma.rn.f32 %fa{i1}, %fv1, %f15, %fa{i1};"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let store_o: String = (0..8)
+        .map(|i| format!("    mul.f32 %fa{i}, %fa{i}, %f18;\n    st.global.f32 [%rd7+{}], %fa{i};", i * 4))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let store_og: String = (0..8)
+        .map(|i| {
+            let off = i * 4;
+            format!(
+                "    ld.global.f32 %f19, [%rd6+{off}];\n    mul.f32 %f19, %f19, 0fBFB8AA3B;\n    ex2.approx.f32 %f19, %f19;\n    add.f32 %f19, %f19, 0f3F800000;\n    div.rn.f32 %f19, 0f3F800000, %f19;\n    mul.f32 %fa{i}, %fa{i}, %f18;\n    mul.f32 %fa{i}, %fa{i}, %f19;\n    st.global.f32 [%rd7+{off}], %fa{i};"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#".version 7.0
+.target sm_61
+.address_size 64
+
+.visible .entry gqa_sparse_d256_q8_0_dp4a(
+    .param .u64 pq,
+    .param .u64 pk_cache,
+    .param .u64 pv_cache,
+    .param .u64 pout,
+    .param .u32 pn_head,
+    .param .u32 pn_head_kv,
+    .param .u32 ppos0,
+    .param .u32 pn_ctx,
+    .param .f32 pattn_scale,
+    .param .u32 pgated,
+    .param .u64 pmask,
+    .param .u32 pblock,
+    .param .u32 pn_blocks
+)
+{{
+    .reg .pred %p<6>;
+    .reg .b16 %h<4>;
+    .reg .b16 %hs;
+    .reg .b32 %r<26>;
+    .reg .b32 %vt;
+    .reg .s32 %vs<2>;
+    .reg .b32 %qt<4>;
+    .reg .s32 %qq<2>;
+    .reg .s32 %qk<2>;
+    .reg .s32 %is;
+    .reg .u32 %u<4>;
+    .reg .b64 %rd<16>;
+    .reg .u64 %rd_blk;
+    .reg .u64 %rd_sub;
+    .reg .f32 %f<20>;
+    .reg .f32 %fq<8>;
+    .reg .f32 %fa<8>;
+    .reg .f32 %fv<2>;
+    .reg .f32 %ft;
+    .reg .f32 %famax;
+    .reg .f32 %fdq;
+    .reg .f32 %finv_dq;
+    .reg .f32 %dk;
+    .reg .f32 %dv;
+
+    ld.param.u64 %rd1, [pq];
+    ld.param.u64 %rd2, [pk_cache];
+    ld.param.u64 %rd3, [pv_cache];
+    ld.param.u64 %rd4, [pout];
+    ld.param.u32 %r1, [pn_head];
+    ld.param.u32 %r2, [pn_head_kv];
+    ld.param.u32 %r4, [ppos0];
+    ld.param.u32 %r5, [pn_ctx];
+    ld.param.f32 %f1, [pattn_scale];
+    ld.param.u32 %r7, [pgated];
+    ld.param.u64 %rd12, [pmask];
+    ld.param.u32 %r14, [pblock];
+    ld.param.u32 %r15, [pn_blocks];
+
+    mov.u32 %r8, %ctaid.x;
+    mov.u32 %r9, %tid.x;
+    shr.u32 %r24, %r9, 2;      // blk in 0..7
+    and.b32 %r25, %r9, 3;      // sub in 0..3
+    div.u32 %r10, %r8, %r1;
+    mul.lo.u32 %r11, %r10, %r1;
+    sub.u32 %r11, %r8, %r11;
+    add.u32 %r12, %r10, %r4;
+    setp.ge.u32 %p0, %r12, %r5;
+    @%p0 bra DONE;
+
+    div.u32 %r13, %r1, %r2;
+    div.u32 %r16, %r11, %r13;
+
+    // Query & gate pointers: 8 contiguous f32s per lane (`elem_base = lane * 8`).
+    setp.ne.u32 %p1, %r7, 0;
+    mad.lo.u32 %r18, %r10, %r1, %r11;
+    shl.b32 %r19, %r18, 1;
+    selp.u32 %r19, %r19, %r18, %p1;
+    mul.wide.u32 %rd5, %r19, 1024;
+    add.u64 %rd5, %rd1, %rd5;
+    add.u64 %rd6, %rd5, 1024;
+    mul.wide.u32 %rd13, %r9, 32;
+    add.u64 %rd5, %rd5, %rd13;
+    add.u64 %rd6, %rd6, %rd13;
+
+    // Output pointer
+    mul.wide.u32 %rd7, %r18, 1024;
+    add.u64 %rd7, %rd4, %rd7;
+    add.u64 %rd7, %rd7, %rd13;
+
+    // Load 8 contiguous Q elements with two 128-bit loads and zero acc[0..7].
+    ld.global.v4.f32 {{%fq0, %fq1, %fq2, %fq3}}, [%rd5];
+    ld.global.v4.f32 {{%fq4, %fq5, %fq6, %fq7}}, [%rd5+16];
+    mov.f32 %fa0, 0f00000000;
+    mov.f32 %fa1, 0f00000000;
+    mov.f32 %fa2, 0f00000000;
+    mov.f32 %fa3, 0f00000000;
+    mov.f32 %fa4, 0f00000000;
+    mov.f32 %fa5, 0f00000000;
+    mov.f32 %fa6, 0f00000000;
+    mov.f32 %fa7, 0f00000000;
+
+    // Block-wise Q8_0 quantization across the 4 lanes sharing `blk` (offsets 2, 1).
+    abs.f32 %famax, %fq0;
+    abs.f32 %ft, %fq1; max.f32 %famax, %famax, %ft;
+    abs.f32 %ft, %fq2; max.f32 %famax, %famax, %ft;
+    abs.f32 %ft, %fq3; max.f32 %famax, %famax, %ft;
+    abs.f32 %ft, %fq4; max.f32 %famax, %famax, %ft;
+    abs.f32 %ft, %fq5; max.f32 %famax, %famax, %ft;
+    abs.f32 %ft, %fq6; max.f32 %famax, %famax, %ft;
+    abs.f32 %ft, %fq7; max.f32 %famax, %famax, %ft;
+    mov.b32 %r3, %famax;
+    shfl.sync.bfly.b32 %r6, %r3, 2, 31, -1;
+    mov.b32 %ft, %r6;
+    max.f32 %famax, %famax, %ft;
+    mov.b32 %r3, %famax;
+    shfl.sync.bfly.b32 %r6, %r3, 1, 31, -1;
+    mov.b32 %ft, %r6;
+    max.f32 %famax, %famax, %ft;
+
+    div.rn.f32 %fdq, %famax, 0f42FE0000; // amax / 127.0
+    setp.gt.f32 %p4, %famax, 0f00000000;
+    div.rn.f32 %finv_dq, 0f42FE0000, %famax;
+    selp.f32 %finv_dq, %finv_dq, 0f00000000, %p4;
+{pq0}{pq1}
+    // Q8_0 head stride = 272 B; row stride = n_head_kv * 272 B.
+    mul.wide.u32 %rd8, %r16, 272;
+    mul.wide.u32 %rd_blk, %r24, 34;
+    mul.wide.u32 %rd_sub, %r25, 8;
+    add.u64 %rd8, %rd8, %rd_blk;
+    mul.wide.u32 %rd14, %r2, 272;
+
+    add.u32 %r18, %r12, 1;
+    mov.f32 %f3, 0fFF800000;
+    mov.f32 %f4, 0f00000000;
+    mov.u32 %r19, 1;
+    mov.u32 %r20, 0;
+    setp.ne.u64 %p2, %rd12, 0;
+    setp.ne.u32 %p3, %r14, 0;
+    and.pred %p2, %p2, %p3;
+    setp.ne.u32 %p3, %r15, 0;
+    and.pred %p2, %p2, %p3;
+
+BLK_LOOP:
+    mul.lo.u32 %r21, %r20, %r14;
+    setp.ge.u32 %p3, %r21, %r18;
+    @%p3 bra POS_DONE;
+
+    @!%p2 bra BLK_ATTEND;
+    setp.ge.u32 %p3, %r20, %r15;
+    @%p3 bra BLK_ATTEND;
+    mad.lo.u32 %r22, %r10, %r15, %r20;
+    cvt.u64.u32 %rd15, %r22;
+    add.u64 %rd15, %rd12, %rd15;
+    ld.global.u8 %r22, [%rd15];
+    setp.eq.u32 %p3, %r22, 0;
+    @%p3 bra BLK_NEXT;
+
+BLK_ATTEND:
+    add.u32 %r22, %r21, %r14;
+    min.u32 %r22, %r22, %r18;
+    mov.u32 %r23, %r21;
+TOK_LOOP:
+    setp.ge.u32 %p3, %r23, %r22;
+    @%p3 bra BLK_NEXT;
+
+    mul.wide.u32 %rd9, %r23, 1;
+    mad.lo.u64 %rd10, %rd9, %rd14, %rd2;
+    add.u64 %rd10, %rd10, %rd8;
+    mad.lo.u64 %rd11, %rd9, %rd14, %rd3;
+    add.u64 %rd11, %rd11, %rd8;
+
+    ld.global.u16 %hs, [%rd10];
+    cvt.f32.f16 %dk, %hs;
+    add.u64 %rd10, %rd10, %rd_sub;
+    ld.global.u16 %h0, [%rd10+2];
+    ld.global.u16 %h1, [%rd10+4];
+    ld.global.u16 %h2, [%rd10+6];
+    ld.global.u16 %h3, [%rd10+8];
+    cvt.u32.u16 %u0, %h0;
+    cvt.u32.u16 %u1, %h1;
+    cvt.u32.u16 %u2, %h2;
+    cvt.u32.u16 %u3, %h3;
+    shl.b32 %u1, %u1, 16;
+    shl.b32 %u3, %u3, 16;
+    or.b32 %qk0, %u0, %u1;
+    or.b32 %qk1, %u2, %u3;
+    mov.s32 %is, 0;
+    dp4a.s32.s32 %is, %qq0, %qk0, %is;
+    dp4a.s32.s32 %is, %qq1, %qk1, %is;
+    cvt.rn.f32.s32 %f5, %is;
+    mul.f32 %dk, %dk, %fdq;
+    mul.f32 %f5, %f5, %dk;
+
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 16, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 8, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 4, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 2, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 1, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.idx.b32 %r6, %r3, 0, 31, -1;
+    mov.b32 %f5, %r6;
+
+    mul.f32 %f5, %f5, %f1;
+    max.f32 %f13, %f3, %f5;
+    setp.ne.u32 %p4, %r19, 0;
+    sub.f32 %f14, %f3, %f13;
+    mul.f32 %f14, %f14, 0f3FB8AA3B;
+    ex2.approx.f32 %f14, %f14;
+    selp.f32 %f14, 0f00000000, %f14, %p4;
+    sub.f32 %f15, %f5, %f13;
+    mul.f32 %f15, %f15, 0f3FB8AA3B;
+    ex2.approx.f32 %f15, %f15;
+    fma.rn.f32 %f4, %f4, %f14, %f15;
+    mov.f32 %f3, %f13;
+    mov.u32 %r19, 0;
+
+    ld.global.u16 %hs, [%rd11];
+    cvt.f32.f16 %dv, %hs;
+    add.u64 %rd11, %rd11, %rd_sub;
+{acc_v}
+    add.u32 %r23, %r23, 1;
+    bra TOK_LOOP;
+
+BLK_NEXT:
+    add.u32 %r20, %r20, 1;
+    bra BLK_LOOP;
+
+POS_DONE:
+    setp.gt.f32 %p5, %f4, 0f00000000;
+    div.rn.f32 %f18, 0f3F800000, %f4;
+    selp.f32 %f18, %f18, 0f00000000, %p5;
+    @%p1 bra STORE_GATED;
+{store_o}
+    ret;
+STORE_GATED:
+{store_og}
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
 /// Compiled sparse block indexer scoring and block-pooling kernels.
 pub struct IndexerOps {
     api: Arc<GraphApi>,
@@ -867,6 +1172,7 @@ pub struct IndexerOps {
     sparse_d256_f32: *mut c_void,
     sparse_d256_f16: *mut c_void,
     sparse_d256_q8_0: *mut c_void,
+    sparse_d256_q8_0_dp4a: Option<*mut c_void>,
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -879,6 +1185,15 @@ impl IndexerOps {
     /// # Safety
     /// A valid CUDA context must be current on the calling thread.
     pub unsafe fn new(api: Arc<GraphApi>) -> Result<IndexerOps, String> {
+        IndexerOps::with_cc(api, 0)
+    }
+
+    /// Compiles indexer kernels on the current CUDA context, loading `sm_61` `dp4a` `Q8_0` KV
+    /// attention when `cc >= 61`.
+    ///
+    /// # Safety
+    /// A valid CUDA context must be current on the calling thread.
+    pub unsafe fn with_cc(api: Arc<GraphApi>, cc: u32) -> Result<IndexerOps, String> {
         let load = |src_str: String, entry: &str| -> Result<*mut c_void, String> {
             let src = CString::new(src_str).map_err(|e| e.to_string())?;
             let name = CString::new(entry).map_err(|e| e.to_string())?;
@@ -898,7 +1213,8 @@ impl IndexerOps {
         let sparse_d256_f32 = load(ptx_gqa_sparse_d256(false), "gqa_sparse_d256_f32")?;
         let sparse_d256_f16 = load(ptx_gqa_sparse_d256(true), "gqa_sparse_d256_f16")?;
         let sparse_d256_q8_0 = load(ptx_gqa_sparse_d256_q8_0(), "gqa_sparse_d256_q8_0")?;
-        Ok(IndexerOps { api, scores_fn, pool_fn, gated_q_fn, sparse_d256_f32, sparse_d256_f16, sparse_d256_q8_0 })
+        let sparse_d256_q8_0_dp4a = if cc >= 61 { load(ptx_gqa_sparse_d256_q8_0_dp4a(), "gqa_sparse_d256_q8_0_dp4a").ok() } else { None };
+        Ok(IndexerOps { api, scores_fn, pool_fn, gated_q_fn, sparse_d256_f32, sparse_d256_f16, sparse_d256_q8_0, sparse_d256_q8_0_dp4a })
     }
 
     /// Launches register-resident block-skipping sparse GQA for `head_dim == 256` (`Q8_0` KV, `softcap == 0`, `window == 0`).
@@ -946,7 +1262,8 @@ impl IndexerOps {
             std::ptr::from_mut(&mut bs).cast(),
             std::ptr::from_mut(&mut nb).cast(),
         ];
-        if (self.api.launch)(self.sparse_d256_q8_0, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        let func = self.sparse_d256_q8_0_dp4a.unwrap_or(self.sparse_d256_q8_0);
+        if (self.api.launch)(func, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
             return Err("gqa_sparse_d256_q8_0 launch failed".into());
         }
         Ok(())

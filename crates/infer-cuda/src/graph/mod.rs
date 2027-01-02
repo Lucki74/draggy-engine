@@ -925,8 +925,11 @@ impl GraphDevice for CudaGraphDevice {
                 None
             };
             let ngram = if has_ngrams { Some(ngram::NgramOps::new(self.api.clone()).map_err(LoadError::Unsupported)?) } else { None };
-            let indexer =
-                if has_indexer { Some(indexer::IndexerOps::new(self.api.clone()).map_err(LoadError::Unsupported)?) } else { None };
+            let indexer = if has_indexer {
+                Some(indexer::IndexerOps::with_cc(self.api.clone(), self.cc).map_err(LoadError::Unsupported)?)
+            } else {
+                None
+            };
             let (mtp_ops, mtp) =
                 if extended && std::env::var_os("DRAGGY_CUDA_MTP").is_some() && std::env::var_os("DRAGGY_CUDA_NO_MTP").is_none() {
                     if let (Some(ml), true) = (dec.mtp.as_deref(), indexer.is_some()) {
