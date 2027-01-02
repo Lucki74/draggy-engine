@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -51,6 +53,120 @@ class LlamaSyncTests(unittest.TestCase):
             text = out.read_text(encoding="utf-8")
             self.assertIn("4ad6576f7e67", text)
             self.assertIn("No model-surface commits found", text)
+
+    def test_default_models_exclude_haiku_and_kimi(self) -> None:
+        self.assertEqual(llama_sync.DEFAULT_BUDGET_USD, 0.10)
+        models = [t.model.lower() for t in (*llama_sync.TIERS, *llama_sync.STAGES)]
+        self.assertEqual(len(llama_sync.STAGES), 4)
+        self.assertIn("deepseek", llama_sync.STAGES[1].model.lower())
+        for m in models:
+            self.assertNotIn("kimi", m)
+            self.assertNotIn("haiku", m)
+            self.assertNotIn("moonshotai", m)
+
+    def test_stage_env_overrides(self) -> None:
+        stages = llama_sync.build_stages(
+            {
+                "LLAMA_SYNC_READER_MODEL": "org/reader",
+                "LLAMA_SYNC_CODER_MODEL": "deepseek/custom",
+                "LLAMA_SYNC_WRITER_MODEL": "org/writer",
+                "LLAMA_SYNC_REVIEWER_MODEL": "org/reviewer",
+            }
+        )
+        self.assertEqual([s.model for s in stages], ["org/reader", "deepseek/custom", "org/writer", "org/reviewer"])
+
+    def test_pipeline_4stage_happy_path_is_draft_only(self) -> None:
+        commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
+        seen: list[str] = []
+
+        def fake_post(_url: str, payload: dict, _key: str) -> dict:
+            seen.append(payload["model"])
+            idx = len(seen)
+            if idx == 1:
+                content = "bar adds an activation clamp."
+            elif idx == 2:
+                content = "NO_PATCH"
+            elif idx == 3:
+                content = json.dumps({"title": "Sync bar activation clamp", "body": "Draft only."})
+            else:
+                content = json.dumps({"verdict": "PASS", "notes": "looks good", "revised_patch": ""})
+            return {"choices": [{"message": {"content": content}}], "usage": {"cost": 0.01}}
+
+        budget = llama_sync.BudgetTracker(0.10)
+        res = llama_sync.run_pipeline(commits, "test-key", budget, post_json=fake_post)
+        self.assertEqual(seen, [s.model for s in llama_sync.STAGES])
+        self.assertTrue(res.draft_only)
+        self.assertFalse(res.auto_merge)
+        self.assertEqual(res.review_verdict, "PASS")
+        self.assertEqual(res.fix_passes, 0)
+        self.assertEqual(res.pr_title, "Sync bar activation clamp")
+        self.assertFalse(res.stopped_on_budget)
+        self.assertIsNone(res.failed_stage)
+        self.assertAlmostEqual(res.spent_usd, 0.04)
+
+    def test_pipeline_caps_fix_passes_at_one(self) -> None:
+        commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
+        calls = 0
+
+        def fake_post(_url: str, _payload: dict, _key: str) -> dict:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                content = "needs tweak"
+            elif calls == 2:
+                content = "diff --git a/x b/x"
+            elif calls == 3:
+                content = json.dumps({"title": "Fix bar", "body": "body"})
+            else:
+                content = json.dumps({"verdict": "FIX", "notes": "still needs work", "revised_patch": "diff v2"})
+            return {"choices": [{"message": {"content": content}}], "usage": {"cost": 0.005}}
+
+        budget = llama_sync.BudgetTracker(0.10)
+        res = llama_sync.run_pipeline(commits, "test-key", budget, post_json=fake_post, max_fix_passes=5)
+        self.assertEqual(calls, 5)  # 3 stages + initial review + 1 fix pass
+        self.assertEqual(res.fix_passes, 1)
+        self.assertEqual(res.patch, "diff v2")
+        self.assertTrue(res.draft_only)
+
+    def test_pipeline_stops_on_budget_cap(self) -> None:
+        commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
+        calls = 0
+
+        def fake_post(_url: str, _payload: dict, _key: str) -> dict:
+            nonlocal calls
+            calls += 1
+            return {"choices": [{"message": {"content": "ok"}}], "usage": {"cost": 0.06}}
+
+        budget = llama_sync.BudgetTracker(0.10)
+        res = llama_sync.run_pipeline(commits, "test-key", budget, post_json=fake_post)
+        self.assertTrue(res.stopped_on_budget)
+        self.assertEqual(calls, 2)
+        self.assertIsNone(res.failed_stage)
+
+    def test_pipeline_reports_stage_failure_and_stops(self) -> None:
+        commits = [llama_sync.UpstreamCommit("a" * 40, "model: add bar", ("src/models/bar.cpp",))]
+        calls = 0
+
+        def fake_post(_url: str, _payload: dict, _key: str) -> dict:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ValueError("upstream 500")
+            return {"choices": [{"message": {"content": "reader note"}}], "usage": {"cost": 0.001}}
+
+        budget = llama_sync.BudgetTracker(0.10)
+        res = llama_sync.run_pipeline(commits, "test-key", budget, post_json=fake_post)
+        self.assertEqual(calls, 2)
+        self.assertEqual(res.failed_stage, "coder")
+        self.assertFalse(res.stopped_on_budget)
+
+    def test_paris_midnight_dst_guard(self) -> None:
+        # Winter (CET, UTC+1): 23:00 UTC is 00:00 Paris; 22:00 UTC is 23:00 Paris.
+        self.assertTrue(llama_sync.is_paris_midnight(datetime(2027, 1, 15, 23, 0, tzinfo=timezone.utc)))
+        self.assertFalse(llama_sync.is_paris_midnight(datetime(2027, 1, 15, 22, 0, tzinfo=timezone.utc)))
+        # Summer (CEST, UTC+2): 22:00 UTC is 00:00 Paris; 23:00 UTC is 01:00 Paris.
+        self.assertTrue(llama_sync.is_paris_midnight(datetime(2027, 7, 15, 22, 0, tzinfo=timezone.utc)))
+        self.assertFalse(llama_sync.is_paris_midnight(datetime(2027, 7, 15, 23, 0, tzinfo=timezone.utc)))
 
     def test_budget_cap_stops_further_calls(self) -> None:
         commits = [
