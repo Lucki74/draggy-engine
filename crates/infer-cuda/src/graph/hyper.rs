@@ -374,6 +374,117 @@ DONE:
     )
 }
 
+/// PTX for `moe_gather(src, dst, idx, m, d)`:
+/// `dst[i * d + col] = src[idx[i] * d + col]` for `i in [0, m)`, `col in [0, d)`.
+pub fn ptx_moe_gather() -> String {
+    format!(
+        "{HEADER}.visible .entry moe_gather(
+    .param .u64 psrc,
+    .param .u64 pdst,
+    .param .u64 pidx,
+    .param .u32 pm,
+    .param .u32 pd
+)
+{{
+    .reg .pred %p<2>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<9>;
+    .reg .f32 %f0;
+
+    mov.u32 %r0, %ctaid.x;
+    ld.param.u32 %r1, [pm];
+    setp.ge.u32 %p0, %r0, %r1;
+    @%p0 bra DONE;
+    mov.u32 %r2, %ctaid.y;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    ld.param.u32 %r6, [pd];
+    setp.ge.u32 %p1, %r5, %r6;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd0, [psrc];
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [pidx];
+    mul.wide.u32 %rd3, %r0, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    ld.global.u32 %r7, [%rd4];
+
+    mad.lo.u32 %r7, %r7, %r6, %r5;
+    mul.wide.u32 %rd5, %r7, 4;
+    add.u64 %rd6, %rd0, %rd5;
+    ld.global.f32 %f0, [%rd6];
+
+    mad.lo.u32 %r7, %r0, %r6, %r5;
+    mul.wide.u32 %rd7, %r7, 4;
+    add.u64 %rd8, %rd1, %rd7;
+    st.global.f32 [%rd8], %f0;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
+/// PTX for `moe_scatter_add(src, dst, idx, w, m, d)`:
+/// `dst[idx[i] * d + col] += w[i] * src[i * d + col]` for `i in [0, m)`, `col in [0, d)`.
+/// Rows in one launch are accumulated sequentially on the stream (safe across experts when distinct per launch).
+pub fn ptx_moe_scatter_add() -> String {
+    format!(
+        "{HEADER}.visible .entry moe_scatter_add(
+    .param .u64 psrc,
+    .param .u64 pdst,
+    .param .u64 pidx,
+    .param .u64 pw,
+    .param .u32 pm,
+    .param .u32 pd
+)
+{{
+    .reg .pred %p<2>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r0, %ctaid.x;
+    ld.param.u32 %r1, [pm];
+    setp.ge.u32 %p0, %r0, %r1;
+    @%p0 bra DONE;
+    mov.u32 %r2, %ctaid.y;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    ld.param.u32 %r6, [pd];
+    setp.ge.u32 %p1, %r5, %r6;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd0, [psrc];
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [pidx];
+    ld.param.u64 %rd3, [pw];
+    mul.wide.u32 %rd4, %r0, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.u32 %r7, [%rd5];
+    add.u64 %rd6, %rd3, %rd4;
+    ld.global.f32 %f0, [%rd6];
+
+    mad.lo.u32 %r2, %r0, %r6, %r5;
+    mul.wide.u32 %rd7, %r2, 4;
+    add.u64 %rd8, %rd0, %rd7;
+    ld.global.f32 %f1, [%rd8];
+
+    mad.lo.u32 %r7, %r7, %r6, %r5;
+    mul.wide.u32 %rd9, %r7, 4;
+    add.u64 %rd9, %rd1, %rd9;
+    ld.global.f32 %f2, [%rd9];
+    fma.rn.f32 %f3, %f0, %f1, %f2;
+    st.global.f32 [%rd9], %f3;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
 /// Compiled hyper-connection kernels bound to a CUDA context.
 pub struct HyperOps {
     api: Arc<GraphApi>,
@@ -382,6 +493,8 @@ pub struct HyperOps {
     mix: *mut c_void,
     share: *mut c_void,
     norm_streams: *mut c_void,
+    moe_gather: *mut c_void,
+    moe_scatter_add: *mut c_void,
 }
 
 // SAFETY: CUDA function handles are immutable once loaded on the context.
@@ -400,8 +513,68 @@ impl HyperOps {
             mix: compile(&api, &ptx_hyper_mix(), "hyper_mix")?,
             share: compile(&api, &ptx_hyper_share(), "hyper_share")?,
             norm_streams: compile(&api, &ptx_norm_streams(), "norm_streams")?,
+            moe_gather: compile(&api, &ptx_moe_gather(), "moe_gather")?,
+            moe_scatter_add: compile(&api, &ptx_moe_scatter_add(), "moe_scatter_add")?,
             api,
         })
+    }
+
+    /// Gathers `m` rows of length `d` indexed by `idx` from `src` into `dst`.
+    ///
+    /// # Safety
+    /// All pointers must be valid for the indexed spans on the current context.
+    pub unsafe fn launch_moe_gather(&self, stream: &Stream, src: DevPtr, dst: DevPtr, idx: DevPtr, m: u32, d: u32) -> Result<(), String> {
+        if m == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&src as *const u64).cast::<c_void>().cast_mut(),
+            (&dst as *const u64).cast::<c_void>().cast_mut(),
+            (&idx as *const u64).cast::<c_void>().cast_mut(),
+            (&m as *const u32).cast::<c_void>().cast_mut(),
+            (&d as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_y: c_uint = d.div_ceil(BLOCK);
+        let rc = (self.api.launch)(self.moe_gather, m, grid_y, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("moe_gather launch failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Accumulates `w[i] * src[i, :]` into `dst[idx[i], :]` for `i in [0, m)`.
+    ///
+    /// # Safety
+    /// Indices in `idx[0..m]` must be distinct within a single launch, and all pointers valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_moe_scatter_add(
+        &self,
+        stream: &Stream,
+        src: DevPtr,
+        dst: DevPtr,
+        idx: DevPtr,
+        w: DevPtr,
+        m: u32,
+        d: u32,
+    ) -> Result<(), String> {
+        if m == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&src as *const u64).cast::<c_void>().cast_mut(),
+            (&dst as *const u64).cast::<c_void>().cast_mut(),
+            (&idx as *const u64).cast::<c_void>().cast_mut(),
+            (&w as *const u64).cast::<c_void>().cast_mut(),
+            (&m as *const u32).cast::<c_void>().cast_mut(),
+            (&d as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_y: c_uint = d.div_ceil(BLOCK);
+        let rc =
+            (self.api.launch)(self.moe_scatter_add, m, grid_y, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("moe_scatter_add launch failed: {rc}"));
+        }
+        Ok(())
     }
 
     /// Launches batched per-stream RMSNorm over all `n * streams` vectors in a single kernel launch.
@@ -568,7 +741,15 @@ mod tests {
 
     #[test]
     fn ptx_hyper_well_formed() {
-        for ptx in [ptx_hyper_repeat(), ptx_hyper_low(), ptx_hyper_mix(), ptx_hyper_share(), ptx_norm_streams()] {
+        for ptx in [
+            ptx_hyper_repeat(),
+            ptx_hyper_low(),
+            ptx_hyper_mix(),
+            ptx_hyper_share(),
+            ptx_norm_streams(),
+            ptx_moe_gather(),
+            ptx_moe_scatter_add(),
+        ] {
             assert!(ptx.contains(".version 7.0"));
             assert!(ptx.contains(".target sm_52"));
             assert!(!ptx.contains("{{") && !ptx.contains("}}"));
@@ -656,6 +837,36 @@ mod tests {
                     let st = i / embd;
                     let want = got_rep[i] + block[(st / streams) * embd + i % embd] * 2.0 * sigmoid(weights[st] / streams as f32);
                     assert!((got_out[i] - want).abs() < 1e-5, "share n={n} i={i}: {} vs {want}", got_out[i]);
+                }
+
+                // Verify moe_gather + moe_scatter_add against CPU reference.
+                if n > 1 {
+                    let idx: Vec<u32> = vec![3, 0, 7, 1, 5];
+                    let ws: Vec<f32> = vec![0.4, -0.25, 0.7, 0.1, 0.5];
+                    let m = idx.len();
+                    let d_idx = pool.alloc(m * 4).unwrap();
+                    let d_ws = pool.alloc(m * 4).unwrap();
+                    let d_g = pool.alloc(m * embd * 4).unwrap();
+                    let d_s = pool.alloc(n * embd * 4).unwrap();
+                    let base: Vec<f32> = (0..n * embd).map(|i| ((i * 5 % 31) as f32 - 15.0) * 0.02).collect();
+                    assert_eq!((api.htod)(d_idx, idx.as_ptr().cast(), m * 4), 0);
+                    assert_eq!((api.htod)(d_ws, ws.as_ptr().cast(), m * 4), 0);
+                    assert_eq!((api.htod)(d_s, base.as_ptr().cast(), base.len() * 4), 0);
+                    ops.launch_moe_gather(&stream, d_inp, d_g, d_idx, m as u32, embd as u32).unwrap();
+                    ops.launch_moe_scatter_add(&stream, d_g, d_s, d_idx, d_ws, m as u32, embd as u32).unwrap();
+                    stream.sync().unwrap();
+                    let mut got_g = vec![0.0f32; m * embd];
+                    let mut got_s = vec![0.0f32; n * embd];
+                    assert_eq!((api.dtoh)(got_g.as_mut_ptr().cast(), d_g, got_g.len() * 4), 0);
+                    assert_eq!((api.dtoh)(got_s.as_mut_ptr().cast(), d_s, got_s.len() * 4), 0);
+                    for (r, &t) in idx.iter().enumerate() {
+                        for c in 0..embd {
+                            let want_g = inp[t as usize * embd + c];
+                            assert!((got_g[r * embd + c] - want_g).abs() < 1e-6, "gather r={r} c={c}");
+                            let want_s = base[t as usize * embd + c] + ws[r] * want_g;
+                            assert!((got_s[t as usize * embd + c] - want_s).abs() < 1e-5, "scatter r={r} c={c}");
+                        }
+                    }
                 }
             }
             drop(stream);

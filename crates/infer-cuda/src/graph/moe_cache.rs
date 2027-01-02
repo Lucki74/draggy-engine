@@ -112,6 +112,13 @@ impl SlotTable {
         }
     }
 
+    /// Looks up `key` without mutating stats or frequencies (for static resident layers).
+    pub fn get_readonly(&self, key: ExpertKey) -> Option<(u32, usize)> {
+        let &slot = self.index.get(&key)?;
+        let meta = self.slots[slot as usize].as_ref()?;
+        (!meta.in_flight).then_some((slot, meta.logical_bytes))
+    }
+
     /// Looks up `key`, updating its recency/frequency on hit.
     /// In-flight slots (still being DMA'd) are reported as misses so compute never reads partial data.
     pub fn get(&mut self, key: ExpertKey) -> Option<(u32, usize)> {

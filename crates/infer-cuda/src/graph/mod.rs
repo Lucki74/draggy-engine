@@ -1167,13 +1167,18 @@ impl ModelHandle {
             } else {
                 (None, 0)
             };
+            let max_used = m.ext_layers.iter().filter_map(|l| l.moe.as_ref()).map(|e| e.n_expert_used).max().unwrap_or(1).max(1);
+            let moe_pair_bytes = if m.ext_layers.is_empty() { 4 } else { (max_batch * max_used * 4).max(4) };
             let nm_bytes = if m.ext_layers.is_empty() { 4 } else { (max_batch * m.n_embd * 4).max(4) };
-            let (norm_mixed_pool, norm_mixed) = if !m.ext_layers.is_empty() {
-                let mut np = DevPool::new(m.api.clone(), m.ctx.raw, align_up(nm_bytes, ALIGN).unwrap_or(nm_bytes))?;
+            let (norm_mixed_pool, norm_mixed, moe_idx_buf, moe_w_buf) = if !m.ext_layers.is_empty() {
+                let total = align_up(nm_bytes, ALIGN).unwrap_or(nm_bytes) + 2 * align_up(moe_pair_bytes, ALIGN).unwrap_or(moe_pair_bytes);
+                let mut np = DevPool::new(m.api.clone(), m.ctx.raw, total)?;
                 let p = np.alloc(nm_bytes).ok_or("out of VRAM for hyper norm_mixed")?;
-                (Some(np), p)
+                let idx_p = np.alloc(moe_pair_bytes).ok_or("out of VRAM for moe_idx_buf")?;
+                let w_p = np.alloc(moe_pair_bytes).ok_or("out of VRAM for moe_w_buf")?;
+                (Some(np), p, idx_p, w_p)
             } else {
-                (None, 0)
+                (None, 0, 0, 0)
             };
             let prof = std::env::var_os("DRAGGY_QWEN4_PROFILE").is_some().then(|| {
                 let (slots, cap_mb) = moe_cache.as_ref().map_or((0, 0), |c| (c.table().max_slots(), c.capacity_bytes() >> 20));
@@ -1203,8 +1208,11 @@ impl ModelHandle {
                 sc_buf,
                 norm_mixed_pool,
                 norm_mixed,
+                moe_idx_buf,
+                moe_w_buf,
                 cold_counts: std::collections::HashMap::new(),
                 static_seeded: false,
+                static_full_layers: 0,
                 prof,
                 pinned_pos,
                 pinned_in,
@@ -1347,8 +1355,11 @@ struct CudaGraphSession {
     #[allow(dead_code)]
     norm_mixed_pool: Option<DevPool>,
     norm_mixed: DevPtr,
+    moe_idx_buf: DevPtr,
+    moe_w_buf: DevPtr,
     cold_counts: std::collections::HashMap<moe_cache::ExpertKey, u16>,
     static_seeded: bool,
+    static_full_layers: usize,
     prof: Option<Qwen4Prof>,
     pinned_pos: Option<PinnedBuf<u32>>,
     pinned_in: Option<PinnedBuf<f32>>,
@@ -1548,8 +1559,9 @@ impl CudaGraphSession {
                         let _ = cache.finish_promotions();
                     }
                     self.static_seeded = true;
+                    self.static_full_layers = used_slots / 256;
                     if self.prof.is_some() {
-                        eprintln!("[qwen4-prof] static_seeded={used_slots}/{max_slots} slots ({} full layers)", used_slots / 256);
+                        eprintln!("[qwen4-prof] static_seeded={used_slots}/{max_slots} slots ({} full layers)", self.static_full_layers);
                     }
                 }
             }
@@ -2019,10 +2031,14 @@ impl CudaGraphSession {
                     self.mm_ext(down.ty, down.ptr, self.ffn_mid, self.proj, down.rows, down.cols, n)?;
                 }
                 ExtFfn::Experts => {
-                    // Only launch GPU `shared` when the `n == 1` cache split path can use it;
-                    // `infer-core`'s `moe_ffn` fallback already includes `shared`.
+                    // Only launch GPU `shared` when the `n == 1` cache split path OR `n > 1` static-resident
+                    // layer path can use it; `infer-core`'s `moe_ffn` fallback already includes `shared`.
+                    let is_static_full = li < self.static_full_layers
+                        && self.moe_cache.is_some()
+                        && std::env::var_os("DRAGGY_CUDA_NO_GPU_PREFILL_MOE").is_none();
                     let t_sh = lap(is_prof, &self.stream);
-                    let has_shared = if let Some(sh) = l.shared.as_ref().filter(|_| n == 1 && self.moe_cache.is_some()) {
+                    let has_shared = if let Some(sh) = l.shared.as_ref().filter(|_| (n == 1 || is_static_full) && self.moe_cache.is_some())
+                    {
                         self.mm_ext(sh.gate.ty, sh.gate.ptr, ffn_norm, self.gate, sh.gate.rows, sh.gate.cols, n)?;
                         self.mm_ext(sh.up.ty, sh.up.ptr, ffn_norm, self.up, sh.up.rows, sh.up.cols, n)?;
                         m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * sh.gate.rows) as u32)?;
@@ -2234,8 +2250,11 @@ impl CudaGraphSession {
                                     } else {
                                         self.stream.htod_async(self.proj, f32_bytes(&sum_vec))?;
                                     }
-                                    // 2Q admission filter + non-blocking async SLRU promotion: pack & DMA only hot experts.
-                                    if std::env::var_os("DRAGGY_CUDA_NO_DYNAMIC_PROMOTE").is_none() {
+                                    // Dynamic 2Q promotion is opt-in (`DRAGGY_CUDA_DYNAMIC_PROMOTE=1`) because static
+                                    // full-layer placement keeps layers `0..K` 100% resident with zero PCIe thrash.
+                                    if std::env::var_os("DRAGGY_CUDA_DYNAMIC_PROMOTE").is_some()
+                                        && std::env::var_os("DRAGGY_CUDA_NO_DYNAMIC_PROMOTE").is_none()
+                                    {
                                         let min_seen: u16 =
                                             std::env::var("DRAGGY_CUDA_PROMOTE_HITS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
                                         let t_pr = lap(is_prof, &self.stream);
@@ -2254,6 +2273,160 @@ impl CudaGraphSession {
                                         end_lap(t_pr, &self.stream, &mut p_prom);
                                     }
                                 }
+                                if let Some(pn) = l.ffn_post_norm {
+                                    m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                                }
+                                if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), ffn_inj) {
+                                    hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
+                                }
+                                if li + 1 == m.ext_layers.len() {
+                                    match &m.ext_out_entry {
+                                        Some(DevEntry::Norm(on)) => m.ops.launch_add_rmsnorm(
+                                            &self.stream,
+                                            self.x,
+                                            self.proj,
+                                            *on,
+                                            self.norm,
+                                            d as u32,
+                                            m.eps,
+                                            n as u32,
+                                        )?,
+                                        Some(DevEntry::Hyper(h)) => out_norm_src = self.apply_hyper_entry(h, n, None)?,
+                                        None => {}
+                                    }
+                                }
+                                continue;
+                            }
+                        } else if is_static_full {
+                            // GPU-resident prefill MoE: route all `n` tokens, group by expert, and execute on GPU
+                            // straight out of `MoeExpertCache` VRAM slots (zero CPU fallback on layers `0..K`).
+                            let cache_base = cache.base_ptr();
+                            let cache_stride = cache.table().slot_stride() as u64;
+                            let ne = moe.n_expert;
+                            let mut expert_slots = Vec::with_capacity(ne);
+                            let mut all_hit = true;
+                            for e in 0..ne {
+                                if let Some((slot, _)) = cache.table().get_readonly(moe_cache::ExpertKey::new(li as u16, e as u16)) {
+                                    expert_slots.push(slot);
+                                } else {
+                                    all_hit = false;
+                                    break;
+                                }
+                            }
+                            if all_hit {
+                                let t_rt = lap(is_prof, &self.stream);
+                                self.mm_ext(moe.router.ty, moe.router.ptr, ffn_norm, self.gate, moe.router.rows, moe.router.cols, n)?;
+                                router_host.resize(n * ne, 0.0);
+                                self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
+                                self.stream.sync()?;
+                                let bias_opt = if let Some(b_ptr) = moe.bias {
+                                    let mut b = vec![0.0f32; ne];
+                                    self.stream.dtoh_async(f32_bytes_mut(&mut b), b_ptr)?;
+                                    self.stream.sync()?;
+                                    Some(b)
+                                } else {
+                                    None
+                                };
+                                let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+                                for t in 0..n {
+                                    let picked = qwen4::select_top_k_experts(
+                                        &router_host[t * ne..(t + 1) * ne],
+                                        ne,
+                                        moe.n_expert_used,
+                                        moe.sigmoid,
+                                        bias_opt.as_deref(),
+                                        moe.norm_w,
+                                        moe.scale,
+                                        moe.n_group,
+                                        moe.group_used,
+                                    );
+                                    for (e, w) in picked {
+                                        buckets[e as usize].push((t, w));
+                                    }
+                                }
+                                end_lap(t_rt, &self.stream, &mut p_route);
+
+                                let t_cd = lap(is_prof, &self.stream);
+                                let l_exp = &moe.layout;
+                                let hp = m.hyper.as_ref().ok_or("missing HyperOps for GPU-resident MoE prefill")?;
+                                if !has_shared {
+                                    self.stream.htod_async(self.proj, &vec![0u8; n * d * 4])?;
+                                }
+                                let total_pairs: usize = buckets.iter().map(Vec::len).sum();
+                                let mut all_idx = Vec::with_capacity(total_pairs);
+                                let mut all_w = Vec::with_capacity(total_pairs);
+                                let mut offsets = Vec::with_capacity(ne + 1);
+                                offsets.push(0usize);
+                                for toks in &buckets {
+                                    for &(t, w) in toks {
+                                        all_idx.push(t as u32);
+                                        all_w.push(w);
+                                    }
+                                    offsets.push(all_idx.len());
+                                }
+                                let idx_bytes =
+                                    std::slice::from_raw_parts(all_idx.as_ptr().cast::<u8>(), all_idx.len() * std::mem::size_of::<u32>());
+                                self.stream.htod_async(self.moe_idx_buf, idx_bytes)?;
+                                self.stream.htod_async(self.moe_w_buf, f32_bytes(&all_w))?;
+                                for e in 0..ne {
+                                    let start = offsets[e];
+                                    let end = offsets[e + 1];
+                                    if start == end {
+                                        continue;
+                                    }
+                                    let slot = expert_slots[e];
+                                    let m_e = end - start;
+                                    let idx_ptr = self.moe_idx_buf + (start * 4) as u64;
+                                    let w_ptr = self.moe_w_buf + (start * 4) as u64;
+                                    hp.launch_moe_gather(&self.stream, ffn_norm, self.attn_out, idx_ptr, m_e as u32, d as u32)?;
+                                    let slot_base = cache_base + slot as u64 * cache_stride;
+                                    self.mm_ext(
+                                        l_exp.gate_ty,
+                                        slot_base + l_exp.gate_off as u64,
+                                        self.attn_out,
+                                        self.gate,
+                                        l_exp.expert_rows,
+                                        l_exp.embd,
+                                        m_e,
+                                    )?;
+                                    self.mm_ext(
+                                        l_exp.up_ty,
+                                        slot_base + l_exp.up_off as u64,
+                                        self.attn_out,
+                                        self.up,
+                                        l_exp.expert_rows,
+                                        l_exp.embd,
+                                        m_e,
+                                    )?;
+                                    m.ops.launch_glu(
+                                        &self.stream,
+                                        m.gelu,
+                                        self.gate,
+                                        self.up,
+                                        self.ffn_mid,
+                                        (m_e * l_exp.expert_rows) as u32,
+                                    )?;
+                                    self.mm_ext(
+                                        l_exp.down_ty,
+                                        slot_base + l_exp.down_off as u64,
+                                        self.ffn_mid,
+                                        self.attn_out,
+                                        l_exp.embd,
+                                        l_exp.expert_rows,
+                                        m_e,
+                                    )?;
+                                    hp.launch_moe_scatter_add(
+                                        &self.stream,
+                                        self.attn_out,
+                                        self.proj,
+                                        idx_ptr,
+                                        w_ptr,
+                                        m_e as u32,
+                                        d as u32,
+                                    )?;
+                                    p_hits += m_e as u64;
+                                }
+                                end_lap(t_cd, &self.stream, &mut p_cold);
                                 if let Some(pn) = l.ffn_post_norm {
                                     m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
                                 }
