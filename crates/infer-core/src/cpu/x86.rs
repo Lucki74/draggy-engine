@@ -484,10 +484,14 @@ pub unsafe fn dot_iq3<const SMALL: bool>(w: *const u8, a: *const u8, blocks: usi
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn unpack_iq3xxs(w: *const u8, b: &mut Block) {
     let q = b.q.0.as_mut_ptr() as *mut __m256i;
+    let bias = _mm256_set1_epi8(64);
     let mut scales = [0; 16];
     for i in 0..8 {
         let aux = (w.add(66 + i * 4) as *const u32).read_unaligned();
-        store_signed(q.add(i), sizes_iq3xxs(w, i), signs_of(aux));
+        let at = |l: usize| SIGNS_BY_SEVEN[(aux >> (7 * l) & 127) as usize] as i64;
+        let signs = _mm256_setr_epi64x(at(0), at(1), at(2), at(3));
+        let signed = _mm256_sign_epi8(sizes_iq3xxs(w, i), signs);
+        _mm256_store_si256(q.add(i), _mm256_add_epi8(signed, bias));
         scales[i * 2..i * 2 + 2].fill(1 + 2 * (aux >> 28) as i16);
     }
     iq_scales(b, scales, half_at(w) * 0.25);

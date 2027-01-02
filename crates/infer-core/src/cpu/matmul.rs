@@ -288,7 +288,8 @@ pub fn products(cpu: Cpu, pool: &Pool, list: Vec<Product>) {
 /// Like `products`, while the calling thread first does `here`, for example driving a GPU.
 pub fn products_beside<R>(cpu: Cpu, pool: &Pool, list: Vec<Product>, here: impl FnOnce() -> R) -> R {
     let mut tasks = 0;
-    let cuts: Vec<Cut> = list.into_iter().map(|p| cut(cpu, pool.threads(), p, &mut tasks)).collect();
+    let many = list.len();
+    let cuts: Vec<Cut> = list.into_iter().map(|p| cut(cpu, pool.threads(), many, p, &mut tasks)).collect();
     let task = |i: usize| {
         let c = &cuts[cuts.partition_point(|c| c.first <= i) - 1];
         let from = (i - c.first) * c.step;
@@ -297,7 +298,7 @@ pub fn products_beside<R>(cpu: Cpu, pool: &Pool, list: Vec<Product>, here: impl 
     pool.run_beside(tasks, task, here)
 }
 
-fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'a> {
+fn cut<'a>(cpu: Cpu, threads: usize, many: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'a> {
     let row_bytes = p.ty.row_bytes(p.cols);
     let rows = p.weights.len() / row_bytes;
     let act_bytes = act_format(p.ty).row_bytes(p.cols);
@@ -315,13 +316,21 @@ fn cut<'a>(cpu: Cpu, threads: usize, p: Product<'a>, tasks: &mut usize) -> Cut<'
             let most = (panels * PANEL).clamp(PANEL, PANEL_ROWS);
             // Small enough that a fast core has more to take while a slow one is still at its first task. A task with
             // blocks of 32 first prepares the whole prompt, so more of those would cost more than they save.
-            if kernel.is_some() {
+            // When many products run together (for example MoE experts), use `most` to avoid atomic contention on
+            // thousands of tiny tasks.
+            if kernel.is_some() && many < threads {
                 (rows / (threads * 4) / PANEL * PANEL).clamp(PANEL, most)
             } else {
                 most
             }
         }
-        None => (rows / (threads * 4)).clamp(8, 64),
+        None => {
+            if many >= threads {
+                rows.clamp(8, 256)
+            } else {
+                (rows / (threads * 4)).clamp(8, 64)
+            }
+        }
     };
     let first = *tasks;
     *tasks += rows.div_ceil(step);
@@ -659,7 +668,7 @@ mod tests {
         let run = |threads: usize| {
             let mut out = vec![0f32; n * rows];
             let mut tasks = 0;
-            let step = cut(cpu, threads, Product { ty, cols, weights: &w, act: &act, out: &mut out }, &mut tasks).step;
+            let step = cut(cpu, threads, 1, Product { ty, cols, weights: &w, act: &act, out: &mut out }, &mut tasks).step;
             products(cpu, &Pool::new(threads), vec![Product { ty, cols, weights: &w, act: &act, out: &mut out }]);
             (step, tasks, out.iter().map(|v| v.to_bits()).collect::<Vec<u32>>())
         };
@@ -682,7 +691,7 @@ mod tests {
         let mut act = vec![0u8; n * fmt.row_bytes(cols)];
         quantize(Cpu::all()[0], fmt, &x, &mut act);
         let mut out = vec![0f32; n * rows];
-        let cut = cut(cpu, 24, Product { ty, cols, weights: &w, act: &act, out: &mut out }, &mut 0);
+        let cut = cut(cpu, 24, 1, Product { ty, cols, weights: &w, act: &act, out: &mut out }, &mut 0);
         if cut.packed32.is_some() {
             assert_eq!(cut.step, PANEL_ROWS);
         }
