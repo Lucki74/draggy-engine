@@ -747,6 +747,67 @@ DONE:
     )
 }
 
+/// PTX for `moe_sum_rows(src, dst, rows, d, add)`:
+/// sums `rows` contiguous `f32` vectors of length `d` in `src` and either stores (`add == 0`)
+/// or accumulates (`add != 0`) into `dst[0..d]`.
+pub fn ptx_moe_sum_rows() -> String {
+    format!(
+        "{HEADER}.visible .entry moe_sum_rows(
+    .param .u64 psrc,
+    .param .u64 pdst,
+    .param .u32 prows,
+    .param .u32 pd,
+    .param .u32 padd
+)
+{{
+    .reg .pred %p<3>;
+    .reg .u32 %r<7>;
+    .reg .u64 %rd<7>;
+    .reg .f32 %f<3>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [pd];
+    setp.ge.u32 %p0, %r3, %r4;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [psrc];
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u32 %r5, [prows];
+    mul.wide.u32 %rd2, %r3, 4;
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd0, %rd2;
+    add.u64 %rd5, %rd1, %rd2;
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r6, 0;
+LOOP:
+    setp.ge.u32 %p1, %r6, %r5;
+    @%p1 bra STORE;
+    ld.global.f32 %f1, [%rd4];
+    add.f32 %f0, %f0, %f1;
+    add.u64 %rd4, %rd4, %rd3;
+    add.u32 %r6, %r6, 1;
+    bra LOOP;
+STORE:
+    ld.param.u32 %r6, [padd];
+    setp.ne.u32 %p2, %r6, 0;
+    @%p2 bra ACC;
+    st.global.f32 [%rd5], %f0;
+    bra DONE;
+ACC:
+    ld.global.f32 %f2, [%rd5];
+    add.f32 %f0, %f0, %f2;
+    st.global.f32 [%rd5], %f0;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
 /// Compiled hyper-connection kernels bound to a CUDA context.
 pub struct HyperOps {
     api: Arc<GraphApi>,
@@ -759,6 +820,7 @@ pub struct HyperOps {
     shared_sigmoid_gate: *mut c_void,
     moe_gather: *mut c_void,
     moe_scatter_add: *mut c_void,
+    moe_sum_rows: *mut c_void,
 }
 
 // SAFETY: CUDA function handles are immutable once loaded on the context.
@@ -781,8 +843,42 @@ impl HyperOps {
             shared_sigmoid_gate: compile(&api, &ptx_shared_sigmoid_gate(), "shared_sigmoid_gate")?,
             moe_gather: compile(&api, &ptx_moe_gather(), "moe_gather")?,
             moe_scatter_add: compile(&api, &ptx_moe_scatter_add(), "moe_scatter_add")?,
+            moe_sum_rows: compile(&api, &ptx_moe_sum_rows(), "moe_sum_rows")?,
             api,
         })
+    }
+
+    /// Sums `rows` contiguous `f32` vectors of length `d` in `src` into `dst` (accumulating when `add` is true).
+    ///
+    /// # Safety
+    /// `src` must hold `rows * d` f32s and `dst` must hold `d` f32s on the current context.
+    pub unsafe fn launch_moe_sum_rows(
+        &self,
+        stream: &Stream,
+        src: DevPtr,
+        dst: DevPtr,
+        rows: u32,
+        d: u32,
+        add: bool,
+    ) -> Result<(), String> {
+        if rows == 0 || d == 0 {
+            return Ok(());
+        }
+        let add_u: u32 = u32::from(add);
+        let mut params = [
+            (&src as *const u64).cast::<c_void>().cast_mut(),
+            (&dst as *const u64).cast::<c_void>().cast_mut(),
+            (&rows as *const u32).cast::<c_void>().cast_mut(),
+            (&d as *const u32).cast::<c_void>().cast_mut(),
+            (&add_u as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_x: c_uint = d.div_ceil(BLOCK);
+        let rc =
+            (self.api.launch)(self.moe_sum_rows, grid_x, 1, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("moe_sum_rows launch failed: {rc}"));
+        }
+        Ok(())
     }
 
     /// Gathers `m` rows of length `d` indexed by `idx` from `src` into `dst`.

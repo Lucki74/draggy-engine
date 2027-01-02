@@ -2814,28 +2814,39 @@ impl CudaGraphSession {
                                 if misses.is_empty() {
                                     run_deferred_shared()?;
                                     run_gpu_hits()?;
-                                    let n_out = hits.len() * d;
-                                    let out_slice: &[f32] = if let Some(p) = self.pinned_cold_out.as_mut() {
-                                        self.stream.dtoh_async(f32_bytes_mut(&mut p.as_mut_slice()[..n_out]), gpu_hits_out)?;
-                                        stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
-                                        &p.as_slice()[..n_out]
+                                    if let Some(hp) = m.hyper.as_ref() {
+                                        hp.launch_moe_sum_rows(
+                                            &self.stream,
+                                            gpu_hits_out,
+                                            self.proj,
+                                            hits.len() as u32,
+                                            d as u32,
+                                            has_shared,
+                                        )?;
                                     } else {
-                                        gpu_vec.resize(n_out, 0.0);
-                                        self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), gpu_hits_out)?;
-                                        stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
-                                        &gpu_vec[..n_out]
-                                    };
-                                    exp_host[..d].fill(0.0);
-                                    for a in 0..hits.len() {
-                                        for (acc, &v) in exp_host[..d].iter_mut().zip(&out_slice[a * d..(a + 1) * d]) {
-                                            *acc += v;
+                                        let n_out = hits.len() * d;
+                                        let out_slice: &[f32] = if let Some(p) = self.pinned_cold_out.as_mut() {
+                                            self.stream.dtoh_async(f32_bytes_mut(&mut p.as_mut_slice()[..n_out]), gpu_hits_out)?;
+                                            stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                            &p.as_slice()[..n_out]
+                                        } else {
+                                            gpu_vec.resize(n_out, 0.0);
+                                            self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), gpu_hits_out)?;
+                                            stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                                            &gpu_vec[..n_out]
+                                        };
+                                        exp_host[..d].fill(0.0);
+                                        for a in 0..hits.len() {
+                                            for (acc, &v) in exp_host[..d].iter_mut().zip(&out_slice[a * d..(a + 1) * d]) {
+                                                *acc += v;
+                                            }
                                         }
-                                    }
-                                    if has_shared {
-                                        self.stream.htod_async(gpu_hits_out, f32_bytes(&exp_host[..d]))?;
-                                        m.ops.launch_add(&self.stream, self.proj, gpu_hits_out, self.proj, d as u32)?;
-                                    } else {
-                                        self.stream.htod_async(self.proj, f32_bytes(&exp_host[..d]))?;
+                                        if has_shared {
+                                            self.stream.htod_async(gpu_hits_out, f32_bytes(&exp_host[..d]))?;
+                                            m.ops.launch_add(&self.stream, self.proj, gpu_hits_out, self.proj, d as u32)?;
+                                        } else {
+                                            self.stream.htod_async(self.proj, f32_bytes(&exp_host[..d]))?;
+                                        }
                                     }
                                 } else if let Some(desc) = host_desc {
                                     let miss_pairs: Vec<(u16, f32)> = misses
