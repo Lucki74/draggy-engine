@@ -1999,6 +1999,48 @@ impl CudaGraphSession {
         } else {
             self.launch_norm_streams(self.x, h.norm, self.norm, d, n)?;
         }
+        let wide = m.streams * d;
+        let can_fuse_q8 = n == 1
+            && m.streams <= 4
+            && h.down.ty == GgmlType::Q8_0
+            && h.up.ty == GgmlType::Q8_0
+            && h.down.cols == wide
+            && h.up.rows == wide
+            && h.up.cols == h.down.rows
+            && wide.is_multiple_of(32)
+            && h.down.rows <= 512
+            && h.down.rows.is_multiple_of(32)
+            && h.inject.is_none_or(|inj| inj.ty == GgmlType::Q8_0 && inj.cols == wide)
+            && std::env::var_os("DRAGGY_CUDA_NO_HYPER_FUSE").is_none();
+        if can_fuse_q8 {
+            let (inj_ptr, w_dst, n_inj) = match (h.inject, inject_out) {
+                (Some(inj), Some(dst)) => (inj.ptr, dst, inj.rows as u32),
+                _ => (0, 0, 0),
+            };
+            hp.launch_down_inject_low_q8_0(
+                &self.stream,
+                self.norm,
+                h.down.ptr,
+                inj_ptr,
+                self.proj,
+                w_dst,
+                wide as u32,
+                h.down.rows as u32,
+                m.streams as u32,
+                n_inj,
+            )?;
+            hp.launch_up_mix_q8_0(
+                &self.stream,
+                self.proj,
+                h.up.ptr,
+                self.norm,
+                self.norm_mixed,
+                h.down.rows as u32,
+                d as u32,
+                m.streams as u32,
+            )?;
+            return Ok(self.norm_mixed);
+        }
         self.mm_ext(h.down.ty, h.down.ptr, self.norm, self.proj, h.down.rows, h.down.cols, n)?;
         if let (Some(inj), Some(w_dst)) = (h.inject, inject_out) {
             self.mm_ext(inj.ty, inj.ptr, self.norm, w_dst, inj.rows, inj.cols, n)?;
