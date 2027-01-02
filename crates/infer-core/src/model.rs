@@ -893,6 +893,13 @@ impl Meta {
                 x.nemochonk = Some(plan);
             }
             "granite" | "granitemoe" => {
+                // Granite Docling V2 may store trailing MTP layers (`nextn_predict_layers`) that the graph skips (llama.cpp 4a1463166).
+                let ahead = g.get_u64(&k("nextn_predict_layers")).unwrap_or(0) as usize;
+                x.nextn_predict_layers = ahead;
+                n_layer = blocks.saturating_sub(ahead);
+                if n_layer == 0 {
+                    return Err(Error::new(Code::UnsupportedArch, "the file only holds layers that help another model guess ahead"));
+                }
                 x.embd_scale = f("embedding_scale").unwrap_or(1.0);
                 x.attn_scale = f("attention.scale");
                 x.residual_scale = f("residual_scale").unwrap_or(1.0);
@@ -2857,5 +2864,48 @@ mod tests {
         for i in split.gpu_layers..8 {
             assert!(select_layer_acc(Some(&split), i, Some(&acc)).is_none(), "layer {i}");
         }
+    }
+
+    #[test]
+    fn granite_skips_trailing_nextn_layers() {
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        let names = [
+            "blk.0.attn_q.weight",
+            "blk.1.nextn.eh_proj.weight",
+            "blk.1.nextn.input_layernorm.weight",
+            "blk.1.nextn.post_attention_layernorm.weight",
+            "blk.1.nextn.post_norm.weight",
+        ];
+        file.extend((names.len() as u64).to_le_bytes());
+        file.extend(3u64.to_le_bytes());
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        };
+        write_str(&mut file, "general.architecture");
+        file.extend(8u32.to_le_bytes());
+        write_str(&mut file, "granite");
+        write_str(&mut file, "granite.block_count");
+        file.extend(4u32.to_le_bytes());
+        file.extend(2u32.to_le_bytes());
+        write_str(&mut file, "granite.nextn_predict_layers");
+        file.extend(4u32.to_le_bytes());
+        file.extend(1u32.to_le_bytes());
+        for (i, name) in names.iter().enumerate() {
+            write_str(&mut file, name);
+            file.extend(1u32.to_le_bytes());
+            file.extend(1u64.to_le_bytes());
+            file.extend(0u32.to_le_bytes());
+            file.extend((i as u64 * 32).to_le_bytes());
+        }
+        file.resize(file.len().next_multiple_of(32) + names.len() * 32, 0);
+        let g = Gguf::parse(crate::mmap::Bytes::from_vec(file)).unwrap();
+        let blocks = g.get_u64("granite.block_count").unwrap() as usize;
+        let ahead = g.get_u64("granite.nextn_predict_layers").unwrap_or(0) as usize;
+        let n_layer = blocks.saturating_sub(ahead);
+        assert_eq!(n_layer, 1);
+        g.skip("blk.0.attn_q.weight");
+        assert!(known::weights(&Src::Gguf(g), n_layer).is_ok());
     }
 }
