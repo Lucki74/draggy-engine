@@ -685,12 +685,10 @@ impl Tokenizer {
             s
         };
         let (byte_enc, byte_dec) = byte_tables();
-        let post = tj.get("post_processor").map(|p| p.to_string()).unwrap_or_default();
         let bos = by_name("bos_token");
-        let add_bos = cfg
-            .get("add_bos_token")
-            .and_then(|b| b.as_bool())
-            .unwrap_or_else(|| bos.is_some() && post.contains("\"special_tokens\"") && post.contains("bos"));
+        // Many folders, those of Llama 3 among them, only say it here.
+        let starts = || tj.get("post_processor").and_then(first_special).and_then(|t| ids.get(t).copied());
+        let add_bos = cfg.get("add_bos_token").and_then(|b| b.as_bool()).unwrap_or_else(|| bos.is_some() && starts() == bos);
         Ok(Tokenizer {
             model: Model::Bpe,
             unknown: None,
@@ -984,9 +982,17 @@ impl Detok {
     }
 }
 
+/// The special token that the `post_processor` of a `tokenizer.json` writes before a text.
+fn first_special(post: &serde_json::Value) -> Option<&str> {
+    let all = post.get("processors").and_then(|p| p.as_array()).map_or(std::slice::from_ref(post), Vec::as_slice);
+    let template = all.iter().find(|p| p.get("type").is_some_and(|t| t == "TemplateProcessing"))?;
+    template.get("single")?.get(0)?.get("SpecialToken")?.get("id")?.as_str()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn an_unknown_pre_tokenizer_is_reported_in_llama_cpps_words() {
@@ -1001,6 +1007,48 @@ mod tests {
             assert_eq!(d[&e[b]] as usize, b);
         }
         assert_eq!(e[b' ' as usize], '\u{120}');
+    }
+
+    /// The first two are what the folders of Llama 3 and Gemma 3 say, and the others have no start token.
+    #[test]
+    fn a_folder_says_whether_a_text_gets_a_start_token() {
+        let dir = std::env::temp_dir().join(format!("draggy-start-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let special = |t: &str| json!({ "SpecialToken": { "id": t, "type_id": 0 } });
+        let text = json!({ "Sequence": { "id": "A", "type_id": 0 } });
+        let template =
+            |single: Vec<serde_json::Value>| json!({ "type": "TemplateProcessing", "single": single, "pair": [], "special_tokens": {} });
+        let bytes = json!({ "type": "ByteLevel", "add_prefix_space": true, "trim_offsets": false, "use_regex": true });
+        for (bos, post, adds) in [
+            (
+                "<|begin_of_text|>",
+                json!({ "type": "Sequence", "processors": [bytes, template(vec![special("<|begin_of_text|>"), text.clone()])] }),
+                true,
+            ),
+            ("<bos>", template(vec![special("<bos>"), text.clone()]), true),
+            ("<bos>", template(vec![text.clone(), special("<bos>")]), false),
+            ("<bos>", template(vec![special("<other>"), text.clone(), special("<bos>")]), false),
+            ("<bos>", bytes.clone(), false),
+            ("<bos>", serde_json::Value::Null, false),
+        ] {
+            let added = [bos, "<other>"].into_iter().zip(1..).map(|(t, id)| json!({ "id": id, "content": t, "special": true }));
+            let tokenizer = json!({
+                "added_tokens": added.collect::<Vec<_>>(),
+                "post_processor": post,
+                "model": { "type": "BPE", "vocab": { "a": 0 }, "merges": [] },
+            });
+            std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+            for (says, adds) in [(None, adds), (Some(true), true), (Some(false), false)] {
+                let mut config = json!({ "bos_token": bos });
+                if let Some(says) = says {
+                    config["add_bos_token"] = json!(says);
+                }
+                std::fs::write(dir.join("tokenizer_config.json"), config.to_string()).unwrap();
+                let ids = Tokenizer::from_hf_dir(&dir, 0).unwrap().encode("a", true, true);
+                assert_eq!(ids, if adds { vec![1, 0] } else { vec![0] }, "{bos} {post} {says:?}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
