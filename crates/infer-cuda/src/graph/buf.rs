@@ -373,6 +373,14 @@ impl DoneEvent {
         Ok(())
     }
 
+    /// Returns `true` when all prior work before the last [`Self::record`] has completed.
+    ///
+    /// # Safety
+    /// `self.ctx` must be current on the calling thread and `record` must have been called.
+    pub unsafe fn is_ready(&self) -> bool {
+        self.api.event_query.is_some_and(|query| query(self.raw) == 0)
+    }
+
     /// Spin-polls `cuEventQuery` until the recorded event completes.
     ///
     /// # Safety

@@ -2172,7 +2172,30 @@ impl Session {
                     note_experts(&mut lines, &mut w, layer, pos + some.len() - xn.len() / d, hp.n_expert_used);
                     Ok(())
                 };
-                let done = g.forward(some.len(), pos, all, logits, &mut experts);
+                let host_experts: Vec<Option<DecoderExperts<'_>>> = m
+                    .layers
+                    .iter()
+                    .map(|l| match &l.ffn {
+                        Ffn::Moe(moe) => Some(DecoderExperts {
+                            router: moe.router.weight(),
+                            gate: moe.gate.all.weight(),
+                            up: moe.up.all.weight(),
+                            down: moe.down.all.weight(),
+                            expert_rows: moe.gate.rows,
+                            expert_step: moe.gate.step,
+                            n_expert: hp.n_expert,
+                            n_expert_used: hp.n_expert_used,
+                            sigmoid: moe.route.sigmoid,
+                            bias: moe.route.bias.as_deref(),
+                            norm_w: moe.route.norm_w,
+                            scale: moe.route.scale,
+                            n_group: moe.route.n_group,
+                            group_used: moe.route.group_used,
+                        }),
+                        Ffn::Dense { .. } => None,
+                    })
+                    .collect();
+                let done = g.forward_with_experts(some.len(), pos, all, logits, &mut experts, &host_experts);
                 if done.is_err() && self.cancel.load(Ordering::Relaxed) {
                     return Err(Error::new(Code::Cancelled, "cancelled"));
                 }

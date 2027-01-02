@@ -249,6 +249,393 @@ unsafe fn compile(api: &GraphApi, ptx: &str, entry: &str) -> Result<*mut c_void,
     Ok(func)
 }
 
+/// PTX for batched per-stream RMSNorm `norm_streams(x, scales, out, embd, streams, eps)`:
+/// Grid `(n * streams, 1, 1)`, block `(128, 1, 1)`, 16 bytes dynamic smem (4 warps).
+/// Each CTA normalizes one stream vector of length `embd` using `scales[s * embd .. (s + 1) * embd]`.
+pub fn ptx_norm_streams() -> String {
+    format!(
+        "{HEADER}.extern .shared .align 16 .b8 smem[];
+
+.visible .entry norm_streams(
+    .param .u64 px,
+    .param .u64 pscales,
+    .param .u64 pout,
+    .param .u32 pembd,
+    .param .u32 pstreams,
+    .param .f32 peps
+)
+{{
+    .reg .pred %p<3>;
+    .reg .u32 %r<14>;
+    .reg .u64 %rd<12>;
+    .reg .f32 %f<8>;
+    .reg .b32 %b<2>;
+
+    mov.u32 %r0, %ctaid.x;   // row = t * streams + s
+    mov.u32 %r1, %tid.x;     // 0..127
+    ld.param.u64 %rd0, [px];
+    ld.param.u64 %rd1, [pscales];
+    ld.param.u64 %rd2, [pout];
+    ld.param.u32 %r2, [pembd];
+    ld.param.u32 %r3, [pstreams];
+    ld.param.f32 %f6, [peps];
+
+    rem.u32 %r4, %r0, %r3;   // s = row % streams
+    mul.lo.u32 %r5, %r0, %r2;
+    cvt.u64.u32 %rd3, %r5;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd4, %rd0, %rd3; // x_row
+    add.u64 %rd5, %rd2, %rd3; // out_row
+
+    mul.lo.u32 %r6, %r4, %r2;
+    cvt.u64.u32 %rd6, %r6;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd6, %rd1, %rd6; // w_stream
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r7, %r1;
+SUM_LOOP:
+    setp.ge.u32 %p0, %r7, %r2;
+    @%p0 bra SUM_DONE;
+    cvt.u64.u32 %rd7, %r7;
+    shl.b64 %rd7, %rd7, 2;
+    add.u64 %rd8, %rd4, %rd7;
+    ld.global.f32 %f1, [%rd8];
+    fma.rn.f32 %f0, %f1, %f1, %f0;
+    add.u32 %r7, %r7, 128;
+    bra SUM_LOOP;
+SUM_DONE:
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 16, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 8, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 4, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 2, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 1, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+
+    shr.u32 %r8, %r1, 5;
+    and.b32 %r9, %r1, 31;
+    cvta.shared.u64 %rd9, smem;
+    setp.eq.u32 %p1, %r9, 0;
+    @!%p1 bra WAIT_S;
+    cvt.u64.u32 %rd10, %r8;
+    shl.b64 %rd10, %rd10, 2;
+    add.u64 %rd10, %rd9, %rd10;
+    st.f32 [%rd10], %f0;
+WAIT_S:
+    bar.sync 0;
+    ld.f32 %f0, [%rd9];
+    ld.f32 %f2, [%rd9+4];
+    add.f32 %f0, %f0, %f2;
+    ld.f32 %f2, [%rd9+8];
+    add.f32 %f0, %f0, %f2;
+    ld.f32 %f2, [%rd9+12];
+    add.f32 %f0, %f0, %f2;
+
+    cvt.rn.f32.u32 %f3, %r2;
+    div.rn.f32 %f0, %f0, %f3;
+    add.f32 %f0, %f0, %f6;
+    sqrt.rn.f32 %f0, %f0;
+    div.rn.f32 %f4, 0f3F800000, %f0;
+
+    mov.u32 %r7, %r1;
+OUT_LOOP:
+    setp.ge.u32 %p2, %r7, %r2;
+    @%p2 bra DONE;
+    cvt.u64.u32 %rd7, %r7;
+    shl.b64 %rd7, %rd7, 2;
+    add.u64 %rd8, %rd4, %rd7;
+    add.u64 %rd10, %rd6, %rd7;
+    add.u64 %rd11, %rd5, %rd7;
+    ld.global.f32 %f1, [%rd8];
+    ld.global.f32 %f5, [%rd10];
+    mul.f32 %f1, %f1, %f4;
+    mul.f32 %f1, %f1, %f5;
+    st.global.f32 [%rd11], %f1;
+    add.u32 %r7, %r7, 128;
+    bra OUT_LOOP;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
+/// PTX for `moe_gather(src, dst, idx, m, d)`:
+/// `dst[i * d + col] = src[idx[i] * d + col]` for `i in [0, m)`, `col in [0, d)`.
+pub fn ptx_moe_gather() -> String {
+    format!(
+        "{HEADER}.visible .entry moe_gather(
+    .param .u64 psrc,
+    .param .u64 pdst,
+    .param .u64 pidx,
+    .param .u32 pm,
+    .param .u32 pd
+)
+{{
+    .reg .pred %p<2>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<9>;
+    .reg .f32 %f0;
+
+    mov.u32 %r0, %ctaid.x;
+    ld.param.u32 %r1, [pm];
+    setp.ge.u32 %p0, %r0, %r1;
+    @%p0 bra DONE;
+    mov.u32 %r2, %ctaid.y;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    ld.param.u32 %r6, [pd];
+    setp.ge.u32 %p1, %r5, %r6;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd0, [psrc];
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [pidx];
+    mul.wide.u32 %rd3, %r0, 4;
+    add.u64 %rd4, %rd2, %rd3;
+    ld.global.u32 %r7, [%rd4];
+
+    mad.lo.u32 %r7, %r7, %r6, %r5;
+    mul.wide.u32 %rd5, %r7, 4;
+    add.u64 %rd6, %rd0, %rd5;
+    ld.global.f32 %f0, [%rd6];
+
+    mad.lo.u32 %r7, %r0, %r6, %r5;
+    mul.wide.u32 %rd7, %r7, 4;
+    add.u64 %rd8, %rd1, %rd7;
+    st.global.f32 [%rd8], %f0;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
+/// PTX for `moe_scatter_add(src, dst, idx, w, m, d)`:
+/// `dst[idx[i] * d + col] += w[i] * src[i * d + col]` for `i in [0, m)`, `col in [0, d)`.
+/// Rows in one launch are accumulated sequentially on the stream (safe across experts when distinct per launch).
+pub fn ptx_moe_scatter_add() -> String {
+    format!(
+        "{HEADER}.visible .entry moe_scatter_add(
+    .param .u64 psrc,
+    .param .u64 pdst,
+    .param .u64 pidx,
+    .param .u64 pw,
+    .param .u32 pm,
+    .param .u32 pd
+)
+{{
+    .reg .pred %p<2>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r0, %ctaid.x;
+    ld.param.u32 %r1, [pm];
+    setp.ge.u32 %p0, %r0, %r1;
+    @%p0 bra DONE;
+    mov.u32 %r2, %ctaid.y;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    ld.param.u32 %r6, [pd];
+    setp.ge.u32 %p1, %r5, %r6;
+    @%p1 bra DONE;
+
+    ld.param.u64 %rd0, [psrc];
+    ld.param.u64 %rd1, [pdst];
+    ld.param.u64 %rd2, [pidx];
+    ld.param.u64 %rd3, [pw];
+    mul.wide.u32 %rd4, %r0, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.u32 %r7, [%rd5];
+    add.u64 %rd6, %rd3, %rd4;
+    ld.global.f32 %f0, [%rd6];
+
+    mad.lo.u32 %r2, %r0, %r6, %r5;
+    mul.wide.u32 %rd7, %r2, 4;
+    add.u64 %rd8, %rd0, %rd7;
+    ld.global.f32 %f1, [%rd8];
+
+    mad.lo.u32 %r7, %r7, %r6, %r5;
+    mul.wide.u32 %rd9, %r7, 4;
+    add.u64 %rd9, %rd1, %rd9;
+    ld.global.f32 %f2, [%rd9];
+    fma.rn.f32 %f3, %f0, %f1, %f2;
+    st.global.f32 [%rd9], %f3;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
+/// PTX for fused `hyper_share_norm_streams(x, block, weights, scales, out_norm, embd, streams, eps)`:
+/// updates `x[row, c] += block[row/streams, c] * 2 * sigmoid(weights[row] / streams)` in-place
+/// and writes per-stream RMSNorm `out_norm[row, c] = x[row, c] * rsqrt(mean(x[row]^2) + eps) * scales[row%streams, c]`.
+pub fn ptx_hyper_share_norm_streams() -> String {
+    format!(
+        "{HEADER}.visible .entry hyper_share_norm_streams(
+    .param .u64 px,
+    .param .u64 pblock,
+    .param .u64 pweights,
+    .param .u64 pscales,
+    .param .u64 pout_norm,
+    .param .u32 pembd,
+    .param .u32 pstreams,
+    .param .f32 peps
+)
+{{
+    .shared .align 4 .b8 smem[16];
+    .reg .pred %p<3>;
+    .reg .b32 %b<2>;
+    .reg .u32 %r<11>;
+    .reg .u64 %rd<15>;
+    .reg .f32 %f<10>;
+
+    mov.u32 %r0, %ctaid.x;   // row = t * streams + s
+    mov.u32 %r1, %tid.x;     // 0..127
+    ld.param.u64 %rd0, [px];
+    ld.param.u64 %rd1, [pblock];
+    ld.param.u64 %rd2, [pweights];
+    ld.param.u64 %rd3, [pscales];
+    ld.param.u64 %rd4, [pout_norm];
+    ld.param.u32 %r2, [pembd];
+    ld.param.u32 %r3, [pstreams];
+    ld.param.f32 %f6, [peps];
+
+    div.u32 %r4, %r0, %r3;   // t = row / streams
+    rem.u32 %r5, %r0, %r3;   // s = row % streams
+
+    // gain = 2.0 * sigmoid(weights[row] / streams)
+    cvt.u64.u32 %rd5, %r0;
+    shl.b64 %rd5, %rd5, 2;
+    add.u64 %rd5, %rd2, %rd5;
+    ld.global.f32 %f7, [%rd5];
+    cvt.rn.f32.u32 %f8, %r3;
+    div.rn.f32 %f7, %f7, %f8;
+    mul.f32 %f7, %f7, 0fBFB8AA3B;
+    ex2.approx.f32 %f7, %f7;
+    add.f32 %f7, %f7, 0f3F800000;
+    div.rn.f32 %f7, 0f40000000, %f7;
+
+    mul.lo.u32 %r6, %r0, %r2;
+    cvt.u64.u32 %rd6, %r6;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd7, %rd0, %rd6; // x_row
+    add.u64 %rd8, %rd4, %rd6; // out_row
+
+    mul.lo.u32 %r6, %r4, %r2;
+    cvt.u64.u32 %rd9, %r6;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd9, %rd1, %rd9; // block_row
+
+    mul.lo.u32 %r6, %r5, %r2;
+    cvt.u64.u32 %rd10, %r6;
+    shl.b64 %rd10, %rd10, 2;
+    add.u64 %rd10, %rd3, %rd10; // w_stream
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r7, %r1;
+SUM_LOOP:
+    setp.ge.u32 %p0, %r7, %r2;
+    @%p0 bra SUM_DONE;
+    cvt.u64.u32 %rd11, %r7;
+    shl.b64 %rd11, %rd11, 2;
+    add.u64 %rd12, %rd7, %rd11;
+    add.u64 %rd13, %rd9, %rd11;
+    ld.global.f32 %f1, [%rd12];
+    ld.global.f32 %f9, [%rd13];
+    fma.rn.f32 %f1, %f9, %f7, %f1;
+    st.global.f32 [%rd12], %f1;
+    fma.rn.f32 %f0, %f1, %f1, %f0;
+    add.u32 %r7, %r7, 128;
+    bra SUM_LOOP;
+SUM_DONE:
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 16, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 8, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 4, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 2, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 1, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+
+    shr.u32 %r8, %r1, 5;
+    and.b32 %r9, %r1, 31;
+    cvta.shared.u64 %rd14, smem;
+    setp.eq.u32 %p1, %r9, 0;
+    @!%p1 bra WAIT_S;
+    cvt.u64.u32 %rd11, %r8;
+    shl.b64 %rd11, %rd11, 2;
+    add.u64 %rd11, %rd14, %rd11;
+    st.f32 [%rd11], %f0;
+WAIT_S:
+    bar.sync 0;
+    ld.f32 %f0, [%rd14];
+    ld.f32 %f2, [%rd14+4];
+    add.f32 %f0, %f0, %f2;
+    ld.f32 %f2, [%rd14+8];
+    add.f32 %f0, %f0, %f2;
+    ld.f32 %f2, [%rd14+12];
+    add.f32 %f0, %f0, %f2;
+
+    cvt.rn.f32.u32 %f3, %r2;
+    div.rn.f32 %f0, %f0, %f3;
+    add.f32 %f0, %f0, %f6;
+    sqrt.rn.f32 %f0, %f0;
+    div.rn.f32 %f4, 0f3F800000, %f0;
+
+    mov.u32 %r7, %r1;
+OUT_LOOP:
+    setp.ge.u32 %p2, %r7, %r2;
+    @%p2 bra DONE;
+    cvt.u64.u32 %rd11, %r7;
+    shl.b64 %rd11, %rd11, 2;
+    add.u64 %rd12, %rd7, %rd11;
+    add.u64 %rd13, %rd10, %rd11;
+    add.u64 %rd14, %rd8, %rd11;
+    ld.global.f32 %f1, [%rd12];
+    ld.global.f32 %f5, [%rd13];
+    mul.f32 %f1, %f1, %f4;
+    mul.f32 %f1, %f1, %f5;
+    st.global.f32 [%rd14], %f1;
+    add.u32 %r7, %r7, 128;
+    bra OUT_LOOP;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
 /// Compiled hyper-connection kernels bound to a CUDA context.
 pub struct HyperOps {
     api: Arc<GraphApi>,
@@ -256,6 +643,10 @@ pub struct HyperOps {
     low: *mut c_void,
     mix: *mut c_void,
     share: *mut c_void,
+    norm_streams: *mut c_void,
+    share_norm_streams: *mut c_void,
+    moe_gather: *mut c_void,
+    moe_scatter_add: *mut c_void,
 }
 
 // SAFETY: CUDA function handles are immutable once loaded on the context.
@@ -273,8 +664,146 @@ impl HyperOps {
             low: compile(&api, &ptx_hyper_low(), "hyper_low")?,
             mix: compile(&api, &ptx_hyper_mix(), "hyper_mix")?,
             share: compile(&api, &ptx_hyper_share(), "hyper_share")?,
+            norm_streams: compile(&api, &ptx_norm_streams(), "norm_streams")?,
+            share_norm_streams: compile(&api, &ptx_hyper_share_norm_streams(), "hyper_share_norm_streams")?,
+            moe_gather: compile(&api, &ptx_moe_gather(), "moe_gather")?,
+            moe_scatter_add: compile(&api, &ptx_moe_scatter_add(), "moe_scatter_add")?,
             api,
         })
+    }
+
+    /// Gathers `m` rows of length `d` indexed by `idx` from `src` into `dst`.
+    ///
+    /// # Safety
+    /// All pointers must be valid for the indexed spans on the current context.
+    pub unsafe fn launch_moe_gather(&self, stream: &Stream, src: DevPtr, dst: DevPtr, idx: DevPtr, m: u32, d: u32) -> Result<(), String> {
+        if m == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&src as *const u64).cast::<c_void>().cast_mut(),
+            (&dst as *const u64).cast::<c_void>().cast_mut(),
+            (&idx as *const u64).cast::<c_void>().cast_mut(),
+            (&m as *const u32).cast::<c_void>().cast_mut(),
+            (&d as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_y: c_uint = d.div_ceil(BLOCK);
+        let rc = (self.api.launch)(self.moe_gather, m, grid_y, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("moe_gather launch failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Accumulates `w[i] * src[i, :]` into `dst[idx[i], :]` for `i in [0, m)`.
+    ///
+    /// # Safety
+    /// Indices in `idx[0..m]` must be distinct within a single launch, and all pointers valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_moe_scatter_add(
+        &self,
+        stream: &Stream,
+        src: DevPtr,
+        dst: DevPtr,
+        idx: DevPtr,
+        w: DevPtr,
+        m: u32,
+        d: u32,
+    ) -> Result<(), String> {
+        if m == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&src as *const u64).cast::<c_void>().cast_mut(),
+            (&dst as *const u64).cast::<c_void>().cast_mut(),
+            (&idx as *const u64).cast::<c_void>().cast_mut(),
+            (&w as *const u64).cast::<c_void>().cast_mut(),
+            (&m as *const u32).cast::<c_void>().cast_mut(),
+            (&d as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let grid_y: c_uint = d.div_ceil(BLOCK);
+        let rc =
+            (self.api.launch)(self.moe_scatter_add, m, grid_y, 1, BLOCK, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("moe_scatter_add launch failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Launches batched per-stream RMSNorm over all `n * streams` vectors in a single kernel launch.
+    ///
+    /// # Safety
+    /// `x` and `out` must hold `n * streams * embd` f32s and `scales` must hold `streams * embd` f32s.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_norm_streams(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        scales: DevPtr,
+        out: DevPtr,
+        embd: u32,
+        streams: u32,
+        n: u32,
+        eps: f32,
+    ) -> Result<(), String> {
+        let grid = n * streams;
+        if grid == 0 || embd == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&x as *const u64).cast::<c_void>().cast_mut(),
+            (&scales as *const u64).cast::<c_void>().cast_mut(),
+            (&out as *const u64).cast::<c_void>().cast_mut(),
+            (&embd as *const u32).cast::<c_void>().cast_mut(),
+            (&streams as *const u32).cast::<c_void>().cast_mut(),
+            (&eps as *const f32).cast::<c_void>().cast_mut(),
+        ];
+        let rc = (self.api.launch)(self.norm_streams, grid, 1, 1, 128, 1, 1, 16, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("norm_streams launch failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Launches fused `hyper_share_norm_streams` updating `x` in-place and writing `out_norm`.
+    ///
+    /// # Safety
+    /// `x`/`out_norm` must hold `n * streams * embd` f32s, `block` `n * embd`, `weights` `n * streams`,
+    /// and `scales` `streams * embd`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_share_norm_streams(
+        &self,
+        stream: &Stream,
+        x: DevPtr,
+        block: DevPtr,
+        weights: DevPtr,
+        scales: DevPtr,
+        out_norm: DevPtr,
+        embd: u32,
+        streams: u32,
+        n: u32,
+        eps: f32,
+    ) -> Result<(), String> {
+        let grid = n * streams;
+        if grid == 0 || embd == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&x as *const u64).cast::<c_void>().cast_mut(),
+            (&block as *const u64).cast::<c_void>().cast_mut(),
+            (&weights as *const u64).cast::<c_void>().cast_mut(),
+            (&scales as *const u64).cast::<c_void>().cast_mut(),
+            (&out_norm as *const u64).cast::<c_void>().cast_mut(),
+            (&embd as *const u32).cast::<c_void>().cast_mut(),
+            (&streams as *const u32).cast::<c_void>().cast_mut(),
+            (&eps as *const f32).cast::<c_void>().cast_mut(),
+        ];
+        let rc =
+            (self.api.launch)(self.share_norm_streams, grid, 1, 1, 128, 1, 1, 16, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("hyper_share_norm_streams launch failed: {rc}"));
+        }
+        Ok(())
     }
 
     /// Launches `hyper_repeat` for `n` tokens with `streams` streams of length `embd`.
@@ -406,7 +935,16 @@ mod tests {
 
     #[test]
     fn ptx_hyper_well_formed() {
-        for ptx in [ptx_hyper_repeat(), ptx_hyper_low(), ptx_hyper_mix(), ptx_hyper_share()] {
+        for ptx in [
+            ptx_hyper_repeat(),
+            ptx_hyper_low(),
+            ptx_hyper_mix(),
+            ptx_hyper_share(),
+            ptx_norm_streams(),
+            ptx_hyper_share_norm_streams(),
+            ptx_moe_gather(),
+            ptx_moe_scatter_add(),
+        ] {
             assert!(ptx.contains(".version 7.0"));
             assert!(ptx.contains(".target sm_52"));
             assert!(!ptx.contains("{{") && !ptx.contains("}}"));
@@ -443,7 +981,7 @@ mod tests {
                 let weights: Vec<f32> = (0..n * streams).map(|i| ((i * 7 % 53) as f32 - 26.0) * 0.1).collect();
                 let block: Vec<f32> = (0..n * embd).map(|i| ((i * 19 % 71) as f32 - 35.0) * 0.04).collect();
 
-                let need = (n * (streams * embd * 4 + embd * 2 + rank + streams)) * 4 + 4096;
+                let need = (n * (streams * embd * 7 + embd * 2 + rank + streams) + streams * embd) * 4 + 16384;
                 let mut pool = DevPool::new(api.clone(), ctx, need).unwrap();
                 let d_inp = pool.alloc(inp.len() * 4).unwrap();
                 let d_rep = pool.alloc(n * streams * embd * 4).unwrap();
@@ -494,6 +1032,67 @@ mod tests {
                     let st = i / embd;
                     let want = got_rep[i] + block[(st / streams) * embd + i % embd] * 2.0 * sigmoid(weights[st] / streams as f32);
                     assert!((got_out[i] - want).abs() < 1e-5, "share n={n} i={i}: {} vs {want}", got_out[i]);
+                }
+
+                // Verify fused hyper_share_norm_streams matches separate share + norm_streams.
+                {
+                    let scales: Vec<f32> = (0..streams * embd).map(|i| 0.5 + ((i * 3 % 29) as f32) * 0.04).collect();
+                    let d_sc = pool.alloc(scales.len() * 4).unwrap();
+                    let d_x2 = pool.alloc(n * streams * embd * 4).unwrap();
+                    let d_ns = pool.alloc(n * streams * embd * 4).unwrap();
+                    assert_eq!((api.htod)(d_sc, scales.as_ptr().cast(), scales.len() * 4), 0);
+                    assert_eq!((api.htod)(d_x2, got_rep.as_ptr().cast(), got_rep.len() * 4), 0);
+                    let eps = 1e-5f32;
+                    ops.launch_share_norm_streams(&stream, d_x2, d_blk, d_w, d_sc, d_ns, embd as u32, streams as u32, n as u32, eps)
+                        .unwrap();
+                    stream.sync().unwrap();
+                    let mut got_x2 = vec![0.0f32; n * streams * embd];
+                    let mut got_ns = vec![0.0f32; n * streams * embd];
+                    assert_eq!((api.dtoh)(got_x2.as_mut_ptr().cast(), d_x2, got_x2.len() * 4), 0);
+                    assert_eq!((api.dtoh)(got_ns.as_mut_ptr().cast(), d_ns, got_ns.len() * 4), 0);
+                    for i in 0..got_x2.len() {
+                        assert!((got_x2[i] - got_out[i]).abs() < 1e-5, "fused share x n={n} i={i}: {} vs {}", got_x2[i], got_out[i]);
+                    }
+                    for row in 0..n * streams {
+                        let s = row % streams;
+                        let sl = &got_out[row * embd..(row + 1) * embd];
+                        let mean_sq: f32 = sl.iter().map(|v| v * v).sum::<f32>() / embd as f32;
+                        let inv = 1.0 / (mean_sq + eps).sqrt();
+                        for c in 0..embd {
+                            let want = sl[c] * inv * scales[s * embd + c];
+                            assert!((got_ns[row * embd + c] - want).abs() < 1e-4, "fused norm n={n} row={row} c={c}");
+                        }
+                    }
+                }
+
+                // Verify moe_gather + moe_scatter_add against CPU reference.
+                if n > 1 {
+                    let idx: Vec<u32> = vec![3, 0, 7, 1, 5];
+                    let ws: Vec<f32> = vec![0.4, -0.25, 0.7, 0.1, 0.5];
+                    let m = idx.len();
+                    let d_idx = pool.alloc(m * 4).unwrap();
+                    let d_ws = pool.alloc(m * 4).unwrap();
+                    let d_g = pool.alloc(m * embd * 4).unwrap();
+                    let d_s = pool.alloc(n * embd * 4).unwrap();
+                    let base: Vec<f32> = (0..n * embd).map(|i| ((i * 5 % 31) as f32 - 15.0) * 0.02).collect();
+                    assert_eq!((api.htod)(d_idx, idx.as_ptr().cast(), m * 4), 0);
+                    assert_eq!((api.htod)(d_ws, ws.as_ptr().cast(), m * 4), 0);
+                    assert_eq!((api.htod)(d_s, base.as_ptr().cast(), base.len() * 4), 0);
+                    ops.launch_moe_gather(&stream, d_inp, d_g, d_idx, m as u32, embd as u32).unwrap();
+                    ops.launch_moe_scatter_add(&stream, d_g, d_s, d_idx, d_ws, m as u32, embd as u32).unwrap();
+                    stream.sync().unwrap();
+                    let mut got_g = vec![0.0f32; m * embd];
+                    let mut got_s = vec![0.0f32; n * embd];
+                    assert_eq!((api.dtoh)(got_g.as_mut_ptr().cast(), d_g, got_g.len() * 4), 0);
+                    assert_eq!((api.dtoh)(got_s.as_mut_ptr().cast(), d_s, got_s.len() * 4), 0);
+                    for (r, &t) in idx.iter().enumerate() {
+                        for c in 0..embd {
+                            let want_g = inp[t as usize * embd + c];
+                            assert!((got_g[r * embd + c] - want_g).abs() < 1e-6, "gather r={r} c={c}");
+                            let want_s = base[t as usize * embd + c] + ws[r] * want_g;
+                            assert!((got_s[t as usize * embd + c] - want_s).abs() < 1e-5, "scatter r={r} c={c}");
+                        }
+                    }
                 }
             }
             drop(stream);

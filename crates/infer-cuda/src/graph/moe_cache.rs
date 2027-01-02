@@ -112,6 +112,13 @@ impl SlotTable {
         }
     }
 
+    /// Looks up `key` without mutating stats or frequencies (for static resident layers).
+    pub fn get_readonly(&self, key: ExpertKey) -> Option<(u32, usize)> {
+        let &slot = self.index.get(&key)?;
+        let meta = self.slots[slot as usize].as_ref()?;
+        (!meta.in_flight).then_some((slot, meta.logical_bytes))
+    }
+
     /// Looks up `key`, updating its recency/frequency on hit.
     /// In-flight slots (still being DMA'd) are reported as misses so compute never reads partial data.
     pub fn get(&mut self, key: ExpertKey) -> Option<(u32, usize)> {
@@ -228,6 +235,10 @@ impl MoeExpertCache {
         &self.table
     }
 
+    pub fn base_ptr(&self) -> DevPtr {
+        self.base_ptr
+    }
+
     pub fn capacity_bytes(&self) -> usize {
         self.pool.capacity()
     }
@@ -235,6 +246,40 @@ impl MoeExpertCache {
     /// Splits a layer's routed experts into GPU hits and CPU cold misses.
     pub fn partition(&mut self, layer: u16, experts: &[u16]) -> (Vec<ExpertHit>, Vec<u16>) {
         self.table.partition(self.base_ptr, layer, experts)
+    }
+
+    /// Attempts to queue an asynchronous promotion without blocking if a previous DMA is still in flight.
+    /// Returns `Ok(None)` when the single staging buffer is busy or the cache has no evictable slot.
+    ///
+    /// # Safety
+    /// The CUDA context passed to [`Self::new`] must be current on the calling thread.
+    pub unsafe fn try_promote_async(&mut self, key: ExpertKey, host_bytes: &[u8]) -> Result<Option<(u32, DevPtr)>, String> {
+        if host_bytes.len() > self.table.slot_stride() {
+            return Err("expert payload exceeds cache slot stride".into());
+        }
+        if let Some(ev) = self.copy_event.as_ref() {
+            if self.table.slots.iter().any(|s| s.is_some_and(|m| m.in_flight)) {
+                if !ev.is_ready() {
+                    return Ok(None);
+                }
+                self.table.mark_all_ready();
+            }
+        }
+        let Some(slot) = self.table.allocate(key, host_bytes.len(), self.staging.is_some()) else {
+            return Ok(None);
+        };
+        let dst = self.base_ptr + self.table.slot_offset(slot) as u64;
+        if let Some(staging) = self.staging.as_mut() {
+            staging.as_mut_slice()[..host_bytes.len()].copy_from_slice(host_bytes);
+            let src = &staging.as_slice()[..host_bytes.len()];
+            self.copy_stream.htod_async(dst, src)?;
+            if let Some(ev) = self.copy_event.as_ref() {
+                ev.record(&self.copy_stream)?;
+            }
+        } else if !host_bytes.is_empty() && (self.api.htod)(dst, host_bytes.as_ptr().cast(), host_bytes.len()) != 0 {
+            return Err("cuMemcpyHtoD_v2 failed promoting expert".into());
+        }
+        Ok(Some((slot, dst)))
     }
 
     /// Queues an asynchronous promotion of `host_bytes` into the cache over `copy_stream`.

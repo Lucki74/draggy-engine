@@ -67,6 +67,10 @@ unsafe fn load_entry(api: &GraphApi, ptx_src: &str, entry: &str) -> Result<*mut 
     Ok(func)
 }
 
+fn block_elems(ty: GgmlType) -> Option<usize> {
+    ptx::kernel(ty).map(|k| k.be).or_else(|| ptx::iq_geom(ty).map(|(_, be)| be))
+}
+
 impl MatmulOps {
     pub fn new(api: Arc<GraphApi>, use_dp4a: bool) -> MatmulOps {
         MatmulOps::with_mma(api, 0, use_dp4a)
@@ -127,8 +131,8 @@ impl MatmulOps {
         if !self.f16_mma.is_available() || n < MMA_F16_MIN_N || cols == 0 {
             return false;
         }
-        let Some(k) = ptx::kernel(ty) else { return false };
-        if cols % k.be != 0 || cols % 32 != 0 {
+        let Some(be) = block_elems(ty) else { return false };
+        if cols % be != 0 || cols % 32 != 0 {
             return false;
         }
         if matmul_f16_mma::supports(ty) && cols % 256 == 0 {
@@ -374,12 +378,20 @@ impl MatmulOps {
         if rows == 0 || n == 0 {
             return Ok(());
         }
-        if n == 1 && self.use_gemv && gemv::supports(ty) && ptx::kernel(ty).is_some_and(|k| cols % k.be == 0) {
+        if n == 1 && self.use_gemv && gemv::supports(ty) && block_elems(ty).is_some_and(|be| cols % be == 0) {
             return self.gemv.launch(stream, ty, w, x, y, rows, cols);
         }
         if self.will_use_q8(ty, cols, n) {
             self.quantize_q8_1(stream, x, q8_scratch, cols, n)?;
             return self.launch_q8(stream, ty, w, q8_scratch, y, rows, cols, n);
+        }
+        if ptx::is_iq_lut_type(ty) && self.use_gemv && gemv::supports(ty) && block_elems(ty).is_some_and(|be| cols % be == 0) {
+            for t in 0..n {
+                let xt = x + (t * cols * 4) as u64;
+                let yt = y + (t * rows * 4) as u64;
+                self.gemv.launch(stream, ty, w, xt, yt, rows, cols)?;
+            }
+            return Ok(());
         }
         let k = ptx::kernel(ty).ok_or_else(|| format!("unsupported CUDA weight type {ty:?}"))?;
         if cols % k.be != 0 {
@@ -422,5 +434,18 @@ impl MatmulOps {
             return Err(format!("mm launch failed for {ty:?} ({rows}x{cols}, n={n})"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_elems_covers_bf16_and_iq_types() {
+        assert_eq!(block_elems(GgmlType::Bf16), Some(1));
+        for ty in [GgmlType::Iq4Xs, GgmlType::Iq2Xxs, GgmlType::Iq2Xs, GgmlType::Iq2S, GgmlType::Iq3Xxs, GgmlType::Iq3S, GgmlType::Iq1M] {
+            assert_eq!(block_elems(ty), Some(256), "{ty:?}");
+        }
     }
 }

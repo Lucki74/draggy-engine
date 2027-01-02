@@ -349,6 +349,7 @@ fn load_on_backend(p: &std::path::Path) -> Result<Arc<Model>> {
                 STDERR.say(format_args!("vulkan-graph cannot run this model: {e}. Using vulkan."))
             }
             Err(LoadError::Unsupported(e)) => {
+                STDERR.say(format_args!("cuda-graph cannot run this model: {e}. Falling back."));
                 log::debug!("graph backend declined ({spec}): {e}");
             }
             // The GPU backend would start more work on the same card.
