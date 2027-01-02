@@ -1002,8 +1002,36 @@ impl ModelHandle {
         .ok_or("KV cache size overflow")?;
         let qd = m.n_head * m.head_dim;
         let kvd = m.n_head_kv * m.head_dim;
+        let mut s_embd = m.n_embd;
+        let mut s_qd = qd;
+        let mut s_kvd = kvd;
+        let mut s_ff = m.n_ff.max(1);
+        for l in &m.ext_layers {
+            s_embd = s_embd.max(m.streams * m.n_embd);
+            match &l.mixer {
+                ExtMixer::Attention { wq, wk, wv, .. } => {
+                    s_qd = s_qd.max(wq.rows).max(m.streams * m.n_embd);
+                    s_kvd = s_kvd.max(wk.rows).max(wv.rows);
+                }
+                ExtMixer::Linear(lin) => {
+                    s_qd = s_qd.max(lin.qkv.rows).max(m.streams * m.n_embd);
+                    s_kvd = s_kvd.max(lin.beta.rows).max(lin.alpha.rows);
+                    s_ff = s_ff.max(lin.gate.rows).max(m.streams * m.n_embd);
+                    if let Some(ng) = &lin.ngrams {
+                        s_kvd = s_kvd.max(ng.key.rows).max(ng.value.rows);
+                        s_ff = s_ff.max(ng.key.rows);
+                    }
+                }
+            }
+            if let Some(sh) = &l.shared {
+                s_ff = s_ff.max(sh.gate.rows).max(sh.up.rows);
+            }
+            if let Some(moe) = &l.moe {
+                s_ff = s_ff.max(moe.n_expert).max(moe.layout.expert_rows * moe.n_expert_used);
+            }
+        }
         let ov = std::env::var("DRAGGY_CUDA_MAX_BATCH").ok();
-        let (max_batch, scratch, need) = choose_max_batch(m.budget, kv_need, m.n_embd, qd, kvd, m.n_ff, m.n_vocab, ov.as_deref())?;
+        let (max_batch, scratch, need) = choose_max_batch(m.budget, kv_need, s_embd, s_qd, s_kvd, s_ff, m.n_vocab, ov.as_deref())?;
         let _guard = m.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
         // SAFETY: `m.ctx.raw` is valid and serialized by `m.lock`.
         unsafe {
@@ -1123,6 +1151,22 @@ impl ModelHandle {
                 }
                 v
             };
+            let ext_inj_bytes = if m.ext_layers.is_empty() { 4 } else { (max_batch * m.streams.max(1) * 4).max(4) };
+            let (inj_pool, inj_buf) = if !m.ext_layers.is_empty() {
+                let mut ip = DevPool::new(m.api.clone(), m.ctx.raw, align_up(ext_inj_bytes, ALIGN).unwrap_or(ext_inj_bytes))?;
+                let p = ip.alloc(ext_inj_bytes).ok_or("out of VRAM for hyper inject weights")?;
+                (Some(ip), p)
+            } else {
+                (None, 0)
+            };
+            let sc_bytes = if m.ext_layers.is_empty() { 4 } else { (n_ctx.max(64) * 4).max(4) };
+            let (sc_pool, sc_buf) = if !m.ext_layers.is_empty() {
+                let mut sp = DevPool::new(m.api.clone(), m.ctx.raw, align_up(sc_bytes, ALIGN).unwrap_or(sc_bytes))?;
+                let p = sp.alloc(sc_bytes).ok_or("out of VRAM for indexer scores")?;
+                (Some(sp), p)
+            } else {
+                (None, 0)
+            };
             Ok(Box::new(CudaGraphSession {
                 captured: None,
                 captured_htod: false,
@@ -1137,6 +1181,10 @@ impl ModelHandle {
                 moe_cache,
                 delta_states,
                 idx_states,
+                inj_pool,
+                inj_buf,
+                sc_pool,
+                sc_buf,
                 pinned_pos,
                 pinned_in,
                 pinned_rows,
@@ -1212,6 +1260,12 @@ struct CudaGraphSession {
     moe_cache: Option<moe_cache::MoeExpertCache>,
     delta_states: Vec<Option<DeltaLayerState>>,
     idx_states: Vec<Option<IndexerLayerState>>,
+    #[allow(dead_code)]
+    inj_pool: Option<DevPool>,
+    inj_buf: DevPtr,
+    #[allow(dead_code)]
+    sc_pool: Option<DevPool>,
+    sc_buf: DevPtr,
     pinned_pos: Option<PinnedBuf<u32>>,
     pinned_in: Option<PinnedBuf<f32>>,
     pinned_rows: Option<PinnedBuf<f32>>,
@@ -1314,19 +1368,37 @@ impl CudaGraphSession {
         )
     }
 
+    unsafe fn launch_norm_streams(&self, x: DevPtr, scales: DevPtr, out: DevPtr, d: usize, n: usize) -> Result<(), String> {
+        let m = &*self.model;
+        for t in 0..n {
+            for s in 0..m.streams {
+                let x_ptr = x + ((t * m.streams + s) * d * 4) as u64;
+                let w_ptr = scales + (s * d * 4) as u64;
+                let o_ptr = out + ((t * m.streams + s) * d * 4) as u64;
+                m.ops.launch_rmsnorm(&self.stream, x_ptr, w_ptr, o_ptr, d as u32, m.eps, 1)?;
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn apply_hyper_entry(&self, h: &DevHyper, n: usize, inject_out: Option<DevPtr>) -> Result<(), String> {
         let m = &*self.model;
         let hp = m.hyper.as_ref().ok_or("missing HyperOps for hyper entry")?;
         let d = m.n_embd;
-        let sd = (m.streams * d) as u32;
-        m.ops.launch_rmsnorm(&self.stream, self.x, h.norm, self.norm, sd, m.eps, n as u32)?;
+        // Per-stream RMSNorm matching `infer-core/src/hyper.rs::norm_streams` (each stream has its own `d` scales).
+        self.launch_norm_streams(self.x, h.norm, self.norm, d, n)?;
         m.matmul.launch(&self.stream, h.down.ty, h.down.ptr, self.norm, self.proj, self.q8, h.down.rows, h.down.cols, n)?;
         if let (Some(inj), Some(w_dst)) = (h.inject, inject_out) {
             m.matmul.launch(&self.stream, inj.ty, inj.ptr, self.norm, w_dst, self.q8, inj.rows, inj.cols, n)?;
         }
         hp.launch_low(&self.stream, self.proj, (n * h.down.rows) as u32, m.streams as u32)?;
         m.matmul.launch(&self.stream, h.up.ty, h.up.ptr, self.proj, self.attn_out, self.q8, h.up.rows, h.up.cols, n)?;
-        hp.launch_mix(&self.stream, self.norm, self.attn_out, self.norm, n as u32, d as u32, m.streams as u32)
+        // Write mixed `n * d` output into `self.gate` (no aliasing with `norm`/`attn_out`), then copy into `self.norm`.
+        hp.launch_mix(&self.stream, self.norm, self.attn_out, self.gate, n as u32, d as u32, m.streams as u32)?;
+        let mut tmp = vec![0.0f32; n * d];
+        self.stream.dtoh_async(f32_bytes_mut(&mut tmp), self.gate)?;
+        self.stream.sync()?;
+        self.stream.htod_async(self.norm, f32_bytes(&tmp))
     }
 
     unsafe fn reset_delta_states(&mut self) -> Result<(), String> {
@@ -1378,11 +1450,73 @@ impl CudaGraphSession {
         let mut exp_host = vec![0.0f32; n * d];
         let mut router_host = Vec::new();
         for (li, l) in m.ext_layers.iter().enumerate() {
+            // Run n-gram addition on `self.x` BEFORE `mixer_entry`, matching `infer-core/src/model.rs`.
+            if let ExtMixer::Linear(lin) = &l.mixer {
+                if let Some(ng) = &lin.ngrams {
+                    if let (Some(ng_ops), Some(ds)) = (m.ngram.as_ref(), self.delta_states.get(li).and_then(Option::as_ref)) {
+                        if let Some((_, ng_mem)) = ds.ng_mem.as_ref() {
+                            let rows_slice =
+                                if let Some(p) = self.pinned_rows.as_ref() { &p.as_slice()[..n * d] } else { &self.host_rows[..n * d] };
+                            ng_ops.upload_rows(&self.stream, self.gate, rows_slice)?;
+                            m.matmul.launch(
+                                &self.stream,
+                                ng.key.ty,
+                                ng.key.ptr,
+                                self.gate,
+                                self.k,
+                                self.q8,
+                                ng.key.rows,
+                                ng.key.cols,
+                                n,
+                            )?;
+                            m.matmul.launch(
+                                &self.stream,
+                                ng.value.ty,
+                                ng.value.ptr,
+                                self.gate,
+                                self.v,
+                                self.q8,
+                                ng.value.rows,
+                                ng.value.cols,
+                                n,
+                            )?;
+                            let wide = (m.streams * d) as u32;
+                            self.launch_norm_streams(self.k, ng.norm_key, self.k, d, n)?;
+                            self.launch_norm_streams(self.x, ng.norm_query, self.q, d, n)?;
+                            ng_ops.launch_gate(&self.stream, self.k, self.q, self.v, self.up, n as u32, d as u32, m.streams as u32)?;
+                            // `infer-core/src/ngram.rs`: conv & memory take `norm_streams(gated, norm_conv, d, eps)`.
+                            self.launch_norm_streams(self.up, ng.norm_conv, self.gate, d, n)?;
+                            ng_ops.launch_add(
+                                &self.stream,
+                                *ng_mem,
+                                self.gate,
+                                ng.conv,
+                                self.up,
+                                self.x,
+                                n as u32,
+                                ng.kernel as u32,
+                                ng.apart as u32,
+                                wide,
+                            )?;
+                            ng_ops.launch_keep(
+                                &self.stream,
+                                *ng_mem,
+                                self.gate,
+                                *ng_mem,
+                                ng.kernel as u32,
+                                ng.apart as u32,
+                                wide,
+                                n as u32,
+                            )?;
+                        }
+                    }
+                }
+            }
             let mut mixer_inj: Option<DevPtr> = None;
             match &l.mixer_entry {
                 DevEntry::Norm(wn) => m.ops.launch_rmsnorm(&self.stream, self.x, *wn, self.norm, d as u32, m.eps, n as u32)?,
                 DevEntry::Hyper(h) => {
-                    let dst = if h.inject.is_some() { Some(self.ffn_mid) } else { None };
+                    let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
                     self.apply_hyper_entry(h, n, dst)?;
                     mixer_inj = dst;
                 }
@@ -1392,32 +1526,77 @@ impl CudaGraphSession {
                     m.matmul.launch(&self.stream, wq.ty, wq.ptr, self.norm, self.q, self.q8, wq.rows, wq.cols, n)?;
                     m.matmul.launch(&self.stream, wk.ty, wk.ptr, self.norm, self.k, self.q8, wk.rows, wk.cols, n)?;
                     m.matmul.launch(&self.stream, wv.ty, wv.ptr, self.norm, self.v, self.q8, wv.rows, wv.cols, n)?;
-                    if let Some(qn) = q_norm {
-                        m.ops.launch_rmsnorm(&self.stream, self.q, *qn, self.q, m.head_dim as u32, m.eps, (n * m.n_head) as u32)?;
-                    }
-                    if let Some(kn) = k_norm {
-                        m.ops.launch_rmsnorm(&self.stream, self.k, *kn, self.k, m.head_dim as u32, m.eps, (n * m.n_head_kv) as u32)?;
-                    }
                     let vinfo = &m.views[*view];
                     let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
-                    m.attn.launch_rope_qkv_kv_write_with(
-                        &self.stream,
-                        self.q,
-                        self.k,
-                        self.v,
-                        kc,
-                        vc,
-                        vinfo.inv_freq,
-                        m.n_head as u32,
-                        m.n_head_kv as u32,
-                        m.head_dim as u32,
-                        vinfo.n_rot as u32,
-                        pos as u32,
-                        vinfo.rope_mscale,
-                        m.halves,
-                        n as u32,
-                        self.kv.is_f16(),
-                    )?;
+                    if *gated {
+                        // Gated Q stores `[q; gate]` per head (`2 * head_dim` stride): norm & RoPE only the `q` half.
+                        let hd = m.head_dim;
+                        for t in 0..n {
+                            for h in 0..m.n_head {
+                                let qh = self.q + ((t * m.n_head + h) * 2 * hd * 4) as u64;
+                                if let Some(qn) = q_norm {
+                                    m.ops.launch_rmsnorm(&self.stream, qh, *qn, qh, hd as u32, m.eps, 1)?;
+                                }
+                                m.ops.launch_rope(
+                                    &self.stream,
+                                    qh,
+                                    vinfo.inv_freq,
+                                    1,
+                                    hd as u32,
+                                    vinfo.n_rot as u32,
+                                    (pos + t) as u32,
+                                    vinfo.rope_mscale,
+                                    m.halves,
+                                    1,
+                                )?;
+                            }
+                        }
+                        if let Some(kn) = k_norm {
+                            m.ops.launch_rmsnorm(&self.stream, self.k, *kn, self.k, hd as u32, m.eps, (n * m.n_head_kv) as u32)?;
+                        }
+                        m.attn.launch_rope_kv_write_with(
+                            &self.stream,
+                            self.k,
+                            self.v,
+                            kc,
+                            vc,
+                            vinfo.inv_freq,
+                            m.n_head_kv as u32,
+                            hd as u32,
+                            vinfo.n_rot as u32,
+                            pos as u32,
+                            vinfo.rope_mscale,
+                            m.halves,
+                            n as u32,
+                            self.kv.n_ctx() as u32,
+                            self.kv.is_f16(),
+                        )?;
+                    } else {
+                        if let Some(qn) = q_norm {
+                            m.ops.launch_rmsnorm(&self.stream, self.q, *qn, self.q, m.head_dim as u32, m.eps, (n * m.n_head) as u32)?;
+                        }
+                        if let Some(kn) = k_norm {
+                            m.ops.launch_rmsnorm(&self.stream, self.k, *kn, self.k, m.head_dim as u32, m.eps, (n * m.n_head_kv) as u32)?;
+                        }
+                        m.attn.launch_rope_qkv_kv_write_with(
+                            &self.stream,
+                            self.q,
+                            self.k,
+                            self.v,
+                            kc,
+                            vc,
+                            vinfo.inv_freq,
+                            m.n_head as u32,
+                            m.n_head_kv as u32,
+                            m.head_dim as u32,
+                            vinfo.n_rot as u32,
+                            pos as u32,
+                            vinfo.rope_mscale,
+                            m.halves,
+                            n as u32,
+                            self.kv.is_f16(),
+                        )?;
+                    }
                     let params = AttnParams {
                         n_head: m.n_head as u32,
                         n_head_kv: m.n_head_kv as u32,
@@ -1436,7 +1615,7 @@ impl CudaGraphSession {
                         let idim = idx.dim as u32;
                         let iheads = idx.heads as u32;
                         let q_buf = self.up;
-                        let sc_buf = self.ffn_mid;
+                        let sc_buf = self.sc_buf;
                         // 1. Always write projected token keys into persistent `idx_st.tok_ptr[pos..pos+n]`.
                         let tok_dst = idx_st.tok_ptr + (pos * idx.dim * 4) as u64;
                         m.matmul.launch(&self.stream, idx.k.ty, idx.k.ptr, self.norm, tok_dst, self.q8, idx.k.rows, idx.k.cols, n)?;
@@ -1496,7 +1675,9 @@ impl CudaGraphSession {
                             self.stream.dtoh_async(f32_bytes_mut(&mut scores[..b_end]), sc_buf)?;
                             self.stream.sync()?;
                             let last_blk = (pos + n - 1) / idx.block;
-                            let mask = indexer::select_top_blocks(&scores, idx.keep, last_blk);
+                            let mut mask = indexer::select_top_blocks(&scores[..b_end], idx.keep, last_blk.min(b_end - 1));
+                            mask.resize(n_blocks, 0);
+                            mask[last_blk] = 1;
                             let mask_bytes = std::slice::from_raw_parts(mask.as_ptr().cast::<u8>(), std::mem::size_of_val(mask.as_slice()));
                             if mask_bytes.len() > self.q8_bytes {
                                 return Err("sparse block mask exceeds q8 scratch buffer".into());
@@ -1525,61 +1706,6 @@ impl CudaGraphSession {
                 ExtMixer::Linear(lin) => {
                     let dn = m.deltanet.as_ref().ok_or("missing DeltaNetOps for linear attention layer")?;
                     let ds = self.delta_states.get(li).and_then(Option::as_ref).ok_or("missing DeltaNet state buffer")?;
-                    if let Some(ng) = &lin.ngrams {
-                        if let (Some(ng_ops), Some((_, ng_mem))) = (m.ngram.as_ref(), ds.ng_mem.as_ref()) {
-                            let rows_slice =
-                                if let Some(p) = self.pinned_rows.as_ref() { &p.as_slice()[..n * d] } else { &self.host_rows[..n * d] };
-                            ng_ops.upload_rows(&self.stream, self.gate, rows_slice)?;
-                            m.matmul.launch(
-                                &self.stream,
-                                ng.key.ty,
-                                ng.key.ptr,
-                                self.gate,
-                                self.k,
-                                self.q8,
-                                ng.key.rows,
-                                ng.key.cols,
-                                n,
-                            )?;
-                            m.matmul.launch(
-                                &self.stream,
-                                ng.value.ty,
-                                ng.value.ptr,
-                                self.gate,
-                                self.v,
-                                self.q8,
-                                ng.value.rows,
-                                ng.value.cols,
-                                n,
-                            )?;
-                            let wide = (m.streams * d) as u32;
-                            m.ops.launch_rmsnorm(&self.stream, self.k, ng.norm_key, self.k, wide, m.eps, n as u32)?;
-                            m.ops.launch_rmsnorm(&self.stream, self.x, ng.norm_query, self.q, wide, m.eps, n as u32)?;
-                            ng_ops.launch_gate(&self.stream, self.k, self.q, self.v, self.up, n as u32, d as u32, m.streams as u32)?;
-                            ng_ops.launch_add(
-                                &self.stream,
-                                *ng_mem,
-                                self.gate,
-                                ng.conv,
-                                self.up,
-                                self.x,
-                                n as u32,
-                                ng.kernel as u32,
-                                ng.apart as u32,
-                                wide,
-                            )?;
-                            ng_ops.launch_keep(
-                                &self.stream,
-                                *ng_mem,
-                                self.gate,
-                                *ng_mem,
-                                ng.kernel as u32,
-                                ng.apart as u32,
-                                wide,
-                                n as u32,
-                            )?;
-                        }
-                    }
                     let hd = lin.shape.head_dim;
                     let kh = lin.shape.key_heads;
                     let vh = lin.shape.value_heads;
@@ -1651,7 +1777,7 @@ impl CudaGraphSession {
                         scale,
                     )?;
                     dn.launch_gate(&self.stream, self.up, lin.norm, self.gate, vh as u32, n as u32, 0, m.eps, lin.sigmoid_gate)?;
-                    m.matmul.launch(&self.stream, lin.out.ty, lin.out.ptr, self.up, self.proj, self.q8, lin.out.rows, lin.out.cols, n)?;
+                    m.matmul.launch(&self.stream, lin.out.ty, lin.out.ptr, self.gate, self.proj, self.q8, lin.out.rows, lin.out.cols, n)?;
                 }
             }
             if let Some(pn) = l.attn_post_norm {
@@ -1666,7 +1792,7 @@ impl CudaGraphSession {
                     m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *wn, self.norm, d as u32, m.eps, n as u32)?
                 }
                 DevEntry::Hyper(h) => {
-                    let dst = if h.inject.is_some() { Some(self.ffn_mid) } else { None };
+                    let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
                     self.apply_hyper_entry(h, n, dst)?;
                     ffn_inj = dst;
                 }
@@ -1904,12 +2030,8 @@ impl CudaGraphSession {
                     self.stream.sync()?;
                     exp_host.fill(0.0);
                     experts(li, &x_host, &mut exp_host)?;
-                    if has_shared {
-                        self.stream.htod_async(self.attn_out, f32_bytes(&exp_host))?;
-                        m.ops.launch_add(&self.stream, self.proj, self.attn_out, self.proj, (n * d) as u32)?;
-                    } else {
-                        self.stream.htod_async(self.proj, f32_bytes(&exp_host))?;
-                    }
+                    // `infer-core`'s `moe_ffn` callback already includes `shared`, so overwrite `self.proj`.
+                    self.stream.htod_async(self.proj, f32_bytes(&exp_host))?;
                 }
             }
             if let Some(pn) = l.ffn_post_norm {

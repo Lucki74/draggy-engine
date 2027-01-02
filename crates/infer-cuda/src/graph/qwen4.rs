@@ -61,8 +61,8 @@ impl ExpertLayout {
                 "expert payload exceeds tensor stride (gate {gate_bytes}/{gate_step}, up {up_bytes}/{up_step}, down {down_bytes}/{down_step})"
             ));
         }
-        if desc.expert_step != 0 && gate_bytes > desc.expert_step {
-            return Err(format!("expert gate bytes ({gate_bytes}) exceed expert_step ({})", desc.expert_step));
+        if desc.expert_step != 0 && rows > desc.expert_step {
+            return Err(format!("expert rows ({rows}) exceed expert_step ({})", desc.expert_step));
         }
         Ok(ExpertLayout {
             gate_ty: desc.gate.ty,
