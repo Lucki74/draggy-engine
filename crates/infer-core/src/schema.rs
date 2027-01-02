@@ -4,7 +4,7 @@
 use crate::error::{Code, Error, Result};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 /// White space is limited, so that a model cannot fill its reply with it.
@@ -71,12 +71,16 @@ impl Notation {
         }
     }
 
-    /// The key of an object. Gemma's template writes all of them without quotes, which some would not survive.
+    /// Whether Gemma can write a key without quotes. Its template does that with all of them, which some would not survive.
+    fn is_plain(name: &str) -> bool {
+        !name.is_empty() && !name.contains([':', ',', '{', '}', '[', ']', '<', '"', '\'']) && name.trim() == name
+    }
+
+    /// The key of an object.
     pub fn key(self, name: &str) -> String {
-        let plain = !name.is_empty() && !name.contains([':', ',', '{', '}', '[', ']', '<', '"', '\'']) && name.trim() == name;
         match self {
             Notation::Json => Value::from(name).to_string(),
-            Notation::Gemma if plain => name.into(),
+            Notation::Gemma if Notation::is_plain(name) => name.into(),
             Notation::Gemma => format!("{0}{name}{0}", self.quote()),
         }
     }
@@ -375,6 +379,17 @@ pub fn literal(text: &str) -> String {
         }
     }
     out + "\""
+}
+
+/// A character in a GBNF set of them.
+pub fn in_set(c: char) -> String {
+    match c {
+        '\n' => "\\n".into(),
+        '\r' => "\\r".into(),
+        '\t' => "\\t".into(),
+        '\\' | ']' | '[' | '-' | '^' => format!("\\{c}"),
+        c => c.into(),
+    }
 }
 
 fn unsupported(word: &str) -> Error {
@@ -701,6 +716,73 @@ impl<'a> Rules<'a> {
         Ok(self.rule(&format!("{quote} {form} {quote}")))
     }
 
+    /// The rule for any key but `names`. A key that begins like one of them gets no `\u`, which could spell the rest of it.
+    /// Gemma writes such a key without quotes, as a name in quotes is the same name.
+    fn other_key(&mut self, names: &[&str]) -> Result<String> {
+        if names.is_empty() {
+            return Ok(self.notation.any_key().into());
+        }
+        // A part of the names for each beginning that some of them share.
+        self.left.take(0, names.iter().map(|n| 40 * n.len()).sum())?;
+        let mut parts: Vec<(BTreeMap<char, usize>, bool)> = vec![Default::default()];
+        for name in names.iter().filter(|n| self.notation == Notation::Json || Notation::is_plain(n)) {
+            let mut at = 0;
+            for c in name.chars() {
+                let new = parts.len();
+                at = *parts[at].0.entry(c).or_insert(new);
+                if at == new {
+                    parts.push(Default::default());
+                }
+            }
+            parts[at].1 = true;
+        }
+        // What ends a key, what follows once it is no name any more, and what no key holds.
+        let (end, rest, never) = match self.notation {
+            Notation::Json => ("\"\\\"\"", self.rule("json-char* \"\\\"\""), "\"\\\\\\x7F"),
+            Notation::Gemma => ("\"\"", self.rule("[^\\x00-\\x1F\\x7F\"'<:,{}\\[\\]]{0,63}"), "\\x7F\"'<:,{}\\[\\]"),
+        };
+        let wide = self.rule(&format!("[^\\x00-\\x7F] {rest}"));
+        let mut rules = vec![String::new(); parts.len()];
+        for (i, (next, whole)) in parts.iter().enumerate().rev() {
+            let others: String = next.keys().map(|c| in_set(*c)).collect();
+            // White space at the start or the end of a key doesn't count for Gemma.
+            let blank = if self.notation == Notation::Gemma && (i == 0 || *whole) { " " } else { "" };
+            let mut body = match next.keys().all(char::is_ascii) {
+                true => format!("[^\\x00-\\x1F{never}{blank}{others}\u{80}-\u{10FFFF}] {rest} | {wide}"),
+                false => format!("[^\\x00-\\x1F{never}{blank}{others}] {rest}"),
+            };
+            if self.notation == Notation::Json {
+                let known = |short: &char| {
+                    next.contains_key(match short {
+                        'b' => &'\x08',
+                        'f' => &'\x0c',
+                        'n' => &'\n',
+                        'r' => &'\r',
+                        't' => &'\t',
+                        c => c,
+                    })
+                };
+                let free: String = "\"\\/bfnrt".chars().filter(|short| !known(short)).map(in_set).collect();
+                if !free.is_empty() {
+                    let _ = write!(body, " | \"\\\\\" [{free}] {rest}");
+                }
+            }
+            for (c, part) in next {
+                let c = Value::from(c.to_string()).to_string();
+                let _ = write!(body, " | {} {}", literal(&c[1..c.len() - 1]), rules[*part]);
+            }
+            // The empty key of Gemma would be no key.
+            if !whole && (i > 0 || self.notation == Notation::Json) {
+                let _ = write!(body, " | {end}");
+            }
+            rules[i] = self.rule(&body);
+        }
+        Ok(match self.notation {
+            Notation::Json => self.rule(&format!("{end} {}", rules[0])),
+            Notation::Gemma => rules.swap_remove(0),
+        })
+    }
+
     fn object(&mut self, schema: &Map<String, Value>) -> Result<String> {
         let none = Map::new();
         let properties = match schema.get("properties") {
@@ -738,7 +820,8 @@ impl<'a> Rules<'a> {
         let (mut after, mut start) = match others {
             None => ("\"\"".into(), "\"\"".into()),
             Some(value) => {
-                let one = format!("{} \":\" space {value}", self.notation.any_key());
+                let known: Vec<&str> = members.iter().map(|(name, ..)| *name).collect();
+                let one = format!("{} \":\" space {value}", self.other_key(&known)?);
                 (self.rule(&format!("(\",\" space {one})*")), self.rule(&format!("({one} (\",\" space {one})*)?")))
             }
         };
@@ -861,6 +944,23 @@ mod tests {
                 vec!["{}", r#"{"a":1}"#, r#"{"z":2.5e-3}"#, r#"{"a":1,"y":2,"z":3}"#],
                 vec![r#"{"a":2,"b":"x"}"#, r#"{"y":"x"}"#],
             ),
+            // A key beside the declared ones is none of them, however it is spelled.
+            (
+                json!({ "properties": { "mode": { "enum": ["r"] } }, "additionalProperties": true }),
+                vec!["{}", r#"{"mode":"r"}"#, r#"{"mode":"r","mod":1,"modes":2,"Mode":3,"x\n":4,"":5,"é":6,"m\"":7}"#, r#"{"x\u0041":1}"#],
+                vec![
+                    r#"{"mode":"x"}"#,
+                    r#"{"mode":"r","mode":"x"}"#,
+                    r#"{"a":1,"mode":"x"}"#,
+                    r#"{"\u006dode":"x"}"#,
+                    r#"{"mod\u0065":"x"}"#,
+                ],
+            ),
+            (
+                json!({ "properties": { "a/b": { "type": "null" }, "ab\n\"\\é": { "type": "null" }, "a": { "type": "null" } }, "required": ["z"], "additionalProperties": { "type": "integer" } }),
+                vec![r#"{"z":[],"a/b":null,"ab\n\"\\é":null,"a":null,"a/":1,"ab":2,"ab\n\"":3,"aé":4}"#, r#"{"z":0,"ab\n\"\\e":1}"#],
+                vec![r#"{"z":0,"a/b":1}"#, r#"{"z":0,"a\/b":1}"#, r#"{"z":0,"ab\n\"\\é":1}"#, r#"{"z":0,"z":1}"#, r#"{"z":0,"a":1}"#],
+            ),
             (
                 json!({ "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 3 }, "minItems": 2, "maxItems": 3 }),
                 vec![r#"["a","bcd"]"#, r#"["é","\u00e9x","c"]"#],
@@ -978,6 +1078,32 @@ mod tests {
         let mut left = Allowance::default();
         let times = (0..100).take_while(|_| Types::texts(&root, &schema, &mut left).is_ok()).count();
         assert!((5..10).contains(&times), "{times}");
+    }
+
+    #[test]
+    fn a_free_key_of_gemma_is_no_declared_one() {
+        let schema = json!({ "properties": { "mode": { "type": "null" }, "a:b": { "type": "null" } }, "additionalProperties": { "type": "integer" } });
+        let mut left = Allowance::default();
+        let mut rules = Rules::new(&schema, true, String::new(), &mut left).written_in(Notation::Gemma);
+        let value = rules.value(&schema).unwrap();
+        let g = format!("root ::= {value}\n{}{}", rules.finish(), Notation::Gemma.base());
+        for text in ["{}", "{mode:null}", "{<|\"|>a:b<|\"|>:null,mode:null,mod:1,modes:2,a:3,é b:4}"] {
+            assert!(takes(&g, text), "{text}\n{g}");
+        }
+        for text in ["{mode:1}", "{mode:null,mode:1}", "{mode :1}", "{<|\"|>mode<|\"|>:1}", "{<|\"|>a:b<|\"|>:1}", "{:1}"] {
+            assert!(!takes(&g, text), "{text}\n{g}");
+        }
+    }
+
+    #[test]
+    fn many_long_names_leave_room_for_free_keys() {
+        let names =
+            |n: usize, long: usize| (0..n).map(|i| (format!("{i:0long$}"), json!({ "type": "null" }))).collect::<Map<String, Value>>();
+        let schema = |names| json!({ "properties": names, "additionalProperties": true });
+        let g = grammar(&schema(names(300, 24))).unwrap();
+        assert!(takes(&g, &format!("{{\"{:024}\":null,\"{:024}\":1}}", 7, 300)));
+        assert!(!takes(&g, &format!("{{\"{:024}\":1}}", 299)));
+        assert_eq!(grammar(&schema(names(20_000, 200))).unwrap_err().code, Code::Invalid);
     }
 
     #[test]

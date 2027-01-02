@@ -2,12 +2,13 @@
 
 use super::super::format::{next, Body, Format, Next, Tags};
 use super::super::gemma;
+use super::super::say;
 use super::super::tagged;
 use super::super::text::partial;
 use super::{inside, Tool};
 use infer_core::schema::{Allowance, Notation, Types};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, PartialEq)]
@@ -76,6 +77,10 @@ pub struct Reader {
     types: HashMap<String, HashMap<String, Types>>,
     names: Vec<String>,
     tool: String,
+    /// The tagged arguments that the call has so far.
+    written: HashSet<String>,
+    /// The argument being read is one of them again. The first one was passed on already, so this one is left out.
+    repeated: bool,
 }
 
 impl Reader {
@@ -89,7 +94,17 @@ impl Reader {
             types.insert(tool.name.to_string(), of.collect());
         }
         let names = tools.iter().map(|t| t.name.to_string()).collect();
-        Reader { format, at: At::Text, held: String::new(), spoke: false, types, names, tool: String::new() }
+        Reader {
+            format,
+            at: At::Text,
+            held: String::new(),
+            spoke: false,
+            types,
+            names,
+            tool: String::new(),
+            written: HashSet::new(),
+            repeated: false,
+        }
     }
 
     /// What came after the opening words of the first call, if it has just begun and its name is not known.
@@ -133,6 +148,7 @@ impl Reader {
                     };
                     if self.format.tags().is_some() {
                         out.push(Out::Arguments("{".into()));
+                        self.written.clear();
                         self.at = At::Parameters { first: true };
                     }
                 }
@@ -141,7 +157,12 @@ impl Reader {
                     match self.parameter(first) {
                         None => return out,
                         Some(Some((name, rest))) => {
-                            out.push(Out::Arguments(format!("{}{}: ", if first { "" } else { ", " }, Value::from(name.as_str()))));
+                            self.repeated = !self.written.insert(name.clone());
+                            if self.repeated {
+                                say(format_args!("a call has the same argument twice, and only the first one counts"));
+                            } else {
+                                out.push(Out::Arguments(format!("{}{}: ", if first { "" } else { ", " }, Value::from(name.as_str()))));
+                            }
                             self.held.drain(..self.held.len() - rest);
                             self.at = At::Named(name);
                         }
@@ -155,7 +176,7 @@ impl Reader {
                     let types = self.types.get(&self.tool).and_then(|t| t.get(name)).copied().unwrap_or(Types::ANY);
                     let Some((kind, rest)) = self.opened(types) else { return out };
                     self.held.drain(..self.held.len() - rest);
-                    if kind.is_text() {
+                    if kind.is_text() && !self.repeated {
                         out.push(Out::Arguments("\"".into()));
                     }
                     self.at = At::Value(kind);
@@ -170,6 +191,9 @@ impl Reader {
                     if end.is_some() {
                         self.held.drain(..mark.len());
                         self.at = At::Parameters { first: false };
+                        if self.repeated {
+                            continue;
+                        }
                         out.push(Out::Arguments(match kind {
                             Kind::Text | Kind::Wrapped => inside(&value) + "\"",
                             Kind::Any(types) => tagged::json(&value, types),
@@ -177,7 +201,7 @@ impl Reader {
                             Kind::Python => tagged::python(&value),
                         }));
                     } else {
-                        if !value.is_empty() {
+                        if !value.is_empty() && !self.repeated {
                             out.push(Out::Arguments(inside(&value)));
                         }
                         return out;
@@ -301,7 +325,7 @@ impl Reader {
             At::Value(kind) => {
                 let held = std::mem::take(&mut self.held);
                 let held = if kind.is_text() || matches!(kind, Kind::Any(_)) { inside(&held) } else { held };
-                return (!held.is_empty()).then_some(Out::Arguments(held));
+                return (!held.is_empty() && !self.repeated).then_some(Out::Arguments(held));
             }
             At::Gemma(ref arguments) => {
                 let held = arguments.rest(&std::mem::take(&mut self.held));

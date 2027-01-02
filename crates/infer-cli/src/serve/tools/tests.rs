@@ -226,6 +226,27 @@ fn a_tagged_number_can_be_larger_than_rust_holds() {
     assert_eq!(read_calls(tagged(), &tools, &reply, 5), [Out::Call("f".into()), Out::Arguments(expected.into())]);
 }
 
+#[test]
+fn a_tagged_argument_that_comes_twice_counts_once() {
+    let properties: Value = ('a'..='g').map(|c| (c.to_string(), json!({ "type": if c == 'b' { "integer" } else { "string" } }))).collect();
+    let schema = json!({ "type": "object", "properties": properties });
+    let tools = [Tool { name: "f", parameters: Some(&schema) }];
+    // With more than six arguments, the grammar lets one come again.
+    let twice = call("f", &[("a", "x"), ("b", "1"), ("a", "y\nz"), ("b", "2"), ("c", "z")]);
+    let grammar = tagged().grammar(&tools, Choice::Auto, true, &Split::off(), &Meter::default()).unwrap();
+    assert!(Matcher::new(grammar).unwrap().advance(twice.as_bytes()).unwrap());
+    // Each call begins anew.
+    let reply = format!("<tool_call>{twice}\n<tool_call>{}", call("f", &[("a", "y")]));
+    let expected = [r#"{"a": "x", "b": 1, "c": "z"}"#, r#"{"a": "y"}"#];
+    let expected = expected.map(|json| [Out::Call("f".into()), Out::Arguments(json.into())]);
+    for size in 1..30 {
+        assert_eq!(read_calls(tagged(), &tools, &reply, size), expected.as_flattened(), "{size}");
+    }
+    // A value that was cut off is left out as well.
+    let cut = "<tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n<parameter=a>\ny";
+    assert_eq!(read_calls(tagged(), &tools, cut, 4), [Out::Call("f".into()), Out::Arguments("{\"a\": \"x\"".into())]);
+}
+
 /// The arguments of `schemas`, one after the other, until they are too much together.
 fn followed(schemas: &[Value]) -> usize {
     let mut left = Allowance::default();
