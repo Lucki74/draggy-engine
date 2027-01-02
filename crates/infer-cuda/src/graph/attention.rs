@@ -1577,6 +1577,273 @@ pub fn ptx_causal_gqa_f16() -> String {
     causal_gqa_ptx(true, false)
 }
 
+/// PTX kernel for Qwen4 block-indexed sparse causal GQA attention (supports `gated: true`).
+/// Attends to causal positions where either `k_pos / block_size >= n_blocks` (trailing partial block)
+/// or `block_mask[tok * n_blocks + (k_pos / block_size)] != 0`. Passing `block_mask = 0` disables masking.
+pub fn causal_gqa_sparse_ptx(f16: bool) -> String {
+    let entry = if f16 { "causal_gqa_sparse_f16" } else { "causal_gqa_sparse" };
+    let kv_shift = if f16 { 1 } else { 2 };
+    let kv_elem = if f16 { 2 } else { 4 };
+    let h_decl = if f16 { "\n    .reg .b16 %h<2>;" } else { "" };
+    let load_k = if f16 { "ld.global.u16 %h0, [%rd14];\n    cvt.f32.f16 %f7, %h0;" } else { "ld.global.f32 %f7, [%rd14];" };
+    let load_v = if f16 { "ld.global.u16 %h1, [%rd15];\n    cvt.f32.f16 %f17, %h1;" } else { "ld.global.f32 %f17, [%rd15];" };
+    let log2e = f32_hex(std::f32::consts::LOG2_E);
+    let neg_2log2e = f32_hex(-2.0_f32 * std::f32::consts::LOG2_E);
+    let neg_log2e = f32_hex(-std::f32::consts::LOG2_E);
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.extern .shared .align 16 .b8 smem[];
+
+.visible .entry {entry}(
+    .param .u64 pq,
+    .param .u64 pk_cache,
+    .param .u64 pv_cache,
+    .param .u64 pout,
+    .param .u32 pn_head,
+    .param .u32 pn_head_kv,
+    .param .u32 phead_dim,
+    .param .u32 ppos0,
+    .param .u32 pn_ctx,
+    .param .f32 pattn_scale,
+    .param .f32 psoftcap,
+    .param .u32 pwindow,
+    .param .u32 pgated,
+    .param .u64 pmask,
+    .param .u32 pblock,
+    .param .u32 pn_blocks
+)
+{{
+    .reg .pred %p<9>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<22>;
+    .reg .f32 %f<20>;{h_decl}
+
+    ld.param.u64 %rd1, [pq];
+    ld.param.u64 %rd2, [pk_cache];
+    ld.param.u64 %rd3, [pv_cache];
+    ld.param.u64 %rd4, [pout];
+    ld.param.u32 %r1, [pn_head];
+    ld.param.u32 %r2, [pn_head_kv];
+    ld.param.u32 %r3, [phead_dim];
+    ld.param.u32 %r4, [ppos0];
+    ld.param.u32 %r5, [pn_ctx];
+    ld.param.f32 %f1, [pattn_scale];
+    ld.param.f32 %f2, [psoftcap];
+    ld.param.u32 %r6, [pwindow];
+    ld.param.u32 %r7, [pgated];
+    ld.param.u64 %rd19, [pmask];
+    ld.param.u32 %r27, [pblock];
+    ld.param.u32 %r28, [pn_blocks];
+
+    mov.u32 %r8, %ctaid.x;
+    mov.u32 %r9, %tid.x;
+    div.u32 %r10, %r8, %r1;
+    mul.lo.u32 %r11, %r10, %r1;
+    sub.u32 %r11, %r8, %r11;
+
+    add.u32 %r12, %r10, %r4;
+    setp.ge.u32 %p1, %r12, %r5;
+    @%p1 bra DONE;
+
+    div.u32 %r13, %r1, %r2;
+    div.u32 %r14, %r11, %r13;
+    mul.lo.u32 %r15, %r2, %r3;
+
+    // Query pointer: stride 2x when gated (`[q; gate]` per head).
+    setp.ne.u32 %p2, %r7, 0;
+    mul.lo.u32 %r16, %r10, %r1;
+    add.u32 %r16, %r16, %r11;
+    shl.b32 %r17, %r16, 1;
+    selp.u32 %r17, %r17, %r16, %p2;
+    mul.wide.u32 %rd5, %r17, %r3;
+    shl.b64 %rd5, %rd5, 2;
+    add.u64 %rd5, %rd1, %rd5;
+    mul.wide.u32 %rd6, %r3, 4;
+    add.u64 %rd6, %rd5, %rd6;
+
+    // Output pointer.
+    mul.wide.u32 %rd7, %r16, %r3;
+    shl.b64 %rd7, %rd7, 2;
+    add.u64 %rd7, %rd4, %rd7;
+
+    // Causal + sliding window range [start_p, end_p).
+    add.u32 %r18, %r12, 1;
+    setp.eq.u32 %p3, %r6, 0;
+    setp.le.u32 %p4, %r18, %r6;
+    or.pred %p3, %p3, %p4;
+    sub.u32 %r19, %r18, %r6;
+    selp.u32 %r19, 0, %r19, %p3;
+
+    // Sparse mask active iff pmask != 0 && pblock != 0 && pn_blocks != 0.
+    setp.ne.u64 %p8, %rd19, 0;
+    setp.ne.u32 %p5, %r27, 0;
+    and.pred %p8, %p8, %p5;
+    setp.ne.u32 %p5, %r28, 0;
+    and.pred %p8, %p8, %p5;
+
+    cvta.shared.u64 %rd16, smem;
+    mov.u32 %r21, %r9;
+INIT_LOOP:
+    setp.ge.u32 %p5, %r21, %r3;
+    @%p5 bra INIT_DONE;
+    mul.wide.u32 %rd17, %r21, 4;
+    add.u64 %rd17, %rd16, %rd17;
+    st.f32 [%rd17], 0f00000000;
+    add.u32 %r21, %r21, 32;
+    bra INIT_LOOP;
+INIT_DONE:
+    setp.ne.f32 %p6, %f2, 0f00000000;
+    mov.f32 %f3, 0fFF800000;
+    mov.f32 %f4, 0f00000000;
+    mov.u32 %r23, %r19;
+    mov.u32 %r31, 1;
+
+POS_LOOP:
+    setp.ge.u32 %p5, %r23, %r18;
+    @%p5 bra POS_DONE;
+
+    @!%p8 bra SPARSE_OK;
+    div.u32 %r29, %r23, %r27;
+    setp.lt.u32 %p5, %r29, %r28;
+    @!%p5 bra SPARSE_OK;
+    mad.lo.u32 %r30, %r10, %r28, %r29;
+    cvt.u64.u32 %rd20, %r30;
+    add.u64 %rd20, %rd19, %rd20;
+    ld.global.u8 %r30, [%rd20];
+    setp.eq.u32 %p5, %r30, 0;
+    @%p5 bra POS_NEXT;
+SPARSE_OK:
+
+    mul.wide.u32 %rd8, %r23, %r15;
+    mul.wide.u32 %rd9, %r14, %r3;
+    add.u64 %rd8, %rd8, %rd9;
+    shl.b64 %rd8, %rd8, {kv_shift};
+    add.u64 %rd10, %rd2, %rd8;
+    add.u64 %rd11, %rd3, %rd8;
+
+    mov.f32 %f5, 0f00000000;
+    mov.u32 %r21, %r9;
+DOT_LOOP:
+    setp.ge.u32 %p5, %r21, %r3;
+    @%p5 bra DOT_DONE;
+    mul.wide.u32 %rd12, %r21, 4;
+    add.u64 %rd13, %rd5, %rd12;
+    ld.global.f32 %f6, [%rd13];
+    mul.wide.u32 %rd18, %r21, {kv_elem};
+    add.u64 %rd14, %rd10, %rd18;
+    {load_k}
+    fma.rn.f32 %f5, %f6, %f7, %f5;
+    add.u32 %r21, %r21, 32;
+    bra DOT_LOOP;
+DOT_DONE:
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 16, 31, -1;
+    mov.b32 %f6, %r25;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 8, 31, -1;
+    mov.b32 %f6, %r25;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 4, 31, -1;
+    mov.b32 %f6, %r25;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 2, 31, -1;
+    mov.b32 %f6, %r25;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r24, %f5;
+    shfl.sync.down.b32 %r25, %r24, 1, 31, -1;
+    mov.b32 %f6, %r25;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r24, %f5;
+    shfl.sync.idx.b32 %r25, %r24, 0, 31, -1;
+    mov.b32 %f5, %r25;
+
+    mul.f32 %f5, %f5, %f1;
+    @!%p6 bra NO_CAP;
+    div.rn.f32 %f8, %f5, %f2;
+    abs.f32 %f9, %f8;
+    mul.f32 %f9, %f9, {neg_2log2e};
+    ex2.approx.f32 %f9, %f9;
+    sub.f32 %f10, 0f3F800000, %f9;
+    add.f32 %f11, 0f3F800000, %f9;
+    div.rn.f32 %f10, %f10, %f11;
+    neg.f32 %f12, %f10;
+    setp.lt.f32 %p7, %f8, 0f00000000;
+    selp.f32 %f10, %f12, %f10, %p7;
+    mul.f32 %f5, %f2, %f10;
+NO_CAP:
+    max.f32 %f13, %f3, %f5;
+    setp.ne.u32 %p7, %r31, 0;
+    sub.f32 %f14, %f3, %f13;
+    mul.f32 %f14, %f14, {log2e};
+    ex2.approx.f32 %f14, %f14;
+    selp.f32 %f14, 0f00000000, %f14, %p7;
+
+    sub.f32 %f15, %f5, %f13;
+    mul.f32 %f15, %f15, {log2e};
+    ex2.approx.f32 %f15, %f15;
+
+    fma.rn.f32 %f4, %f4, %f14, %f15;
+    mov.f32 %f3, %f13;
+    mov.u32 %r31, 0;
+
+    mov.u32 %r21, %r9;
+ACC_LOOP:
+    setp.ge.u32 %p5, %r21, %r3;
+    @%p5 bra POS_NEXT;
+    mul.wide.u32 %rd12, %r21, 4;
+    add.u64 %rd17, %rd16, %rd12;
+    ld.f32 %f16, [%rd17];
+    mul.wide.u32 %rd18, %r21, {kv_elem};
+    add.u64 %rd15, %rd11, %rd18;
+    {load_v}
+    mul.f32 %f16, %f16, %f14;
+    fma.rn.f32 %f16, %f17, %f15, %f16;
+    st.f32 [%rd17], %f16;
+    add.u32 %r21, %r21, 32;
+    bra ACC_LOOP;
+POS_NEXT:
+    add.u32 %r23, %r23, 1;
+    bra POS_LOOP;
+
+POS_DONE:
+    setp.gt.f32 %p5, %f4, 0f00000000;
+    div.rn.f32 %f18, 0f3F800000, %f4;
+    selp.f32 %f18, %f18, 0f00000000, %p5;
+
+    mov.u32 %r21, %r9;
+OUT_LOOP:
+    setp.ge.u32 %p5, %r21, %r3;
+    @%p5 bra DONE;
+    mul.wide.u32 %rd12, %r21, 4;
+    add.u64 %rd17, %rd16, %rd12;
+    ld.f32 %f16, [%rd17];
+    mul.f32 %f16, %f16, %f18;
+    @!%p2 bra NO_GATE;
+    add.u64 %rd13, %rd6, %rd12;
+    ld.global.f32 %f19, [%rd13];
+    mul.f32 %f19, %f19, {neg_log2e};
+    ex2.approx.f32 %f19, %f19;
+    add.f32 %f19, %f19, 0f3F800000;
+    div.rn.f32 %f19, 0f3F800000, %f19;
+    mul.f32 %f16, %f16, %f19;
+NO_GATE:
+    add.u64 %rd13, %rd7, %rd12;
+    st.global.f32 [%rd13], %f16;
+    add.u32 %r21, %r21, 32;
+    bra OUT_LOOP;
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
 const FAST_WARPS: u32 = 8;
 const PREFILL_WARPS: u32 = 8;
 const PREFILL_BK: u32 = 32;
@@ -3128,6 +3395,8 @@ pub struct AttentionOps {
     causal_gqa_q8_0: *mut c_void,
     causal_gqa_q8_0_fast: *mut c_void,
     causal_gqa_q8_0_fast_dpos: *mut c_void,
+    causal_gqa_sparse: *mut c_void,
+    causal_gqa_sparse_f16: *mut c_void,
     fa2: Option<attention_fa2::Fa2Kernels>,
 }
 
@@ -3219,6 +3488,8 @@ impl AttentionOps {
             causal_gqa_q8_0: compile(&api, &ptx_causal_gqa_q8_0(), "causal_gqa_q8_0")?,
             causal_gqa_q8_0_fast: compile(&api, &ptx_causal_gqa_q8_0_fast(false), "causal_gqa_q8_0_fast")?,
             causal_gqa_q8_0_fast_dpos: compile(&api, &ptx_causal_gqa_q8_0_fast(true), "causal_gqa_q8_0_fast_dpos")?,
+            causal_gqa_sparse: compile(&api, &causal_gqa_sparse_ptx(false), "causal_gqa_sparse")?,
+            causal_gqa_sparse_f16: compile(&api, &causal_gqa_sparse_ptx(true), "causal_gqa_sparse_f16")?,
             fa2: attention_fa2::Fa2Kernels::try_new(&api)?,
             api,
         })
@@ -4147,6 +4418,62 @@ impl AttentionOps {
         if (self.api.launch)(func, gx, gy, 1, PREFILL_WARPS * 32, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0
         {
             return Err("causal_gqa_prefill launch failed".into());
+        }
+        Ok(())
+    }
+
+    /// Launches Qwen4 block-indexed sparse causal GQA attention (supports `gated: true`).
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for the query, cache, mask (`n * n_blocks` bytes when non-null), and output.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gqa_sparse_with(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        block_mask: DevPtr,
+        block_size: u32,
+        n_blocks: u32,
+        p: AttnParams,
+        f16: bool,
+    ) -> Result<(), String> {
+        if p.n == 0 || p.n_head == 0 || p.n_head_kv == 0 || p.head_dim == 0 || p.n_head % p.n_head_kv != 0 {
+            return Err("invalid attention dimensions".into());
+        }
+        if p.pos0.saturating_add(p.n) > p.n_ctx {
+            return Err("attention position exceeds n_ctx".into());
+        }
+        let (mut q, mut k_cache, mut v_cache, mut out) = (q, k_cache, v_cache, out);
+        let (mut n_head, mut n_head_kv, mut head_dim, mut pos0, mut n_ctx) = (p.n_head, p.n_head_kv, p.head_dim, p.pos0, p.n_ctx);
+        let (mut scale, mut softcap, mut window) = (p.attn_scale, p.attn_softcap, p.window);
+        let mut gated: u32 = if p.gated { 1 } else { 0 };
+        let (mut mask_p, mut blk_u, mut nblk_u) = (block_mask, block_size, n_blocks);
+        let mut params: [*mut c_void; 16] = [
+            std::ptr::from_mut(&mut q).cast(),
+            std::ptr::from_mut(&mut k_cache).cast(),
+            std::ptr::from_mut(&mut v_cache).cast(),
+            std::ptr::from_mut(&mut out).cast(),
+            std::ptr::from_mut(&mut n_head).cast(),
+            std::ptr::from_mut(&mut n_head_kv).cast(),
+            std::ptr::from_mut(&mut head_dim).cast(),
+            std::ptr::from_mut(&mut pos0).cast(),
+            std::ptr::from_mut(&mut n_ctx).cast(),
+            std::ptr::from_mut(&mut scale).cast(),
+            std::ptr::from_mut(&mut softcap).cast(),
+            std::ptr::from_mut(&mut window).cast(),
+            std::ptr::from_mut(&mut gated).cast(),
+            std::ptr::from_mut(&mut mask_p).cast(),
+            std::ptr::from_mut(&mut blk_u).cast(),
+            std::ptr::from_mut(&mut nblk_u).cast(),
+        ];
+        let grid = p.n.saturating_mul(p.n_head);
+        let func = if f16 { self.causal_gqa_sparse_f16 } else { self.causal_gqa_sparse };
+        let smem = p.head_dim.saturating_mul(4);
+        if (self.api.launch)(func, grid, 1, 1, 32, 1, 1, smem, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("causal_gqa_sparse launch failed".into());
         }
         Ok(())
     }
@@ -5499,6 +5826,145 @@ mod tests {
                         eprintln!("q8_0 kv hd={head_dim} pos={pos}: max_err={max_err:.2e}");
                         assert!(max_err < 1.5e-2, "q8_0 kv hd={head_dim} pos={pos}: max_err={max_err}");
                     }
+                    pool.reset();
+                }
+            }
+            let _ = (api.ctx_destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn gqa_sparse_ptx_is_well_formed() {
+        check_ptx("causal_gqa_sparse", &causal_gqa_sparse_ptx(false));
+        check_ptx("causal_gqa_sparse_f16", &causal_gqa_sparse_ptx(true));
+    }
+
+    #[test]
+    fn cuda_gpu_gqa_sparse_matches_cpu() {
+        let Ok(api) = GraphApi::load() else {
+            eprintln!("no CUDA driver, skipping");
+            return;
+        };
+        let api = Arc::new(api);
+        // SAFETY: ordinal 0 test using < 16 MiB VRAM; pool/stream dropped before ctx destroy.
+        unsafe {
+            if (api.init)(0) != 0 {
+                return;
+            }
+            let mut dev = 0;
+            if (api.device_get)(&mut dev, 0) != 0 {
+                return;
+            }
+            let mut ctx = std::ptr::null_mut();
+            assert_eq!((api.ctx_create)(&mut ctx, 0, dev), 0);
+            {
+                let mut pool = DevPool::new(api.clone(), ctx, 16 << 20).unwrap();
+                let stream = Stream::new(api.clone(), ctx).unwrap();
+                let ops = AttentionOps::new(api.clone()).unwrap();
+                let mut seed = 0x51A7_E500u64;
+                let mut rnd = || {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
+                };
+                for &(f16, n, pos0, gated) in &[
+                    (false, 1usize, 511usize, false),
+                    (false, 1, 511, true),
+                    (true, 1, 511, true),
+                    (false, 32, 0, false),
+                    (false, 32, 128, true),
+                    (false, 32, 480, true),
+                    (true, 32, 480, true),
+                ] {
+                    let (n_head, n_head_kv, head_dim) = (8usize, 2usize, 64usize);
+                    let block_size = 16usize;
+                    let kv_len = pos0 + n;
+                    let n_ctx = kv_len;
+                    let n_blocks = kv_len / block_size;
+                    let kvd = n_head_kv * head_dim;
+                    let q_stride = if gated { 2 * head_dim } else { head_dim };
+                    let q_h: Vec<f32> = (0..n * n_head * q_stride).map(|_| rnd() * 0.5).collect();
+                    let k_h: Vec<f32> = (0..kv_len * kvd).map(|_| rnd() * 0.5).collect();
+                    let v_h: Vec<f32> = (0..kv_len * kvd).map(|_| rnd() * 0.5).collect();
+                    // Include cases where block 0 is masked out to exercise first-unmasked initialization.
+                    let mut mask_h = vec![0u8; n * n_blocks];
+                    for t in 0..n {
+                        let whole = (pos0 + t + 1) / block_size;
+                        for b in 0..n_blocks {
+                            mask_h[t * n_blocks + b] = u8::from(b < whole && ((b + t) % 3 == 1 || b + 1 == whole));
+                        }
+                    }
+                    let dq = pool.alloc(q_h.len() * 4).unwrap();
+                    let dk = pool.alloc(k_h.len() * 4).unwrap();
+                    let dv = pool.alloc(v_h.len() * 4).unwrap();
+                    let d_mask = pool.alloc(mask_h.len().max(1)).unwrap();
+                    let d_out = pool.alloc(n * n_head * head_dim * 4).unwrap();
+                    let kc = pool.alloc(kv_layer_bytes_for(n_ctx, n_head_kv, head_dim, f16).unwrap()).unwrap();
+                    let vc = pool.alloc(kv_layer_bytes_for(n_ctx, n_head_kv, head_dim, f16).unwrap()).unwrap();
+                    stream.htod_async(dq, as_bytes(&q_h)).unwrap();
+                    stream.htod_async(dk, as_bytes(&k_h)).unwrap();
+                    stream.htod_async(dv, as_bytes(&v_h)).unwrap();
+                    stream.htod_async(d_mask, &mask_h).unwrap();
+                    ops.launch_kv_write_with(&stream, dk, dv, kc, vc, kvd as u32, 0, kv_len as u32, n_ctx as u32, f16).unwrap();
+                    let scale = (head_dim as f32).powf(-0.5);
+                    let params = AttnParams {
+                        n_head: n_head as u32,
+                        n_head_kv: n_head_kv as u32,
+                        head_dim: head_dim as u32,
+                        pos0: pos0 as u32,
+                        n: n as u32,
+                        n_ctx: n_ctx as u32,
+                        attn_scale: scale,
+                        attn_softcap: 0.0,
+                        window: 0,
+                        gated,
+                    };
+                    ops.launch_gqa_sparse_with(&stream, dq, kc, vc, d_out, d_mask, block_size as u32, n_blocks as u32, params, f16)
+                        .unwrap();
+                    let mut got = vec![0f32; n * n_head * head_dim];
+                    stream.dtoh_async(as_bytes_mut(&mut got), d_out).unwrap();
+                    stream.sync().unwrap();
+
+                    // CPU reference matching `infer-core/src/block_index.rs` + `gate.rs`.
+                    let g_ratio = n_head / n_head_kv;
+                    let mut max_err = 0f32;
+                    for t in 0..n {
+                        let q_pos = pos0 + t;
+                        for h in 0..n_head {
+                            let kvh = h / g_ratio;
+                            let q_off = (t * n_head + h) * q_stride;
+                            let q_vec = &q_h[q_off..q_off + head_dim];
+                            let mut scores = Vec::new();
+                            let mut k_positions = Vec::new();
+                            for kp in 0..=q_pos {
+                                let b = kp / block_size;
+                                if b < n_blocks && mask_h[t * n_blocks + b] == 0 {
+                                    continue;
+                                }
+                                let k_off = kp * kvd + kvh * head_dim;
+                                let s: f32 = q_vec.iter().zip(&k_h[k_off..k_off + head_dim]).map(|(a, b)| a * b).sum::<f32>() * scale;
+                                scores.push(s);
+                                k_positions.push(kp);
+                            }
+                            let mmax = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let exps: Vec<f32> = scores.iter().map(|s| (s - mmax).exp()).collect();
+                            let sum: f32 = exps.iter().sum();
+                            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                            for d in 0..head_dim {
+                                let mut acc = 0f32;
+                                for (&e, &kp) in exps.iter().zip(&k_positions) {
+                                    acc += e * v_h[kp * kvd + kvh * head_dim + d];
+                                }
+                                let mut want = acc * inv;
+                                if gated {
+                                    let g_val = q_h[q_off + head_dim + d];
+                                    want *= 1.0 / (1.0 + (-g_val).exp());
+                                }
+                                max_err = max_err.max((got[(t * n_head + h) * head_dim + d] - want).abs());
+                            }
+                        }
+                    }
+                    let tol = if f16 { 2e-3 } else { 1e-4 };
+                    assert!(max_err < tol, "gqa_sparse f16={f16} n={n} pos0={pos0} gated={gated}: max_err={max_err} (tol={tol})");
                     pool.reset();
                 }
             }

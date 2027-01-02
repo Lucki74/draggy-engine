@@ -12,6 +12,7 @@ pub mod matmul_f16_mma;
 pub mod matmul_mma;
 pub mod matmul_mma_64;
 pub mod matmul_mma_tiled;
+pub mod moe_cache;
 pub mod ngram;
 pub mod ops;
 pub mod timing;
