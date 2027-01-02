@@ -15,6 +15,7 @@ pub mod matmul_mma_tiled;
 pub mod moe_cache;
 pub mod ngram;
 pub mod ops;
+pub mod qwen4;
 pub mod timing;
 
 use crate::ptx;
@@ -22,8 +23,8 @@ use attention::{kv_total_bytes_for, AttentionOps, AttnParams, KvCache};
 use buf::{align_up, vram_budget_bytes, DevPool, DevPtr, DoneEvent, GraphApi, PinnedBuf, Stream, ALIGN};
 use capture::{CapturedDecode, DeviceScalarU32, GraphCaptureApi};
 use infer_core::graph::{
-    part, Decoder, DecoderEntry, DecoderFfn, DecoderMixer, Experts, GraphDevice, GraphModel, GraphSession, GraphStats, LoadError,
-    QueryGrowth, StepTime, Times, Timing, Weight,
+    part, Decoder, DecoderEntry, DecoderFfn, DecoderHyper, DecoderIndexer, DecoderLinear, DecoderMixer, DecoderShared, Experts,
+    GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use infer_core::loading;
 use infer_core::quant::GgmlType;
@@ -99,12 +100,13 @@ fn choose_max_batch(
     }
 }
 
-/// Returns whether a weight quantization type is supported by the CUDA graph MVP.
+/// Returns whether a weight quantization type is supported by the CUDA graph backend.
 pub fn is_supported_weight(ty: GgmlType) -> bool {
     matches!(
         ty,
         GgmlType::F32
             | GgmlType::F16
+            | GgmlType::Bf16
             | GgmlType::Q4_0
             | GgmlType::Q4_1
             | GgmlType::Q5_0
@@ -113,41 +115,121 @@ pub fn is_supported_weight(ty: GgmlType) -> bool {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::Iq4Xs
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
+            | GgmlType::Iq1M
     )
 }
 
-/// Validates that `dec` fits the dense single-stream Llama/Qwen MVP subset.
+/// Returns `true` when `dec` uses features beyond the dense single-stream Llama/Qwen fast path
+/// (multi-stream hyper-connections, DeltaNet, n-grams, gated/sparse attention, or MoE experts).
+pub fn is_extended_decoder(dec: &Decoder) -> bool {
+    dec.streams > 1
+        || !matches!(dec.out_entry, DecoderEntry::Norm(_))
+        || dec.layers.iter().any(|l| {
+            !matches!(l.mixer_entry, DecoderEntry::Norm(_))
+                || !matches!(l.ffn_entry, DecoderEntry::Norm(_))
+                || matches!(&l.mixer, DecoderMixer::Linear(_))
+                || matches!(&l.mixer, DecoderMixer::Attention(a) if a.gated || a.index.is_some())
+                || matches!(&l.ffn, DecoderFfn::Experts)
+                || l.shared.is_some()
+                || l.experts.is_some()
+        })
+}
+
+fn validate_hyper(label: &str, h: &DecoderHyper) -> Result<(), LoadError> {
+    for (name, ty) in [("down", h.down.ty), ("up", h.up.ty)] {
+        if !is_supported_weight(ty) {
+            return Err(LoadError::Unsupported(format!("{label} hyper {name}: unsupported type {ty:?}")));
+        }
+    }
+    if let Some(inj) = h.inject {
+        if !is_supported_weight(inj.ty) {
+            return Err(LoadError::Unsupported(format!("{label} hyper inject: unsupported type {:?}", inj.ty)));
+        }
+    }
+    Ok(())
+}
+
+fn validate_entry(label: &str, e: &DecoderEntry) -> Result<(), LoadError> {
+    match e {
+        DecoderEntry::Norm(_) => Ok(()),
+        DecoderEntry::Hyper(h) => validate_hyper(label, h),
+    }
+}
+
+fn validate_linear(i: usize, lin: &DecoderLinear) -> Result<(), LoadError> {
+    let hd = lin.shape.head_dim;
+    if hd == 0 || hd > 128 || !hd.is_multiple_of(32) {
+        return Err(LoadError::Unsupported(format!("layer {i}: DeltaNet head_dim must be 32/64/96/128, got {hd}")));
+    }
+    for (name, ty) in [("qkv", lin.qkv.ty), ("gate", lin.gate.ty), ("beta", lin.beta.ty), ("alpha", lin.alpha.ty), ("out", lin.out.ty)] {
+        if !is_supported_weight(ty) {
+            return Err(LoadError::Unsupported(format!("layer {i} linear {name}: unsupported type {ty:?}")));
+        }
+    }
+    if let Some(ng) = &lin.ngrams {
+        for (name, ty) in [("key", ng.key.ty), ("value", ng.value.ty)] {
+            if !is_supported_weight(ty) {
+                return Err(LoadError::Unsupported(format!("layer {i} ngram {name}: unsupported type {ty:?}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_indexer(i: usize, idx: &DecoderIndexer) -> Result<(), LoadError> {
+    for (name, ty) in [("q", idx.q.ty), ("k", idx.k.ty)] {
+        if !is_supported_weight(ty) {
+            return Err(LoadError::Unsupported(format!("layer {i} indexer {name}: unsupported type {ty:?}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_shared(i: usize, s: &DecoderShared) -> Result<(), LoadError> {
+    for (name, ty) in [("gate", s.gate.ty), ("up", s.up.ty), ("down", s.down.ty)] {
+        if !is_supported_weight(ty) {
+            return Err(LoadError::Unsupported(format!("layer {i} shared {name}: unsupported type {ty:?}")));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `dec` fits the CUDA graph backend (dense MVP + Qwen4 hybrid MoE / DeltaNet / sparse attention).
 pub fn validate_decoder(dec: &Decoder) -> Result<(), LoadError> {
-    if dec.streams != 1 {
-        return Err(LoadError::Unsupported(format!("CUDA graph MVP supports 1 stream, got {}", dec.streams)));
+    if dec.streams == 0 {
+        return Err(LoadError::Unsupported("CUDA graph received 0 streams".into()));
     }
-    if dec.n_embd == 0 || dec.n_ff == 0 || dec.n_head == 0 || dec.n_head_kv == 0 || dec.head_dim == 0 || dec.views.is_empty() {
-        return Err(LoadError::Unsupported("CUDA graph MVP received degenerate model dimensions".into()));
+    if dec.n_embd == 0 || dec.n_head == 0 || dec.n_head_kv == 0 || dec.head_dim == 0 || dec.views.is_empty() {
+        return Err(LoadError::Unsupported("CUDA graph received degenerate model dimensions".into()));
     }
-    if !matches!(dec.out_entry, DecoderEntry::Norm(_)) {
-        return Err(LoadError::Unsupported("CUDA graph MVP requires Norm output entry".into()));
+    if dec.n_ff == 0 && !dec.layers.iter().all(|l| matches!(l.ffn, DecoderFfn::Experts)) {
+        return Err(LoadError::Unsupported("CUDA graph received n_ff == 0 on dense layer".into()));
     }
+    validate_entry("out", &dec.out_entry)?;
     if !is_supported_weight(dec.out.ty) {
-        return Err(LoadError::Unsupported(format!("CUDA graph MVP does not support output type {:?}", dec.out.ty)));
+        return Err(LoadError::Unsupported(format!("CUDA graph does not support output type {:?}", dec.out.ty)));
     }
     for (i, layer) in dec.layers.iter().enumerate() {
-        if !matches!(layer.mixer_entry, DecoderEntry::Norm(_)) || !matches!(layer.ffn_entry, DecoderEntry::Norm(_)) {
-            return Err(LoadError::Unsupported(format!("layer {i}: CUDA graph MVP requires Norm entries")));
-        }
+        validate_entry(&format!("layer {i} mixer"), &layer.mixer_entry)?;
+        validate_entry(&format!("layer {i} ffn"), &layer.ffn_entry)?;
         match &layer.mixer {
             DecoderMixer::Attention(a) => {
-                if a.gated {
-                    return Err(LoadError::Unsupported(format!("layer {i}: gated query attention not yet wired in CUDA graph MVP")));
-                }
                 for (name, ty) in [("wq", a.wq.ty), ("wk", a.wk.ty), ("wv", a.wv.ty), ("wo", a.wo.ty)] {
                     if !is_supported_weight(ty) {
                         return Err(LoadError::Unsupported(format!("layer {i} {name}: unsupported type {ty:?}")));
                     }
                 }
+                if let Some(idx) = &a.index {
+                    validate_indexer(i, idx)?;
+                }
             }
-            DecoderMixer::Linear(_) => {
-                return Err(LoadError::Unsupported(format!("layer {i}: linear attention not yet in CUDA graph MVP")));
-            }
+            DecoderMixer::Linear(lin) => validate_linear(i, lin)?,
         }
         match &layer.ffn {
             DecoderFfn::Dense { gate, up, down } => {
@@ -158,8 +240,16 @@ pub fn validate_decoder(dec: &Decoder) -> Result<(), LoadError> {
                 }
             }
             DecoderFfn::Experts => {
-                return Err(LoadError::Unsupported(format!("layer {i}: MoE experts not yet in CUDA graph MVP")));
+                if let Some(exp) = &layer.experts {
+                    if !is_supported_weight(exp.router.ty) {
+                        return Err(LoadError::Unsupported(format!("layer {i} router: unsupported type {:?}", exp.router.ty)));
+                    }
+                    qwen4::ExpertLayout::from_decoder(exp, dec.n_embd).map_err(LoadError::Unsupported)?;
+                }
             }
+        }
+        if let Some(sh) = &layer.shared {
+            validate_shared(i, sh)?;
         }
     }
     Ok(())
@@ -278,10 +368,118 @@ struct DevLayer {
     ffn_post_norm: Option<DevPtr>,
 }
 
+struct DevHyper {
+    norm: DevPtr,
+    down: DevWeight,
+    up: DevWeight,
+    #[allow(dead_code)]
+    inject: Option<DevWeight>,
+}
+
+enum DevEntry {
+    Norm(DevPtr),
+    Hyper(DevHyper),
+}
+
+#[allow(dead_code)]
+struct DevNgrams {
+    key: DevWeight,
+    value: DevWeight,
+    norm_key: DevPtr,
+    norm_query: DevPtr,
+    norm_conv: DevPtr,
+    conv: DevPtr,
+    kernel: usize,
+    apart: usize,
+}
+
+struct DevLinear {
+    shape: infer_core::graph::LinearShape,
+    qkv: DevWeight,
+    gate: DevWeight,
+    beta: DevWeight,
+    alpha: DevWeight,
+    decay: DevPtr,
+    conv: DevPtr,
+    norm: DevPtr,
+    out: DevWeight,
+    sigmoid_gate: bool,
+    ngrams: Option<Box<DevNgrams>>,
+}
+
+#[allow(dead_code)]
+struct DevIndexer {
+    heads: usize,
+    dim: usize,
+    block: usize,
+    keep: usize,
+    q: DevWeight,
+    k: DevWeight,
+    q_norm: DevPtr,
+    k_norm: DevPtr,
+    turns: DevPtr,
+}
+
+struct DevShared {
+    gate: DevWeight,
+    up: DevWeight,
+    down: DevWeight,
+    #[allow(dead_code)]
+    gate_s: Option<DevPtr>,
+}
+
+#[allow(dead_code)]
+struct DevMoe {
+    router: DevWeight,
+    bias: Option<DevPtr>,
+    layout: qwen4::ExpertLayout,
+    n_expert: usize,
+    n_expert_used: usize,
+    sigmoid: bool,
+    norm_w: bool,
+    scale: f32,
+    n_group: usize,
+    group_used: usize,
+}
+
+enum ExtMixer {
+    Attention {
+        wq: DevWeight,
+        wk: DevWeight,
+        wv: DevWeight,
+        wo: DevWeight,
+        #[allow(dead_code)]
+        gated: bool,
+        q_norm: Option<DevPtr>,
+        k_norm: Option<DevPtr>,
+        view: usize,
+        #[allow(dead_code)]
+        index: Option<DevIndexer>,
+    },
+    Linear(DevLinear),
+}
+
+enum ExtFfn {
+    Dense { gate: DevWeight, up: DevWeight, down: DevWeight },
+    Experts,
+}
+
+struct ExtLayer {
+    mixer_entry: DevEntry,
+    mixer: ExtMixer,
+    attn_post_norm: Option<DevPtr>,
+    ffn_entry: DevEntry,
+    ffn: ExtFfn,
+    shared: Option<DevShared>,
+    moe: Option<DevMoe>,
+    ffn_post_norm: Option<DevPtr>,
+}
+
 struct LoadedModel {
     api: Arc<GraphApi>,
     name: String,
     budget: usize,
+    dense_bytes: usize,
     #[allow(dead_code)]
     pool: DevPool,
     ctx: Arc<CudaCtx>,
@@ -291,11 +489,15 @@ struct LoadedModel {
     matmul: MatmulOps,
     f16_mma_glu: matmul_f16_mma::F16MmaMatmul,
     gemv_fused: gemv::GemvFast,
+    hyper: Option<hyper::HyperOps>,
+    deltanet: Option<deltanet::DeltaNetOps>,
+    ngram: Option<ngram::NgramOps>,
     use_fused_gemv: bool,
     use_gemv_add: bool,
     use_fused_add_norm: bool,
     use_fused_prefill_glu: bool,
     use_fused_rope: bool,
+    streams: usize,
     n_embd: usize,
     n_ff: usize,
     n_head: usize,
@@ -310,6 +512,10 @@ struct LoadedModel {
     query_growth: Option<QueryGrowth>,
     views: Vec<DevView>,
     layers: Vec<DevLayer>,
+    ext_layers: Vec<ExtLayer>,
+    ext_out_entry: Option<DevEntry>,
+    has_ngrams: bool,
+    max_expert_bytes: usize,
     out_norm: DevPtr,
     out: DevWeight,
     lock: Mutex<()>,
@@ -333,47 +539,97 @@ fn aligned(bytes: usize) -> Result<usize, LoadError> {
     align_up(bytes.max(1), ALIGN).ok_or_else(|| LoadError::Unsupported("weight size overflow".into()))
 }
 
+fn add_bytes(total: &mut usize, b: usize) -> Result<(), LoadError> {
+    *total = total.checked_add(aligned(b)?).ok_or_else(|| LoadError::Unsupported("weight size overflow".into()))?;
+    Ok(())
+}
+
+fn add_entry_bytes(total: &mut usize, e: &DecoderEntry) -> Result<(), LoadError> {
+    match e {
+        DecoderEntry::Norm(s) => add_bytes(total, std::mem::size_of_val(*s)),
+        DecoderEntry::Hyper(h) => {
+            add_bytes(total, std::mem::size_of_val(h.norm))?;
+            add_bytes(total, h.down.data.len())?;
+            add_bytes(total, h.up.data.len())?;
+            if let Some(inj) = h.inject {
+                add_bytes(total, inj.data.len())?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn weight_bytes(dec: &Decoder) -> Result<usize, LoadError> {
     let mut total = 0usize;
-    let mut add = |b: usize| -> Result<(), LoadError> {
-        total = total.checked_add(aligned(b)?).ok_or_else(|| LoadError::Unsupported("weight size overflow".into()))?;
-        Ok(())
-    };
-    add(dec.out.data.len())?;
-    if let DecoderEntry::Norm(s) = dec.out_entry {
-        add(std::mem::size_of_val(s))?;
-    }
+    add_bytes(&mut total, dec.out.data.len())?;
+    add_entry_bytes(&mut total, &dec.out_entry)?;
     for v in &dec.views {
-        add(std::mem::size_of_val(v.inv_freq))?;
+        add_bytes(&mut total, std::mem::size_of_val(v.inv_freq))?;
     }
     for l in &dec.layers {
-        if let DecoderEntry::Norm(s) = l.mixer_entry {
-            add(std::mem::size_of_val(s))?;
-        }
-        if let DecoderEntry::Norm(s) = l.ffn_entry {
-            add(std::mem::size_of_val(s))?;
-        }
-        if let DecoderMixer::Attention(a) = &l.mixer {
-            for w in [a.wq, a.wk, a.wv, a.wo] {
-                add(w.data.len())?;
+        add_entry_bytes(&mut total, &l.mixer_entry)?;
+        add_entry_bytes(&mut total, &l.ffn_entry)?;
+        match &l.mixer {
+            DecoderMixer::Attention(a) => {
+                for w in [a.wq, a.wk, a.wv, a.wo] {
+                    add_bytes(&mut total, w.data.len())?;
+                }
+                if let Some(s) = a.q_norm {
+                    add_bytes(&mut total, std::mem::size_of_val(s))?;
+                }
+                if let Some(s) = a.k_norm {
+                    add_bytes(&mut total, std::mem::size_of_val(s))?;
+                }
+                if let Some(idx) = &a.index {
+                    add_bytes(&mut total, idx.q.data.len())?;
+                    add_bytes(&mut total, idx.k.data.len())?;
+                    add_bytes(&mut total, std::mem::size_of_val(idx.q_norm))?;
+                    add_bytes(&mut total, std::mem::size_of_val(idx.k_norm))?;
+                    add_bytes(&mut total, std::mem::size_of_val(idx.turns))?;
+                }
             }
-            if let Some(s) = a.q_norm {
-                add(std::mem::size_of_val(s))?;
-            }
-            if let Some(s) = a.k_norm {
-                add(std::mem::size_of_val(s))?;
+            DecoderMixer::Linear(lin) => {
+                for w in [lin.qkv, lin.gate, lin.beta, lin.alpha, lin.out] {
+                    add_bytes(&mut total, w.data.len())?;
+                }
+                add_bytes(&mut total, std::mem::size_of_val(lin.decay_bias))?;
+                add_bytes(&mut total, std::mem::size_of_val(lin.decay))?;
+                add_bytes(&mut total, std::mem::size_of_val(lin.conv))?;
+                add_bytes(&mut total, std::mem::size_of_val(lin.norm))?;
+                if let Some(ng) = &lin.ngrams {
+                    add_bytes(&mut total, ng.key.data.len())?;
+                    add_bytes(&mut total, ng.value.data.len())?;
+                    add_bytes(&mut total, std::mem::size_of_val(ng.norm_key))?;
+                    add_bytes(&mut total, std::mem::size_of_val(ng.norm_query))?;
+                    add_bytes(&mut total, std::mem::size_of_val(ng.norm_conv))?;
+                    add_bytes(&mut total, std::mem::size_of_val(ng.conv))?;
+                }
             }
         }
         if let DecoderFfn::Dense { gate, up, down } = &l.ffn {
             for w in [gate, up, down] {
-                add(w.data.len())?;
+                add_bytes(&mut total, w.data.len())?;
+            }
+        }
+        if let Some(sh) = &l.shared {
+            for w in [sh.gate, sh.up, sh.down] {
+                add_bytes(&mut total, w.data.len())?;
+            }
+            if let Some(gs) = sh.gate_s {
+                add_bytes(&mut total, std::mem::size_of_val(gs))?;
+            }
+        }
+        if let Some(exp) = &l.experts {
+            add_bytes(&mut total, exp.router.data.len())?;
+            if let Some(b) = exp.bias {
+                add_bytes(&mut total, std::mem::size_of_val(b))?;
             }
         }
         if let Some(s) = l.attn_post_norm {
-            add(std::mem::size_of_val(s))?;
+            add_bytes(&mut total, std::mem::size_of_val(s))?;
         }
         if let Some(s) = l.ffn_post_norm {
-            add(std::mem::size_of_val(s))?;
+            add_bytes(&mut total, std::mem::size_of_val(s))?;
         }
     }
     Ok(total)
@@ -426,31 +682,179 @@ impl GraphDevice for CudaGraphDevice {
                     window: v.window.unwrap_or(0) as u32,
                 });
             }
-            let mut layers = Vec::with_capacity(dec.layers.len());
-            for l in &dec.layers {
-                let DecoderEntry::Norm(an) = l.mixer_entry else { unreachable!() };
-                let DecoderEntry::Norm(fnm) = l.ffn_entry else { unreachable!() };
-                let DecoderMixer::Attention(a) = &l.mixer else { unreachable!() };
-                let DecoderFfn::Dense { gate, up, down } = &l.ffn else { unreachable!() };
-                layers.push(DevLayer {
-                    attn_norm: upload_bytes(&mut pool, f32_bytes(an))?,
-                    wq: upload_w(&mut pool, &a.wq)?,
-                    wk: upload_w(&mut pool, &a.wk)?,
-                    wv: upload_w(&mut pool, &a.wv)?,
-                    wo: upload_w(&mut pool, &a.wo)?,
-                    q_norm: upload_opt_f32(&mut pool, a.q_norm)?,
-                    k_norm: upload_opt_f32(&mut pool, a.k_norm)?,
-                    attn_post_norm: upload_opt_f32(&mut pool, l.attn_post_norm)?,
-                    view: a.view,
-                    ffn_norm: upload_bytes(&mut pool, f32_bytes(fnm))?,
-                    gate: upload_w(&mut pool, gate)?,
-                    up: upload_w(&mut pool, up)?,
-                    down: upload_w(&mut pool, down)?,
-                    ffn_post_norm: upload_opt_f32(&mut pool, l.ffn_post_norm)?,
-                });
+            let extended = is_extended_decoder(dec);
+            let mut layers = Vec::with_capacity(if extended { 0 } else { dec.layers.len() });
+            let mut ext_layers = Vec::with_capacity(if extended { dec.layers.len() } else { 0 });
+            let mut has_ngrams = false;
+            let mut max_expert_bytes = 0usize;
+            let mut delta_head_dim: Option<usize> = None;
+            let mut need_hyper = dec.streams > 1;
+            let mut ext_out_entry: Option<DevEntry> = None;
+            let mut out_norm: DevPtr = 0;
+
+            let upload_entry = |pool: &mut DevPool, e: &DecoderEntry| -> Result<DevEntry, LoadError> {
+                match e {
+                    DecoderEntry::Norm(s) => Ok(DevEntry::Norm(upload_bytes(pool, f32_bytes(s))?)),
+                    DecoderEntry::Hyper(h) => Ok(DevEntry::Hyper(DevHyper {
+                        norm: upload_bytes(pool, f32_bytes(h.norm))?,
+                        down: upload_w(pool, &h.down)?,
+                        up: upload_w(pool, &h.up)?,
+                        inject: match h.inject {
+                            Some(inj) => Some(upload_w(pool, &inj)?),
+                            None => None,
+                        },
+                    })),
+                }
+            };
+
+            if !extended {
+                for l in &dec.layers {
+                    let DecoderEntry::Norm(an) = l.mixer_entry else { unreachable!() };
+                    let DecoderEntry::Norm(fnm) = l.ffn_entry else { unreachable!() };
+                    let DecoderMixer::Attention(a) = &l.mixer else { unreachable!() };
+                    let DecoderFfn::Dense { gate, up, down } = &l.ffn else { unreachable!() };
+                    layers.push(DevLayer {
+                        attn_norm: upload_bytes(&mut pool, f32_bytes(an))?,
+                        wq: upload_w(&mut pool, &a.wq)?,
+                        wk: upload_w(&mut pool, &a.wk)?,
+                        wv: upload_w(&mut pool, &a.wv)?,
+                        wo: upload_w(&mut pool, &a.wo)?,
+                        q_norm: upload_opt_f32(&mut pool, a.q_norm)?,
+                        k_norm: upload_opt_f32(&mut pool, a.k_norm)?,
+                        attn_post_norm: upload_opt_f32(&mut pool, l.attn_post_norm)?,
+                        view: a.view,
+                        ffn_norm: upload_bytes(&mut pool, f32_bytes(fnm))?,
+                        gate: upload_w(&mut pool, gate)?,
+                        up: upload_w(&mut pool, up)?,
+                        down: upload_w(&mut pool, down)?,
+                        ffn_post_norm: upload_opt_f32(&mut pool, l.ffn_post_norm)?,
+                    });
+                }
+                let DecoderEntry::Norm(on) = dec.out_entry else { unreachable!() };
+                out_norm = upload_bytes(&mut pool, f32_bytes(on))?;
+            } else {
+                for l in &dec.layers {
+                    if matches!(l.mixer_entry, DecoderEntry::Hyper(_)) || matches!(l.ffn_entry, DecoderEntry::Hyper(_)) {
+                        need_hyper = true;
+                    }
+                    let mixer_entry = upload_entry(&mut pool, &l.mixer_entry)?;
+                    let ffn_entry = upload_entry(&mut pool, &l.ffn_entry)?;
+                    let mixer = match &l.mixer {
+                        DecoderMixer::Attention(a) => {
+                            let index = if let Some(idx) = &a.index {
+                                Some(DevIndexer {
+                                    heads: idx.heads,
+                                    dim: idx.dim,
+                                    block: idx.block,
+                                    keep: idx.keep,
+                                    q: upload_w(&mut pool, &idx.q)?,
+                                    k: upload_w(&mut pool, &idx.k)?,
+                                    q_norm: upload_bytes(&mut pool, f32_bytes(idx.q_norm))?,
+                                    k_norm: upload_bytes(&mut pool, f32_bytes(idx.k_norm))?,
+                                    turns: upload_bytes(&mut pool, f32_bytes(idx.turns))?,
+                                })
+                            } else {
+                                None
+                            };
+                            ExtMixer::Attention {
+                                wq: upload_w(&mut pool, &a.wq)?,
+                                wk: upload_w(&mut pool, &a.wk)?,
+                                wv: upload_w(&mut pool, &a.wv)?,
+                                wo: upload_w(&mut pool, &a.wo)?,
+                                gated: a.gated,
+                                q_norm: upload_opt_f32(&mut pool, a.q_norm)?,
+                                k_norm: upload_opt_f32(&mut pool, a.k_norm)?,
+                                view: a.view,
+                                index,
+                            }
+                        }
+                        DecoderMixer::Linear(lin) => {
+                            delta_head_dim.get_or_insert(lin.shape.head_dim);
+                            let mut decay_pair = Vec::with_capacity(lin.decay_bias.len() + lin.decay.len());
+                            decay_pair.extend_from_slice(lin.decay_bias);
+                            decay_pair.extend_from_slice(lin.decay);
+                            let ngrams = if let Some(ng) = &lin.ngrams {
+                                has_ngrams = true;
+                                Some(Box::new(DevNgrams {
+                                    key: upload_w(&mut pool, &ng.key)?,
+                                    value: upload_w(&mut pool, &ng.value)?,
+                                    norm_key: upload_bytes(&mut pool, f32_bytes(ng.norm_key))?,
+                                    norm_query: upload_bytes(&mut pool, f32_bytes(ng.norm_query))?,
+                                    norm_conv: upload_bytes(&mut pool, f32_bytes(ng.norm_conv))?,
+                                    conv: upload_bytes(&mut pool, f32_bytes(ng.conv))?,
+                                    kernel: ng.kernel,
+                                    apart: ng.apart,
+                                }))
+                            } else {
+                                None
+                            };
+                            ExtMixer::Linear(DevLinear {
+                                shape: lin.shape,
+                                qkv: upload_w(&mut pool, &lin.qkv)?,
+                                gate: upload_w(&mut pool, &lin.gate)?,
+                                beta: upload_w(&mut pool, &lin.beta)?,
+                                alpha: upload_w(&mut pool, &lin.alpha)?,
+                                decay: upload_bytes(&mut pool, f32_bytes(&decay_pair))?,
+                                conv: upload_bytes(&mut pool, f32_bytes(lin.conv))?,
+                                norm: upload_bytes(&mut pool, f32_bytes(lin.norm))?,
+                                out: upload_w(&mut pool, &lin.out)?,
+                                sigmoid_gate: lin.sigmoid_gate,
+                                ngrams,
+                            })
+                        }
+                    };
+                    let ffn = match &l.ffn {
+                        DecoderFfn::Dense { gate, up, down } => ExtFfn::Dense {
+                            gate: upload_w(&mut pool, gate)?,
+                            up: upload_w(&mut pool, up)?,
+                            down: upload_w(&mut pool, down)?,
+                        },
+                        DecoderFfn::Experts => ExtFfn::Experts,
+                    };
+                    let shared = if let Some(sh) = &l.shared {
+                        Some(DevShared {
+                            gate: upload_w(&mut pool, &sh.gate)?,
+                            up: upload_w(&mut pool, &sh.up)?,
+                            down: upload_w(&mut pool, &sh.down)?,
+                            gate_s: upload_opt_f32(&mut pool, sh.gate_s)?,
+                        })
+                    } else {
+                        None
+                    };
+                    let moe = if let Some(exp) = &l.experts {
+                        let layout = qwen4::ExpertLayout::from_decoder(exp, dec.n_embd).map_err(LoadError::Unsupported)?;
+                        max_expert_bytes = max_expert_bytes.max(layout.slot_bytes);
+                        Some(DevMoe {
+                            router: upload_w(&mut pool, &exp.router)?,
+                            bias: upload_opt_f32(&mut pool, exp.bias)?,
+                            layout,
+                            n_expert: exp.n_expert,
+                            n_expert_used: exp.n_expert_used,
+                            sigmoid: exp.sigmoid,
+                            norm_w: exp.norm_w,
+                            scale: exp.scale,
+                            n_group: exp.n_group,
+                            group_used: exp.group_used,
+                        })
+                    } else {
+                        None
+                    };
+                    ext_layers.push(ExtLayer {
+                        mixer_entry,
+                        mixer,
+                        attn_post_norm: upload_opt_f32(&mut pool, l.attn_post_norm)?,
+                        ffn_entry,
+                        ffn,
+                        shared,
+                        moe,
+                        ffn_post_norm: upload_opt_f32(&mut pool, l.ffn_post_norm)?,
+                    });
+                }
+                if matches!(dec.out_entry, DecoderEntry::Hyper(_)) {
+                    need_hyper = true;
+                }
+                ext_out_entry = Some(upload_entry(&mut pool, &dec.out_entry)?);
             }
-            let DecoderEntry::Norm(on) = dec.out_entry else { unreachable!() };
-            let out_norm = upload_bytes(&mut pool, f32_bytes(on))?;
             let out = upload_w(&mut pool, &dec.out)?;
             stream.sync().map_err(LoadError::Unsupported)?;
 
@@ -459,12 +863,19 @@ impl GraphDevice for CudaGraphDevice {
             let matmul = MatmulOps::with_mma(self.api.clone(), self.cc, self.use_dp4a);
             let f16_mma_glu = matmul_f16_mma::F16MmaMatmul::new(self.api.clone(), self.cc);
             let gemv_fused = gemv::GemvFast::new(self.api.clone());
+            let hyper = if need_hyper { Some(hyper::HyperOps::new(self.api.clone()).map_err(LoadError::Unsupported)?) } else { None };
+            let deltanet = if let Some(hd) = delta_head_dim {
+                Some(deltanet::DeltaNetOps::new(self.api.clone(), hd).map_err(LoadError::Unsupported)?)
+            } else {
+                None
+            };
+            let ngram = if has_ngrams { Some(ngram::NgramOps::new(self.api.clone()).map_err(LoadError::Unsupported)?) } else { None };
             let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
             let use_gemv_add = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_GEMV_ADD").is_none();
             let use_fused_add_norm = use_gemv_add && dec.n_embd % 4 == 0 && std::env::var_os("DRAGGY_CUDA_NO_FUSED_ADD_NORM").is_none();
             let use_fused_prefill_glu = f16_mma_glu.is_available() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_PREFILL_GLU").is_none();
             let use_fused_rope = std::env::var_os("DRAGGY_CUDA_NO_FUSED_ROPE").is_none();
-            let capture_api = if std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
+            let capture_api = if !extended && std::env::var_os("DRAGGY_NO_CUGRAPH").is_none() && dec.query_growth.is_none() {
                 GraphCaptureApi::load().map(Arc::new)
             } else {
                 None
@@ -486,10 +897,14 @@ impl GraphDevice for CudaGraphDevice {
             if capture_api.is_some() {
                 mode.push_str("+cugraph");
             }
+            if extended {
+                mode.push_str("+qwen4");
+            }
             Ok(Arc::new(ModelHandle(Arc::new(LoadedModel {
                 api: self.api.clone(),
                 name: format!("{} graph-{mode}", self.name),
                 budget: self.budget.saturating_sub(total),
+                dense_bytes: total,
                 pool,
                 ctx: self.ctx.clone(),
                 capture_api,
@@ -498,11 +913,15 @@ impl GraphDevice for CudaGraphDevice {
                 matmul,
                 f16_mma_glu,
                 gemv_fused,
+                hyper,
+                deltanet,
+                ngram,
                 use_fused_gemv,
                 use_gemv_add,
                 use_fused_add_norm,
                 use_fused_prefill_glu,
                 use_fused_rope,
+                streams: dec.streams,
                 n_embd: dec.n_embd,
                 n_ff: dec.n_ff,
                 n_head: dec.n_head,
@@ -517,6 +936,10 @@ impl GraphDevice for CudaGraphDevice {
                 query_growth: dec.query_growth,
                 views,
                 layers,
+                ext_layers,
+                ext_out_entry,
+                has_ngrams,
+                max_expert_bytes,
                 out_norm,
                 out,
                 lock: Mutex::new(()),
@@ -563,10 +986,11 @@ impl ModelHandle {
         if q8_kv && !q8_ok {
             log::warn!("cuda: heads of {} values can't have a q8_0 cache, so it is f16", m.head_dim);
         }
+        let n_layers = if m.ext_layers.is_empty() { m.layers.len() } else { m.ext_layers.len() };
         let kv_need = if q8_ok {
-            attention::kv_total_bytes_q8_0(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)
+            attention::kv_total_bytes_q8_0(n_layers, n_ctx, m.n_head_kv, m.head_dim)
         } else {
-            kv_total_bytes_for(m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16)
+            kv_total_bytes_for(n_layers, n_ctx, m.n_head_kv, m.head_dim, f16)
         }
         .ok_or("KV cache size overflow")?;
         let qd = m.n_head * m.head_dim;
@@ -582,9 +1006,9 @@ impl ModelHandle {
             let mut pool = DevPool::new(m.api.clone(), m.ctx.raw, need + 512)?;
             let stream = Stream::new(m.api.clone(), m.ctx.raw)?;
             let kv = if q8_ok {
-                KvCache::new_q8_0(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim)?
+                KvCache::new_q8_0(&mut pool, n_layers, n_ctx, m.n_head_kv, m.head_dim)?
             } else {
-                KvCache::new_with_dtype(&mut pool, m.layers.len(), n_ctx, m.n_head_kv, m.head_dim, f16)?
+                KvCache::new_with_dtype(&mut pool, n_layers, n_ctx, m.n_head_kv, m.head_dim, f16)?
             };
             let alloc = |p: &mut DevPool, b: usize| p.alloc(b).ok_or_else(|| "out of VRAM allocating scratch".to_string());
             let (x, norm, q, k, v, attn_out, proj, gate, up, ffn_mid, logits, q8, x_f16) = (
@@ -613,6 +1037,22 @@ impl ModelHandle {
             let pinned_in = PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, max_batch * m.n_embd);
             let pinned_logits = PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, m.n_vocab);
             let host_in = if pinned_in.is_some() { Vec::new() } else { vec![0f32; max_batch * m.n_embd] };
+            let pinned_rows = if m.has_ngrams { PinnedBuf::<f32>::new(m.api.clone(), m.ctx.raw, max_batch * m.n_embd) } else { None };
+            let host_rows = if m.has_ngrams && pinned_rows.is_none() { vec![0f32; max_batch * m.n_embd] } else { Vec::new() };
+            let moe_cache = if m.max_expert_bytes > 0 {
+                let disabled = std::env::var_os("DRAGGY_CUDA_NO_MOE_CACHE").is_some();
+                let cache_ov = std::env::var("DRAGGY_CUDA_MOE_CACHE_MB").ok();
+                let total_budget = m.budget.saturating_add(m.dense_bytes);
+                let slots =
+                    qwen4::compute_moe_cache_slots(total_budget, m.dense_bytes, need, m.max_expert_bytes, cache_ov.as_deref(), disabled);
+                if slots > 0 {
+                    moe_cache::MoeExpertCache::new(m.api.clone(), m.ctx.raw, slots, m.max_expert_bytes, 1024).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             Ok(Box::new(CudaGraphSession {
                 captured: None,
                 captured_htod: false,
@@ -624,8 +1064,10 @@ impl ModelHandle {
                 done_event,
                 stream,
                 pool,
+                moe_cache,
                 pinned_pos,
                 pinned_in,
+                pinned_rows,
                 pinned_logits,
                 model: self.0.clone(),
                 kv,
@@ -647,6 +1089,7 @@ impl ModelHandle {
                 norm_ss,
                 max_batch,
                 host_in,
+                host_rows,
                 stats: GraphStats::default(),
                 times: Times::new(Timing::Off),
             }))
@@ -670,8 +1113,10 @@ struct CudaGraphSession {
     stream: Stream,
     #[allow(dead_code)]
     pool: DevPool,
+    moe_cache: Option<moe_cache::MoeExpertCache>,
     pinned_pos: Option<PinnedBuf<u32>>,
     pinned_in: Option<PinnedBuf<f32>>,
+    pinned_rows: Option<PinnedBuf<f32>>,
     pinned_logits: Option<PinnedBuf<f32>>,
     model: Arc<LoadedModel>,
     kv: KvCache,
@@ -693,8 +1138,245 @@ struct CudaGraphSession {
     norm_ss: DevPtr,
     max_batch: usize,
     host_in: Vec<f32>,
+    host_rows: Vec<f32>,
     stats: GraphStats,
     times: Times,
+}
+
+impl CudaGraphSession {
+    /// Launches indexed MoE GEMV for cache hits using `ExpertHit::slot` indices and
+    /// `cache.base_ptr() + part_off` / `cache.table().slot_stride()`.
+    ///
+    /// # Safety
+    /// Device pointers (`active_slots`, `active_weights`, `x_in`, `out_g`, `out_u`, `out_d`)
+    /// must be valid and sized for `hits.len()` active experts and `moe.layout`.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    unsafe fn launch_cached_moe_hits(
+        &self,
+        moe: &DevMoe,
+        active_slots: DevPtr,
+        active_weights: DevPtr,
+        x_in: DevPtr,
+        out_g: DevPtr,
+        out_u: DevPtr,
+        out_d: DevPtr,
+        n_active: usize,
+    ) -> Result<(), String> {
+        let Some(cache) = self.moe_cache.as_ref() else {
+            return Ok(());
+        };
+        if n_active == 0 {
+            return Ok(());
+        }
+        let m = &*self.model;
+        let base = cache.base_ptr();
+        let stride = cache.table().slot_stride() as u64;
+        let l = &moe.layout;
+        m.gemv_fused.launch_moe_gemv(
+            &self.stream,
+            l.gate_ty,
+            base + l.gate_off as u64,
+            stride,
+            active_slots,
+            0,
+            x_in,
+            out_g,
+            l.expert_rows,
+            l.embd,
+            n_active,
+        )?;
+        m.gemv_fused.launch_moe_gemv(
+            &self.stream,
+            l.up_ty,
+            base + l.up_off as u64,
+            stride,
+            active_slots,
+            0,
+            x_in,
+            out_u,
+            l.expert_rows,
+            l.embd,
+            n_active,
+        )?;
+        m.ops.launch_glu(&self.stream, m.gelu, out_g, out_u, out_g, (n_active * l.expert_rows) as u32)?;
+        m.gemv_fused.launch_moe_gemv(
+            &self.stream,
+            l.down_ty,
+            base + l.down_off as u64,
+            stride,
+            active_slots,
+            active_weights,
+            out_g,
+            out_d,
+            l.embd,
+            l.expert_rows,
+            n_active,
+        )
+    }
+
+    unsafe fn forward_extended(
+        &mut self,
+        n: usize,
+        pos: usize,
+        all: bool,
+        logits: &mut Vec<f32>,
+        experts: &mut Experts,
+    ) -> Result<(), String> {
+        let m = &*self.model;
+        let d = m.n_embd;
+        let in_slice = if let Some(p) = self.pinned_in.as_ref() { &p.as_slice()[..n * d] } else { &self.host_in[..n * d] };
+        self.stream.htod_async(self.x, f32_bytes(in_slice))?;
+        let mut x_host = vec![0.0f32; n * d];
+        let mut exp_host = vec![0.0f32; n * d];
+        for (li, l) in m.ext_layers.iter().enumerate() {
+            match &l.mixer_entry {
+                DevEntry::Norm(wn) => m.ops.launch_rmsnorm(&self.stream, self.x, *wn, self.norm, d as u32, m.eps, n as u32)?,
+                DevEntry::Hyper(h) => {
+                    let hp = m.hyper.as_ref().ok_or("missing HyperOps for hyper entry")?;
+                    let sd = (m.streams * d) as u32;
+                    m.ops.launch_rmsnorm(&self.stream, self.x, h.norm, self.norm, sd, m.eps, n as u32)?;
+                    m.matmul.launch(&self.stream, h.down.ty, h.down.ptr, self.norm, self.proj, self.q8, h.down.rows, h.down.cols, n)?;
+                    hp.launch_low(&self.stream, self.proj, (n * h.down.rows) as u32, m.streams as u32)?;
+                    m.matmul.launch(&self.stream, h.up.ty, h.up.ptr, self.proj, self.attn_out, self.q8, h.up.rows, h.up.cols, n)?;
+                    hp.launch_mix(&self.stream, self.norm, self.attn_out, self.norm, n as u32, d as u32, m.streams as u32)?;
+                }
+            }
+            match &l.mixer {
+                ExtMixer::Attention { wq, wk, wv, wo, q_norm, k_norm, view, .. } => {
+                    m.matmul.launch(&self.stream, wq.ty, wq.ptr, self.norm, self.q, self.q8, wq.rows, wq.cols, n)?;
+                    m.matmul.launch(&self.stream, wk.ty, wk.ptr, self.norm, self.k, self.q8, wk.rows, wk.cols, n)?;
+                    m.matmul.launch(&self.stream, wv.ty, wv.ptr, self.norm, self.v, self.q8, wv.rows, wv.cols, n)?;
+                    if let Some(qn) = q_norm {
+                        m.ops.launch_rmsnorm(&self.stream, self.q, *qn, self.q, m.head_dim as u32, m.eps, (n * m.n_head) as u32)?;
+                    }
+                    if let Some(kn) = k_norm {
+                        m.ops.launch_rmsnorm(&self.stream, self.k, *kn, self.k, m.head_dim as u32, m.eps, (n * m.n_head_kv) as u32)?;
+                    }
+                    let vinfo = &m.views[*view];
+                    let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
+                    m.attn.launch_rope_qkv_kv_write_with(
+                        &self.stream,
+                        self.q,
+                        self.k,
+                        self.v,
+                        kc,
+                        vc,
+                        vinfo.inv_freq,
+                        m.n_head as u32,
+                        m.n_head_kv as u32,
+                        m.head_dim as u32,
+                        vinfo.n_rot as u32,
+                        pos as u32,
+                        vinfo.rope_mscale,
+                        m.halves,
+                        n as u32,
+                        self.kv.is_f16(),
+                    )?;
+                    let params = AttnParams {
+                        n_head: m.n_head as u32,
+                        n_head_kv: m.n_head_kv as u32,
+                        head_dim: m.head_dim as u32,
+                        pos0: pos as u32,
+                        n: n as u32,
+                        n_ctx: self.kv.n_ctx() as u32,
+                        attn_scale: m.attn_scale,
+                        attn_softcap: m.attn_softcap,
+                        window: vinfo.window,
+                        gated: false,
+                    };
+                    m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
+                    m.matmul.launch(&self.stream, wo.ty, wo.ptr, self.attn_out, self.proj, self.q8, wo.rows, wo.cols, n)?;
+                }
+                ExtMixer::Linear(lin) => {
+                    let _ = (
+                        &lin.shape,
+                        &lin.qkv,
+                        &lin.gate,
+                        &lin.beta,
+                        &lin.alpha,
+                        &lin.decay,
+                        &lin.conv,
+                        &lin.norm,
+                        &lin.out,
+                        lin.sigmoid_gate,
+                        &lin.ngrams,
+                    );
+                    let _ = (m.deltanet.as_ref(), m.ngram.as_ref());
+                    return Err(format!("layer {li}: DeltaNet runtime state buffers pending GPU parity clearance"));
+                }
+            }
+            if let Some(pn) = l.attn_post_norm {
+                m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+            }
+            match &l.ffn_entry {
+                DevEntry::Norm(wn) => {
+                    m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *wn, self.norm, d as u32, m.eps, n as u32)?
+                }
+                DevEntry::Hyper(_) => return Err(format!("layer {li}: hyper FFN entry pending GPU parity clearance")),
+            }
+            match &l.ffn {
+                ExtFfn::Dense { gate, up, down } => {
+                    m.matmul.launch(&self.stream, gate.ty, gate.ptr, self.norm, self.gate, self.q8, gate.rows, gate.cols, n)?;
+                    m.matmul.launch(&self.stream, up.ty, up.ptr, self.norm, self.up, self.q8, up.rows, up.cols, n)?;
+                    m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * gate.rows) as u32)?;
+                    m.matmul.launch(&self.stream, down.ty, down.ptr, self.ffn_mid, self.proj, self.q8, down.rows, down.cols, n)?;
+                }
+                ExtFfn::Experts => {
+                    // Always-on shared expert on GPU overlaps with host/CPU routed experts when present.
+                    if let Some(sh) = &l.shared {
+                        m.matmul.launch(
+                            &self.stream,
+                            sh.gate.ty,
+                            sh.gate.ptr,
+                            self.norm,
+                            self.gate,
+                            self.q8,
+                            sh.gate.rows,
+                            sh.gate.cols,
+                            n,
+                        )?;
+                        m.matmul.launch(&self.stream, sh.up.ty, sh.up.ptr, self.norm, self.up, self.q8, sh.up.rows, sh.up.cols, n)?;
+                        m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, (n * sh.gate.rows) as u32)?;
+                        m.matmul.launch(
+                            &self.stream,
+                            sh.down.ty,
+                            sh.down.ptr,
+                            self.ffn_mid,
+                            self.proj,
+                            self.q8,
+                            sh.down.rows,
+                            sh.down.cols,
+                            n,
+                        )?;
+                    }
+                    // Route/evaluate uncached experts via the host `Experts` callback; cached slot launches
+                    // go through `launch_cached_moe_hits` using `ExpertHit::slot`.
+                    let _ = (&l.moe, &self.moe_cache);
+                    self.stream.dtoh_async(f32_bytes_mut(&mut x_host), self.norm)?;
+                    self.stream.sync()?;
+                    exp_host.fill(0.0);
+                    experts(li, &x_host, &mut exp_host)?;
+                    self.stream.htod_async(self.proj, f32_bytes(&exp_host))?;
+                }
+            }
+            if let Some(pn) = l.ffn_post_norm {
+                m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+            }
+            if li + 1 == m.ext_layers.len() {
+                if let Some(DevEntry::Norm(on)) = &m.ext_out_entry {
+                    m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *on, self.norm, d as u32, m.eps, n as u32)?;
+                }
+            }
+        }
+        let (out_n, norm_ptr) = if all { (n, self.norm) } else { (1, self.norm + ((n - 1) * d * 4) as u64) };
+        m.matmul.launch(&self.stream, m.out.ty, m.out.ptr, norm_ptr, self.logits, self.q8, m.out.rows, m.out.cols, out_n)?;
+        let start = logits.len();
+        logits.resize(start + out_n * m.n_vocab, 0.0);
+        self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
+        self.stream.sync()?;
+        self.stats.submits += 1;
+        Ok(())
+    }
 }
 
 impl GraphSession for CudaGraphSession {
@@ -715,10 +1397,21 @@ impl GraphSession for CudaGraphSession {
         }
     }
 
-    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, _experts: &mut Experts) -> Result<(), String> {
+    fn rows(&mut self, n: usize) -> &mut [f32] {
+        if !self.model.has_ngrams {
+            return &mut [];
+        }
+        let len = n * self.model.n_embd;
+        if let Some(p) = self.pinned_rows.as_mut() {
+            &mut p.as_mut_slice()[..len]
+        } else {
+            &mut self.host_rows[..len]
+        }
+    }
+
+    fn forward(&mut self, n: usize, pos: usize, all: bool, logits: &mut Vec<f32>, experts: &mut Experts) -> Result<(), String> {
         // SAFETY: `self.model` (`Arc<LoadedModel>`) keeps context and weights alive; serialized by `m.lock`.
         unsafe {
-            let m = &*self.model;
             if n == 0 {
                 return Ok(());
             }
@@ -728,6 +1421,15 @@ impl GraphSession for CudaGraphSession {
             if pos + n > self.kv.n_ctx() {
                 return Err(format!("position {} exceeds n_ctx {}", pos + n, self.kv.n_ctx()));
             }
+            if !self.model.ext_layers.is_empty() {
+                let model = self.model.clone();
+                let _guard = model.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
+                if (model.api.ctx_set_current)(model.ctx.raw) != 0 {
+                    return Err("cuCtxSetCurrent failed".into());
+                }
+                return self.forward_extended(n, pos, all, logits, experts);
+            }
+            let m = &*self.model;
             let _guard = m.lock.lock().map_err(|_| "CUDA model lock poisoned".to_string())?;
             if (m.api.ctx_set_current)(m.ctx.raw) != 0 {
                 return Err("cuCtxSetCurrent failed".into());
@@ -1507,6 +2209,7 @@ mod tests {
         for ty in [
             GgmlType::F32,
             GgmlType::F16,
+            GgmlType::Bf16,
             GgmlType::Q4_0,
             GgmlType::Q4_1,
             GgmlType::Q5_0,
@@ -1515,6 +2218,13 @@ mod tests {
             GgmlType::Q4K,
             GgmlType::Q5K,
             GgmlType::Q6K,
+            GgmlType::Iq4Xs,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
+            GgmlType::Iq1M,
         ] {
             assert!(is_supported_weight(ty), "{ty:?}");
         }

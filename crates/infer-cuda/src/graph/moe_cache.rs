@@ -228,6 +228,10 @@ impl MoeExpertCache {
         &self.table
     }
 
+    pub fn base_ptr(&self) -> DevPtr {
+        self.base_ptr
+    }
+
     pub fn capacity_bytes(&self) -> usize {
         self.pool.capacity()
     }
