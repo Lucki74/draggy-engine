@@ -1539,6 +1539,8 @@ impl ModelHandle {
                 moe_idx_buf,
                 moe_w_buf,
                 delta_leg_graphs: (0..m.ext_layers.len()).map(|_| None).collect(),
+                attn_pre_graphs: (0..m.ext_layers.len()).map(|_| None).collect(),
+                attn_post_graphs: (0..m.ext_layers.len()).map(|_| None).collect(),
                 delta_leg_warmed: false,
                 delta_leg_disabled: false,
                 mtp_state,
@@ -1698,6 +1700,8 @@ struct CudaGraphSession {
     moe_idx_buf: DevPtr,
     moe_w_buf: DevPtr,
     delta_leg_graphs: Vec<Option<CapturedDecode>>,
+    attn_pre_graphs: Vec<Option<CapturedDecode>>,
+    attn_post_graphs: Vec<Option<CapturedDecode>>,
     delta_leg_warmed: bool,
     delta_leg_disabled: bool,
     mtp_state: Option<MtpSessionState>,
@@ -1858,6 +1862,32 @@ impl CudaGraphSession {
     #[inline]
     unsafe fn sync_poll(&self) -> Result<(), String> {
         stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())
+    }
+
+    /// Runs the `pos`-independent pre-attention leg (`attn hyper` + `wq`/`wk`/`wv`) for `n == 1`.
+    unsafe fn launch_attn_pre_leg(&self, l: &ExtLayer) -> Result<(), String> {
+        let (DevEntry::Hyper(ha), ExtMixer::Attention { wq, wk, wv, .. }) = (&l.mixer_entry, &l.mixer) else {
+            return Err("layer not eligible for attn pre leg capture".into());
+        };
+        let dst = ha.inject.is_some().then_some(self.inj_buf);
+        let cur_norm = self.apply_hyper_entry(ha, 1, dst)?;
+        self.mm_ext(wq.ty, wq.ptr, cur_norm, self.q, wq.rows, wq.cols, 1)?;
+        self.mm_ext(wk.ty, wk.ptr, cur_norm, self.k, wk.rows, wk.cols, 1)?;
+        self.mm_ext(wv.ty, wv.ptr, cur_norm, self.v, wv.rows, wv.cols, 1)?;
+        Ok(())
+    }
+
+    /// Runs the `pos`-independent post-attention leg (`wo` + fused `share+ffn hyper` + `router`) for `n == 1`.
+    /// Leaves `shared_exps` unlaunched so it overlaps with CPU cold experts.
+    unsafe fn launch_attn_post_leg(&self, l: &ExtLayer) -> Result<(), String> {
+        let (ExtMixer::Attention { wo, .. }, DevEntry::Hyper(hf), Some(moe)) = (&l.mixer, &l.ffn_entry, &l.moe) else {
+            return Err("layer not eligible for attn post leg capture".into());
+        };
+        let m = &*self.model;
+        self.mm_ext(wo.ty, wo.ptr, self.attn_out, self.proj, wo.rows, wo.cols, 1)?;
+        let ffn_norm = self.apply_hyper_entry_fused(hf, 1, hf.inject.is_some().then_some(self.inj_buf), Some(self.inj_buf))?;
+        m.matmul.launch(&self.stream, moe.router.ty, moe.router.ptr, ffn_norm, self.gate, self.q8, moe.router.rows, moe.router.cols, 1)?;
+        Ok(())
     }
 
     /// Runs the 27 consecutive `pos`-independent pure-GPU launches of a DeltaNet layer
@@ -2193,31 +2223,69 @@ impl CudaGraphSession {
                     self.launch_delta_leg(li, l)?;
                 }
             }
-            let router_ready = delta_leg_eligible;
+            let mut router_ready = delta_leg_eligible;
+            let mut need_deferred_shared = false;
             let mut ffn_norm = self.norm_mixed;
             let mut ffn_inj: Option<DevPtr> = delta_leg_eligible.then_some(self.inj_buf);
             if !delta_leg_eligible {
-                let t_hy = lap(is_prof, &self.stream);
+                let attn_pre_eligible = n == 1
+                    && !is_prof
+                    && !self.delta_leg_disabled
+                    && matches!(&l.mixer_entry, DevEntry::Hyper(_))
+                    && matches!(&l.mixer, ExtMixer::Attention { .. })
+                    && m.hyper.is_some();
                 let mut mixer_inj: Option<DevPtr> = None;
-                let cur_norm = match &l.mixer_entry {
-                    DevEntry::Norm(wn) => {
-                        m.ops.launch_rmsnorm(&self.stream, self.x, *wn, self.norm, d as u32, m.eps, n as u32)?;
-                        self.norm
+                let cur_norm = if attn_pre_eligible {
+                    if let DevEntry::Hyper(h) = &l.mixer_entry {
+                        mixer_inj = h.inject.is_some().then_some(self.inj_buf);
                     }
-                    DevEntry::Hyper(h) => {
-                        let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
-                        let ptr = self.apply_hyper_entry(h, n, dst)?;
-                        mixer_inj = dst;
-                        ptr
+                    if let Some(g) = self.attn_pre_graphs[li].as_mut() {
+                        g.replay(&self.stream)?;
+                    } else if self.delta_leg_warmed {
+                        if let Some(cap_api) = m.capture_api.clone() {
+                            match CapturedDecode::capture(cap_api, &self.stream, || self.launch_attn_pre_leg(l)) {
+                                Ok(mut g) => {
+                                    g.replay(&self.stream)?;
+                                    self.attn_pre_graphs[li] = Some(g);
+                                }
+                                Err(_) => {
+                                    self.delta_leg_disabled = true;
+                                    self.launch_attn_pre_leg(l)?;
+                                }
+                            }
+                        } else {
+                            self.launch_attn_pre_leg(l)?;
+                        }
+                    } else {
+                        self.launch_attn_pre_leg(l)?;
                     }
+                    self.norm_mixed
+                } else {
+                    let t_hy = lap(is_prof, &self.stream);
+                    let ptr = match &l.mixer_entry {
+                        DevEntry::Norm(wn) => {
+                            m.ops.launch_rmsnorm(&self.stream, self.x, *wn, self.norm, d as u32, m.eps, n as u32)?;
+                            self.norm
+                        }
+                        DevEntry::Hyper(h) => {
+                            let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
+                            let ptr = self.apply_hyper_entry(h, n, dst)?;
+                            mixer_inj = dst;
+                            ptr
+                        }
+                    };
+                    end_lap(t_hy, &self.stream, &mut p_hyper);
+                    ptr
                 };
-                end_lap(t_hy, &self.stream, &mut p_hyper);
                 let t_mx = lap(is_prof, &self.stream);
+                let mut attn_post_captured = false;
                 match &l.mixer {
                     ExtMixer::Attention { wq, wk, wv, wo, gated, q_norm, k_norm, view, index } => {
-                        self.mm_ext(wq.ty, wq.ptr, cur_norm, self.q, wq.rows, wq.cols, n)?;
-                        self.mm_ext(wk.ty, wk.ptr, cur_norm, self.k, wk.rows, wk.cols, n)?;
-                        self.mm_ext(wv.ty, wv.ptr, cur_norm, self.v, wv.rows, wv.cols, n)?;
+                        if !attn_pre_eligible {
+                            self.mm_ext(wq.ty, wq.ptr, cur_norm, self.q, wq.rows, wq.cols, n)?;
+                            self.mm_ext(wk.ty, wk.ptr, cur_norm, self.k, wk.rows, wk.cols, n)?;
+                            self.mm_ext(wv.ty, wv.ptr, cur_norm, self.v, wv.rows, wv.cols, n)?;
+                        }
                         let vinfo = &m.views[*view];
                         let (kc, vc) = self.kv.layer(li).ok_or("missing KV cache layer")?;
                         if *gated {
@@ -2476,7 +2544,44 @@ impl CudaGraphSession {
                         } else {
                             m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
                         }
-                        self.mm_ext(wo.ty, wo.ptr, self.attn_out, self.proj, wo.rows, wo.cols, n)?;
+                        let post_eligible = n == 1
+                            && !is_prof
+                            && !self.delta_leg_disabled
+                            && mixer_inj.is_some()
+                            && l.attn_post_norm.is_none()
+                            && matches!(&l.ffn_entry, DevEntry::Hyper(_))
+                            && l.moe.is_some()
+                            && self.moe_cache.is_some()
+                            && m.hyper.is_some();
+                        if post_eligible {
+                            if let Some(g) = self.attn_post_graphs[li].as_mut() {
+                                g.replay(&self.stream)?;
+                            } else if self.delta_leg_warmed {
+                                if let Some(cap_api) = m.capture_api.clone() {
+                                    match CapturedDecode::capture(cap_api, &self.stream, || self.launch_attn_post_leg(l)) {
+                                        Ok(mut g) => {
+                                            g.replay(&self.stream)?;
+                                            self.attn_post_graphs[li] = Some(g);
+                                        }
+                                        Err(_) => {
+                                            self.delta_leg_disabled = true;
+                                            self.launch_attn_post_leg(l)?;
+                                        }
+                                    }
+                                } else {
+                                    self.launch_attn_post_leg(l)?;
+                                }
+                            } else {
+                                self.launch_attn_post_leg(l)?;
+                            }
+                            attn_post_captured = true;
+                            router_ready = true;
+                            need_deferred_shared = true;
+                            ffn_norm = self.norm_mixed;
+                            ffn_inj = Some(self.inj_buf);
+                        } else {
+                            self.mm_ext(wo.ty, wo.ptr, self.attn_out, self.proj, wo.rows, wo.cols, n)?;
+                        }
                     }
                     ExtMixer::Linear(lin) => {
                         let t_dn = lap(is_prof, &self.stream);
@@ -2581,31 +2686,33 @@ impl CudaGraphSession {
                         end_lap(t_dn, &self.stream, &mut p_mx_dn);
                     }
                 }
-                if let Some(pn) = l.attn_post_norm {
-                    m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                if !attn_post_captured {
+                    if let Some(pn) = l.attn_post_norm {
+                        m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                    }
+                    let fuse_attn_share = matches!(&l.ffn_entry, DevEntry::Hyper(_)) && mixer_inj.is_some() && m.hyper.is_some();
+                    if !fuse_attn_share {
+                        if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), mixer_inj) {
+                            hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
+                        }
+                    }
+                    end_lap(t_mx, &self.stream, &mut p_mixer);
+                    let t_hy2 = lap(is_prof, &self.stream);
+                    ffn_inj = None;
+                    ffn_norm = match &l.ffn_entry {
+                        DevEntry::Norm(wn) => {
+                            m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *wn, self.norm, d as u32, m.eps, n as u32)?;
+                            self.norm
+                        }
+                        DevEntry::Hyper(h) => {
+                            let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
+                            let ptr = self.apply_hyper_entry_fused(h, n, dst, fuse_attn_share.then_some(mixer_inj).flatten())?;
+                            ffn_inj = dst;
+                            ptr
+                        }
+                    };
+                    end_lap(t_hy2, &self.stream, &mut p_hyper);
                 }
-                let fuse_attn_share = matches!(&l.ffn_entry, DevEntry::Hyper(_)) && mixer_inj.is_some() && m.hyper.is_some();
-                if !fuse_attn_share {
-                    if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), mixer_inj) {
-                        hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
-                    }
-                }
-                end_lap(t_mx, &self.stream, &mut p_mixer);
-                let t_hy2 = lap(is_prof, &self.stream);
-                ffn_inj = None;
-                ffn_norm = match &l.ffn_entry {
-                    DevEntry::Norm(wn) => {
-                        m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *wn, self.norm, d as u32, m.eps, n as u32)?;
-                        self.norm
-                    }
-                    DevEntry::Hyper(h) => {
-                        let dst = if h.inject.is_some() { Some(self.inj_buf) } else { None };
-                        let ptr = self.apply_hyper_entry_fused(h, n, dst, fuse_attn_share.then_some(mixer_inj).flatten())?;
-                        ffn_inj = dst;
-                        ptr
-                    }
-                };
-                end_lap(t_hy2, &self.stream, &mut p_hyper);
             }
             match &l.ffn {
                 ExtFfn::Dense { gate, up, down } => {
@@ -2624,8 +2731,12 @@ impl CudaGraphSession {
                     let is_static_full = li < self.static_full_layers
                         && self.moe_cache.is_some()
                         && (mtp_gpu_verify || std::env::var_os("DRAGGY_CUDA_GPU_PREFILL_MOE").is_some());
-                    let defer_shared =
-                        n == 1 && !router_ready && l.shared.is_some() && l.moe.is_some() && self.moe_cache.is_some() && m.hyper.is_some();
+                    let defer_shared = n == 1
+                        && (!router_ready || need_deferred_shared)
+                        && l.shared.is_some()
+                        && l.moe.is_some()
+                        && self.moe_cache.is_some()
+                        && m.hyper.is_some();
                     let t_sh = lap(is_prof, &self.stream);
                     let has_shared = if let Some(sh) =
                         l.shared.as_ref().filter(|_| (n == 1 || is_static_full || mtp_gpu_verify) && self.moe_cache.is_some())
