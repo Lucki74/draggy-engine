@@ -155,7 +155,11 @@ pub fn generate_steered(
     let mut n = 0;
     let vocab = logits.len();
     let mut ctx = prompt.to_vec();
-    let (mut rows, mut draft, mut acc, mut base) = (Vec::new(), Vec::<u32>::new(), 0usize, 0usize);
+    let mtp_enabled = sess.has_mtp() && std::env::var_os("DRAGGY_CUDA_NO_MTP").is_none();
+    let mtp_k = std::env::var("DRAGGY_MTP_K").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 3);
+    let mtp_stats = std::env::var_os("DRAGGY_MTP_STATS").is_some();
+    let (mut mtp_drafted, mut mtp_accepted, mut mtp_rounds) = (0usize, 0usize, 0usize);
+    let (mut rows, mut draft, mut acc, mut base, mut used_mtp) = (Vec::new(), Vec::<u32>::new(), 0usize, 0usize, false);
     let stop = loop {
         if sess.cancel.load(Ordering::Relaxed) {
             break Stop::Cancelled;
@@ -188,21 +192,58 @@ pub fn generate_steered(
         if acc < draft.len() {
             if draft[acc] == id {
                 acc += 1;
+                if used_mtp {
+                    mtp_accepted += 1;
+                }
                 logits.copy_from_slice(&rows[acc * vocab..(acc + 1) * vocab]);
                 continue;
             }
-            let _ = sess.truncate(base + 1 + acc);
+            if used_mtp {
+                sess.mtp_restore_snap(acc, base + 1 + acc)?;
+            } else {
+                let _ = sess.truncate(base + 1 + acc);
+            }
         }
         draft.clear();
+        used_mtp = false;
         let room = sess.n_ctx.saturating_sub(sess.len() + 1);
-        let guess = lookup_draft(&ctx, draft_len.min(room));
+        let guess = if mtp_enabled && room > 0 {
+            let k = mtp_k.min(room);
+            let mut g = Vec::with_capacity(k);
+            let mut cur_tok = id;
+            let base_pos = sess.len();
+            for step in 0..k {
+                match sess.mtp_draft(cur_tok, base_pos + step, step > 0)? {
+                    Some(d) => {
+                        g.push(d);
+                        cur_tok = d;
+                    }
+                    None => break,
+                }
+            }
+            if !g.is_empty() {
+                used_mtp = true;
+                mtp_drafted += g.len();
+                mtp_rounds += 1;
+            }
+            g
+        } else {
+            lookup_draft(&ctx, draft_len.min(room))
+        };
         let read = if guess.is_empty() {
             sess.forward_into(&[id], false, &mut logits)
         } else {
             base = sess.len();
             let mut batch = vec![id];
             batch.extend_from_slice(&guess);
-            sess.forward_into(&batch, true, &mut rows).map(|()| {
+            if used_mtp {
+                sess.mtp_set_verify_snaps(true);
+            }
+            let res = sess.forward_into(&batch, true, &mut rows);
+            if used_mtp {
+                sess.mtp_set_verify_snaps(false);
+            }
+            res.map(|()| {
                 logits.copy_from_slice(&rows[..vocab]);
                 draft = guess;
                 acc = 0;
@@ -215,7 +256,15 @@ pub fn generate_steered(
     };
     // Guesses that were not taken leave the cache, which then holds what plain decoding leaves.
     if acc < draft.len() {
-        let _ = sess.truncate(base + 1 + acc);
+        if used_mtp {
+            let _ = sess.mtp_restore_snap(acc, base + 1 + acc);
+        } else {
+            let _ = sess.truncate(base + 1 + acc);
+        }
+    }
+    if mtp_stats && mtp_rounds > 0 {
+        let pct = 100.0 * mtp_accepted as f64 / mtp_drafted.max(1) as f64;
+        eprintln!("[mtp] rounds={mtp_rounds} drafted={mtp_drafted} accepted={mtp_accepted} ({pct:.1}%)");
     }
     Ok(GenStats { prompt_tokens: prompt.len(), reused_tokens: reused, new_tokens: n, prefill, decode: t1.elapsed(), stop })
 }
