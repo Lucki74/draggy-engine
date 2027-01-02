@@ -8,7 +8,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use crossterm::ExecutableCommand;
 use infer_core::config::{Config, KeyMap};
 use infer_core::reasoning::Part;
-use infer_core::{Error, Result};
+use infer_core::{Code, Error, Result};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -68,12 +68,9 @@ fn worker(mut chat: Chat, mut path: PathBuf, rx: Receiver<Cmd>, tx: Sender<Ev>) 
                 Ok((back, switched)) => {
                     chat = back;
                     match switched {
-                        Ok(new_chat) => {
+                        Ok(()) => {
                             path = next;
                             loaded(&chat, &tx);
-                            if let Err(e) = new_chat {
-                                let _ = tx.send(Ev::Error(e.to_string()));
-                            }
                         }
                         Err(e) => {
                             let _ = tx.send(Ev::Error(e.to_string()));
@@ -95,7 +92,7 @@ fn worker(mut chat: Chat, mut path: PathBuf, rx: Receiver<Cmd>, tx: Sender<Ev>) 
 
 /// Sends the screen the open chat as it is stored.
 fn loaded(chat: &Chat, tx: &Sender<Ev>) {
-    let title = chat.store.conversation(chat.conv).ok().flatten().map(|x| x.title).unwrap_or_default();
+    let title = chat.stored().and_then(|id| chat.store.conversation(id).ok().flatten()).map(|x| x.title).unwrap_or_default();
     let _ = tx.send(Ev::Loaded { history: chat.history().unwrap_or_default(), title, model: chat.model_name.clone() });
 }
 
@@ -128,7 +125,7 @@ fn obey(chat: &mut Chat, cmd: Cmd, tx: &Sender<Ev>) -> Result<()> {
             loaded(chat, tx);
         }
         Cmd::New => {
-            chat.new_chat()?;
+            chat.new_chat();
             loaded(chat, tx);
         }
         Cmd::Open(id) => {
@@ -146,15 +143,18 @@ fn obey(chat: &mut Chat, cmd: Cmd, tx: &Sender<Ev>) -> Result<()> {
             tell(Ev::Info(format!("temperature {t}")));
         }
         Cmd::Delete => {
-            chat.store.delete_conversation(chat.conv)?;
-            chat.new_chat()?;
+            if let Some(id) = chat.stored() {
+                chat.store.delete_conversation(id)?;
+            }
+            chat.new_chat();
             tell(Ev::Info("chat deleted".into()));
             loaded(chat, tx);
         }
         Cmd::SetThinking(b) => chat.cfg.thinking = b,
         Cmd::Export(path) => {
-            let md = chat.store.export_markdown(chat.conv)?;
-            let p = path.unwrap_or_else(|| infer_core::config::data_dir().join(format!("chat-{}.md", chat.conv)));
+            let id = chat.stored().ok_or_else(|| Error::new(Code::NotFound, "this chat has no messages yet"))?;
+            let md = chat.store.export_markdown(id)?;
+            let p = path.unwrap_or_else(|| infer_core::config::data_dir().join(format!("chat-{id}.md")));
             std::fs::write(&p, md).map_err(Error::from)?;
             tell(Ev::Info(format!("saved {}", p.display())));
         }
@@ -1020,7 +1020,7 @@ mod tests {
     fn a_message_without_a_reply_comes_back_to_the_input() {
         let mut model = Arc::into_inner(crate::chat::tests::model("none", "")).unwrap();
         model.template = None;
-        let chat = Chat::new(Arc::new(model), crate::store::Store::memory().unwrap(), Default::default()).unwrap();
+        let chat = Chat::new(Arc::new(model), crate::store::Store::memory().unwrap(), Default::default());
         let ((tx, commands), (events, seen)) = (channel(), channel());
         let mut app = app(tx);
         app.send_text("hello".into());

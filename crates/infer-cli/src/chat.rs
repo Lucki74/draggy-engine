@@ -3,7 +3,7 @@
 
 use crate::renderer::Renderer;
 use crate::serve::{Marks, Split, MARKS};
-use crate::store::{Store, StoredMessage};
+use crate::store::{Place, Store, StoredMessage, Turn};
 use infer_core::config::Config;
 use infer_core::generate::{generate, GenStats, Stop};
 use infer_core::model::{Model, Session};
@@ -21,8 +21,8 @@ pub struct Chat {
     pub sess: Session,
     renderer: Option<Renderer>,
     pub store: Store,
-    pub conv: i64,
-    pub leaf: Option<i64>,
+    /// The stored conversation and its message that the next one follows. A new one is not stored before its first answer.
+    place: Option<(i64, i64)>,
     pub cfg: Config,
     pub system: String,
     pub model_name: String,
@@ -100,27 +100,23 @@ fn session(model: &Arc<Model>, cfg: &Config) -> Session {
 }
 
 impl Chat {
-    pub fn new(model: Arc<Model>, store: Store, cfg: Config) -> Result<Chat> {
+    pub fn new(model: Arc<Model>, store: Store, cfg: Config) -> Chat {
         let sess = session(&model, &cfg);
         let system = cfg.system_prompt.clone();
         let model_name = model.name.clone();
         let renderer = model.template.clone().map(Renderer::new);
-        let mut c = Chat { model, sess, renderer, store, conv: 0, leaf: None, cfg, system, model_name, oldest: None };
-        c.new_chat()?;
-        Ok(c)
+        Chat { model, sess, renderer, store, place: None, cfg, system, model_name, oldest: None }
     }
 
     /// Goes on with another model in an empty conversation. It lets go of the old one before `load` reads the new one, so
     /// that the two are never in memory together. When the new one can't be loaded, the old one is loaded again from `from` and the conversation
     /// stays as it was. The result inside says which of the two happened. Without either model there is no chat left.
-    ///
-    /// After a switch, the `Ok` holds whether the empty conversation could be started. If not, the new model goes on in the old one.
-    pub fn switch_model(self, from: &Path, to: &Path, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<(Chat, Result<Result<()>>)> {
+    pub fn switch_model(self, from: &Path, to: &Path, load: impl Fn(&Path) -> Result<Arc<Model>>) -> Result<(Chat, Result<()>)> {
         // A wrong path is the usual mistake, and it is not worth loading the old model twice.
         if let Err(e) = std::fs::metadata(to) {
             return Ok((self, Err(e.into())));
         }
-        let Chat { model, sess, renderer, store, conv, leaf, cfg, system, model_name, oldest } = self;
+        let Chat { model, sess, renderer, store, place, cfg, system, model_name, oldest } = self;
         let cancel = sess.cancel.clone();
         drop((sess, renderer, model, model_name));
         let (model, switched) = match load(to) {
@@ -134,9 +130,10 @@ impl Chat {
         sess.cancel = cancel;
         let renderer = model.template.clone().map(Renderer::new);
         let model_name = model.name.clone();
-        let mut chat = Chat { model, sess, renderer, store, conv, leaf, cfg, system, model_name, oldest };
-        // The new model is loaded even if the database can't write, so that failure must not end the chat.
-        let switched = switched.map(|()| chat.new_chat());
+        let mut chat = Chat { model, sess, renderer, store, place, cfg, system, model_name, oldest };
+        if switched.is_ok() {
+            chat.new_chat();
+        }
         Ok((chat, switched))
     }
 
@@ -146,19 +143,22 @@ impl Chat {
     }
 
     /// Starts an empty conversation.
-    pub fn new_chat(&mut self) -> Result<()> {
-        self.conv = self.store.new_conversation(&self.model_name, &self.system)?;
-        self.leaf = None;
+    pub fn new_chat(&mut self) {
+        self.place = None;
         self.oldest = None;
-        Ok(())
+    }
+
+    /// The conversation if it is stored.
+    pub fn stored(&self) -> Option<i64> {
+        self.place.map(|(conv, _)| conv)
     }
 
     /// Switches to a stored conversation, positioned at its latest message.
     pub fn open(&mut self, id: i64) -> Result<()> {
-        let c = self.store.conversation(id)?.ok_or_else(|| Error::new(Code::NotFound, "that chat no longer exists"))?;
-        self.conv = id;
+        let gone = || Error::new(Code::NotFound, "that chat no longer exists");
+        let c = self.store.conversation(id)?.ok_or_else(gone)?;
+        self.place = Some((id, self.store.last_leaf(id)?.ok_or_else(gone)?));
         self.system = c.system;
-        self.leaf = self.store.last_leaf(id)?;
         self.oldest = None;
         Ok(())
     }
@@ -167,12 +167,15 @@ impl Chat {
         self.system = text.to_string();
         // The new one is read from the start anyway, and it may leave room for older turns.
         self.oldest = None;
-        self.store.set_system(self.conv, text)
+        match self.stored() {
+            Some(conv) => self.store.set_system(conv, text),
+            None => Ok(()),
+        }
     }
 
     pub fn history(&self) -> Result<Vec<StoredMessage>> {
-        match self.leaf {
-            Some(l) => self.store.branch(l),
+        match self.place {
+            Some((_, leaf)) => self.store.branch(leaf),
             None => Ok(Vec::new()),
         }
     }
@@ -243,20 +246,20 @@ impl Chat {
         if stats.stop == Stop::Cancelled && answer.trim().is_empty() && reasoning.trim().is_empty() {
             return Err(stopped());
         }
-        if self.leaf.is_none() {
-            self.store.set_title(self.conv, &title_of(text))?;
-        }
-        let user = self.store.add_message(self.conv, self.leaf, "user", text, "", 0, 0.0)?;
-        let reply = self.store.add_message(
-            self.conv,
-            Some(user),
-            "assistant",
-            answer.trim(),
-            reasoning.trim(),
-            stats.new_tokens as i64,
-            stats.decode_tps(),
-        )?;
-        self.leaf = Some(reply);
+        let title = title_of(text);
+        let place = match self.place {
+            Some((conv, leaf)) => Place::After { conv, leaf },
+            None => Place::New { title: &title, model: &self.model_name, system: &self.system },
+        };
+        let turn = Turn {
+            question: text,
+            answer: answer.trim(),
+            reasoning: reasoning.trim(),
+            tokens: stats.new_tokens as i64,
+            tokens_per_second: stats.decode_tps(),
+        };
+        let (conv, user, reply) = self.store.add_turn(place, &turn)?;
+        self.place = Some((conv, reply));
         self.oldest = Some(answered(&hist).get(left_out).map_or(user, |t| t[0].id));
         Ok(stats)
     }
@@ -313,15 +316,25 @@ pub mod tests {
         Arc::new(model)
     }
 
+    /// A chat in a conversation with one turn.
+    fn stored(model: Arc<Model>) -> Chat {
+        let mut store = Store::memory().unwrap();
+        let turn = Turn { question: "hello", answer: "Hello world", reasoning: "", tokens: 2, tokens_per_second: 1.0 };
+        let (conv, ..) = store.add_turn(Place::New { title: "hello", model: "", system: "" }, &turn).unwrap();
+        let mut chat = Chat::new(model, store, Config::default());
+        chat.open(conv).unwrap();
+        chat
+    }
+
     #[test]
     fn another_model_brings_its_template_and_can_be_stopped() {
-        let chat = Chat::new(model("first", TEMPLATE), Store::memory().unwrap(), Config::default()).unwrap();
+        let chat = Chat::new(model("first", TEMPLATE), Store::memory().unwrap(), Config::default());
         let stop = chat.cancel_flag();
         let second = model("second", "{{ bos_token }}another");
         // Any file that exists will do, because `load` is what reads it.
         let file = std::env::current_exe().unwrap();
         let (mut chat, switched) = chat.switch_model(&file, &file, |_| Ok(second.clone())).unwrap();
-        switched.unwrap().unwrap();
+        switched.unwrap();
         let template = chat.renderer.as_ref().unwrap().template();
         assert_eq!(template.source(), "{{ bos_token }}another");
         let of_model = second.template.as_ref().unwrap();
@@ -332,23 +345,24 @@ pub mod tests {
     }
 
     #[test]
-    fn a_switch_stands_when_no_new_conversation_can_be_saved() {
-        let chat = Chat::new(model("unsaved-first", TEMPLATE), Store::memory().unwrap(), Config::default()).unwrap();
-        let conv = chat.conv;
-        chat.store.refuse_writes();
-        let file = std::env::current_exe().unwrap();
-        let (chat, switched) = chat.switch_model(&file, &file, |_| Ok(model("unsaved-second", TEMPLATE))).unwrap();
-        assert_eq!(switched.unwrap().unwrap_err().code, Code::Storage);
-        assert!(chat.model_name.contains("second"));
-        assert_eq!(chat.conv, conv);
+    fn a_new_chat_leaves_the_stored_one_alone() {
+        let mut chat = stored(model("stored", TEMPLATE));
+        let conv = chat.stored();
+        chat.set_system("be brief").unwrap();
+        chat.new_chat();
+        assert!(chat.stored().is_none() && chat.history().unwrap().is_empty());
+        chat.set_system("").unwrap();
+        assert_eq!(chat.store.conversations().unwrap().len(), 1);
+        chat.open(conv.unwrap()).unwrap();
+        assert_eq!((chat.system.as_str(), chat.history().unwrap().len(), chat.stored()), ("be brief", 2, conv));
     }
 
     #[test]
     fn the_old_model_is_gone_before_the_new_one_loads_and_comes_back_after_a_failure() {
         let first = model("kept", TEMPLATE);
         let old = Arc::downgrade(&first);
-        let chat = Chat::new(first, Store::memory().unwrap(), Config::default()).unwrap();
-        let (conv, stop) = (chat.conv, chat.cancel_flag());
+        let chat = stored(first);
+        let (conv, stop) = (chat.stored(), chat.cancel_flag());
         let file = std::env::current_exe().unwrap();
         let (broken, back) = (file.with_file_name("broken"), file.clone());
         std::fs::write(&broken, "").unwrap();
@@ -363,7 +377,8 @@ pub mod tests {
             .unwrap();
         let _ = std::fs::remove_file(&broken);
         assert_eq!(switched.unwrap_err().code, Code::GgufCorrupt);
-        assert_eq!(chat.conv, conv);
+        assert!(conv.is_some());
+        assert_eq!(chat.stored(), conv);
         stop.store(true, Ordering::Relaxed);
         assert_eq!(chat.sess.forward(&[5], false).unwrap_err().code, Code::Cancelled);
 
@@ -429,13 +444,17 @@ pub mod tests {
 
     #[test]
     fn questions_without_an_answer_are_left_out() {
-        let mut store = Store::memory().unwrap();
-        let conv = store.new_conversation("", "").unwrap();
-        let mut leaf = None;
-        for (i, role) in ["user", "user", "assistant", "user", "assistant", "user"].into_iter().enumerate() {
-            leaf = Some(store.add_message(conv, leaf, role, &i.to_string(), "", 0, 0.0).unwrap());
-        }
-        let hist = store.branch(leaf.unwrap()).unwrap();
+        let roles = ["user", "user", "assistant", "user", "assistant", "user"];
+        let message = |(i, role): (usize, &str)| StoredMessage {
+            id: i as i64,
+            parent_id: None,
+            role: role.into(),
+            content: i.to_string(),
+            reasoning: String::new(),
+            tokens: 0,
+            tokens_per_second: 0.0,
+        };
+        let hist: Vec<_> = roles.into_iter().enumerate().map(message).collect();
         let text: Vec<&str> = answered(&hist).into_iter().flatten().map(|m| m.content.as_str()).collect();
         assert_eq!(text, ["1", "2", "3", "4"]);
     }

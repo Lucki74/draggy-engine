@@ -2,7 +2,7 @@
 //! runs in a transaction, so a killed process never leaves a half-written chat.
 
 use infer_core::{Code, Error, Result};
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior, MAIN_DB};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,24 @@ pub struct StoredMessage {
     pub tokens_per_second: f64,
 }
 
+/// Where a turn goes.
+#[derive(Debug, Clone, Copy)]
+pub enum Place<'a> {
+    /// A new conversation.
+    New { title: &'a str, model: &'a str, system: &'a str },
+    /// A stored one, after the message `leaf`.
+    After { conv: i64, leaf: i64 },
+}
+
+/// A question with its answer.
+pub struct Turn<'a> {
+    pub question: &'a str,
+    pub answer: &'a str,
+    pub reasoning: &'a str,
+    pub tokens: i64,
+    pub tokens_per_second: f64,
+}
+
 /// How long to wait for another program that uses the database.
 // Tests run many at once, and on a loaded machine one commit can take seconds.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
@@ -88,6 +106,38 @@ fn switch_to_wal(db: &Connection) -> rusqlite::Result<()> {
     }
 }
 
+fn new_conversation(db: &Connection, title: &str, model: &str, system: &str) -> Result<i64> {
+    db.execute(
+        "INSERT INTO conversations (title, model, system, created, updated) VALUES (?1, ?2, ?3, ?4, ?4)",
+        params![title, model, system, now()],
+    )
+    .map_err(db_err)?;
+    Ok(db.last_insert_rowid())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_message(
+    db: &Connection,
+    conv: i64,
+    parent: Option<i64>,
+    role: &str,
+    content: &str,
+    reasoning: &str,
+    tokens: i64,
+    tps: f64,
+) -> Result<i64> {
+    let t = now();
+    db.execute(
+        "INSERT INTO messages (conversation_id, parent_id, role, content, reasoning, created, tokens, tokens_per_second)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![conv, parent, role, content, reasoning, t, tokens, tps],
+    )
+    .map_err(db_err)?;
+    let id = db.last_insert_rowid();
+    db.execute("UPDATE conversations SET updated = ?1 WHERE id = ?2", params![t, conv]).map_err(db_err)?;
+    Ok(id)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
@@ -101,12 +151,11 @@ impl Store {
         Self::from_connection(Connection::open_in_memory().map_err(db_err)?)
     }
 
-    #[cfg(test)]
-    pub fn refuse_writes(&self) {
-        self.db.execute_batch("PRAGMA query_only = ON").unwrap();
-    }
-
     fn from_connection(db: Connection) -> Result<Store> {
+        // SQLite opens a file that it can't write without a word, and only the first write would fail.
+        if db.is_readonly(MAIN_DB).map_err(db_err)? {
+            return Err(Error::new(Code::Storage, "the chat database can't be written").with_detail(db.path().unwrap_or_default()));
+        }
         db.busy_timeout(PATIENCE).map_err(db_err)?;
         switch_to_wal(&db).map_err(db_err)?;
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;").map_err(db_err)?;
@@ -139,50 +188,23 @@ impl Store {
         }
     }
 
-    pub fn new_conversation(&mut self, model: &str, system: &str) -> Result<i64> {
-        let t = now();
-        self.db
-            .execute(
-                "INSERT INTO conversations (title, model, system, created, updated) VALUES ('', ?1, ?2, ?3, ?3)",
-                params![model, system, t],
-            )
-            .map_err(db_err)?;
-        Ok(self.db.last_insert_rowid())
-    }
-
-    pub fn set_title(&mut self, id: i64, title: &str) -> Result<()> {
-        self.db.execute("UPDATE conversations SET title = ?1 WHERE id = ?2", params![title, id]).map_err(db_err)?;
-        Ok(())
-    }
-
     pub fn set_system(&mut self, id: i64, system: &str) -> Result<()> {
         self.db.execute("UPDATE conversations SET system = ?1 WHERE id = ?2", params![system, id]).map_err(db_err)?;
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_message(
-        &mut self,
-        conv: i64,
-        parent: Option<i64>,
-        role: &str,
-        content: &str,
-        reasoning: &str,
-        tokens: i64,
-        tps: f64,
-    ) -> Result<i64> {
+    /// Saves a turn, or nothing of it after an error. Returns the conversation and the messages of the question and the answer.
+    pub fn add_turn(&mut self, place: Place, turn: &Turn) -> Result<(i64, i64, i64)> {
         let tx = self.db.transaction().map_err(db_err)?;
-        let t = now();
-        tx.execute(
-            "INSERT INTO messages (conversation_id, parent_id, role, content, reasoning, created, tokens, tokens_per_second)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![conv, parent, role, content, reasoning, t, tokens, tps],
-        )
-        .map_err(db_err)?;
-        let id = tx.last_insert_rowid();
-        tx.execute("UPDATE conversations SET updated = ?1 WHERE id = ?2", params![t, conv]).map_err(db_err)?;
+        let (conv, leaf) = match place {
+            Place::New { title, model, system } => (new_conversation(&tx, title, model, system)?, None),
+            Place::After { conv, leaf } => (conv, Some(leaf)),
+        };
+        let question = add_message(&tx, conv, leaf, "user", turn.question, "", 0, 0.0)?;
+        let Turn { answer, reasoning, tokens, tokens_per_second, .. } = *turn;
+        let answer = add_message(&tx, conv, Some(question), "assistant", answer, reasoning, tokens, tokens_per_second)?;
         tx.commit().map_err(db_err)?;
-        Ok(id)
+        Ok((conv, question, answer))
     }
 
     /// Messages on the path from the root to `leaf` (follows `parent_id`), oldest first.
@@ -229,10 +251,14 @@ impl Store {
             .map_err(db_err)
     }
 
+    /// The conversations with messages, the latest first. Older versions also saved every chat in which nothing was said.
     pub fn conversations(&self) -> Result<Vec<Conversation>> {
         let mut st = self
             .db
-            .prepare("SELECT id, title, model, system, updated FROM conversations ORDER BY updated DESC, id DESC")
+            .prepare(
+                "SELECT id, title, model, system, updated FROM conversations c
+                 WHERE EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id) ORDER BY updated DESC, id DESC",
+            )
             .map_err(db_err)?;
         let rows = st
             .query_map([], |r| {
@@ -267,14 +293,15 @@ impl Store {
         Ok(())
     }
 
-    /// Conversations whose title or any message contains `q` (case-insensitive).
+    /// Conversations with messages whose title or any message contains `q` (case-insensitive).
     pub fn search(&self, q: &str) -> Result<Vec<Conversation>> {
         let pat = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let mut st = self
             .db
             .prepare(
                 "SELECT id, title, model, system, updated FROM conversations c
-                 WHERE title LIKE ?1 ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content LIKE ?1 ESCAPE '\\')
+                 WHERE EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id
+                               AND (c.title LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\'))
                  ORDER BY updated DESC",
             )
             .map_err(db_err)?;
@@ -329,6 +356,8 @@ fn row_to_msg(r: &rusqlite::Row) -> rusqlite::Result<StoredMessage> {
 mod tests {
     use super::*;
 
+    const TURN: Turn = Turn { question: "hi", answer: "hello", reasoning: "", tokens: 1, tokens_per_second: 1.0 };
+
     fn tmp(name: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("draggy-store-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
@@ -337,11 +366,11 @@ mod tests {
 
     #[test]
     fn round_trip_and_branches() {
-        let mut s = Store::memory().unwrap();
-        let c = s.new_conversation("m", "be brief").unwrap();
-        let u = s.add_message(c, None, "user", "hi", "", 0, 0.0).unwrap();
-        let a1 = s.add_message(c, Some(u), "assistant", "hello", "thinking", 5, 12.5).unwrap();
-        let a2 = s.add_message(c, Some(u), "assistant", "hey", "", 3, 10.0).unwrap();
+        let s = Store::memory().unwrap();
+        let c = new_conversation(&s.db, "", "m", "be brief").unwrap();
+        let u = add_message(&s.db, c, None, "user", "hi", "", 0, 0.0).unwrap();
+        let a1 = add_message(&s.db, c, Some(u), "assistant", "hello", "thinking", 5, 12.5).unwrap();
+        let a2 = add_message(&s.db, c, Some(u), "assistant", "hey", "", 3, 10.0).unwrap();
         assert_eq!(s.branch(a1).unwrap().iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["hi", "hello"]);
         assert_eq!(s.branch(a2).unwrap().len(), 2);
         assert_eq!(s.last_leaf(c).unwrap(), Some(a2));
@@ -355,8 +384,8 @@ mod tests {
         s.set_setting("k", "1").unwrap();
         s.set_setting("k", "2").unwrap();
         assert_eq!(s.setting("k").unwrap().as_deref(), Some("2"));
-        let c = s.new_conversation("m", "").unwrap();
-        s.add_message(c, None, "user", "x", "", 0, 0.0).unwrap();
+        let c = new_conversation(&s.db, "", "m", "").unwrap();
+        add_message(&s.db, c, None, "user", "x", "", 0, 0.0).unwrap();
         s.delete_conversation(c).unwrap();
         assert!(s.conversations().unwrap().is_empty());
         assert!(s.messages(c).unwrap().is_empty());
@@ -364,11 +393,11 @@ mod tests {
 
     #[test]
     fn search_finds_titles_and_messages() {
-        let mut s = Store::memory().unwrap();
-        let a = s.new_conversation("m", "").unwrap();
-        s.set_title(a, "Rust questions").unwrap();
-        let b = s.new_conversation("m", "").unwrap();
-        s.add_message(b, None, "user", "tell me about 100% of cats", "", 0, 0.0).unwrap();
+        let s = Store::memory().unwrap();
+        let a = new_conversation(&s.db, "Rust questions", "m", "").unwrap();
+        add_message(&s.db, a, None, "user", "hi", "", 0, 0.0).unwrap();
+        let b = new_conversation(&s.db, "", "m", "").unwrap();
+        add_message(&s.db, b, None, "user", "tell me about 100% of cats", "", 0, 0.0).unwrap();
         assert_eq!(s.search("rust").unwrap().len(), 1);
         assert_eq!(s.search("100%").unwrap()[0].id, b);
         assert!(s.search("zzz").unwrap().is_empty());
@@ -376,10 +405,10 @@ mod tests {
 
     #[test]
     fn export_includes_reasoning() {
-        let mut s = Store::memory().unwrap();
-        let c = s.new_conversation("m", "sys").unwrap();
-        let u = s.add_message(c, None, "user", "q", "", 0, 0.0).unwrap();
-        s.add_message(c, Some(u), "assistant", "a", "why", 1, 1.0).unwrap();
+        let s = Store::memory().unwrap();
+        let c = new_conversation(&s.db, "", "m", "sys").unwrap();
+        let u = add_message(&s.db, c, None, "user", "q", "", 0, 0.0).unwrap();
+        add_message(&s.db, c, Some(u), "assistant", "a", "why", 1, 1.0).unwrap();
         let md = s.export_markdown(c).unwrap();
         assert!(md.contains("## You") && md.contains("Reasoning") && md.contains("**System:** sys"));
     }
@@ -403,15 +432,15 @@ mod tests {
                     db.execute("INSERT INTO messages (conversation_id, role, content, created) VALUES (1, 'user', 'kept', 1)", []).unwrap();
                 }
             }
-            let mut s = Store::open(&path).unwrap();
+            let s = Store::open(&path).unwrap();
             assert_eq!(s.version().unwrap(), SCHEMA_VERSION);
             if from >= 1 {
                 let m = s.messages(1).unwrap();
                 assert_eq!(m[0].content, "kept");
                 assert_eq!(m[0].tokens, 0);
             }
-            let c = s.new_conversation("m", "").unwrap();
-            s.add_message(c, None, "user", "new", "", 4, 2.0).unwrap();
+            let c = new_conversation(&s.db, "", "m", "").unwrap();
+            add_message(&s.db, c, None, "user", "new", "", 4, 2.0).unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -434,7 +463,7 @@ mod tests {
                 let start = || {
                     together.wait();
                     let mut store = Store::open(&path).unwrap_or_else(|e| panic!("round {round}: {e} ({:?})", e.detail));
-                    store.new_conversation("m", "").unwrap();
+                    store.add_turn(Place::New { title: "", model: "m", system: "" }, &TURN).unwrap();
                 };
                 let all: Vec<_> = (0..STARTS).map(|_| s.spawn(start)).collect();
                 all.into_iter().for_each(|t| t.join().unwrap());
@@ -459,12 +488,67 @@ mod tests {
     /// A failed multi-statement migration rolls back and leaves the old version usable.
     #[test]
     fn failed_write_leaves_no_partial_message() {
-        let mut s = Store::memory().unwrap();
-        let c = s.new_conversation("m", "").unwrap();
+        let s = Store::memory().unwrap();
+        let c = new_conversation(&s.db, "", "m", "").unwrap();
         // a missing conversation violates the foreign key, so nothing is stored
-        assert!(s.add_message(c + 99, None, "user", "x", "", 0, 0.0).is_err());
+        assert!(add_message(&s.db, c + 99, None, "user", "x", "", 0, 0.0).is_err());
         assert!(s.messages(c + 99).unwrap().is_empty());
-        assert!(s.add_message(c, None, "user", "ok", "", 0, 0.0).is_ok());
+        assert!(add_message(&s.db, c, None, "user", "ok", "", 0, 0.0).is_ok());
+    }
+
+    /// Whatever row can't be written, the ones before it are gone too.
+    #[test]
+    fn a_turn_is_saved_whole_or_not_at_all() {
+        let mut s = Store::memory().unwrap();
+        let new = Place::New { title: "t", model: "m", system: "" };
+        let (conv, _, leaf) = s.add_turn(new, &TURN).unwrap();
+        let rows = |s: &Store| -> (i64, i64) {
+            s.db.query_row("SELECT (SELECT COUNT(*) FROM conversations), (SELECT COUNT(*) FROM messages)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+        };
+        assert_eq!(rows(&s), (1, 2));
+        s.db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON messages WHEN new.role = 'assistant' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap();
+        for place in [new, Place::After { conv, leaf }] {
+            assert_eq!(s.add_turn(place, &TURN).unwrap_err().code, Code::Storage);
+            assert_eq!(rows(&s), (1, 2), "{place:?}");
+        }
+    }
+
+    /// Older versions saved them. They stay in the file.
+    #[test]
+    fn empty_conversations_are_neither_listed_nor_found() {
+        let mut s = Store::memory().unwrap();
+        let (conv, ..) = s.add_turn(Place::New { title: "", model: "m", system: "" }, &TURN).unwrap();
+        let empty = new_conversation(&s.db, "", "m", "").unwrap();
+        s.db.execute("UPDATE conversations SET updated = updated + 9 WHERE id = ?1", [empty]).unwrap();
+        for found in [s.conversations().unwrap(), s.search("").unwrap()] {
+            assert_eq!(found.iter().map(|c| c.id).collect::<Vec<_>>(), [conv]);
+        }
+        assert_eq!(s.db.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_written_is_refused_at_once() {
+        let dir = tmp("read-only");
+        let path = dir.join("chats.db");
+        drop(Store::open(&path).unwrap());
+        let set = |read_only| {
+            let mut p = std::fs::metadata(&path).unwrap().permissions();
+            p.set_readonly(read_only);
+            std::fs::set_permissions(&path, p).unwrap();
+        };
+        set(true);
+        // An administrator can write it all the same.
+        if std::fs::OpenOptions::new().append(true).open(&path).is_err() {
+            assert_eq!(Store::open(&path).err().unwrap().code, Code::Storage);
+        }
+        set(false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Reopening a file written before a simulated kill shows only committed rows.
@@ -474,8 +558,8 @@ mod tests {
         let path = dir.join("chats.db");
         {
             let mut s = Store::open(&path).unwrap();
-            let c = s.new_conversation("m", "").unwrap();
-            s.add_message(c, None, "user", "durable", "", 0, 0.0).unwrap();
+            let c = new_conversation(&s.db, "", "m", "").unwrap();
+            add_message(&s.db, c, None, "user", "durable", "", 0, 0.0).unwrap();
             // leave a transaction open and drop the connection without committing
             let tx = s.db.transaction().unwrap();
             tx.execute("INSERT INTO messages (conversation_id, role, content, created) VALUES (1, 'user', 'lost', 1)", []).unwrap();
