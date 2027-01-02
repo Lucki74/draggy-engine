@@ -622,6 +622,242 @@ DONE:
     )
 }
 
+/// Returns PTX 7.0 (`sm_52`) source for register-resident block-skipping sparse GQA (`head_dim == 256`, `Q8_0` KV).
+/// Each 256-element head is 8 `Q8_0` blocks of 34 bytes (`u16` f16 scale + 32 `i8` quants = `272 B`/head).
+/// Grid `(n * n_head, 1, 1)`, block `(32, 1, 1)`, 0 bytes shared memory.
+pub fn ptx_gqa_sparse_d256_q8_0() -> String {
+    let load_k: String = (0..8)
+        .map(|i| {
+            let off = i * 34;
+            format!(
+                "    ld.global.u16 %h0, [%rd10+{off}];\n    cvt.f32.f16 %fd, %h0;\n    add.u64 %rd15, %rd10, {};\n    add.u64 %rd15, %rd15, %rd_lane;\n    ld.global.s8 %s0, [%rd15];\n    cvt.rn.f32.s32 %fk{i}, %s0;\n    mul.f32 %fk{i}, %fk{i}, %fd;",
+                off + 2
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let load_v: String = (0..8)
+        .map(|i| {
+            let off = i * 34;
+            format!(
+                "    ld.global.u16 %h0, [%rd11+{off}];\n    cvt.f32.f16 %fd, %h0;\n    add.u64 %rd15, %rd11, {};\n    add.u64 %rd15, %rd15, %rd_lane;\n    ld.global.s8 %s0, [%rd15];\n    cvt.rn.f32.s32 %fv{i}, %s0;\n    mul.f32 %fv{i}, %fv{i}, %fd;",
+                off + 2
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let load_q: String = (0..8)
+        .map(|i| format!("    ld.global.f32 %fq{i}, [%rd5+{}];\n    mov.f32 %fa{i}, 0f00000000;", i * 128))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dot_q: String = (0..8).map(|i| format!("    fma.rn.f32 %f5, %fq{i}, %fk{i}, %f5;")).collect::<Vec<_>>().join("\n");
+    let acc_v: String = (0..8)
+        .map(|i| format!("    mul.f32 %fa{i}, %fa{i}, %f14;\n    fma.rn.f32 %fa{i}, %fv{i}, %f15, %fa{i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let store_o: String = (0..8)
+        .map(|i| format!("    mul.f32 %fa{i}, %fa{i}, %f18;\n    st.global.f32 [%rd7+{}], %fa{i};", i * 128))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let store_og: String = (0..8)
+        .map(|i| {
+            let off = i * 128;
+            format!(
+                "    ld.global.f32 %f19, [%rd6+{off}];\n    mul.f32 %f19, %f19, 0fBFB8AA3B;\n    ex2.approx.f32 %f19, %f19;\n    add.f32 %f19, %f19, 0f3F800000;\n    div.rn.f32 %f19, 0f3F800000, %f19;\n    mul.f32 %fa{i}, %fa{i}, %f18;\n    mul.f32 %fa{i}, %fa{i}, %f19;\n    st.global.f32 [%rd7+{off}], %fa{i};"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry gqa_sparse_d256_q8_0(
+    .param .u64 pq,
+    .param .u64 pk_cache,
+    .param .u64 pv_cache,
+    .param .u64 pout,
+    .param .u32 pn_head,
+    .param .u32 pn_head_kv,
+    .param .u32 ppos0,
+    .param .u32 pn_ctx,
+    .param .f32 pattn_scale,
+    .param .u32 pgated,
+    .param .u64 pmask,
+    .param .u32 pblock,
+    .param .u32 pn_blocks
+)
+{{
+    .reg .pred %p<6>;
+    .reg .b16 %h0;
+    .reg .s32 %s0;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<16>;
+    .reg .u64 %rd_lane;
+    .reg .f32 %f<20>;
+    .reg .f32 %fd;
+    .reg .f32 %fq<8>;
+    .reg .f32 %fk<8>;
+    .reg .f32 %fv<8>;
+    .reg .f32 %fa<8>;
+
+    ld.param.u64 %rd1, [pq];
+    ld.param.u64 %rd2, [pk_cache];
+    ld.param.u64 %rd3, [pv_cache];
+    ld.param.u64 %rd4, [pout];
+    ld.param.u32 %r1, [pn_head];
+    ld.param.u32 %r2, [pn_head_kv];
+    ld.param.u32 %r4, [ppos0];
+    ld.param.u32 %r5, [pn_ctx];
+    ld.param.f32 %f1, [pattn_scale];
+    ld.param.u32 %r7, [pgated];
+    ld.param.u64 %rd12, [pmask];
+    ld.param.u32 %r14, [pblock];
+    ld.param.u32 %r15, [pn_blocks];
+
+    mov.u32 %r8, %ctaid.x;
+    mov.u32 %r9, %tid.x;
+    cvt.u64.u32 %rd_lane, %r9;
+    div.u32 %r10, %r8, %r1;
+    mul.lo.u32 %r11, %r10, %r1;
+    sub.u32 %r11, %r8, %r11;
+    add.u32 %r12, %r10, %r4;
+    setp.ge.u32 %p0, %r12, %r5;
+    @%p0 bra DONE;
+
+    div.u32 %r13, %r1, %r2;
+    div.u32 %r16, %r11, %r13;
+
+    // Query & gate pointers (stride 2*256 when gated)
+    setp.ne.u32 %p1, %r7, 0;
+    mad.lo.u32 %r18, %r10, %r1, %r11;
+    shl.b32 %r19, %r18, 1;
+    selp.u32 %r19, %r19, %r18, %p1;
+    mul.wide.u32 %rd5, %r19, 1024;
+    add.u64 %rd5, %rd1, %rd5;
+    add.u64 %rd6, %rd5, 1024;
+    mul.wide.u32 %rd13, %r9, 4;
+    add.u64 %rd5, %rd5, %rd13;
+    add.u64 %rd6, %rd6, %rd13;
+
+    // Output pointer
+    mul.wide.u32 %rd7, %r18, 1024;
+    add.u64 %rd7, %rd4, %rd7;
+    add.u64 %rd7, %rd7, %rd13;
+
+{load_q}
+
+    // Q8_0 head stride = 8 * 34 = 272 bytes; row stride = n_head_kv * 272 bytes.
+    mul.wide.u32 %rd8, %r16, 272;
+    mul.wide.u32 %rd14, %r2, 272;
+
+    add.u32 %r18, %r12, 1;
+    mov.f32 %f3, 0fFF800000;
+    mov.f32 %f4, 0f00000000;
+    mov.u32 %r19, 1;
+    mov.u32 %r20, 0;
+    setp.ne.u64 %p2, %rd12, 0;
+    setp.ne.u32 %p3, %r14, 0;
+    and.pred %p2, %p2, %p3;
+    setp.ne.u32 %p3, %r15, 0;
+    and.pred %p2, %p2, %p3;
+
+BLK_LOOP:
+    mul.lo.u32 %r21, %r20, %r14;
+    setp.ge.u32 %p3, %r21, %r18;
+    @%p3 bra POS_DONE;
+
+    @!%p2 bra BLK_ATTEND;
+    setp.ge.u32 %p3, %r20, %r15;
+    @%p3 bra BLK_ATTEND;
+    mad.lo.u32 %r22, %r10, %r15, %r20;
+    cvt.u64.u32 %rd15, %r22;
+    add.u64 %rd15, %rd12, %rd15;
+    ld.global.u8 %r22, [%rd15];
+    setp.eq.u32 %p3, %r22, 0;
+    @%p3 bra BLK_NEXT;
+
+BLK_ATTEND:
+    add.u32 %r22, %r21, %r14;
+    min.u32 %r22, %r22, %r18;
+    mov.u32 %r23, %r21;
+TOK_LOOP:
+    setp.ge.u32 %p3, %r23, %r22;
+    @%p3 bra BLK_NEXT;
+
+    mul.wide.u32 %rd9, %r23, 1;
+    mad.lo.u64 %rd10, %rd9, %rd14, %rd2;
+    add.u64 %rd10, %rd10, %rd8;
+    mad.lo.u64 %rd11, %rd9, %rd14, %rd3;
+    add.u64 %rd11, %rd11, %rd8;
+
+{load_k}
+    mov.f32 %f5, 0f00000000;
+{dot_q}
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 16, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 8, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 4, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 2, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.down.b32 %r6, %r3, 1, 31, -1;
+    mov.b32 %f6, %r6;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r3, %f5;
+    shfl.sync.idx.b32 %r6, %r3, 0, 31, -1;
+    mov.b32 %f5, %r6;
+
+    mul.f32 %f5, %f5, %f1;
+    max.f32 %f13, %f3, %f5;
+    setp.ne.u32 %p4, %r19, 0;
+    sub.f32 %f14, %f3, %f13;
+    mul.f32 %f14, %f14, 0f3FB8AA3B;
+    ex2.approx.f32 %f14, %f14;
+    selp.f32 %f14, 0f00000000, %f14, %p4;
+    sub.f32 %f15, %f5, %f13;
+    mul.f32 %f15, %f15, 0f3FB8AA3B;
+    ex2.approx.f32 %f15, %f15;
+    fma.rn.f32 %f4, %f4, %f14, %f15;
+    mov.f32 %f3, %f13;
+    mov.u32 %r19, 0;
+
+{load_v}
+{acc_v}
+    add.u32 %r23, %r23, 1;
+    bra TOK_LOOP;
+
+BLK_NEXT:
+    add.u32 %r20, %r20, 1;
+    bra BLK_LOOP;
+
+POS_DONE:
+    setp.gt.f32 %p5, %f4, 0f00000000;
+    div.rn.f32 %f18, 0f3F800000, %f4;
+    selp.f32 %f18, %f18, 0f00000000, %p5;
+    @%p1 bra STORE_GATED;
+{store_o}
+    ret;
+STORE_GATED:
+{store_og}
+DONE:
+    ret;
+}}
+"#
+    )
+}
+
 /// Compiled sparse block indexer scoring and block-pooling kernels.
 pub struct IndexerOps {
     api: Arc<GraphApi>,
@@ -630,6 +866,7 @@ pub struct IndexerOps {
     gated_q_fn: *mut c_void,
     sparse_d256_f32: *mut c_void,
     sparse_d256_f16: *mut c_void,
+    sparse_d256_q8_0: *mut c_void,
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -660,7 +897,59 @@ impl IndexerOps {
         let gated_q_fn = load(ptx_gated_q_norm_rope(), "gated_q_norm_rope")?;
         let sparse_d256_f32 = load(ptx_gqa_sparse_d256(false), "gqa_sparse_d256_f32")?;
         let sparse_d256_f16 = load(ptx_gqa_sparse_d256(true), "gqa_sparse_d256_f16")?;
-        Ok(IndexerOps { api, scores_fn, pool_fn, gated_q_fn, sparse_d256_f32, sparse_d256_f16 })
+        let sparse_d256_q8_0 = load(ptx_gqa_sparse_d256_q8_0(), "gqa_sparse_d256_q8_0")?;
+        Ok(IndexerOps { api, scores_fn, pool_fn, gated_q_fn, sparse_d256_f32, sparse_d256_f16, sparse_d256_q8_0 })
+    }
+
+    /// Launches register-resident block-skipping sparse GQA for `head_dim == 256` (`Q8_0` KV, `softcap == 0`, `window == 0`).
+    ///
+    /// # Safety
+    /// Device pointers must be valid and sized for query, `Q8_0` KV cache, `n * n_blocks` `u8` mask, and output.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_gqa_sparse_d256_q8_0(
+        &self,
+        stream: &Stream,
+        q: DevPtr,
+        k_cache: DevPtr,
+        v_cache: DevPtr,
+        out: DevPtr,
+        block_mask: DevPtr,
+        block_size: u32,
+        n_blocks: u32,
+        n_head: u32,
+        n_head_kv: u32,
+        pos0: u32,
+        n: u32,
+        n_ctx: u32,
+        attn_scale: f32,
+        gated: bool,
+    ) -> Result<(), String> {
+        let grid = n.saturating_mul(n_head);
+        if grid == 0 {
+            return Ok(());
+        }
+        let (mut qp, mut kc, mut vc, mut op, mut mp) = (q, k_cache, v_cache, out, block_mask);
+        let (mut nh, mut nhk, mut p0, mut nc, mut sc, mut gt, mut bs, mut nb) =
+            (n_head, n_head_kv, pos0, n_ctx, attn_scale, u32::from(gated), block_size, n_blocks);
+        let mut params: [*mut c_void; 13] = [
+            std::ptr::from_mut(&mut qp).cast(),
+            std::ptr::from_mut(&mut kc).cast(),
+            std::ptr::from_mut(&mut vc).cast(),
+            std::ptr::from_mut(&mut op).cast(),
+            std::ptr::from_mut(&mut nh).cast(),
+            std::ptr::from_mut(&mut nhk).cast(),
+            std::ptr::from_mut(&mut p0).cast(),
+            std::ptr::from_mut(&mut nc).cast(),
+            std::ptr::from_mut(&mut sc).cast(),
+            std::ptr::from_mut(&mut gt).cast(),
+            std::ptr::from_mut(&mut mp).cast(),
+            std::ptr::from_mut(&mut bs).cast(),
+            std::ptr::from_mut(&mut nb).cast(),
+        ];
+        if (self.api.launch)(self.sparse_d256_q8_0, grid, 1, 1, 32, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("gqa_sparse_d256_q8_0 launch failed".into());
+        }
+        Ok(())
     }
 
     /// Launches register-resident block-skipping sparse GQA for `head_dim == 256` (`softcap == 0`, `window == 0`).

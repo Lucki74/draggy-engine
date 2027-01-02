@@ -1242,6 +1242,7 @@ impl ModelHandle {
     fn build_session(&self, n_ctx: usize, f16_kv: Option<bool>, q8_kv: bool) -> Result<Box<dyn GraphSession>, String> {
         let m = &self.0;
         let default_f16 = if !m.ext_layers.is_empty() { std::env::var_os("DRAGGY_KV_F32").is_none() } else { attention::use_f16_kv() };
+        let q8_kv = q8_kv || (!m.ext_layers.is_empty() && attention::use_q8_kv());
         let (q8_ok, f16) = kv_format(m.head_dim, q8_kv, f16_kv.unwrap_or(default_f16));
         if q8_kv && !q8_ok {
             log::warn!("cuda: heads of {} values can't have a q8_0 cache, so it is f16", m.head_dim);
@@ -2332,23 +2333,49 @@ impl CudaGraphSession {
                             if let Some(kn) = k_norm {
                                 m.ops.launch_rmsnorm(&self.stream, self.k, *kn, self.k, hd as u32, m.eps, (n * m.n_head_kv) as u32)?;
                             }
-                            m.attn.launch_rope_kv_write_with(
-                                &self.stream,
-                                self.k,
-                                self.v,
-                                kc,
-                                vc,
-                                vinfo.inv_freq,
-                                m.n_head_kv as u32,
-                                hd as u32,
-                                vinfo.n_rot as u32,
-                                pos as u32,
-                                vinfo.rope_mscale,
-                                m.halves,
-                                n as u32,
-                                self.kv.n_ctx() as u32,
-                                self.kv.is_f16(),
-                            )?;
+                            if self.kv.is_q8_0() {
+                                m.ops.launch_rope(
+                                    &self.stream,
+                                    self.k,
+                                    vinfo.inv_freq,
+                                    m.n_head_kv as u32,
+                                    hd as u32,
+                                    vinfo.n_rot as u32,
+                                    pos as u32,
+                                    vinfo.rope_mscale,
+                                    m.halves,
+                                    n as u32,
+                                )?;
+                                m.attn.launch_kv_write_q8_0(
+                                    &self.stream,
+                                    self.k,
+                                    self.v,
+                                    kc,
+                                    vc,
+                                    (m.n_head_kv * hd) as u32,
+                                    pos as u32,
+                                    n as u32,
+                                    self.kv.n_ctx() as u32,
+                                )?;
+                            } else {
+                                m.attn.launch_rope_kv_write_with(
+                                    &self.stream,
+                                    self.k,
+                                    self.v,
+                                    kc,
+                                    vc,
+                                    vinfo.inv_freq,
+                                    m.n_head_kv as u32,
+                                    hd as u32,
+                                    vinfo.n_rot as u32,
+                                    pos as u32,
+                                    vinfo.rope_mscale,
+                                    m.halves,
+                                    n as u32,
+                                    self.kv.n_ctx() as u32,
+                                    self.kv.is_f16(),
+                                )?;
+                            }
                             end_lap(t_qn, &self.stream, &mut p_mx_qnorm);
                         } else {
                             if let Some(qn) = q_norm {
@@ -2480,24 +2507,44 @@ impl CudaGraphSession {
                                 end_lap(t_ix, &self.stream, &mut p_mx_idx);
                                 let t_gq = lap(is_prof, &self.stream);
                                 if m.head_dim == 256 && m.attn_softcap == 0.0 && vinfo.window == 0 {
-                                    idx_ops.launch_gqa_sparse_d256(
-                                        &self.stream,
-                                        self.q,
-                                        kc,
-                                        vc,
-                                        self.attn_out,
-                                        self.q8,
-                                        idx.block as u32,
-                                        n_blocks as u32,
-                                        m.n_head as u32,
-                                        m.n_head_kv as u32,
-                                        pos as u32,
-                                        n as u32,
-                                        self.kv.n_ctx() as u32,
-                                        m.attn_scale,
-                                        *gated,
-                                        self.kv.is_f16(),
-                                    )?;
+                                    if self.kv.is_q8_0() {
+                                        idx_ops.launch_gqa_sparse_d256_q8_0(
+                                            &self.stream,
+                                            self.q,
+                                            kc,
+                                            vc,
+                                            self.attn_out,
+                                            self.q8,
+                                            idx.block as u32,
+                                            n_blocks as u32,
+                                            m.n_head as u32,
+                                            m.n_head_kv as u32,
+                                            pos as u32,
+                                            n as u32,
+                                            self.kv.n_ctx() as u32,
+                                            m.attn_scale,
+                                            *gated,
+                                        )?;
+                                    } else {
+                                        idx_ops.launch_gqa_sparse_d256(
+                                            &self.stream,
+                                            self.q,
+                                            kc,
+                                            vc,
+                                            self.attn_out,
+                                            self.q8,
+                                            idx.block as u32,
+                                            n_blocks as u32,
+                                            m.n_head as u32,
+                                            m.n_head_kv as u32,
+                                            pos as u32,
+                                            n as u32,
+                                            self.kv.n_ctx() as u32,
+                                            m.attn_scale,
+                                            *gated,
+                                            self.kv.is_f16(),
+                                        )?;
+                                    }
                                 } else {
                                     m.attn.launch_gqa_sparse_with(
                                         &self.stream,
@@ -2518,24 +2565,44 @@ impl CudaGraphSession {
                                 let t_gq = lap(is_prof, &self.stream);
                                 if m.head_dim == 256 && m.attn_softcap == 0.0 && vinfo.window == 0 {
                                     // `block_mask = 0` disables masking; pass `block_size = 16` so block loop advances.
-                                    idx_ops.launch_gqa_sparse_d256(
-                                        &self.stream,
-                                        self.q,
-                                        kc,
-                                        vc,
-                                        self.attn_out,
-                                        0,
-                                        16,
-                                        0,
-                                        m.n_head as u32,
-                                        m.n_head_kv as u32,
-                                        pos as u32,
-                                        n as u32,
-                                        self.kv.n_ctx() as u32,
-                                        m.attn_scale,
-                                        *gated,
-                                        self.kv.is_f16(),
-                                    )?;
+                                    if self.kv.is_q8_0() {
+                                        idx_ops.launch_gqa_sparse_d256_q8_0(
+                                            &self.stream,
+                                            self.q,
+                                            kc,
+                                            vc,
+                                            self.attn_out,
+                                            0,
+                                            16,
+                                            0,
+                                            m.n_head as u32,
+                                            m.n_head_kv as u32,
+                                            pos as u32,
+                                            n as u32,
+                                            self.kv.n_ctx() as u32,
+                                            m.attn_scale,
+                                            *gated,
+                                        )?;
+                                    } else {
+                                        idx_ops.launch_gqa_sparse_d256(
+                                            &self.stream,
+                                            self.q,
+                                            kc,
+                                            vc,
+                                            self.attn_out,
+                                            0,
+                                            16,
+                                            0,
+                                            m.n_head as u32,
+                                            m.n_head_kv as u32,
+                                            pos as u32,
+                                            n as u32,
+                                            self.kv.n_ctx() as u32,
+                                            m.attn_scale,
+                                            *gated,
+                                            self.kv.is_f16(),
+                                        )?;
+                                    }
                                 } else {
                                     m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
                                 }
