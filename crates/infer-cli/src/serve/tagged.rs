@@ -1,7 +1,7 @@
 //! The arguments of a call in the formats where each one has a name and texts around it.
 
 use super::format::Tags;
-use infer_core::schema::{literal, Allowance, Rules, Types};
+use infer_core::schema::{in_set, literal, Allowance, Rules, Types};
 use infer_core::{Code, Error, Result};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -11,17 +11,6 @@ use std::str::Chars;
 /// Qwen does not always keep the order of the schema. Up to this many parameters may come in any order and only once, which
 /// takes a rule for each set of them.
 const ANY_ORDER: usize = 6;
-
-/// A character in a set of them.
-fn in_set(c: char) -> String {
-    match c {
-        '\n' => "\\n".into(),
-        '\r' => "\\r".into(),
-        '\t' => "\\t".into(),
-        '\\' | ']' | '[' | '-' | '^' => format!("\\{c}"),
-        c => c.into(),
-    }
-}
 
 /// The rule `name`: any text up to and with `tag`.
 pub fn until(name: &str, tag: &str) -> String {
@@ -146,6 +135,7 @@ pub fn arguments(schema: &Value, prefix: &str, tags: &Tags, left: &mut Allowance
         return Ok((format!("{prefix}s0"), out + &rules.finish()));
     }
     // With too many parameters, only the number of the optional ones is limited, so that a model cannot repeat one for ever.
+    // The reader leaves out one that comes again.
     let mut between = "";
     let others_rule = format!("{prefix}others");
     if must + others.len() <= ANY_ORDER {

@@ -407,7 +407,9 @@ fn derived(render: Render, ends: &[&str], header: Option<Header>) -> Option<Form
             text = text.find(end).map_or(text, |i| &text[..i]);
         }
         let text = text.strip_suffix(tail).filter(|_| !tail.is_empty()).unwrap_or(text);
-        Some(IDS.iter().fold(text.trim_start().to_string(), |text, id| text.replace(id, &ID.to_string())))
+        let text = IDS.iter().fold(text.trim_start().to_string(), |text, id| text.replace(id, &ID.to_string()));
+        // Command R7B's template numbers all calls of a chat instead, so this reply can begin with any number.
+        Some(["0", "1"].iter().fold(text, |text, n| text.replace(&format!("_id\": \"{n}\""), &format!("_id\": \"{ID}\""))))
     };
     let one = reply(&one)?;
     let (before, rest) = around(&one, TOOLS[0])?;
@@ -802,6 +804,22 @@ pub mod tests {
         }
         assert!(fits(&Split::inside(marks), &format!("I look.<|END_THINKING|>{call}")));
         assert!(!fits(&Split::maybe(marks), &format!("I look.{call}")));
+        // The numbers of the calls go on through the whole chat.
+        for first in [0, 7] {
+            let one = |n: i32| format!("\n    {{\"tool_call_id\": \"{n}\", \"tool_name\": \"edit\", \"parameters\": {{\"n\": {n}}}}}");
+            let reply = format!("<|START_ACTION|>[{}\n]<|END_ACTION|>", [first, first + 1, first + 2].map(one).join(","));
+            let grammar = format.grammar(&tools, Choice::Auto, true, &Split::off(), &Meter::default()).unwrap();
+            let mut m = Matcher::new(grammar).unwrap();
+            assert!(m.advance(&reply.as_bytes()[format.open.len()..]).unwrap() && m.may_end(), "{reply}");
+            let mut reader = Reader::new(Arc::new(format.clone()), &tools);
+            let read: Vec<Out> = reply.chars().flat_map(|c| reader.push(&c.to_string())).collect();
+            let text = |out: &Out| if let Out::Arguments(more) = out { more.clone() } else { String::new() };
+            assert_eq!(read.iter().filter(|out| matches!(out, Out::Call(name) if name == "edit")).count(), 3);
+            assert_eq!(
+                read.iter().map(text).collect::<String>(),
+                [first, first + 1, first + 2].map(|n| format!("{{\"n\": {n}}}")).concat()
+            );
+        }
     }
 
     #[test]
