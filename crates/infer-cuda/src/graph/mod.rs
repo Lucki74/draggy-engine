@@ -1544,6 +1544,10 @@ impl ModelHandle {
                 cold_counts: std::collections::HashMap::new(),
                 static_seeded: false,
                 static_full_layers: 0,
+                lfu_mode: std::env::var_os("DRAGGY_CUDA_STATIC_MOE").is_none(),
+                lfu_seeded: false,
+                lfu_freq: vec![0u32; m.ext_layers.len() * max_ne],
+                lfu_ne: max_ne,
                 prof,
                 pinned_pos,
                 pinned_in,
@@ -1698,6 +1702,10 @@ struct CudaGraphSession {
     cold_counts: std::collections::HashMap<moe_cache::ExpertKey, u16>,
     static_seeded: bool,
     static_full_layers: usize,
+    lfu_mode: bool,
+    lfu_seeded: bool,
+    lfu_freq: Vec<u32>,
+    lfu_ne: usize,
     prof: Option<Qwen4Prof>,
     pinned_pos: Option<PinnedBuf<u32>>,
     pinned_in: Option<PinnedBuf<f32>>,
@@ -2680,6 +2688,12 @@ impl CudaGraphSession {
                                 moe.n_group,
                                 moe.group_used,
                             );
+                            if self.lfu_mode && ne <= self.lfu_ne {
+                                for &(e, _) in &picked {
+                                    let idx = li * self.lfu_ne + e as usize;
+                                    self.lfu_freq[idx] = self.lfu_freq[idx].saturating_add(1);
+                                }
+                            }
                             let ids: Vec<u16> = picked.iter().map(|&(e, _)| e).collect();
                             let (hits, misses) = cache.partition(li as u16, &ids);
                             p_hits += hits.len() as u64;
@@ -2915,11 +2929,32 @@ impl CudaGraphSession {
                                     } else {
                                         self.stream.htod_async(self.proj, f32_bytes(&cold_scratch.sum))?;
                                     }
-                                    // Dynamic 2Q promotion is opt-in (`DRAGGY_CUDA_DYNAMIC_PROMOTE=1`) because static
-                                    // full-layer placement keeps layers `0..K` 100% resident with zero PCIe thrash.
-                                    if std::env::var_os("DRAGGY_CUDA_DYNAMIC_PROMOTE").is_some()
-                                        && std::env::var_os("DRAGGY_CUDA_NO_DYNAMIC_PROMOTE").is_none()
-                                    {
+                                    // Non-blocking LFU decode-time promotion is opt-in (`DRAGGY_CUDA_LFU_PROMOTE=1`)
+                                    // to avoid PCIe/memcpy thrashing during `tg`; the global top-`max_slots` warm-seed
+                                    // after `pp` already captures ~86% hit rate with zero decode-time copy overhead.
+                                    let legacy_dyn = std::env::var_os("DRAGGY_CUDA_DYNAMIC_PROMOTE").is_some()
+                                        && std::env::var_os("DRAGGY_CUDA_NO_DYNAMIC_PROMOTE").is_none();
+                                    let lfu_promote = std::env::var_os("DRAGGY_CUDA_LFU_PROMOTE").is_some();
+                                    if lfu_promote && self.lfu_mode && self.lfu_seeded && moe.n_expert <= self.lfu_ne {
+                                        let t_pr = lap(is_prof, &self.stream);
+                                        let mut prom_buf = Vec::new();
+                                        let min_freq = cache.min_resident_freq().map_or(0, |(_, f)| f);
+                                        for &(expert, _) in &miss_pairs {
+                                            let key = moe_cache::ExpertKey::new(li as u16, expert);
+                                            let mf = self.lfu_freq[li * self.lfu_ne + expert as usize];
+                                            if mf > min_freq
+                                                && qwen4::read_expert_bundle(desc, &mut cold_handles, expert, &moe.layout, &mut prom_buf)
+                                                    .is_ok()
+                                            {
+                                                if let Ok(Some(_)) = cache.try_promote_async(key, &prom_buf) {
+                                                    cache.set_freq(key, mf);
+                                                    p_promotes += 1;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        end_lap(t_pr, &self.stream, &mut p_prom);
+                                    } else if legacy_dyn {
                                         let min_seen: u16 =
                                             std::env::var("DRAGGY_CUDA_PROMOTE_HITS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
                                         let t_pr = lap(is_prof, &self.stream);
@@ -3187,6 +3222,34 @@ impl CudaGraphSession {
                         }
                     }
                     let t_cb = lap(is_prof, &self.stream);
+                    // When LFU warm-seeding is active and hasn't seeded yet, record `pp` router frequencies
+                    // across all 40 layers so decode begins with the global top-`max_slots` hot experts in VRAM.
+                    if self.lfu_mode && !self.lfu_seeded && n > 1 && self.moe_cache.is_some() {
+                        if let Some(moe) = l.moe.as_ref().filter(|mo| mo.n_expert <= self.lfu_ne) {
+                            let ne = moe.n_expert;
+                            self.mm_ext(moe.router.ty, moe.router.ptr, ffn_norm, self.gate, moe.router.rows, moe.router.cols, n)?;
+                            router_host.resize(n * ne, 0.0);
+                            self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
+                            stream_sync_poll(&self.stream, self.use_polling, self.done_event.as_ref())?;
+                            for t in 0..n {
+                                let picked = qwen4::select_top_k_experts(
+                                    &router_host[t * ne..(t + 1) * ne],
+                                    ne,
+                                    moe.n_expert_used,
+                                    moe.sigmoid,
+                                    moe.bias_host.as_deref(),
+                                    moe.norm_w,
+                                    moe.scale,
+                                    moe.n_group,
+                                    moe.group_used,
+                                );
+                                for (e, _) in picked {
+                                    let idx = li * self.lfu_ne + e as usize;
+                                    self.lfu_freq[idx] = self.lfu_freq[idx].saturating_add(1);
+                                }
+                            }
+                        }
+                    }
                     self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
                     self.stream.sync()?;
                     exp_host.fill(0.0);
@@ -3258,6 +3321,68 @@ impl CudaGraphSession {
             ph.hits += p_hits;
             ph.misses += p_misses;
             ph.promotes += p_promotes;
+        }
+        if self.lfu_mode && !self.lfu_seeded && n > 1 && !host_experts.is_empty() {
+            if let Some(cache) = self.moe_cache.as_mut() {
+                let max_slots = cache.table().max_slots();
+                let mut ranked: Vec<(u32, usize, u16)> = Vec::new();
+                for (li, l) in m.ext_layers.iter().enumerate() {
+                    let (Some(moe), Some(_)) = (&l.moe, host_experts.get(li).and_then(Option::as_ref)) else {
+                        continue;
+                    };
+                    if moe.n_expert > self.lfu_ne {
+                        continue;
+                    }
+                    for e in 0..moe.n_expert {
+                        let f = self.lfu_freq[li * self.lfu_ne + e];
+                        if f > 0 {
+                            ranked.push((f, li, e as u16));
+                        }
+                    }
+                }
+                if !ranked.is_empty() {
+                    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+                    ranked.truncate(max_slots);
+                    let mut target = std::collections::HashSet::with_capacity(ranked.len());
+                    for &(_, li, e) in &ranked {
+                        target.insert(moe_cache::ExpertKey::new(li as u16, e));
+                    }
+                    for key in cache.resident_keys() {
+                        if target.contains(&key) {
+                            let f = self.lfu_freq[key.layer as usize * self.lfu_ne + key.expert as usize];
+                            cache.set_freq(key, f.max(1));
+                        } else {
+                            cache.set_freq(key, 0);
+                        }
+                    }
+                    let mut prom_buf = Vec::new();
+                    let mut uploaded = 0usize;
+                    let mut kept = 0usize;
+                    for &(f, li, e) in &ranked {
+                        let key = moe_cache::ExpertKey::new(li as u16, e);
+                        if cache.table().get_readonly(key).is_some() {
+                            kept += 1;
+                            continue;
+                        }
+                        if let (Some(moe), Some(desc)) = (&m.ext_layers[li].moe, host_experts.get(li).and_then(Option::as_ref)) {
+                            if qwen4::read_expert_bundle(desc, &mut cold_handles, e, &moe.layout, &mut prom_buf).is_ok()
+                                && cache.promote_async(key, &prom_buf).ok().flatten().is_some()
+                            {
+                                cache.set_freq(key, f.max(1));
+                                uploaded += 1;
+                            }
+                        }
+                    }
+                    if uploaded > 0 {
+                        let _ = cache.finish_promotions();
+                    }
+                    self.static_full_layers = 0;
+                    self.lfu_seeded = true;
+                    if is_prof {
+                        eprintln!("[qwen4-prof] lfu_reseed: target={} kept={kept} uploaded={uploaded}", ranked.len());
+                    }
+                }
+            }
         }
         if n == 1 && !is_prof {
             self.delta_leg_warmed = true;
