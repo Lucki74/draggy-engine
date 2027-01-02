@@ -2438,7 +2438,8 @@ impl CudaGraphSession {
                         self.mm_ext(lin.beta.ty, lin.beta.ptr, cur_norm, self.k, lin.beta.rows, lin.beta.cols, n)?;
                         self.mm_ext(lin.alpha.ty, lin.alpha.ptr, cur_norm, self.v, lin.alpha.rows, lin.alpha.cols, n)?;
                         let conv_mem = ds.conv_mem.as_ref().map_or(0, |(_, p)| *p);
-                        let verify_snaps = self.mtp_state.as_ref().is_some_and(|ms| ms.verify_snaps && n > 1 && n <= 1 + ms.delta_snaps.len());
+                        let verify_snaps =
+                            self.mtp_state.as_ref().is_some_and(|ms| ms.verify_snaps && n > 1 && n <= 1 + ms.delta_snaps.len());
                         if verify_snaps {
                             let scale = 1.0 / (hd as f32).sqrt();
                             for t in 0..n {
@@ -2490,36 +2491,36 @@ impl CudaGraphSession {
                                 }
                             }
                         } else {
-                        dn.launch_conv(
-                            &self.stream,
-                            conv_mem,
-                            self.q,
-                            lin.conv,
-                            self.attn_out,
-                            n as u32,
-                            lin.shape.kernel as u32,
-                            ch as u32,
-                            qk_ch as u32,
-                            m.eps,
-                        )?;
-                        if conv_mem != 0 {
-                            dn.launch_keep(&self.stream, conv_mem, self.q, conv_mem, lin.shape.kernel as u32, ch as u32, n as u32)?;
-                        }
-                        let scale = 1.0 / (hd as f32).sqrt();
-                        dn.launch_net(
-                            &self.stream,
-                            self.attn_out,
-                            self.v,
-                            self.k,
-                            lin.decay,
-                            ds.state_ptr,
-                            ds.state_ptr,
-                            self.up,
-                            vh as u32,
-                            kh as u32,
-                            n as u32,
-                            scale,
-                        )?;
+                            dn.launch_conv(
+                                &self.stream,
+                                conv_mem,
+                                self.q,
+                                lin.conv,
+                                self.attn_out,
+                                n as u32,
+                                lin.shape.kernel as u32,
+                                ch as u32,
+                                qk_ch as u32,
+                                m.eps,
+                            )?;
+                            if conv_mem != 0 {
+                                dn.launch_keep(&self.stream, conv_mem, self.q, conv_mem, lin.shape.kernel as u32, ch as u32, n as u32)?;
+                            }
+                            let scale = 1.0 / (hd as f32).sqrt();
+                            dn.launch_net(
+                                &self.stream,
+                                self.attn_out,
+                                self.v,
+                                self.k,
+                                lin.decay,
+                                ds.state_ptr,
+                                ds.state_ptr,
+                                self.up,
+                                vh as u32,
+                                kh as u32,
+                                n as u32,
+                                scale,
+                            )?;
                         }
                         dn.launch_gate(&self.stream, self.up, lin.norm, self.gate, vh as u32, n as u32, 0, m.eps, lin.sigmoid_gate)?;
                         self.mm_ext(lin.out.ty, lin.out.ptr, self.gate, self.proj, lin.out.rows, lin.out.cols, n)?;
