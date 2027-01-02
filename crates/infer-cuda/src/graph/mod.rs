@@ -2055,7 +2055,12 @@ impl CudaGraphSession {
         let mut batch_cold_scratch = qwen4::BatchColdScratch::default();
         let mut picked_per_tok: Vec<Vec<(u16, f32)>> = Vec::new();
         let mut gpu_vec = Vec::<f32>::new();
+        let mut prom_buf = Vec::<u8>::new();
         let mut cold_handles = Handles::default();
+        let mut prom_this_tok = 0usize;
+        let max_prom_tok: usize = std::env::var("DRAGGY_CUDA_LFU_MAX_PROM").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+        let lfu_hysteresis: u32 = std::env::var("DRAGGY_CUDA_LFU_HYST").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+        let lfu_promote = std::env::var_os("DRAGGY_CUDA_NO_LFU_PROMOTE").is_none();
         let mut out_norm_src = self.norm;
         let is_prof = self.prof.is_some();
         let mut p_hyper = 0.0f64;
@@ -2929,27 +2934,39 @@ impl CudaGraphSession {
                                     } else {
                                         self.stream.htod_async(self.proj, f32_bytes(&cold_scratch.sum))?;
                                     }
-                                    // Non-blocking LFU decode-time promotion is opt-in (`DRAGGY_CUDA_LFU_PROMOTE=1`)
-                                    // to avoid PCIe/memcpy thrashing during `tg`; the global top-`max_slots` warm-seed
-                                    // after `pp` already captures ~86% hit rate with zero decode-time copy overhead.
+                                    // Non-blocking LFU promotion (opt-out via `DRAGGY_CUDA_NO_LFU_PROMOTE=1`):
+                                    // check `copy_stream` readiness FIRST (zero memcpy when DMA is busy),
+                                    // require hysteresis (`miss_freq >= min_freq + hyst`), and cap per token.
                                     let legacy_dyn = std::env::var_os("DRAGGY_CUDA_DYNAMIC_PROMOTE").is_some()
                                         && std::env::var_os("DRAGGY_CUDA_NO_DYNAMIC_PROMOTE").is_none();
-                                    let lfu_promote = std::env::var_os("DRAGGY_CUDA_LFU_PROMOTE").is_some();
-                                    if lfu_promote && self.lfu_mode && self.lfu_seeded && moe.n_expert <= self.lfu_ne {
+                                    if lfu_promote
+                                        && prom_this_tok < max_prom_tok
+                                        && self.lfu_mode
+                                        && self.lfu_seeded
+                                        && moe.n_expert <= self.lfu_ne
+                                    {
                                         let t_pr = lap(is_prof, &self.stream);
-                                        let mut prom_buf = Vec::new();
-                                        let min_freq = cache.min_resident_freq().map_or(0, |(_, f)| f);
-                                        for &(expert, _) in &miss_pairs {
-                                            let key = moe_cache::ExpertKey::new(li as u16, expert);
-                                            let mf = self.lfu_freq[li * self.lfu_ne + expert as usize];
-                                            if mf > min_freq
-                                                && qwen4::read_expert_bundle(desc, &mut cold_handles, expert, &moe.layout, &mut prom_buf)
+                                        if cache.is_copy_ready() {
+                                            let min_freq = cache.min_resident_freq().map_or(0, |(_, f)| f);
+                                            for &(expert, _) in &miss_pairs {
+                                                let key = moe_cache::ExpertKey::new(li as u16, expert);
+                                                let mf = self.lfu_freq[li * self.lfu_ne + expert as usize];
+                                                if mf >= min_freq.saturating_add(lfu_hysteresis)
+                                                    && qwen4::read_expert_bundle(
+                                                        desc,
+                                                        &mut cold_handles,
+                                                        expert,
+                                                        &moe.layout,
+                                                        &mut prom_buf,
+                                                    )
                                                     .is_ok()
-                                            {
-                                                if let Ok(Some(_)) = cache.try_promote_async(key, &prom_buf) {
-                                                    cache.set_freq(key, mf);
-                                                    p_promotes += 1;
-                                                    break;
+                                                {
+                                                    if let Ok(Some(_)) = cache.try_promote_async(key, &prom_buf) {
+                                                        cache.set_freq(key, mf);
+                                                        p_promotes += 1;
+                                                        prom_this_tok += 1;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }

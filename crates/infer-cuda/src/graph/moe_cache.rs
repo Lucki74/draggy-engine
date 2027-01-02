@@ -300,6 +300,23 @@ impl MoeExpertCache {
         self.table.partition(self.base_ptr, layer, experts)
     }
 
+    /// Returns `true` when `copy_stream` has no in-flight DMA promotion (non-blocking).
+    /// Marks previously in-flight slots ready if their event has completed.
+    ///
+    /// # Safety
+    /// The CUDA context passed to [`Self::new`] must be current on the calling thread.
+    pub unsafe fn is_copy_ready(&mut self) -> bool {
+        if let Some(ev) = self.copy_event.as_ref() {
+            if self.table.slots.iter().any(|s| s.is_some_and(|m| m.in_flight)) {
+                if !ev.is_ready() {
+                    return false;
+                }
+                self.table.mark_all_ready();
+            }
+        }
+        true
+    }
+
     /// Attempts to queue an asynchronous promotion without blocking if a previous DMA is still in flight.
     /// Returns `Ok(None)` when the single staging buffer is busy or the cache has no evictable slot.
     ///
