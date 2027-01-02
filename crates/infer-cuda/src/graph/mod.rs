@@ -1576,6 +1576,8 @@ impl ModelHandle {
                 gate,
                 up,
                 ffn_mid,
+                ffn_mid_bytes: scratch[9],
+                gqa_split_k: std::env::var("DRAGGY_GQA_SPLIT_K").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(4).clamp(1, 8),
                 logits,
                 q8,
                 q8_bytes: scratch[11],
@@ -1737,6 +1739,8 @@ struct CudaGraphSession {
     gate: DevPtr,
     up: DevPtr,
     ffn_mid: DevPtr,
+    ffn_mid_bytes: usize,
+    gqa_split_k: u32,
     logits: DevPtr,
     q8: DevPtr,
     q8_bytes: usize,
@@ -2511,12 +2515,10 @@ impl CudaGraphSession {
                                 let t_gq = lap(is_prof, &self.stream);
                                 if m.head_dim == 256 && m.attn_softcap == 0.0 && vinfo.window == 0 {
                                     if self.kv.is_q8_0() {
-                                        let split_k: u32 = std::env::var("DRAGGY_GQA_SPLIT_K")
-                                            .ok()
-                                            .and_then(|s| s.parse().ok())
-                                            .unwrap_or(4)
-                                            .min(n_blocks.max(1) as u32);
-                                        if n == 1 && split_k > 1 && idx_ops.has_q8_0_splitk() {
+                                        let split_k = self.gqa_split_k.min(n_blocks.max(1) as u32);
+                                        let split_bytes = (split_k as usize).checked_mul(m.n_head).and_then(|v| v.checked_mul(258 * 4));
+                                        let fits = split_bytes.is_some_and(|b| b <= self.ffn_mid_bytes);
+                                        if n == 1 && split_k > 1 && fits && idx_ops.has_q8_0_splitk() {
                                             idx_ops.launch_gqa_sparse_d256_q8_0_splitk(
                                                 &self.stream,
                                                 self.q,
