@@ -172,35 +172,69 @@ class PipelineResult:
         }
 
 
-FORBIDDEN_EXACT_PATHS = frozenset({"PLAN.md", "Cargo.lock"})
-FORBIDDEN_PREFIXES = (".github/", ".git/")
+FORBIDDEN_EXACT_PATHS = frozenset({"PLAN.md", "Cargo.lock", "Cargo.toml", "build.rs"})
+FORBIDDEN_PREFIXES = (".github/", ".git/", ".cargo/", "scripts/")
 SECRET_NAME_RE = re.compile(r"(^\.env($|\.)|secret|credential|\.pem$|\.key$)", re.IGNORECASE)
+ALLOWED_PATCH_PATH_RE = re.compile(r"^crates/[A-Za-z0-9_-]+/src/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.rs$")
+FORBIDDEN_PATCH_HEADER_RE = re.compile(
+    r"^(?:GIT binary patch|Binary files |rename (?:from|to) |copy (?:from|to) |"
+    r"(?:new file |deleted file |old |new )?mode .*(?:120000|100755))",
+    re.MULTILINE,
+)
+
+
+def _has_unsafe_header_chars(line: str) -> bool:
+    return any(ch in ('"', "\t") or ord(ch) < 32 or ord(ch) >= 127 for ch in line)
 
 
 def extract_patch_paths(patch: str) -> list[str]:
-    """Return unique target paths referenced in a unified git diff."""
+    """Return unique target paths referenced in a unified git diff (strict parse)."""
+    ok, paths, reason = validate_patch_content(patch)
+    if not ok:
+        raise ValueError(reason)
+    return paths
+
+
+def validate_patch_content(patch: str) -> tuple[bool, list[str], str]:
+    """Strictly validate diff headers, modes, and allowlisted paths."""
+    if FORBIDDEN_PATCH_HEADER_RE.search(patch):
+        return False, [], "forbidden binary, rename, copy, symlink, or executable header"
     paths: list[str] = []
     seen: set[str] = set()
     for line in patch.splitlines():
         if line.startswith("diff --git "):
-            parts = line.split()
-            if len(parts) >= 4:
-                for tok in (parts[2], parts[3]):
-                    norm = tok[2:] if tok.startswith(("a/", "b/")) else tok
-                    if norm and norm != "/dev/null" and norm not in seen:
-                        seen.add(norm)
-                        paths.append(norm)
+            if _has_unsafe_header_chars(line):
+                return False, [], f"unsafe characters in diff header: {line[:80]}"
+            parts = line.split(" ")
+            if len(parts) != 4 or not parts[2].startswith("a/") or not parts[3].startswith("b/"):
+                return False, [], f"malformed diff --git header: {line[:80]}"
+            for tok in (parts[2][2:], parts[3][2:]):
+                if not tok:
+                    return False, [], f"empty path in diff --git header: {line[:80]}"
+                if tok not in seen:
+                    seen.add(tok)
+                    paths.append(tok)
         elif line.startswith(("--- ", "+++ ")):
-            tok = line[4:].split("\t", 1)[0].strip()
-            norm = tok[2:] if tok.startswith(("a/", "b/")) else tok
-            if norm and norm != "/dev/null" and norm not in seen:
+            if _has_unsafe_header_chars(line):
+                return False, [], f"unsafe characters in file header: {line[:80]}"
+            tok = line[4:]
+            if tok == "/dev/null":
+                continue
+            prefix = "a/" if line.startswith("--- ") else "b/"
+            if not tok.startswith(prefix) or len(tok) <= 2:
+                return False, [], f"malformed file header: {line[:80]}"
+            norm = tok[2:]
+            if norm not in seen:
                 seen.add(norm)
                 paths.append(norm)
-    return paths
+    ok, reason = validate_patch_paths(paths)
+    if not ok:
+        return False, [], reason
+    return True, paths, ""
 
 
 def validate_patch_paths(paths: Iterable[str]) -> tuple[bool, str]:
-    """Reject empty, escaping, workflow, lockfile, PLAN.md, or secret-like paths."""
+    """Strict allowlist: only `crates/<crate>/src/.../*.rs` (no build.rs/Cargo.toml/workflows/etc.)."""
     plist = list(paths)
     if not plist:
         return False, "no valid diff paths found"
@@ -212,10 +246,12 @@ def validate_patch_paths(paths: Iterable[str]) -> tuple[bool, str]:
             return False, f"disallowed relative path segment: {raw}"
         if any(raw.startswith(pref) for pref in FORBIDDEN_PREFIXES):
             return False, f"forbidden directory: {raw}"
-        if raw in FORBIDDEN_EXACT_PATHS:
+        if parts[-1] in FORBIDDEN_EXACT_PATHS or raw in FORBIDDEN_EXACT_PATHS:
             return False, f"forbidden file: {raw}"
         if SECRET_NAME_RE.search(parts[-1]) or SECRET_NAME_RE.search(raw):
             return False, f"secret-like path rejected: {raw}"
+        if not ALLOWED_PATCH_PATH_RE.fullmatch(raw):
+            return False, f"path outside crates/<crate>/src/**/*.rs allowlist: {raw}"
     return True, ""
 
 
@@ -272,8 +308,7 @@ def apply_check_and_open_draft_pr(
     if result.review_verdict == "FIX":
         return False, "skipped (reviewer did not pass)"
 
-    paths = extract_patch_paths(patch)
-    ok, reason = validate_patch_paths(paths)
+    ok, paths, reason = validate_patch_content(patch)
     if not ok:
         return False, f"patch rejected: {reason}"
 
@@ -289,6 +324,9 @@ def apply_check_and_open_draft_pr(
     instant = datetime.now(timezone.utc) if now_utc is None else now_utc
     short_hash = hashlib.sha256(patch.encode("utf-8")).hexdigest()[:8]
     branch = f"llama-sync/{instant.strftime('%Y-%m-%d')}-{short_hash}"
+
+    created_paths = [p for p in paths if not (repo_root / p).exists()]
+    existing_paths = [p for p in paths if (repo_root / p).exists()]
 
     checkout = runner(
         ["git", "-C", str(repo_root), "checkout", "-b", branch],
@@ -310,7 +348,12 @@ def apply_check_and_open_draft_pr(
     cmd = check_cmd if check_cmd is not None else ["cargo", "check", "--workspace"]
     check = runner(cmd, cwd=str(repo_root), text=True, capture_output=True)
     if check.returncode != 0:
-        runner(["git", "-C", str(repo_root), "checkout", "--", "."], text=True, capture_output=True)
+        if existing_paths:
+            runner(["git", "-C", str(repo_root), "checkout", "--", *existing_paths], text=True, capture_output=True)
+        for rel in created_paths:
+            target = repo_root / rel
+            if target.is_file() or target.is_symlink():
+                target.unlink(missing_ok=True)
         return False, f"check failed ({' '.join(cmd)}): rc={check.returncode}"
 
     title = sanitize_pr_title(result.pr_title)

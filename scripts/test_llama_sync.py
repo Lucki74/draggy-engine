@@ -193,8 +193,14 @@ class LlamaSyncTests(unittest.TestCase):
             [".github/workflows/ci.yml"],
             [".github/CODEOWNERS"],
             [".git/config"],
+            [".cargo/config.toml"],
             ["PLAN.md"],
             ["Cargo.lock"],
+            ["Cargo.toml"],
+            ["crates/infer-core/Cargo.toml"],
+            ["crates/infer-core/build.rs"],
+            ["crates/infer-core/src/build.rs"],
+            ["scripts/llama-sync.py"],
             [".env"],
             [".env.local"],
             ["keys/server.pem"],
@@ -203,8 +209,34 @@ class LlamaSyncTests(unittest.TestCase):
         for paths in bad:
             ok, _reason = llama_sync.validate_patch_paths(paths)
             self.assertFalse(ok, f"expected rejection for {paths}")
-        ok, reason = llama_sync.validate_patch_paths(["crates/infer-core/src/model.rs"])
+        ok, reason = llama_sync.validate_patch_paths(["crates/infer-core/src/tokenizer.rs"])
         self.assertTrue(ok, reason)
+
+    def test_validate_patch_content_blocks_header_bypasses(self) -> None:
+        bypasses = [
+            'diff --git "a/.github/workflows/ci.yml" "b/.github/workflows/ci.yml"\n',
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\nnew file mode 120000\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\nnew file mode 100755\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\nGIT binary patch\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\nrename from a\nrename to b\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\ncopy from a\ncopy to b\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\n--- a/crates/infer-core/src/a.rs\t2027-01-01\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\n--- a/crates/infer-core/build.rs\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\n+++ b/crates/infer-core/Cargo.toml\n",
+            "diff --git a/crates/infer-core/src/a.rs b/crates/infer-core/src/a.rs\n+++ b/.cargo/config.toml\n",
+        ]
+        for patch in bypasses:
+            ok, _paths, _reason = llama_sync.validate_patch_content(patch)
+            self.assertFalse(ok, f"expected header bypass rejection for: {patch!r}")
+        good = (
+            "diff --git a/crates/infer-core/src/tokenizer.rs b/crates/infer-core/src/tokenizer.rs\n"
+            "--- a/crates/infer-core/src/tokenizer.rs\n"
+            "+++ b/crates/infer-core/src/tokenizer.rs\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        )
+        ok, paths, reason = llama_sync.validate_patch_content(good)
+        self.assertTrue(ok, reason)
+        self.assertEqual(paths, ["crates/infer-core/src/tokenizer.rs"])
 
     def test_sanitize_pr_title_strips_commas_and_newlines(self) -> None:
         self.assertEqual(
