@@ -7,6 +7,7 @@ pub mod capture;
 pub mod deltanet;
 pub mod gemv;
 pub mod hyper;
+pub mod indexer;
 pub mod matmul;
 pub mod matmul_f16_mma;
 pub mod matmul_mma;
@@ -492,6 +493,7 @@ struct LoadedModel {
     hyper: Option<hyper::HyperOps>,
     deltanet: Option<deltanet::DeltaNetOps>,
     ngram: Option<ngram::NgramOps>,
+    indexer: Option<indexer::IndexerOps>,
     use_fused_gemv: bool,
     use_gemv_add: bool,
     use_fused_add_norm: bool,
@@ -686,6 +688,7 @@ impl GraphDevice for CudaGraphDevice {
             let mut layers = Vec::with_capacity(if extended { 0 } else { dec.layers.len() });
             let mut ext_layers = Vec::with_capacity(if extended { dec.layers.len() } else { 0 });
             let mut has_ngrams = false;
+            let mut has_indexer = false;
             let mut max_expert_bytes = 0usize;
             let mut delta_head_dim: Option<usize> = None;
             let mut need_hyper = dec.streams > 1;
@@ -742,6 +745,7 @@ impl GraphDevice for CudaGraphDevice {
                     let mixer = match &l.mixer {
                         DecoderMixer::Attention(a) => {
                             let index = if let Some(idx) = &a.index {
+                                has_indexer = true;
                                 Some(DevIndexer {
                                     heads: idx.heads,
                                     dim: idx.dim,
@@ -870,6 +874,8 @@ impl GraphDevice for CudaGraphDevice {
                 None
             };
             let ngram = if has_ngrams { Some(ngram::NgramOps::new(self.api.clone()).map_err(LoadError::Unsupported)?) } else { None };
+            let indexer =
+                if has_indexer { Some(indexer::IndexerOps::new(self.api.clone()).map_err(LoadError::Unsupported)?) } else { None };
             let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
             let use_gemv_add = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_GEMV_ADD").is_none();
             let use_fused_add_norm = use_gemv_add && dec.n_embd % 4 == 0 && std::env::var_os("DRAGGY_CUDA_NO_FUSED_ADD_NORM").is_none();
@@ -916,6 +922,7 @@ impl GraphDevice for CudaGraphDevice {
                 hyper,
                 deltanet,
                 ngram,
+                indexer,
                 use_fused_gemv,
                 use_gemv_add,
                 use_fused_add_norm,
@@ -1125,9 +1132,11 @@ impl ModelHandle {
                 ffn_mid,
                 logits,
                 q8,
+                q8_bytes: scratch[11],
                 x_f16,
                 norm_ctr,
                 norm_ss,
+                cur_pos: 0,
                 max_batch,
                 host_in,
                 host_rows,
@@ -1186,9 +1195,11 @@ struct CudaGraphSession {
     ffn_mid: DevPtr,
     logits: DevPtr,
     q8: DevPtr,
+    q8_bytes: usize,
     x_f16: DevPtr,
     norm_ctr: DevPtr,
     norm_ss: DevPtr,
+    cur_pos: usize,
     max_batch: usize,
     host_in: Vec<f32>,
     host_rows: Vec<f32>,
@@ -1305,15 +1316,22 @@ impl CudaGraphSession {
     ) -> Result<(), String> {
         if pos == 0 && !self.delta_states.is_empty() {
             self.reset_delta_states()?;
+        } else if pos < self.cur_pos && !self.delta_states.is_empty() {
+            return Err(format!("DeltaNet partial rewind ({pos} < {}) not supported without checkpoint", self.cur_pos));
         }
         let m = &*self.model;
         let d = m.n_embd;
         let in_slice = if let Some(p) = self.pinned_in.as_ref() { &p.as_slice()[..n * d] } else { &self.host_in[..n * d] };
-        self.stream.htod_async(self.x, f32_bytes(in_slice))?;
         if m.streams > 1 {
+            // Stage into `self.norm` first so `hyper_repeat` never aliases `src == dst`.
+            self.stream.htod_async(self.norm, f32_bytes(in_slice))?;
             if let Some(hp) = m.hyper.as_ref() {
-                hp.launch_repeat(&self.stream, self.x, self.x, n as u32, d as u32, m.streams as u32)?;
+                hp.launch_repeat(&self.stream, self.norm, self.x, n as u32, d as u32, m.streams as u32)?;
+            } else {
+                self.stream.htod_async(self.x, f32_bytes(in_slice))?;
             }
+        } else {
+            self.stream.htod_async(self.x, f32_bytes(in_slice))?;
         }
         let mut x_host = vec![0.0f32; n * d];
         let mut exp_host = vec![0.0f32; n * d];
@@ -1374,8 +1392,53 @@ impl CudaGraphSession {
                     if let Some(idx) = index {
                         let n_blocks = (pos + n).div_ceil(idx.block.max(1));
                         if n_blocks > idx.keep && idx.block > 0 {
-                            let mask = qwen4::build_sparse_block_mask(&vec![1.0f32; n_blocks], idx.block, idx.keep, pos + n - 1);
+                            let idx_ops = m.indexer.as_ref().ok_or("missing IndexerOps for sparse attention layer")?;
+                            let idim = idx.dim as u32;
+                            let iheads = idx.heads as u32;
+                            // Project indexer Q and K from `self.norm`, RMSNorm and RoPE them, then score blocks on GPU.
+                            let k_buf = self.gate;
+                            let q_buf = self.up;
+                            let sc_buf = self.ffn_mid;
+                            m.matmul.launch(&self.stream, idx.q.ty, idx.q.ptr, self.norm, q_buf, self.q8, idx.q.rows, idx.q.cols, n)?;
+                            m.matmul.launch(&self.stream, idx.k.ty, idx.k.ptr, self.norm, k_buf, self.q8, idx.k.rows, idx.k.cols, n)?;
+                            m.ops.launch_rmsnorm(&self.stream, q_buf, idx.q_norm, q_buf, idim, m.eps, (n * idx.heads) as u32)?;
+                            m.ops.launch_rmsnorm(&self.stream, k_buf, idx.k_norm, k_buf, idim, m.eps, n as u32)?;
+                            m.ops.launch_rope(
+                                &self.stream,
+                                q_buf,
+                                vinfo.inv_freq,
+                                iheads,
+                                idim,
+                                vinfo.n_rot as u32,
+                                (pos + n - 1) as u32,
+                                vinfo.rope_mscale,
+                                m.halves,
+                                1,
+                            )?;
+                            m.ops.launch_rope(
+                                &self.stream,
+                                k_buf,
+                                idx.turns,
+                                1,
+                                idim,
+                                idim,
+                                pos as u32,
+                                vinfo.rope_mscale,
+                                m.halves,
+                                n as u32,
+                            )?;
+                            let scale = 1.0 / (idx.dim as f32).sqrt();
+                            let score_blocks = n_blocks.min(n.max(1));
+                            idx_ops.launch_scores(&self.stream, q_buf, k_buf, sc_buf, iheads, idim, score_blocks as u32, scale)?;
+                            let mut scores = vec![0.0f32; n_blocks];
+                            self.stream.dtoh_async(f32_bytes_mut(&mut scores[..score_blocks]), sc_buf)?;
+                            self.stream.sync()?;
+                            let last_blk = (pos + n - 1) / idx.block;
+                            let mask = indexer::select_top_blocks(&scores, idx.keep, last_blk);
                             let mask_bytes = std::slice::from_raw_parts(mask.as_ptr().cast::<u8>(), std::mem::size_of_val(mask.as_slice()));
+                            if mask_bytes.len() > self.q8_bytes {
+                                return Err("sparse block mask exceeds q8 scratch buffer".into());
+                            }
                             self.stream.htod_async(self.q8, mask_bytes)?;
                             m.attn.launch_gqa_sparse_with(
                                 &self.stream,
@@ -1640,12 +1703,17 @@ impl CudaGraphSession {
                                 let id_bytes =
                                     std::slice::from_raw_parts(slot_ids.as_ptr().cast::<u8>(), std::mem::size_of_val(slot_ids.as_slice()));
                                 let w_bytes = f32_bytes(&weights);
+                                let w_off = align_up(id_bytes.len().max(1), ALIGN).ok_or("MoE weight offset overflow")?;
+                                if w_off.checked_add(w_bytes.len()).is_none_or(|end| end > self.q8_bytes) {
+                                    return Err("MoE slot/weight staging exceeds q8 scratch buffer".into());
+                                }
                                 self.stream.htod_async(self.q8, id_bytes)?;
-                                self.stream.htod_async(self.q8 + 256, w_bytes)?;
+                                self.stream.htod_async(self.q8 + w_off as u64, w_bytes)?;
+                                // `gemv::launch_moe_gemv` overwrites (`st.global.f32`) every output element.
                                 self.launch_cached_moe_hits(
                                     moe,
                                     self.q8,
-                                    self.q8 + 256,
+                                    self.q8 + w_off as u64,
                                     self.norm,
                                     self.gate,
                                     self.up,
@@ -1719,6 +1787,7 @@ impl CudaGraphSession {
         logits.resize(start + out_n * m.n_vocab, 0.0);
         self.stream.dtoh_async(f32_bytes_mut(&mut logits[start..]), self.logits)?;
         self.stream.sync()?;
+        self.cur_pos = pos + n;
         self.stats.submits += 1;
         Ok(())
     }
@@ -2520,6 +2589,10 @@ impl GraphSession for CudaGraphSession {
             let _ = m.pool.capacity();
             Ok(())
         }
+    }
+
+    fn commit(&mut self, n: usize) {
+        self.cur_pos = n;
     }
 
     fn stats(&self) -> GraphStats {
