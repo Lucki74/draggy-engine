@@ -1053,6 +1053,46 @@ impl ModelHandle {
             } else {
                 None
             };
+            let delta_states: Vec<Option<DeltaLayerState>> = if m.ext_layers.is_empty() {
+                Vec::new()
+            } else {
+                let mut v = Vec::with_capacity(m.ext_layers.len());
+                for l in &m.ext_layers {
+                    if let ExtMixer::Linear(lin) = &l.mixer {
+                        let (conv_bytes, state_bytes) =
+                            qwen4::delta_state_bytes(lin.shape.kernel, lin.shape.value_heads, lin.shape.key_heads, lin.shape.head_dim)
+                                .ok_or("DeltaNet state size overflow")?;
+                        let ng_bytes = if let Some(ng) = &lin.ngrams {
+                            qwen4::ngram_conv_bytes(ng.kernel, ng.apart, m.streams * m.n_embd).ok_or("ngram conv size overflow")?
+                        } else {
+                            0
+                        };
+                        let conv_mem = if conv_bytes > 0 {
+                            let mut sp = DevPool::new(m.api.clone(), m.ctx.raw, align_up(conv_bytes, ALIGN).unwrap_or(conv_bytes))?;
+                            let p = sp.alloc(conv_bytes).ok_or("out of VRAM for DeltaNet conv_mem")?;
+                            stream.htod_async(p, &vec![0u8; conv_bytes])?;
+                            Some((sp, p))
+                        } else {
+                            None
+                        };
+                        let mut state_pool = DevPool::new(m.api.clone(), m.ctx.raw, align_up(state_bytes, ALIGN).unwrap_or(state_bytes))?;
+                        let state_ptr = state_pool.alloc(state_bytes).ok_or("out of VRAM for DeltaNet state")?;
+                        stream.htod_async(state_ptr, &vec![0u8; state_bytes])?;
+                        let ng_mem = if ng_bytes > 0 {
+                            let mut np = DevPool::new(m.api.clone(), m.ctx.raw, align_up(ng_bytes, ALIGN).unwrap_or(ng_bytes))?;
+                            let p = np.alloc(ng_bytes).ok_or("out of VRAM for ngram conv_mem")?;
+                            stream.htod_async(p, &vec![0u8; ng_bytes])?;
+                            Some((np, p))
+                        } else {
+                            None
+                        };
+                        v.push(Some(DeltaLayerState { conv_mem, conv_bytes, state_pool, state_ptr, state_bytes, ng_mem, ng_bytes }));
+                    } else {
+                        v.push(None);
+                    }
+                }
+                v
+            };
             Ok(Box::new(CudaGraphSession {
                 captured: None,
                 captured_htod: false,
@@ -1065,6 +1105,7 @@ impl ModelHandle {
                 stream,
                 pool,
                 moe_cache,
+                delta_states,
                 pinned_pos,
                 pinned_in,
                 pinned_rows,
@@ -1097,6 +1138,17 @@ impl ModelHandle {
     }
 }
 
+struct DeltaLayerState {
+    conv_mem: Option<(DevPool, DevPtr)>,
+    conv_bytes: usize,
+    #[allow(dead_code)]
+    state_pool: DevPool,
+    state_ptr: DevPtr,
+    state_bytes: usize,
+    ng_mem: Option<(DevPool, DevPtr)>,
+    ng_bytes: usize,
+}
+
 struct CudaGraphSession {
     /// Dropped BEFORE `pinned_*`, `done_event`, `stream`, `pool`, and `model` (`CudaCtx`) so teardown runs while all handles are valid.
     captured: Option<CapturedDecode>,
@@ -1114,6 +1166,7 @@ struct CudaGraphSession {
     #[allow(dead_code)]
     pool: DevPool,
     moe_cache: Option<moe_cache::MoeExpertCache>,
+    delta_states: Vec<Option<DeltaLayerState>>,
     pinned_pos: Option<PinnedBuf<u32>>,
     pinned_in: Option<PinnedBuf<f32>>,
     pinned_rows: Option<PinnedBuf<f32>>,
@@ -1214,6 +1267,34 @@ impl CudaGraphSession {
         )
     }
 
+    unsafe fn apply_hyper_entry(&self, h: &DevHyper, n: usize, inject_out: Option<DevPtr>) -> Result<(), String> {
+        let m = &*self.model;
+        let hp = m.hyper.as_ref().ok_or("missing HyperOps for hyper entry")?;
+        let d = m.n_embd;
+        let sd = (m.streams * d) as u32;
+        m.ops.launch_rmsnorm(&self.stream, self.x, h.norm, self.norm, sd, m.eps, n as u32)?;
+        m.matmul.launch(&self.stream, h.down.ty, h.down.ptr, self.norm, self.proj, self.q8, h.down.rows, h.down.cols, n)?;
+        if let (Some(inj), Some(w_dst)) = (h.inject, inject_out) {
+            m.matmul.launch(&self.stream, inj.ty, inj.ptr, self.norm, w_dst, self.q8, inj.rows, inj.cols, n)?;
+        }
+        hp.launch_low(&self.stream, self.proj, (n * h.down.rows) as u32, m.streams as u32)?;
+        m.matmul.launch(&self.stream, h.up.ty, h.up.ptr, self.proj, self.attn_out, self.q8, h.up.rows, h.up.cols, n)?;
+        hp.launch_mix(&self.stream, self.norm, self.attn_out, self.norm, n as u32, d as u32, m.streams as u32)
+    }
+
+    unsafe fn reset_delta_states(&mut self) -> Result<(), String> {
+        for ds in self.delta_states.iter().flatten() {
+            if let Some((_, ptr)) = &ds.conv_mem {
+                self.stream.htod_async(*ptr, &vec![0u8; ds.conv_bytes])?;
+            }
+            self.stream.htod_async(ds.state_ptr, &vec![0u8; ds.state_bytes])?;
+            if let Some((_, ptr)) = &ds.ng_mem {
+                self.stream.htod_async(*ptr, &vec![0u8; ds.ng_bytes])?;
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn forward_extended(
         &mut self,
         n: usize,
@@ -1222,27 +1303,33 @@ impl CudaGraphSession {
         logits: &mut Vec<f32>,
         experts: &mut Experts,
     ) -> Result<(), String> {
+        if pos == 0 && !self.delta_states.is_empty() {
+            self.reset_delta_states()?;
+        }
         let m = &*self.model;
         let d = m.n_embd;
         let in_slice = if let Some(p) = self.pinned_in.as_ref() { &p.as_slice()[..n * d] } else { &self.host_in[..n * d] };
         self.stream.htod_async(self.x, f32_bytes(in_slice))?;
+        if m.streams > 1 {
+            if let Some(hp) = m.hyper.as_ref() {
+                hp.launch_repeat(&self.stream, self.x, self.x, n as u32, d as u32, m.streams as u32)?;
+            }
+        }
         let mut x_host = vec![0.0f32; n * d];
         let mut exp_host = vec![0.0f32; n * d];
+        let mut router_host = Vec::new();
         for (li, l) in m.ext_layers.iter().enumerate() {
+            let mut mixer_inj: Option<DevPtr> = None;
             match &l.mixer_entry {
                 DevEntry::Norm(wn) => m.ops.launch_rmsnorm(&self.stream, self.x, *wn, self.norm, d as u32, m.eps, n as u32)?,
                 DevEntry::Hyper(h) => {
-                    let hp = m.hyper.as_ref().ok_or("missing HyperOps for hyper entry")?;
-                    let sd = (m.streams * d) as u32;
-                    m.ops.launch_rmsnorm(&self.stream, self.x, h.norm, self.norm, sd, m.eps, n as u32)?;
-                    m.matmul.launch(&self.stream, h.down.ty, h.down.ptr, self.norm, self.proj, self.q8, h.down.rows, h.down.cols, n)?;
-                    hp.launch_low(&self.stream, self.proj, (n * h.down.rows) as u32, m.streams as u32)?;
-                    m.matmul.launch(&self.stream, h.up.ty, h.up.ptr, self.proj, self.attn_out, self.q8, h.up.rows, h.up.cols, n)?;
-                    hp.launch_mix(&self.stream, self.norm, self.attn_out, self.norm, n as u32, d as u32, m.streams as u32)?;
+                    let dst = if h.inject.is_some() { Some(self.ffn_mid) } else { None };
+                    self.apply_hyper_entry(h, n, dst)?;
+                    mixer_inj = dst;
                 }
             }
             match &l.mixer {
-                ExtMixer::Attention { wq, wk, wv, wo, q_norm, k_norm, view, .. } => {
+                ExtMixer::Attention { wq, wk, wv, wo, gated, q_norm, k_norm, view, index } => {
                     m.matmul.launch(&self.stream, wq.ty, wq.ptr, self.norm, self.q, self.q8, wq.rows, wq.cols, n)?;
                     m.matmul.launch(&self.stream, wk.ty, wk.ptr, self.norm, self.k, self.q8, wk.rows, wk.cols, n)?;
                     m.matmul.launch(&self.stream, wv.ty, wv.ptr, self.norm, self.v, self.q8, wv.rows, wv.cols, n)?;
@@ -1282,37 +1369,182 @@ impl CudaGraphSession {
                         attn_scale: m.attn_scale,
                         attn_softcap: m.attn_softcap,
                         window: vinfo.window,
-                        gated: false,
+                        gated: *gated,
                     };
-                    m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
+                    if let Some(idx) = index {
+                        let n_blocks = (pos + n).div_ceil(idx.block.max(1));
+                        if n_blocks > idx.keep && idx.block > 0 {
+                            let mask = qwen4::build_sparse_block_mask(&vec![1.0f32; n_blocks], idx.block, idx.keep, pos + n - 1);
+                            let mask_bytes = std::slice::from_raw_parts(mask.as_ptr().cast::<u8>(), std::mem::size_of_val(mask.as_slice()));
+                            self.stream.htod_async(self.q8, mask_bytes)?;
+                            m.attn.launch_gqa_sparse_with(
+                                &self.stream,
+                                self.q,
+                                kc,
+                                vc,
+                                self.attn_out,
+                                self.q8,
+                                idx.block as u32,
+                                n_blocks as u32,
+                                params,
+                                self.kv.is_f16(),
+                            )?;
+                        } else {
+                            m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
+                        }
+                    } else {
+                        m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, self.kv.is_f16())?;
+                    }
                     m.matmul.launch(&self.stream, wo.ty, wo.ptr, self.attn_out, self.proj, self.q8, wo.rows, wo.cols, n)?;
                 }
                 ExtMixer::Linear(lin) => {
-                    let _ = (
-                        &lin.shape,
-                        &lin.qkv,
-                        &lin.gate,
-                        &lin.beta,
-                        &lin.alpha,
-                        &lin.decay,
-                        &lin.conv,
-                        &lin.norm,
-                        &lin.out,
-                        lin.sigmoid_gate,
-                        &lin.ngrams,
-                    );
-                    let _ = (m.deltanet.as_ref(), m.ngram.as_ref());
-                    return Err(format!("layer {li}: DeltaNet runtime state buffers pending GPU parity clearance"));
+                    let dn = m.deltanet.as_ref().ok_or("missing DeltaNetOps for linear attention layer")?;
+                    let ds = self.delta_states.get(li).and_then(Option::as_ref).ok_or("missing DeltaNet state buffer")?;
+                    if let Some(ng) = &lin.ngrams {
+                        if let (Some(ng_ops), Some((_, ng_mem))) = (m.ngram.as_ref(), ds.ng_mem.as_ref()) {
+                            let rows_slice =
+                                if let Some(p) = self.pinned_rows.as_ref() { &p.as_slice()[..n * d] } else { &self.host_rows[..n * d] };
+                            ng_ops.upload_rows(&self.stream, self.gate, rows_slice)?;
+                            m.matmul.launch(
+                                &self.stream,
+                                ng.key.ty,
+                                ng.key.ptr,
+                                self.gate,
+                                self.k,
+                                self.q8,
+                                ng.key.rows,
+                                ng.key.cols,
+                                n,
+                            )?;
+                            m.matmul.launch(
+                                &self.stream,
+                                ng.value.ty,
+                                ng.value.ptr,
+                                self.gate,
+                                self.v,
+                                self.q8,
+                                ng.value.rows,
+                                ng.value.cols,
+                                n,
+                            )?;
+                            let wide = (m.streams * d) as u32;
+                            m.ops.launch_rmsnorm(&self.stream, self.k, ng.norm_key, self.k, wide, m.eps, n as u32)?;
+                            m.ops.launch_rmsnorm(&self.stream, self.x, ng.norm_query, self.q, wide, m.eps, n as u32)?;
+                            ng_ops.launch_gate(&self.stream, self.k, self.q, self.v, self.up, n as u32, d as u32, m.streams as u32)?;
+                            ng_ops.launch_add(
+                                &self.stream,
+                                *ng_mem,
+                                self.gate,
+                                ng.conv,
+                                self.up,
+                                self.x,
+                                n as u32,
+                                ng.kernel as u32,
+                                ng.apart as u32,
+                                wide,
+                            )?;
+                            ng_ops.launch_keep(
+                                &self.stream,
+                                *ng_mem,
+                                self.gate,
+                                *ng_mem,
+                                ng.kernel as u32,
+                                ng.apart as u32,
+                                wide,
+                                n as u32,
+                            )?;
+                        }
+                    }
+                    let hd = lin.shape.head_dim;
+                    let kh = lin.shape.key_heads;
+                    let vh = lin.shape.value_heads;
+                    let qk_ch = 2 * kh * hd;
+                    let ch = qk_ch + vh * hd;
+                    m.matmul.launch(&self.stream, lin.qkv.ty, lin.qkv.ptr, self.norm, self.q, self.q8, lin.qkv.rows, lin.qkv.cols, n)?;
+                    m.matmul.launch(
+                        &self.stream,
+                        lin.gate.ty,
+                        lin.gate.ptr,
+                        self.norm,
+                        self.gate,
+                        self.q8,
+                        lin.gate.rows,
+                        lin.gate.cols,
+                        n,
+                    )?;
+                    m.matmul.launch(
+                        &self.stream,
+                        lin.beta.ty,
+                        lin.beta.ptr,
+                        self.norm,
+                        self.k,
+                        self.q8,
+                        lin.beta.rows,
+                        lin.beta.cols,
+                        n,
+                    )?;
+                    m.matmul.launch(
+                        &self.stream,
+                        lin.alpha.ty,
+                        lin.alpha.ptr,
+                        self.norm,
+                        self.v,
+                        self.q8,
+                        lin.alpha.rows,
+                        lin.alpha.cols,
+                        n,
+                    )?;
+                    let conv_mem = ds.conv_mem.as_ref().map_or(0, |(_, p)| *p);
+                    dn.launch_conv(
+                        &self.stream,
+                        conv_mem,
+                        self.q,
+                        lin.conv,
+                        self.attn_out,
+                        n as u32,
+                        lin.shape.kernel as u32,
+                        ch as u32,
+                        qk_ch as u32,
+                        m.eps,
+                    )?;
+                    if conv_mem != 0 {
+                        dn.launch_keep(&self.stream, conv_mem, self.q, conv_mem, lin.shape.kernel as u32, ch as u32, n as u32)?;
+                    }
+                    let scale = 1.0 / (hd as f32).sqrt();
+                    dn.launch_net(
+                        &self.stream,
+                        self.attn_out,
+                        self.v,
+                        self.k,
+                        lin.decay,
+                        ds.state_ptr,
+                        ds.state_ptr,
+                        self.up,
+                        vh as u32,
+                        kh as u32,
+                        n as u32,
+                        scale,
+                    )?;
+                    dn.launch_gate(&self.stream, self.up, lin.norm, self.gate, vh as u32, n as u32, 0, m.eps, lin.sigmoid_gate)?;
+                    m.matmul.launch(&self.stream, lin.out.ty, lin.out.ptr, self.up, self.proj, self.q8, lin.out.rows, lin.out.cols, n)?;
                 }
             }
             if let Some(pn) = l.attn_post_norm {
                 m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
             }
+            if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), mixer_inj) {
+                hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
+            }
+            let mut ffn_inj: Option<DevPtr> = None;
             match &l.ffn_entry {
                 DevEntry::Norm(wn) => {
                     m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *wn, self.norm, d as u32, m.eps, n as u32)?
                 }
-                DevEntry::Hyper(_) => return Err(format!("layer {li}: hyper FFN entry pending GPU parity clearance")),
+                DevEntry::Hyper(h) => {
+                    let dst = if h.inject.is_some() { Some(self.ffn_mid) } else { None };
+                    self.apply_hyper_entry(h, n, dst)?;
+                    ffn_inj = dst;
+                }
             }
             match &l.ffn {
                 ExtFfn::Dense { gate, up, down } => {
@@ -1322,8 +1554,7 @@ impl CudaGraphSession {
                     m.matmul.launch(&self.stream, down.ty, down.ptr, self.ffn_mid, self.proj, self.q8, down.rows, down.cols, n)?;
                 }
                 ExtFfn::Experts => {
-                    // Always-on shared expert on GPU overlaps with host/CPU routed experts when present.
-                    if let Some(sh) = &l.shared {
+                    let has_shared = if let Some(sh) = &l.shared {
                         m.matmul.launch(
                             &self.stream,
                             sh.gate.ty,
@@ -1348,23 +1579,137 @@ impl CudaGraphSession {
                             sh.down.cols,
                             n,
                         )?;
+                        if let Some(gs) = sh.gate_s {
+                            let mut gs_host = vec![0.0f32; d];
+                            self.stream.dtoh_async(f32_bytes_mut(&mut x_host), self.norm)?;
+                            self.stream.dtoh_async(f32_bytes_mut(&mut gs_host), gs)?;
+                            self.stream.sync()?;
+                            for t in 0..n {
+                                let factor = qwen4::sigmoid_dot_gate(&x_host[t * d..(t + 1) * d], &gs_host);
+                                let dst = self.proj + (t * d * 4) as u64;
+                                m.ops.launch_scale(&self.stream, dst, dst, factor, d as u32)?;
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    // Partition routed experts via MoeExpertCache when available; compute uncached
+                    // experts via host `Experts` callback into `self.attn_out` and SUM with `shared`.
+                    if let (Some(moe), Some(cache)) = (&l.moe, self.moe_cache.as_mut()) {
+                        if n == 1 {
+                            m.matmul.launch(
+                                &self.stream,
+                                moe.router.ty,
+                                moe.router.ptr,
+                                self.norm,
+                                self.gate,
+                                self.q8,
+                                moe.router.rows,
+                                moe.router.cols,
+                                1,
+                            )?;
+                            router_host.resize(moe.n_expert, 0.0);
+                            self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
+                            self.stream.sync()?;
+                            let bias_opt = if let Some(b_ptr) = moe.bias {
+                                let mut b = vec![0.0f32; moe.n_expert];
+                                self.stream.dtoh_async(f32_bytes_mut(&mut b), b_ptr)?;
+                                self.stream.sync()?;
+                                Some(b)
+                            } else {
+                                None
+                            };
+                            let picked = qwen4::select_top_k_experts(
+                                &router_host,
+                                moe.n_expert,
+                                moe.n_expert_used,
+                                moe.sigmoid,
+                                bias_opt.as_deref(),
+                                moe.norm_w,
+                                moe.scale,
+                                moe.n_group,
+                                moe.group_used,
+                            );
+                            let ids: Vec<u16> = picked.iter().map(|&(e, _)| e).collect();
+                            let (hits, _misses) = cache.partition(li as u16, &ids);
+                            if !hits.is_empty() && hits.len() == ids.len() {
+                                let slot_ids: Vec<u32> = hits.iter().map(|h| h.slot).collect();
+                                let weights: Vec<f32> =
+                                    hits.iter().map(|h| picked.iter().find(|&&(e, _)| e == h.expert).map_or(0.0, |&(_, w)| w)).collect();
+                                let id_bytes =
+                                    std::slice::from_raw_parts(slot_ids.as_ptr().cast::<u8>(), std::mem::size_of_val(slot_ids.as_slice()));
+                                let w_bytes = f32_bytes(&weights);
+                                self.stream.htod_async(self.q8, id_bytes)?;
+                                self.stream.htod_async(self.q8 + 256, w_bytes)?;
+                                self.launch_cached_moe_hits(
+                                    moe,
+                                    self.q8,
+                                    self.q8 + 256,
+                                    self.norm,
+                                    self.gate,
+                                    self.up,
+                                    self.attn_out,
+                                    hits.len(),
+                                )?;
+                                if has_shared {
+                                    m.ops.launch_add(&self.stream, self.proj, self.attn_out, self.proj, d as u32)?;
+                                } else {
+                                    self.stream.dtoh_async(f32_bytes_mut(&mut exp_host[..d]), self.attn_out)?;
+                                    self.stream.sync()?;
+                                    self.stream.htod_async(self.proj, f32_bytes(&exp_host[..d]))?;
+                                }
+                                if let Some(pn) = l.ffn_post_norm {
+                                    m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                                }
+                                if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), ffn_inj) {
+                                    hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
+                                }
+                                if li + 1 == m.ext_layers.len() {
+                                    match &m.ext_out_entry {
+                                        Some(DevEntry::Norm(on)) => m.ops.launch_add_rmsnorm(
+                                            &self.stream,
+                                            self.x,
+                                            self.proj,
+                                            *on,
+                                            self.norm,
+                                            d as u32,
+                                            m.eps,
+                                            n as u32,
+                                        )?,
+                                        Some(DevEntry::Hyper(h)) => self.apply_hyper_entry(h, n, None)?,
+                                        None => {}
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                     }
-                    // Route/evaluate uncached experts via the host `Experts` callback; cached slot launches
-                    // go through `launch_cached_moe_hits` using `ExpertHit::slot`.
-                    let _ = (&l.moe, &self.moe_cache);
                     self.stream.dtoh_async(f32_bytes_mut(&mut x_host), self.norm)?;
                     self.stream.sync()?;
                     exp_host.fill(0.0);
                     experts(li, &x_host, &mut exp_host)?;
-                    self.stream.htod_async(self.proj, f32_bytes(&exp_host))?;
+                    if has_shared {
+                        self.stream.htod_async(self.attn_out, f32_bytes(&exp_host))?;
+                        m.ops.launch_add(&self.stream, self.proj, self.attn_out, self.proj, (n * d) as u32)?;
+                    } else {
+                        self.stream.htod_async(self.proj, f32_bytes(&exp_host))?;
+                    }
                 }
             }
             if let Some(pn) = l.ffn_post_norm {
                 m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
             }
+            if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), ffn_inj) {
+                hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
+            }
             if li + 1 == m.ext_layers.len() {
-                if let Some(DevEntry::Norm(on)) = &m.ext_out_entry {
-                    m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *on, self.norm, d as u32, m.eps, n as u32)?;
+                match &m.ext_out_entry {
+                    Some(DevEntry::Norm(on)) => {
+                        m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *on, self.norm, d as u32, m.eps, n as u32)?
+                    }
+                    Some(DevEntry::Hyper(h)) => self.apply_hyper_entry(h, n, None)?,
+                    None => {}
                 }
             }
         }

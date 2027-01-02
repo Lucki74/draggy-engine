@@ -50,9 +50,19 @@ impl ExpertLayout {
             .ok_or("expert down offset overflow")?;
         let slot_bytes =
             down_off.checked_add(align_up(down_bytes.max(1), ALIGN).ok_or("expert slot size overflow")?).ok_or("expert slot overflow")?;
-        if gate_bytes > desc.expert_step && desc.expert_step != 0 {
-            // `expert_step` is the stride inside the GGUF tensor per matrix; verify it fits.
-            let _ = desc.expert_step;
+        if desc.n_expert == 0 {
+            return Err("MoE layer has 0 experts".into());
+        }
+        let gate_step = desc.gate.data.len() / desc.n_expert;
+        let up_step = desc.up.data.len() / desc.n_expert;
+        let down_step = desc.down.data.len() / desc.n_expert;
+        if gate_bytes > gate_step || up_bytes > up_step || down_bytes > down_step {
+            return Err(format!(
+                "expert payload exceeds tensor stride (gate {gate_bytes}/{gate_step}, up {up_bytes}/{up_step}, down {down_bytes}/{down_step})"
+            ));
+        }
+        if desc.expert_step != 0 && gate_bytes > desc.expert_step {
+            return Err(format!("expert gate bytes ({gate_bytes}) exceed expert_step ({})", desc.expert_step));
         }
         Ok(ExpertLayout {
             gate_ty: desc.gate.ty,
@@ -147,17 +157,17 @@ pub fn select_top_k_experts(
         }
     }
 
-    // Group top-k masking when configured.
+    // Group top-k masking matching `infer-core/src/model.rs`: sum of top-2 scores per group.
     if n_group > 1 && group_used > 0 && group_used < n_group && n_expert.is_multiple_of(n_group) {
         let gsz = n_expert / n_group;
         let mut gscores: Vec<(usize, f32)> = (0..n_group)
             .map(|g| {
-                let slice = &sel_scores[g * gsz..(g + 1) * gsz];
-                let top = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                (g, top)
+                let mut v = sel_scores[g * gsz..(g + 1) * gsz].to_vec();
+                v.sort_by(|a, b| b.total_cmp(a));
+                (g, v.iter().take(2).sum())
             })
             .collect();
-        gscores.sort_by(|a, b| b.1.total_cmp(&a.1));
+        gscores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut keep = vec![false; n_group];
         for &(g, _) in &gscores[..group_used] {
             keep[g] = true;
@@ -175,22 +185,9 @@ pub fn select_top_k_experts(
     order.sort_by(|&a, &b| sel_scores[b].total_cmp(&sel_scores[a]).then_with(|| a.cmp(&b)));
     order.truncate(k);
 
-    let mut out: Vec<(u16, f32)> = order.into_iter().map(|i| (i as u16, probs[i])).collect();
-    if norm_w {
-        let sum: f32 = out.iter().map(|&(_, w)| w).sum();
-        if sum > 0.0 {
-            let inv = 1.0 / sum;
-            for (_, w) in &mut out {
-                *w *= inv;
-            }
-        }
-    }
-    if scale != 1.0 {
-        for (_, w) in &mut out {
-            *w *= scale;
-        }
-    }
-    out
+    let tot: f32 = order.iter().map(|&i| probs[i]).sum::<f32>().max(6.103_515_6e-5);
+    let denom = if norm_w { tot } else { 1.0 };
+    order.into_iter().map(|i| (i as u16, probs[i] / denom * scale)).collect()
 }
 
 /// Reads a single routed expert's packed `[gate | up | down]` weights from host-mmap'd storage.
@@ -206,9 +203,11 @@ pub fn read_expert_bundle(
         return Err(format!("expert index {idx} out of range {}", desc.n_expert));
     }
     out.resize(layout.slot_bytes, 0);
-    let gate_at = idx.checked_mul(desc.expert_step).ok_or("expert gate offset overflow")?;
-    let up_at = gate_at;
+    let gate_step = desc.gate.data.len() / desc.n_expert;
+    let up_step = desc.up.data.len() / desc.n_expert;
     let down_step = desc.down.data.len() / desc.n_expert;
+    let gate_at = idx.checked_mul(gate_step).ok_or("expert gate offset overflow")?;
+    let up_at = idx.checked_mul(up_step).ok_or("expert up offset overflow")?;
     let down_at = idx.checked_mul(down_step).ok_or("expert down offset overflow")?;
     let gf = handles.of(&desc.gate);
     desc.gate
@@ -338,6 +337,46 @@ pub fn run_cold_experts_beside<R>(
     Ok(ColdExpertResult { sum: acc, bundles, gpu: gpu_res })
 }
 
+/// Computes `(conv_mem_bytes, state_bytes)` for one DeltaNet layer.
+pub fn delta_state_bytes(kernel: usize, value_heads: usize, key_heads: usize, head_dim: usize) -> Option<(usize, usize)> {
+    let channels = (2usize.checked_mul(key_heads)?).checked_add(value_heads)?.checked_mul(head_dim)?;
+    let conv_bytes = kernel.saturating_sub(1).checked_mul(channels)?.checked_mul(4)?;
+    let state_bytes = value_heads.checked_mul(head_dim)?.checked_mul(head_dim)?.checked_mul(4)?;
+    Some((conv_bytes, state_bytes))
+}
+
+/// Computes rolling dilated n-gram convolution memory size in bytes.
+pub fn ngram_conv_bytes(kernel: usize, apart: usize, wide_channels: usize) -> Option<usize> {
+    kernel.saturating_sub(1).checked_mul(apart)?.checked_mul(wide_channels)?.checked_mul(4)
+}
+
+/// Computes `sigmoid(dot(x_norm, gate_s))` used by `DecoderShared::gate_s`.
+pub fn sigmoid_dot_gate(x_norm: &[f32], gate_s: &[f32]) -> f32 {
+    let dot: f32 = x_norm.iter().zip(gate_s.iter()).map(|(&a, &b)| a * b).sum();
+    1.0 / (1.0 + (-dot).exp())
+}
+
+/// Builds a dense `u32` block mask (length `n_blocks`) where `1` attends to block `b` and `0` skips it.
+/// Always marks the trailing partial block `pos / block_size` as attended so causal self-attention is non-empty.
+pub fn build_sparse_block_mask(scores: &[f32], block_size: usize, keep: usize, pos: usize) -> Vec<u32> {
+    if block_size == 0 {
+        return Vec::new();
+    }
+    let n_blocks = scores.len();
+    let mut mask = vec![0u32; n_blocks];
+    if n_blocks == 0 {
+        return mask;
+    }
+    let last_blk = (pos / block_size).min(n_blocks - 1);
+    let mut order: Vec<usize> = (0..n_blocks).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+    for &b in order.iter().take(keep.min(n_blocks)) {
+        mask[b] = 1;
+    }
+    mask[last_blk] = 1;
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,9 +420,22 @@ mod tests {
         assert_eq!(out_b[0].0, 0);
         assert!((out_b[0].1 - 0.5).abs() < 1e-6);
 
-        // Group top-k restricts selection to top group.
-        let out_g = select_top_k_experts(&[3.0, 2.9, 10.0, 0.1], 4, 2, false, None, false, 1.0, 2, 1);
-        assert_eq!(out_g[0].0, 2);
-        assert_eq!(out_g[1].0, 3);
+        // Group top-k uses sum of top-2 scores per group (matching `infer-core/src/model.rs`):
+        // softmax([3.0, 2.9, 3.2, 0.1]): group 0 sum (e^3.0+e^2.9) > group 1 sum (e^3.2+e^0.1)
+        // so group 0 MUST win even though expert 2 (3.2) has the single highest logit!
+        let out_g = select_top_k_experts(&[3.0, 2.9, 3.2, 0.1], 4, 2, false, None, false, 1.0, 2, 1);
+        assert_eq!(out_g[0].0, 0);
+        assert_eq!(out_g[1].0, 1);
+    }
+
+    #[test]
+    fn delta_state_bytes_and_shared_gate_scaling() {
+        let (conv_b, state_b) = delta_state_bytes(4, 16, 8, 128).unwrap();
+        assert_eq!(conv_b, 3 * (2 * 8 + 16) * 128 * 4);
+        assert_eq!(state_b, 16 * 128 * 128 * 4);
+        assert_eq!(ngram_conv_bytes(4, 8, 4 * 2048).unwrap(), 3 * 8 * 8192 * 4);
+        let s = sigmoid_dot_gate(&[1.0, -1.0], &[1.0, -1.0]);
+        let expected = 1.0 / (1.0 + (-2.0f32).exp());
+        assert!((s - expected).abs() < 1e-6);
     }
 }
