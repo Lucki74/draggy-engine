@@ -35,6 +35,7 @@ pub struct GraphApi {
     pub dtoh: unsafe extern "C" fn(*mut c_void, DevPtr, usize) -> Res,
     pub htod_async: unsafe extern "C" fn(DevPtr, *const c_void, usize, *mut c_void) -> Res,
     pub dtoh_async: unsafe extern "C" fn(*mut c_void, DevPtr, usize, *mut c_void) -> Res,
+    pub dtod_async: Option<unsafe extern "C" fn(DevPtr, DevPtr, usize, *mut c_void) -> Res>,
     pub stream_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> Res,
     pub stream_destroy: unsafe extern "C" fn(*mut c_void) -> Res,
     pub stream_sync: unsafe extern "C" fn(*mut c_void) -> Res,
@@ -92,6 +93,7 @@ impl GraphApi {
                 dtoh: sym!(lib, b"cuMemcpyDtoH_v2\0"),
                 htod_async: sym!(lib, b"cuMemcpyHtoDAsync_v2\0"),
                 dtoh_async: sym!(lib, b"cuMemcpyDtoHAsync_v2\0"),
+                dtod_async: lib.get(b"cuMemcpyDtoDAsync_v2\0").ok().map(|s| *s),
                 stream_create: sym!(lib, b"cuStreamCreate\0"),
                 stream_destroy: sym!(lib, b"cuStreamDestroy_v2\0"),
                 stream_sync: sym!(lib, b"cuStreamSynchronize\0"),
@@ -259,6 +261,21 @@ impl Stream {
         }
         if (self.api.dtoh_async)(dst.as_mut_ptr().cast(), src, dst.len(), self.raw) != 0 {
             return Err("cuMemcpyDtoHAsync_v2 failed".into());
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// `src` and `dst` must be valid non-overlapping device memory spans of at least `bytes`; `self.ctx` must be current.
+    pub unsafe fn dtod_async(&self, dst: DevPtr, src: DevPtr, bytes: usize) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(f) = self.api.dtod_async else {
+            return Err("cuMemcpyDtoDAsync_v2 unavailable".into());
+        };
+        if f(dst, src, bytes, self.raw) != 0 {
+            return Err("cuMemcpyDtoDAsync_v2 failed".into());
         }
         Ok(())
     }
