@@ -17,7 +17,7 @@ use crate::gemma4::{self, Gemma4};
 use crate::gguf::{Gguf, ReadAhead, Value};
 use crate::graph::{
     part, Decoder, DecoderAttention, DecoderEntry, DecoderExperts, DecoderFfn, DecoderLayer, DecoderMixer, DecoderShared, DecoderView,
-    GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, QueryGrowth, StepTime, Times, Timing, Weight,
+    GraphDevice, GraphModel, GraphSession, GraphStats, LoadError, MtpLayer, QueryGrowth, StepTime, Times, Timing, Weight,
 };
 use crate::hyper::{self, HyperConnection};
 use crate::known::{self, all_but_each};
@@ -354,6 +354,18 @@ struct Layer {
     ffn: Ffn,
 }
 
+/// Trailing MTP (multi-token prediction) block (e.g. `qwen4exp` `blk.40`).
+struct MtpBlock {
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    eh_proj: Mat,
+    hc_head: Entry,
+    layer: Layer,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+}
+
 pub struct Model {
     pub hp: Hparams,
     pub tok: Tokenizer,
@@ -368,6 +380,8 @@ pub struct Model {
     out_norm: Entry,
     out: Mat,
     layers: Vec<Layer>,
+    /// Optional trailing MTP prediction block (`qwen4exp` `blk.40`).
+    mtp: Option<Box<MtpBlock>>,
     /// The layers of Gemma 4, which then stand in for `layers`.
     gemma4: Option<Gemma4>,
     /// The layers of NemoChonk, which also stand in for `layers`.
@@ -1446,6 +1460,98 @@ impl Model {
                 ffn,
             });
         }
+        // Load trailing `blk.{n_layer}` MTP prediction block for `qwen4exp` when present in the GGUF.
+        let mtp = if arch == "qwen4exp" && src.has(&format!("blk.{n_layer}.nextn.eh_proj.weight")) && x.n_expert > 0 {
+            let b = |name: &str| format!("blk.{n_layer}.{name}");
+            let hc = x.hyper.map_or(1, |s| s.streams);
+            let mtp_enorm = src.f32_tensor(&b("nextn.enorm.weight"), n_embd)?;
+            let mtp_hnorm = src.f32_tensor(&b("nextn.hnorm.weight"), hc * n_embd)?;
+            let eh_proj = off(src.mat(&b("nextn.eh_proj.weight"), 2 * n_embd, n_embd)?);
+            let hc_head = entry("", &b("nextn.hc_head"), false)?;
+            let mtp_kvd = src.dim1(&b("attn_k.weight")).ok_or_else(|| missing(&b("attn_k.weight")))?;
+            let mtp_q_rows = src.dim1(&b("attn_q.weight")).ok_or_else(|| missing(&b("attn_q.weight")))?;
+            let mtp_hd = match &src {
+                Src::Gguf(g) => {
+                    g.tensor(&b("attn_q_norm.weight")).and_then(|t| t.dims.first().copied()).map(|v| v as usize).unwrap_or(head_dim)
+                }
+                Src::St(_) => head_dim,
+            };
+            let mtp_n_head_kv = mtp_kvd / mtp_hd;
+            let mtp_n_head = mtp_q_rows / (2 * mtp_hd);
+            let mtp_qd = mtp_n_head * mtp_hd;
+            let wq = off(src.mat(&b("attn_q.weight"), n_embd, mtp_q_rows)?);
+            let wk = off(src.mat(&b("attn_k.weight"), n_embd, mtp_kvd)?);
+            let wv = off(src.mat(&b("attn_v.weight"), n_embd, mtp_kvd)?);
+            let wo = off(src.mat(&b("attn_output.weight"), mtp_qd, n_embd)?);
+            let q_norm = Some(src.f32_tensor(&b("attn_q_norm.weight"), mtp_hd)?);
+            let k_norm = Some(src.f32_tensor(&b("attn_k_norm.weight"), mtp_hd)?);
+            let index = match &x.index {
+                Some(plan) if src.has(&b("indexer.k_proj.weight")) => {
+                    let turns = rope_frequencies(rope_base, n_rot, None, scaling).0;
+                    Some(Index::load(&src, n_layer, plan, n_embd, turns, off)?)
+                }
+                _ => None,
+            };
+            let ne = x.n_expert;
+            let mtp_n_ff = src.dim1(&b("ffn_gate_exps.weight")).unwrap_or(n_ff);
+            let stacked = |name: &str, cols, rows| src.mat3(&b(name), cols, rows, ne).map(|m| Experts::stacked(off(m), rows));
+            let shared_ff = src.dim1(&b("ffn_gate_shexp.weight"));
+            let mtp_ffn = Ffn::Moe(Moe {
+                router: src.mat(&b("ffn_gate_inp.weight"), n_embd, ne)?,
+                gate: stacked("ffn_gate_exps.weight", n_embd, mtp_n_ff)?,
+                up: stacked("ffn_up_exps.weight", n_embd, mtp_n_ff)?,
+                down: stacked("ffn_down_exps.weight", mtp_n_ff, n_embd)?,
+                route: Routing {
+                    sigmoid: x.moe_sigmoid,
+                    bias: src.opt_f32(&b("exp_probs_b.bias"), ne)?,
+                    norm_w: x.moe_norm,
+                    scale: x.moe_scale,
+                    n_group: x.moe_groups,
+                    group_used: x.moe_groups_used,
+                },
+                shared: match shared_ff {
+                    Some(ffs) => Some(Shared {
+                        gate: off(src.mat(&b("ffn_gate_shexp.weight"), n_embd, ffs)?),
+                        up: off(src.mat(&b("ffn_up_shexp.weight"), n_embd, ffs)?),
+                        down: off(src.mat(&b("ffn_down_shexp.weight"), ffs, n_embd)?),
+                        gate_inp: src.opt_f32(&b("ffn_gate_inp_shexp.weight"), n_embd)?,
+                    }),
+                    None => None,
+                },
+            });
+            Some(Box::new(MtpBlock {
+                enorm: mtp_enorm,
+                hnorm: mtp_hnorm,
+                eh_proj,
+                hc_head,
+                layer: Layer {
+                    attn_norm: entry(&b("attn_norm.weight"), &b("hc_attn"), true)?,
+                    mixer: Mixer::Attention(FullAttention {
+                        gate: Some(Gate::InQuery),
+                        wq,
+                        wk,
+                        wv,
+                        wo,
+                        bq: None,
+                        bk: None,
+                        bv: None,
+                        q_norm,
+                        k_norm,
+                        sinks: None,
+                        index,
+                    }),
+                    ffn_norm: Some(entry(&b("ffn_norm.weight"), &b("hc_ffn"), true)?),
+                    attn_post_norm: None,
+                    ffn_post_norm: None,
+                    ffn: mtp_ffn,
+                },
+                n_head: mtp_n_head,
+                n_head_kv: mtp_n_head_kv,
+                head_dim: mtp_hd,
+            }))
+        } else {
+            None
+        };
         let freq_factors = match freq_factors {
             Some(f) => Some(f),
             None => src.opt_f32("rope_freqs.weight", n_rot / 2)?,
@@ -1486,6 +1592,7 @@ impl Model {
             out_norm,
             out,
             layers,
+            mtp,
             gemma4,
             nemochonk,
             inv_freq,
@@ -1625,6 +1732,70 @@ impl Model {
         if (0..self.layers.len()).any(|i| hp.layer_is_local(i)) {
             views.push(DecoderView { window: Some(hp.sliding_window), inv_freq: &self.inv_freq_local, rope_mscale: 1.0 });
         }
+        let mtp = match self.mtp.as_deref() {
+            Some(mb) => {
+                let (mixer, ffn, shared, experts) = match (&mb.layer.mixer, &mb.layer.ffn) {
+                    (Mixer::Attention(a), Ffn::Moe(moe)) => (
+                        DecoderMixer::Attention(DecoderAttention {
+                            wq: a.wq.weight(),
+                            wk: a.wk.weight(),
+                            wv: a.wv.weight(),
+                            wo: a.wo.weight(),
+                            gated: a.gate.is_some(),
+                            view: 0,
+                            q_norm: a.q_norm.as_deref(),
+                            k_norm: a.k_norm.as_deref(),
+                            index: a.index.as_ref().map(Index::weights),
+                        }),
+                        DecoderFfn::Experts,
+                        moe.shared.as_ref().map(|s| DecoderShared {
+                            gate: s.gate.weight(),
+                            up: s.up.weight(),
+                            down: s.down.weight(),
+                            gate_s: s.gate_inp.as_deref(),
+                        }),
+                        Some(DecoderExperts {
+                            router: moe.router.weight(),
+                            gate: moe.gate.all.weight(),
+                            up: moe.up.all.weight(),
+                            down: moe.down.all.weight(),
+                            expert_rows: moe.gate.rows,
+                            expert_step: moe.gate.step,
+                            n_expert: hp.n_expert,
+                            n_expert_used: hp.n_expert_used,
+                            sigmoid: moe.route.sigmoid,
+                            bias: moe.route.bias.as_deref(),
+                            norm_w: moe.route.norm_w,
+                            scale: moe.route.scale,
+                            n_group: moe.route.n_group,
+                            group_used: moe.route.group_used,
+                        }),
+                    ),
+                    _ => return Err("unexpected MTP layer structure".into()),
+                };
+                Some(Box::new(MtpLayer {
+                    enorm: &mb.enorm,
+                    hnorm: &mb.hnorm,
+                    eh_proj: mb.eh_proj.weight(),
+                    hc_head: mb.hc_head.weights().ok_or_else(centred)?,
+                    layer: DecoderLayer {
+                        mixer_entry: mb.layer.attn_norm.weights().ok_or_else(centred)?,
+                        mixer,
+                        attn_post_norm: None,
+                        ffn_entry: mb.layer.ffn_norm.as_ref().ok_or_else(|| unsupported(SHARED))?.weights().ok_or_else(centred)?,
+                        ffn,
+                        shared,
+                        experts: None,
+                        ffn_post_norm: None,
+                    },
+                    n_head: mb.n_head,
+                    n_head_kv: mb.n_head_kv,
+                    head_dim: mb.head_dim,
+                    experts,
+                }))
+            }
+            None => None,
+        };
         Ok(Decoder {
             n_embd: hp.n_embd,
             n_ff: hp.n_ff,
@@ -1644,6 +1815,7 @@ impl Model {
             out_entry: self.out_norm.weights().ok_or_else(centred)?,
             out: self.out.weight(),
             nextn_predict_layers: hp.nextn_predict_layers,
+            mtp,
         })
     }
 
@@ -2063,6 +2235,35 @@ impl Session {
                 log::warn!("cannot keep a copy of the memory: {e}");
             }
         }
+    }
+
+    /// Returns true if the active graph session supports hardware MTP draft speculation.
+    pub fn has_mtp(&self) -> bool {
+        matches!(&self.graph, Some(Ok(g)) if g.has_mtp())
+    }
+
+    /// Runs one MTP draft step at `pos` for token `tok`, returning the predicted draft token.
+    pub fn mtp_draft(&mut self, tok: u32, pos: usize, chain: bool) -> Result<Option<u32>> {
+        let Some(Ok(g)) = &mut self.graph else { return Ok(None) };
+        let mut embd = vec![0.0f32; self.model.hp.n_embd];
+        self.model.embed(&[tok], &mut embd);
+        g.mtp_draft(pos, &embd, chain).map_err(|e| Error::new(Code::DeviceLost, "MTP draft failed").with_detail(e))
+    }
+
+    /// Enables or disables per-token DeltaNet snapshot capture during the next verify pass.
+    pub fn mtp_set_verify_snaps(&mut self, enabled: bool) {
+        if let Some(Ok(g)) = &mut self.graph {
+            g.mtp_set_verify_snaps(enabled);
+        }
+    }
+
+    /// Restores the DeltaNet state snapshot captured after verify token index `acc`, resetting `self.tokens` length to `new_len`.
+    pub fn mtp_restore_snap(&mut self, acc: usize, new_len: usize) -> Result<()> {
+        if let Some(Ok(g)) = &mut self.graph {
+            g.mtp_restore_snap(acc).map_err(|e| Error::new(Code::DeviceLost, "MTP restore failed").with_detail(e))?;
+        }
+        self.tokens.truncate(new_len);
+        Ok(())
     }
 
     /// Number of leading tokens of `prompt` already cached; the cache is cut to that point.

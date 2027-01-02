@@ -196,6 +196,20 @@ impl DeltaSnapshot {
         Ok(())
     }
 
+    /// Saves a single tracked span whose live pointer equals `target` (used for per-layer verify snapshots).
+    ///
+    /// # Safety
+    /// All tracked live pointers must remain valid on the context; `stream` must match the context.
+    pub unsafe fn save_for_ptr(&self, stream: &Stream, target: DevPtr) -> Result<(), String> {
+        for &(live, snap, bytes) in &self.spans {
+            if live == target {
+                stream.dtod_async(snap, live, bytes)?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// Restores all tracked live state spans from the snapshot slab asynchronously on `stream`.
     ///
     /// # Safety

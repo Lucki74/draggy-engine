@@ -420,6 +420,158 @@ pub fn run_cold_experts_beside_with<R>(
     Ok(gpu_res)
 }
 
+/// Evaluates a small batch of `n` tokens (`n = 2..=4`, e.g. MTP speculative verify) on the CPU
+/// pool using zero-copy mmap slices, **grouping assignments by unique expert ID** so overlapping
+/// experts between tokens are read from DRAM **once** (L2 serves repeat tokens).
+/// Writes the weighted routed sum for each token into `out` (`n * embd`), **excluding `shared`**.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cold_batch_dedup(
+    desc: &DecoderExperts<'_>,
+    handles: &mut Handles,
+    layout: &ExpertLayout,
+    x_batch: &[f32],
+    picked_per_tok: &[Vec<(u16, f32)>],
+    gelu: bool,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let n = picked_per_tok.len();
+    let embd = layout.embd;
+    let rows = layout.expert_rows;
+    out.fill(0.0);
+    if n == 0 {
+        return Ok(());
+    }
+    let gate_step = desc.gate.data.len() / desc.n_expert;
+    let up_step = desc.up.data.len() / desc.n_expert;
+    let down_step = desc.down.data.len() / desc.n_expert;
+
+    // Group `(tok, weight)` by unique expert ID in ascending order for DRAM locality.
+    let mut by_expert: Vec<(u16, Vec<(usize, f32)>)> = Vec::new();
+    let mut flat_pairs: Vec<(u16, usize, f32)> = Vec::new();
+    for (t, list) in picked_per_tok.iter().enumerate() {
+        for &(e, w) in list {
+            flat_pairs.push((e, t, w));
+        }
+    }
+    flat_pairs.sort_unstable_by_key(|&(e, _, _)| e);
+    for (e, t, w) in flat_pairs {
+        if let Some(last) = by_expert.last_mut().filter(|(le, _)| *le == e) {
+            last.1.push((t, w));
+        } else {
+            by_expert.push((e, vec![(t, w)]));
+        }
+    }
+    if by_expert.is_empty() {
+        return Ok(());
+    }
+
+    let mut direct_slices: Vec<(&[u8], &[u8], &[u8])> = Vec::with_capacity(by_expert.len());
+    let mut all_mapped = true;
+    for &(expert, _) in &by_expert {
+        let idx = expert as usize;
+        if idx >= desc.n_expert {
+            return Err(format!("expert index {idx} out of range {}", desc.n_expert));
+        }
+        let g = desc.gate.data.get(idx * gate_step..idx * gate_step + layout.gate_bytes);
+        let u = desc.up.data.get(idx * up_step..idx * up_step + layout.up_bytes);
+        let d = desc.down.data.get(idx * down_step..idx * down_step + layout.down_bytes);
+        if let (Some(g), Some(u), Some(d)) = (g, u, d) {
+            direct_slices.push((g, u, d));
+        } else {
+            all_mapped = false;
+            break;
+        }
+    }
+    let fallback_bundles: Vec<(u16, Vec<u8>)> = if all_mapped {
+        Vec::new()
+    } else {
+        let mut bs = Vec::with_capacity(by_expert.len());
+        for &(expert, _) in &by_expert {
+            let mut buf = Vec::with_capacity(layout.slot_bytes);
+            read_expert_bundle(desc, handles, expert, layout, &mut buf)?;
+            bs.push((expert, buf));
+        }
+        bs
+    };
+
+    let cpu = Cpu::get();
+    let pool = cpu::pool();
+    let gate_fmt = act_format(layout.gate_ty);
+    let up_fmt = act_format(layout.up_ty);
+    let down_fmt = act_format(layout.down_ty);
+    let g_stride = gate_fmt.row_bytes(embd);
+    let u_stride = up_fmt.row_bytes(embd);
+    let d_stride = down_fmt.row_bytes(rows);
+    let mut x_gate_q = vec![0u8; n * g_stride];
+    let mut x_up_q = if up_fmt == gate_fmt { Vec::new() } else { vec![0u8; n * u_stride] };
+    for t in 0..n {
+        let xt = &x_batch[t * embd..(t + 1) * embd];
+        quantize_act(gate_fmt, xt, &mut x_gate_q[t * g_stride..(t + 1) * g_stride]);
+        if up_fmt != gate_fmt {
+            quantize_act(up_fmt, xt, &mut x_up_q[t * u_stride..(t + 1) * u_stride]);
+        }
+    }
+
+    let total_pairs: usize = by_expert.iter().map(|(_, v)| v.len()).sum();
+    let mut gate_outs = vec![0.0f32; total_pairs * rows];
+    let mut up_outs = vec![0.0f32; total_pairs * rows];
+    let mut list: Vec<Product<'_>> = Vec::with_capacity(total_pairs * 2);
+    let mut g_chunks = gate_outs.chunks_exact_mut(rows);
+    let mut u_chunks = up_outs.chunks_exact_mut(rows);
+    let mut meta: Vec<(usize, f32, usize)> = Vec::with_capacity(total_pairs); // (tok, weight, expert_local_idx)
+    for (ei, (_, toks)) in by_expert.iter().enumerate() {
+        let (g_w, u_w) = if all_mapped {
+            (direct_slices[ei].0, direct_slices[ei].1)
+        } else {
+            let b = &fallback_bundles[ei].1;
+            (&b[layout.gate_off..layout.gate_off + layout.gate_bytes], &b[layout.up_off..layout.up_off + layout.up_bytes])
+        };
+        for &(t, w) in toks {
+            let g_out = g_chunks.next().unwrap();
+            let u_out = u_chunks.next().unwrap();
+            let xg = &x_gate_q[t * g_stride..(t + 1) * g_stride];
+            let xu = if up_fmt == gate_fmt { xg } else { &x_up_q[t * u_stride..(t + 1) * u_stride] };
+            list.push(Product { ty: layout.gate_ty, cols: embd, weights: g_w, act: xg, out: g_out });
+            list.push(Product { ty: layout.up_ty, cols: embd, weights: u_w, act: xu, out: u_out });
+            meta.push((t, w, ei));
+        }
+    }
+    products(cpu, pool, list);
+
+    let mut down_acts = vec![0u8; total_pairs * d_stride];
+    let mut mid = vec![0.0f32; rows];
+    for p in 0..total_pairs {
+        let g_out = &gate_outs[p * rows..(p + 1) * rows];
+        let u_out = &up_outs[p * rows..(p + 1) * rows];
+        for ((m, &g), &u) in mid.iter_mut().zip(g_out.iter()).zip(u_out.iter()) {
+            *m = (if gelu { gelu_tanh(g) } else { silu(g) }) * u;
+        }
+        quantize_act(down_fmt, &mid, &mut down_acts[p * d_stride..(p + 1) * d_stride]);
+    }
+
+    let mut down_outs = vec![0.0f32; total_pairs * embd];
+    let mut down_list: Vec<Product<'_>> = Vec::with_capacity(total_pairs);
+    for (p, (d_act, d_out)) in down_acts.chunks_exact(d_stride).zip(down_outs.chunks_exact_mut(embd)).enumerate() {
+        let ei = meta[p].2;
+        let d_w = if all_mapped {
+            direct_slices[ei].2
+        } else {
+            let b = &fallback_bundles[ei].1;
+            &b[layout.down_off..layout.down_off + layout.down_bytes]
+        };
+        down_list.push(Product { ty: layout.down_ty, cols: rows, weights: d_w, act: d_act, out: d_out });
+    }
+    products(cpu, pool, down_list);
+
+    for (p, &(t, w, _)) in meta.iter().enumerate() {
+        let d_out = &down_outs[p * embd..(p + 1) * embd];
+        for (a, &v) in out[t * embd..(t + 1) * embd].iter_mut().zip(d_out.iter()) {
+            *a += w * v;
+        }
+    }
+    Ok(())
+}
+
 /// Computes `(conv_mem_bytes, state_bytes)` for one DeltaNet layer.
 pub fn delta_state_bytes(kernel: usize, value_heads: usize, key_heads: usize, head_dim: usize) -> Option<(usize, usize)> {
     let channels = (2usize.checked_mul(key_heads)?).checked_add(value_heads)?.checked_mul(head_dim)?;

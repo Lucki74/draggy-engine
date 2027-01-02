@@ -477,6 +477,52 @@ struct ExtLayer {
     ffn_post_norm: Option<DevPtr>,
 }
 
+struct DevMtp {
+    #[allow(dead_code)]
+    dense_pool: DevPool,
+    #[allow(dead_code)]
+    experts_pool: DevPool,
+    experts_base: DevPtr,
+    expert_stride: usize,
+    enorm: DevPtr,
+    hnorm: DevPtr,
+    eh_proj: DevWeight,
+    hc_head: DevHyper,
+    attn_entry: DevHyper,
+    ffn_entry: DevHyper,
+    wq: DevWeight,
+    wk: DevWeight,
+    wv: DevWeight,
+    wo: DevWeight,
+    gated: bool,
+    q_norm: Option<DevPtr>,
+    k_norm: Option<DevPtr>,
+    index: Option<DevIndexer>,
+    shared: Option<DevShared>,
+    moe: DevMoe,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+}
+
+struct MtpSessionState {
+    #[allow(dead_code)]
+    kv_pool: DevPool,
+    kv: KvCache,
+    idx_state: Option<IndexerLayerState>,
+    #[allow(dead_code)]
+    buf_pool: DevPool,
+    h_nextn: DevPtr,
+    h_draft: DevPtr,
+    e_buf: DevPtr,
+    hnorm_buf: DevPtr,
+    eh_buf: DevPtr,
+    delta_snaps: Vec<mtp::DeltaSnapshot>,
+    snap_pos: Vec<usize>,
+    verify_snaps: bool,
+    h_ready: bool,
+}
+
 struct LoadedModel {
     api: Arc<GraphApi>,
     name: String,
@@ -495,6 +541,8 @@ struct LoadedModel {
     deltanet: Option<deltanet::DeltaNetOps>,
     ngram: Option<ngram::NgramOps>,
     indexer: Option<indexer::IndexerOps>,
+    mtp_ops: Option<mtp::MtpOps>,
+    mtp: Option<DevMtp>,
     use_fused_gemv: bool,
     use_gemv_add: bool,
     use_fused_add_norm: bool,
@@ -877,6 +925,200 @@ impl GraphDevice for CudaGraphDevice {
             let ngram = if has_ngrams { Some(ngram::NgramOps::new(self.api.clone()).map_err(LoadError::Unsupported)?) } else { None };
             let indexer =
                 if has_indexer { Some(indexer::IndexerOps::new(self.api.clone()).map_err(LoadError::Unsupported)?) } else { None };
+            let (mtp_ops, mtp) =
+                if extended && std::env::var_os("DRAGGY_CUDA_MTP").is_some() && std::env::var_os("DRAGGY_CUDA_NO_MTP").is_none() {
+                    if let (Some(ml), true) = (dec.mtp.as_deref(), indexer.is_some()) {
+                        if let (
+                            DecoderMixer::Attention(a),
+                            DecoderEntry::Hyper(hc_h),
+                            DecoderEntry::Hyper(ae),
+                            DecoderEntry::Hyper(fe),
+                            Some(ed),
+                        ) = (&ml.layer.mixer, &ml.hc_head, &ml.layer.mixer_entry, &ml.layer.ffn_entry, ml.experts.as_ref())
+                        {
+                            let layout = qwen4::ExpertLayout::from_decoder(ed, dec.n_embd).map_err(LoadError::Unsupported)?;
+                            let exp_stride = align_up(layout.slot_bytes.max(1), ALIGN).unwrap_or(layout.slot_bytes);
+                            let exp_total = exp_stride.saturating_mul(ed.n_expert);
+                            let mut d_need = 0usize;
+                            let mut add_d = |b: usize| {
+                                d_need = d_need.saturating_add(align_up(b.max(1), ALIGN).unwrap_or(b));
+                            };
+                            add_d(f32_bytes(ml.enorm).len());
+                            add_d(f32_bytes(ml.hnorm).len());
+                            add_d(ml.eh_proj.data.len());
+                            for h in [hc_h, ae, fe] {
+                                add_d(f32_bytes(h.norm).len());
+                                add_d(h.down.data.len());
+                                add_d(h.up.data.len());
+                                if let Some(inj) = &h.inject {
+                                    add_d(inj.data.len());
+                                }
+                            }
+                            add_d(a.wq.data.len());
+                            add_d(a.wk.data.len());
+                            add_d(a.wv.data.len());
+                            add_d(a.wo.data.len());
+                            if let Some(s) = a.q_norm {
+                                add_d(f32_bytes(s).len());
+                            }
+                            if let Some(s) = a.k_norm {
+                                add_d(f32_bytes(s).len());
+                            }
+                            if let Some(idx) = &a.index {
+                                add_d(idx.q.data.len());
+                                add_d(idx.k.data.len());
+                                add_d(f32_bytes(idx.q_norm).len());
+                                add_d(f32_bytes(idx.k_norm).len());
+                                add_d(f32_bytes(idx.turns).len());
+                            }
+                            if let Some(sh) = &ml.layer.shared {
+                                add_d(sh.gate.data.len());
+                                add_d(sh.up.data.len());
+                                add_d(sh.down.data.len());
+                                if let Some(gs) = sh.gate_s {
+                                    add_d(f32_bytes(gs).len());
+                                }
+                            }
+                            add_d(ed.router.data.len());
+                            if let Some(b) = ed.bias {
+                                add_d(f32_bytes(b).len());
+                            }
+                            let mut free_now = 0usize;
+                            let mut total_now = 0usize;
+                            let _ = (self.api.mem_get_info)(&mut free_now, &mut total_now);
+                            let mtp_total = d_need.saturating_add(exp_total);
+                            if mtp_total.saturating_add(256 << 20) <= free_now {
+                                let mut dp = DevPool::new(self.api.clone(), self.ctx.raw, d_need).map_err(LoadError::Unsupported)?;
+                                let mut ep = DevPool::new(self.api.clone(), self.ctx.raw, exp_total).map_err(LoadError::Unsupported)?;
+                                let up_b = |p: &mut DevPool, b: &[u8]| -> Result<DevPtr, LoadError> {
+                                    let ptr = p.alloc(b.len()).ok_or_else(|| LoadError::Unsupported("out of VRAM for MTP".into()))?;
+                                    stream.htod_async(ptr, b).map_err(LoadError::Unsupported)?;
+                                    Ok(ptr)
+                                };
+                                let up_w = |p: &mut DevPool, w: &Weight| -> Result<DevWeight, LoadError> {
+                                    Ok(DevWeight { ptr: up_b(p, w.data)?, ty: w.ty, rows: w.rows, cols: w.cols })
+                                };
+                                let up_h = |p: &mut DevPool, h: &infer_core::graph::DecoderHyper| -> Result<DevHyper, LoadError> {
+                                    Ok(DevHyper {
+                                        norm: up_b(p, f32_bytes(h.norm))?,
+                                        down: up_w(p, &h.down)?,
+                                        up: up_w(p, &h.up)?,
+                                        inject: match &h.inject {
+                                            Some(inj) => Some(up_w(p, inj)?),
+                                            None => None,
+                                        },
+                                    })
+                                };
+                                let enorm = up_b(&mut dp, f32_bytes(ml.enorm))?;
+                                let hnorm = up_b(&mut dp, f32_bytes(ml.hnorm))?;
+                                let eh_proj = up_w(&mut dp, &ml.eh_proj)?;
+                                let hc_head = up_h(&mut dp, hc_h)?;
+                                let attn_entry = up_h(&mut dp, ae)?;
+                                let ffn_entry = up_h(&mut dp, fe)?;
+                                let wq = up_w(&mut dp, &a.wq)?;
+                                let wk = up_w(&mut dp, &a.wk)?;
+                                let wv = up_w(&mut dp, &a.wv)?;
+                                let wo = up_w(&mut dp, &a.wo)?;
+                                let q_norm = match a.q_norm {
+                                    Some(s) => Some(up_b(&mut dp, f32_bytes(s))?),
+                                    None => None,
+                                };
+                                let k_norm = match a.k_norm {
+                                    Some(s) => Some(up_b(&mut dp, f32_bytes(s))?),
+                                    None => None,
+                                };
+                                let index = match &a.index {
+                                    Some(idx) => Some(DevIndexer {
+                                        heads: idx.heads,
+                                        dim: idx.dim,
+                                        block: idx.block,
+                                        keep: idx.keep,
+                                        q: up_w(&mut dp, &idx.q)?,
+                                        k: up_w(&mut dp, &idx.k)?,
+                                        q_norm: up_b(&mut dp, f32_bytes(idx.q_norm))?,
+                                        k_norm: up_b(&mut dp, f32_bytes(idx.k_norm))?,
+                                        turns: up_b(&mut dp, f32_bytes(idx.turns))?,
+                                    }),
+                                    None => None,
+                                };
+                                let shared = match &ml.layer.shared {
+                                    Some(sh) => Some(DevShared {
+                                        gate: up_w(&mut dp, &sh.gate)?,
+                                        up: up_w(&mut dp, &sh.up)?,
+                                        down: up_w(&mut dp, &sh.down)?,
+                                        gate_s: match sh.gate_s {
+                                            Some(gs) => Some(up_b(&mut dp, f32_bytes(gs))?),
+                                            None => None,
+                                        },
+                                    }),
+                                    None => None,
+                                };
+                                let moe = DevMoe {
+                                    router: up_w(&mut dp, &ed.router)?,
+                                    bias: match ed.bias {
+                                        Some(b) => Some(up_b(&mut dp, f32_bytes(b))?),
+                                        None => None,
+                                    },
+                                    layout,
+                                    n_expert: ed.n_expert,
+                                    n_expert_used: ed.n_expert_used,
+                                    sigmoid: ed.sigmoid,
+                                    norm_w: ed.norm_w,
+                                    scale: ed.scale,
+                                    n_group: ed.n_group,
+                                    group_used: ed.group_used,
+                                };
+                                let experts_base =
+                                    ep.alloc(exp_total).ok_or_else(|| LoadError::Unsupported("out of VRAM for MTP experts".into()))?;
+                                let mut buf = Vec::new();
+                                let mut handles = Handles::default();
+                                for e in 0..ed.n_expert as u16 {
+                                    qwen4::read_expert_bundle(ed, &mut handles, e, &layout, &mut buf).map_err(LoadError::Unsupported)?;
+                                    let dst = experts_base + (e as usize * exp_stride) as u64;
+                                    stream.htod_async(dst, &buf).map_err(LoadError::Unsupported)?;
+                                }
+                                stream.sync().map_err(LoadError::Unsupported)?;
+                                let mo = mtp::MtpOps::new(self.api.clone()).map_err(LoadError::Unsupported)?;
+                                (
+                                    Some(mo),
+                                    Some(DevMtp {
+                                        dense_pool: dp,
+                                        experts_pool: ep,
+                                        experts_base,
+                                        expert_stride: exp_stride,
+                                        enorm,
+                                        hnorm,
+                                        eh_proj,
+                                        hc_head,
+                                        attn_entry,
+                                        ffn_entry,
+                                        wq,
+                                        wk,
+                                        wv,
+                                        wo,
+                                        gated: a.gated,
+                                        q_norm,
+                                        k_norm,
+                                        index,
+                                        shared,
+                                        moe,
+                                        n_head: ml.n_head,
+                                        n_head_kv: ml.n_head_kv,
+                                        head_dim: ml.head_dim,
+                                    }),
+                                )
+                            } else {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
             let use_fused_gemv = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_FUSED_GEMV").is_none();
             let use_gemv_add = matmul.use_gemv() && std::env::var_os("DRAGGY_CUDA_NO_GEMV_ADD").is_none();
             let use_fused_add_norm = use_gemv_add && dec.n_embd % 4 == 0 && std::env::var_os("DRAGGY_CUDA_NO_FUSED_ADD_NORM").is_none();
@@ -907,11 +1149,15 @@ impl GraphDevice for CudaGraphDevice {
             if extended {
                 mode.push_str("+qwen4");
             }
+            if mtp.is_some() {
+                mode.push_str("+mtp");
+            }
+            let mtp_bytes = mtp.as_ref().map_or(0usize, |dm| dm.dense_pool.capacity().saturating_add(dm.experts_pool.capacity()));
             Ok(Arc::new(ModelHandle(Arc::new(LoadedModel {
                 api: self.api.clone(),
                 name: format!("{} graph-{mode}", self.name),
-                budget: self.budget.saturating_sub(total),
-                dense_bytes: total,
+                budget: self.budget.saturating_sub(total).saturating_sub(mtp_bytes),
+                dense_bytes: total.saturating_add(mtp_bytes),
                 pool,
                 ctx: self.ctx.clone(),
                 capture_api,
@@ -924,6 +1170,8 @@ impl GraphDevice for CudaGraphDevice {
                 deltanet,
                 ngram,
                 indexer,
+                mtp_ops,
+                mtp,
                 use_fused_gemv,
                 use_gemv_add,
                 use_fused_add_norm,
@@ -1181,6 +1429,77 @@ impl ModelHandle {
             } else {
                 (None, 0, 0, 0)
             };
+            let mtp_state = if let Some(dm) = m.mtp.as_ref() {
+                let hc = m.streams.max(1);
+                let d = m.n_embd;
+                let mtp_kv_need = 2usize
+                    .checked_mul(n_ctx)
+                    .and_then(|v| v.checked_mul(dm.n_head_kv))
+                    .and_then(|v| v.checked_mul(dm.head_dim))
+                    .and_then(|v| v.checked_mul(4))
+                    .and_then(|v| align_up(v, ALIGN))
+                    .map(|v| v.saturating_mul(2))
+                    .ok_or("MTP KV cache size overflow")?;
+                let mut mtp_kv_pool = DevPool::new(m.api.clone(), m.ctx.raw, mtp_kv_need)?;
+                let mtp_kv = KvCache::new_with_dtype(&mut mtp_kv_pool, 1, n_ctx, dm.n_head_kv, dm.head_dim, false)?;
+                let idx_state = if let Some(idx) = &dm.index {
+                    let tok_bytes = n_ctx.checked_mul(idx.dim).and_then(|e| e.checked_mul(4)).ok_or("MTP idx tok overflow")?;
+                    let max_blocks = n_ctx / idx.block.max(1);
+                    let blk_bytes = max_blocks.max(1).checked_mul(idx.dim).and_then(|e| e.checked_mul(4)).ok_or("MTP idx blk overflow")?;
+                    let mut tok_pool = DevPool::new(m.api.clone(), m.ctx.raw, align_up(tok_bytes, ALIGN).unwrap_or(tok_bytes))?;
+                    let tok_ptr = tok_pool.alloc(tok_bytes).ok_or("out of VRAM for MTP idx tok")?;
+                    stream.htod_async(tok_ptr, &vec![0u8; tok_bytes])?;
+                    let mut blk_pool = DevPool::new(m.api.clone(), m.ctx.raw, align_up(blk_bytes, ALIGN).unwrap_or(blk_bytes))?;
+                    let blk_ptr = blk_pool.alloc(blk_bytes).ok_or("out of VRAM for MTP idx blk")?;
+                    stream.htod_async(blk_ptr, &vec![0u8; blk_bytes])?;
+                    Some(IndexerLayerState { tok_pool, tok_ptr, tok_bytes, blk_pool, blk_ptr, blk_bytes })
+                } else {
+                    None
+                };
+                let b_h = hc * d * 4;
+                let b_e = d * 4;
+                let b_eh = hc * 2 * d * 4;
+                let total_b =
+                    3 * align_up(b_h, ALIGN).unwrap_or(b_h) + align_up(b_e, ALIGN).unwrap_or(b_e) + align_up(b_eh, ALIGN).unwrap_or(b_eh);
+                let mut buf_pool = DevPool::new(m.api.clone(), m.ctx.raw, total_b)?;
+                let h_nextn = buf_pool.alloc(b_h).ok_or("out of VRAM for MTP h_nextn")?;
+                let h_draft = buf_pool.alloc(b_h).ok_or("out of VRAM for MTP h_draft")?;
+                let hnorm_buf = buf_pool.alloc(b_h).ok_or("out of VRAM for MTP hnorm_buf")?;
+                let e_buf = buf_pool.alloc(b_e).ok_or("out of VRAM for MTP e_buf")?;
+                let eh_buf = buf_pool.alloc(b_eh).ok_or("out of VRAM for MTP eh_buf")?;
+                let mut live_spans = Vec::new();
+                for ds in delta_states.iter().flatten() {
+                    live_spans.push((ds.state_ptr, ds.state_bytes));
+                    if let Some((_, cp)) = &ds.conv_mem {
+                        live_spans.push((*cp, ds.conv_bytes));
+                    }
+                    if let Some((_, np)) = &ds.ng_mem {
+                        live_spans.push((*np, ds.ng_bytes));
+                    }
+                }
+                let k_max = std::env::var("DRAGGY_MTP_K").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 3);
+                let mut delta_snaps = Vec::with_capacity(k_max);
+                for _ in 0..k_max {
+                    delta_snaps.push(mtp::DeltaSnapshot::new(m.api.clone(), m.ctx.raw, &live_spans)?);
+                }
+                Some(MtpSessionState {
+                    kv_pool: mtp_kv_pool,
+                    kv: mtp_kv,
+                    idx_state,
+                    buf_pool,
+                    h_nextn,
+                    h_draft,
+                    e_buf,
+                    hnorm_buf,
+                    eh_buf,
+                    delta_snaps,
+                    snap_pos: vec![0; k_max],
+                    verify_snaps: false,
+                    h_ready: false,
+                })
+            } else {
+                None
+            };
             let prof = std::env::var_os("DRAGGY_QWEN4_PROFILE").is_some().then(|| {
                 let (slots, cap_mb) = moe_cache.as_ref().map_or((0, 0), |c| (c.table().max_slots(), c.capacity_bytes() >> 20));
                 eprintln!(
@@ -1214,6 +1533,7 @@ impl ModelHandle {
                 delta_leg_graphs: (0..m.ext_layers.len()).map(|_| None).collect(),
                 delta_leg_warmed: false,
                 delta_leg_disabled: false,
+                mtp_state,
                 cold_counts: std::collections::HashMap::new(),
                 static_seeded: false,
                 static_full_layers: 0,
@@ -1364,6 +1684,7 @@ struct CudaGraphSession {
     delta_leg_graphs: Vec<Option<CapturedDecode>>,
     delta_leg_warmed: bool,
     delta_leg_disabled: bool,
+    mtp_state: Option<MtpSessionState>,
     cold_counts: std::collections::HashMap<moe_cache::ExpertKey, u16>,
     static_seeded: bool,
     static_full_layers: usize,
@@ -2115,6 +2436,58 @@ impl CudaGraphSession {
                         self.mm_ext(lin.beta.ty, lin.beta.ptr, cur_norm, self.k, lin.beta.rows, lin.beta.cols, n)?;
                         self.mm_ext(lin.alpha.ty, lin.alpha.ptr, cur_norm, self.v, lin.alpha.rows, lin.alpha.cols, n)?;
                         let conv_mem = ds.conv_mem.as_ref().map_or(0, |(_, p)| *p);
+                        let verify_snaps = self.mtp_state.as_ref().is_some_and(|ms| ms.verify_snaps && n > 1 && n <= 1 + ms.delta_snaps.len());
+                        if verify_snaps {
+                            let scale = 1.0 / (hd as f32).sqrt();
+                            for t in 0..n {
+                                let q_t = self.q + (t * ch * 4) as u64;
+                                let ao_t = self.attn_out + (t * ch * 4) as u64;
+                                let v_t = self.v + (t * vh * 4) as u64;
+                                let k_t = self.k + (t * vh * 4) as u64;
+                                let u_t = self.up + (t * vh * hd * 4) as u64;
+                                dn.launch_conv(
+                                    &self.stream,
+                                    conv_mem,
+                                    q_t,
+                                    lin.conv,
+                                    ao_t,
+                                    1,
+                                    lin.shape.kernel as u32,
+                                    ch as u32,
+                                    qk_ch as u32,
+                                    m.eps,
+                                )?;
+                                if conv_mem != 0 {
+                                    dn.launch_keep(&self.stream, conv_mem, q_t, conv_mem, lin.shape.kernel as u32, ch as u32, 1)?;
+                                }
+                                dn.launch_net(
+                                    &self.stream,
+                                    ao_t,
+                                    v_t,
+                                    k_t,
+                                    lin.decay,
+                                    ds.state_ptr,
+                                    ds.state_ptr,
+                                    u_t,
+                                    vh as u32,
+                                    kh as u32,
+                                    1,
+                                    scale,
+                                )?;
+                                if t + 1 < n {
+                                    if let Some(ms) = self.mtp_state.as_mut() {
+                                        ms.delta_snaps[t].save_for_ptr(&self.stream, ds.state_ptr)?;
+                                        if conv_mem != 0 {
+                                            ms.delta_snaps[t].save_for_ptr(&self.stream, conv_mem)?;
+                                        }
+                                        if let Some((_, ng_p)) = &ds.ng_mem {
+                                            ms.delta_snaps[t].save_for_ptr(&self.stream, *ng_p)?;
+                                        }
+                                        ms.snap_pos[t] = pos + t + 1;
+                                    }
+                                }
+                            }
+                        } else {
                         dn.launch_conv(
                             &self.stream,
                             conv_mem,
@@ -2145,6 +2518,7 @@ impl CudaGraphSession {
                             n as u32,
                             scale,
                         )?;
+                        }
                         dn.launch_gate(&self.stream, self.up, lin.norm, self.gate, vh as u32, n as u32, 0, m.eps, lin.sigmoid_gate)?;
                         self.mm_ext(lin.out.ty, lin.out.ptr, self.gate, self.proj, lin.out.rows, lin.out.cols, n)?;
                         end_lap(t_dn, &self.stream, &mut p_mx_dn);
@@ -2188,11 +2562,14 @@ impl CudaGraphSession {
                     // layer path can use it; `infer-core`'s `moe_ffn` fallback already includes `shared`.
                     // GPU-resident `n > 1` prefill MoE is opt-in (`DRAGGY_CUDA_GPU_PREFILL_MOE=1`) until the
                     // `step 7+` KL drift (`0.1188` vs `0.0134` default) is root-caused.
+                    let mtp_gpu_verify = self.mtp_state.as_ref().is_some_and(|ms| ms.verify_snaps)
+                        && std::env::var_os("DRAGGY_CUDA_NO_MTP_GPU_VERIFY").is_none();
                     let is_static_full = li < self.static_full_layers
                         && self.moe_cache.is_some()
-                        && std::env::var_os("DRAGGY_CUDA_GPU_PREFILL_MOE").is_some();
+                        && (mtp_gpu_verify || std::env::var_os("DRAGGY_CUDA_GPU_PREFILL_MOE").is_some());
                     let t_sh = lap(is_prof, &self.stream);
-                    let has_shared = if let Some(sh) = l.shared.as_ref().filter(|_| (n == 1 || is_static_full) && self.moe_cache.is_some())
+                    let has_shared = if let Some(sh) =
+                        l.shared.as_ref().filter(|_| (n == 1 || is_static_full || mtp_gpu_verify) && self.moe_cache.is_some())
                     {
                         if !router_ready {
                             self.mm_ext(sh.gate.ty, sh.gate.ptr, ffn_norm, self.gate, sh.gate.rows, sh.gate.cols, n)?;
@@ -2612,6 +2989,88 @@ impl CudaGraphSession {
                                 }
                                 continue;
                             }
+                        } else if mtp_gpu_verify && std::env::var_os("DRAGGY_CUDA_MTP_DEDUP").is_some() {
+                            if let Some(desc) = host_experts.get(li).and_then(Option::as_ref) {
+                                let t_rt = lap(is_prof, &self.stream);
+                                let ne = moe.n_expert;
+                                self.mm_ext(moe.router.ty, moe.router.ptr, ffn_norm, self.gate, moe.router.rows, moe.router.cols, n)?;
+                                router_host.resize(n * ne, 0.0);
+                                self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
+                                self.stream.sync()?;
+                                let bias_opt = if let Some(b_ptr) = moe.bias {
+                                    let mut b = vec![0.0f32; ne];
+                                    self.stream.dtoh_async(f32_bytes_mut(&mut b), b_ptr)?;
+                                    self.stream.sync()?;
+                                    Some(b)
+                                } else {
+                                    None
+                                };
+                                let mut picked_per_tok = Vec::with_capacity(n);
+                                for t in 0..n {
+                                    picked_per_tok.push(qwen4::select_top_k_experts(
+                                        &router_host[t * ne..(t + 1) * ne],
+                                        ne,
+                                        moe.n_expert_used,
+                                        moe.sigmoid,
+                                        bias_opt.as_deref(),
+                                        moe.norm_w,
+                                        moe.scale,
+                                        moe.n_group,
+                                        moe.group_used,
+                                    ));
+                                }
+                                end_lap(t_rt, &self.stream, &mut p_route);
+                                let t_cd = lap(is_prof, &self.stream);
+                                self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
+                                self.stream.sync()?;
+                                let mut handles = Handles::default();
+                                qwen4::run_cold_batch_dedup(
+                                    desc,
+                                    &mut handles,
+                                    &moe.layout,
+                                    &x_host,
+                                    &picked_per_tok,
+                                    m.gelu,
+                                    &mut exp_host,
+                                )?;
+                                end_lap(t_cd, &self.stream, &mut p_cold);
+                                if has_shared {
+                                    self.stream.htod_async(self.attn_out, f32_bytes(&exp_host))?;
+                                    m.ops.launch_add(&self.stream, self.proj, self.attn_out, self.proj, (n * d) as u32)?;
+                                } else {
+                                    self.stream.htod_async(self.proj, f32_bytes(&exp_host))?;
+                                }
+                                p_misses += (n * moe.n_expert_used) as u64;
+                                if let Some(pn) = l.ffn_post_norm {
+                                    m.ops.launch_rmsnorm(&self.stream, self.proj, pn, self.proj, d as u32, m.eps, n as u32)?;
+                                }
+                                if let (Some(hp), Some(w_ptr)) = (m.hyper.as_ref(), ffn_inj) {
+                                    hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
+                                }
+                                if li + 1 == m.ext_layers.len() {
+                                    if let Some(ms) = self.mtp_state.as_mut() {
+                                        let hc = m.streams.max(1);
+                                        let src = self.x + ((n - 1) * hc * d * 4) as u64;
+                                        self.stream.dtod_async(ms.h_nextn, src, hc * d * 4)?;
+                                        ms.h_ready = true;
+                                    }
+                                    match &m.ext_out_entry {
+                                        Some(DevEntry::Norm(on)) => m.ops.launch_add_rmsnorm(
+                                            &self.stream,
+                                            self.x,
+                                            self.proj,
+                                            *on,
+                                            self.norm,
+                                            d as u32,
+                                            m.eps,
+                                            n as u32,
+                                        )?,
+                                        Some(DevEntry::Hyper(h)) => out_norm_src = self.apply_hyper_entry(h, n, None)?,
+                                        None => {}
+                                    }
+                                }
+                                continue;
+                            }
                         }
                     }
                     let t_cb = lap(is_prof, &self.stream);
@@ -2631,6 +3090,12 @@ impl CudaGraphSession {
                 hp.launch_share(&self.stream, self.x, self.proj, w_ptr, self.x, n as u32, d as u32, m.streams as u32)?;
             }
             if li + 1 == m.ext_layers.len() {
+                if let Some(ms) = self.mtp_state.as_mut() {
+                    let hc = m.streams.max(1);
+                    let src = self.x + ((n - 1) * hc * d * 4) as u64;
+                    self.stream.dtod_async(ms.h_nextn, src, hc * d * 4)?;
+                    ms.h_ready = true;
+                }
                 match &m.ext_out_entry {
                     Some(DevEntry::Norm(on)) => {
                         m.ops.launch_add_rmsnorm(&self.stream, self.x, self.proj, *on, self.norm, d as u32, m.eps, n as u32)?
@@ -3511,6 +3976,401 @@ impl GraphSession for CudaGraphSession {
 
     fn commit(&mut self, n: usize) {
         self.cur_pos = n;
+    }
+
+    fn has_mtp(&self) -> bool {
+        self.model.mtp.is_some() && self.mtp_state.as_ref().is_some_and(|ms| ms.h_ready)
+    }
+
+    fn mtp_set_verify_snaps(&mut self, enabled: bool) {
+        if let Some(ms) = self.mtp_state.as_mut() {
+            ms.verify_snaps = enabled;
+        }
+    }
+
+    fn mtp_restore_snap(&mut self, acc: usize) -> Result<(), String> {
+        let Some(ms) = self.mtp_state.as_ref() else {
+            return Err("MTP state missing".into());
+        };
+        let Some(snap) = ms.delta_snaps.get(acc) else {
+            return Err(format!("MTP snapshot index {acc} out of range {}", ms.delta_snaps.len()));
+        };
+        let new_pos = ms.snap_pos.get(acc).copied().unwrap_or(self.cur_pos);
+        let _guard = self.model.lock.lock().map_err(|_| "CUDA lock poisoned".to_string())?;
+        // SAFETY: context is made current and live DeltaNet spans are valid for the session lifetime.
+        unsafe {
+            let _ = (self.model.api.ctx_set_current)(self.model.ctx.raw);
+            snap.restore(&self.stream)?;
+        }
+        self.cur_pos = new_pos;
+        Ok(())
+    }
+
+    fn mtp_draft(&mut self, pos: usize, tok_embd: &[f32], chain: bool) -> Result<Option<u32>, String> {
+        let m = self.model.clone();
+        let (Some(dm), Some(mo), Some(hp)) = (m.mtp.as_ref(), m.mtp_ops.as_ref(), m.hyper.as_ref()) else {
+            return Ok(None);
+        };
+        let (ms_h_ready, ms_e_buf, ms_h_src, ms_hnorm_buf, ms_eh_buf, ms_h_draft, ms_kv_ptrs, ms_n_ctx, ms_f16, ms_idx_ptrs) = {
+            let Some(ms) = self.mtp_state.as_ref() else {
+                return Ok(None);
+            };
+            (
+                ms.h_ready,
+                ms.e_buf,
+                if chain { ms.h_draft } else { ms.h_nextn },
+                ms.hnorm_buf,
+                ms.eh_buf,
+                ms.h_draft,
+                ms.kv.layer(0),
+                ms.kv.n_ctx() as u32,
+                ms.kv.is_f16(),
+                ms.idx_state.as_ref().map(|s| (s.tok_ptr, s.blk_ptr)),
+            )
+        };
+        if !ms_h_ready {
+            return Ok(None);
+        }
+        let d = m.n_embd;
+        let hc = m.streams.max(1);
+        if tok_embd.len() != d {
+            return Err(format!("mtp_draft embd len {} != {d}", tok_embd.len()));
+        }
+        let hd = dm.head_dim;
+        let nh = dm.n_head;
+        let nkv = dm.n_head_kv;
+        let qd = nh * hd;
+        let kvd = nkv * hd;
+        let vinfo = &m.views[0];
+        let _guard = m.lock.lock().map_err(|_| "CUDA lock poisoned".to_string())?;
+        // SAFETY: all pointers live on `m.ctx` for the session lifetime; `m.lock` serializes launches.
+        unsafe {
+            let _ = (m.api.ctx_set_current)(m.ctx.raw);
+            // 1. Copy tok_embd, normalize h (single RMS over hc*d) and e (RMS over d), concat, eh_proj -> self.x.
+            self.stream.htod_async(ms_e_buf, f32_bytes(tok_embd))?;
+            m.ops.launch_rmsnorm(&self.stream, ms_h_src, dm.hnorm, ms_hnorm_buf, (hc * d) as u32, m.eps, 1)?;
+            m.ops.launch_rmsnorm(&self.stream, ms_e_buf, dm.enorm, ms_e_buf, d as u32, m.eps, 1)?;
+            mo.launch_concat_eh(&self.stream, ms_e_buf, ms_hnorm_buf, ms_eh_buf, d as u32, hc as u32, 1)?;
+            self.mm_ext(dm.eh_proj.ty, dm.eh_proj.ptr, ms_eh_buf, self.x, dm.eh_proj.rows, dm.eh_proj.cols, hc)?;
+
+            // 2. Attention hyper entry -> cur_norm (self.norm_mixed).
+            let cur_norm = self.apply_hyper_entry_fused(&dm.attn_entry, 1, Some(self.inj_buf), None)?;
+
+            // 3. Sparse gated-Q full attention (`blk.40`: 16Q / 2KV, d=256, BF16 indexer).
+            self.mm_ext(dm.wq.ty, dm.wq.ptr, cur_norm, self.q, dm.wq.rows, dm.wq.cols, 1)?;
+            self.mm_ext(dm.wk.ty, dm.wk.ptr, cur_norm, self.k, dm.wk.rows, dm.wk.cols, 1)?;
+            self.mm_ext(dm.wv.ty, dm.wv.ptr, cur_norm, self.v, dm.wv.rows, dm.wv.cols, 1)?;
+            let (kc, vc) = ms_kv_ptrs.ok_or("missing MTP KV layer 0")?;
+            if dm.gated {
+                if let (Some(qn), Some(idx_ops)) = (dm.q_norm, m.indexer.as_ref()) {
+                    idx_ops.launch_gated_q_norm_rope(
+                        &self.stream,
+                        self.q,
+                        qn,
+                        vinfo.inv_freq,
+                        nh as u32,
+                        hd as u32,
+                        vinfo.n_rot as u32,
+                        pos as u32,
+                        vinfo.rope_mscale,
+                        m.eps,
+                        m.halves,
+                        1,
+                    )?;
+                }
+                if let Some(kn) = dm.k_norm {
+                    m.ops.launch_rmsnorm(&self.stream, self.k, kn, self.k, hd as u32, m.eps, nkv as u32)?;
+                }
+                m.attn.launch_rope_kv_write_with(
+                    &self.stream,
+                    self.k,
+                    self.v,
+                    kc,
+                    vc,
+                    vinfo.inv_freq,
+                    nkv as u32,
+                    hd as u32,
+                    vinfo.n_rot as u32,
+                    pos as u32,
+                    vinfo.rope_mscale,
+                    m.halves,
+                    1,
+                    ms_n_ctx,
+                    ms_f16,
+                )?;
+            } else {
+                if let Some(qn) = dm.q_norm {
+                    m.ops.launch_rmsnorm(&self.stream, self.q, qn, self.q, hd as u32, m.eps, nh as u32)?;
+                }
+                if let Some(kn) = dm.k_norm {
+                    m.ops.launch_rmsnorm(&self.stream, self.k, kn, self.k, hd as u32, m.eps, nkv as u32)?;
+                }
+                m.attn.launch_rope_qkv_kv_write_with(
+                    &self.stream,
+                    self.q,
+                    self.k,
+                    self.v,
+                    kc,
+                    vc,
+                    vinfo.inv_freq,
+                    nh as u32,
+                    nkv as u32,
+                    hd as u32,
+                    vinfo.n_rot as u32,
+                    pos as u32,
+                    vinfo.rope_mscale,
+                    m.halves,
+                    1,
+                    ms_f16,
+                )?;
+            }
+            let params = AttnParams {
+                n_head: nh as u32,
+                n_head_kv: nkv as u32,
+                head_dim: hd as u32,
+                pos0: pos as u32,
+                n: 1,
+                n_ctx: ms_n_ctx,
+                attn_scale: m.attn_scale,
+                attn_softcap: m.attn_softcap,
+                window: vinfo.window,
+                gated: dm.gated,
+            };
+            if let (Some(idx), Some(idx_ops), Some((tok_ptr, blk_ptr))) = (&dm.index, m.indexer.as_ref(), ms_idx_ptrs) {
+                let idim = idx.dim as u32;
+                let iheads = idx.heads as u32;
+                let tok_dst = tok_ptr + (pos * idx.dim * 4) as u64;
+                self.mm_ext(idx.k.ty, idx.k.ptr, cur_norm, tok_dst, idx.k.rows, idx.k.cols, 1)?;
+                let b_start = pos / idx.block.max(1);
+                let b_end = (pos + 1) / idx.block.max(1);
+                if b_end > b_start && idx.block > 0 {
+                    idx_ops.launch_pool_blocks(
+                        &self.stream,
+                        tok_ptr,
+                        blk_ptr,
+                        idim,
+                        idx.block as u32,
+                        b_start as u32,
+                        (b_end - b_start) as u32,
+                    )?;
+                    let blk_dst = blk_ptr + (b_start * idx.dim * 4) as u64;
+                    m.ops.launch_rmsnorm(&self.stream, blk_dst, idx.k_norm, blk_dst, idim, m.eps, (b_end - b_start) as u32)?;
+                    for b in b_start..b_end {
+                        let b_ptr = blk_ptr + (b * idx.dim * 4) as u64;
+                        m.ops.launch_rope(
+                            &self.stream,
+                            b_ptr,
+                            idx.turns,
+                            1,
+                            idim,
+                            idim,
+                            (b * idx.block) as u32,
+                            vinfo.rope_mscale,
+                            m.halves,
+                            1,
+                        )?;
+                    }
+                }
+                let n_blocks = (pos + 1).div_ceil(idx.block.max(1));
+                if b_end > idx.keep && idx.block > 0 {
+                    self.mm_ext(idx.q.ty, idx.q.ptr, cur_norm, self.up, idx.q.rows, idx.q.cols, 1)?;
+                    m.ops.launch_rmsnorm(&self.stream, self.up, idx.q_norm, self.up, idim, m.eps, iheads)?;
+                    m.ops.launch_rope(
+                        &self.stream,
+                        self.up,
+                        vinfo.inv_freq,
+                        iheads,
+                        idim,
+                        vinfo.n_rot as u32,
+                        pos as u32,
+                        vinfo.rope_mscale,
+                        m.halves,
+                        1,
+                    )?;
+                    let scale = 1.0 / (idx.dim as f32).sqrt();
+                    idx_ops.launch_scores(&self.stream, self.up, blk_ptr, self.sc_buf, iheads, idim, b_end as u32, scale)?;
+                    let mut scores = vec![0.0f32; n_blocks];
+                    self.stream.dtoh_async(f32_bytes_mut(&mut scores[..b_end]), self.sc_buf)?;
+                    self.stream.sync()?;
+                    let last_blk = pos / idx.block;
+                    let mut mask = indexer::select_top_blocks(&scores[..b_end], idx.keep, last_blk.min(b_end - 1));
+                    mask.resize(n_blocks, 0);
+                    mask[last_blk] = 1;
+                    let mask_u8: Vec<u8> = mask.iter().map(|&mbit| u8::from(mbit != 0)).collect();
+                    self.stream.htod_async(self.q8, &mask_u8)?;
+                    idx_ops.launch_gqa_sparse_d256(
+                        &self.stream,
+                        self.q,
+                        kc,
+                        vc,
+                        self.attn_out,
+                        self.q8,
+                        idx.block as u32,
+                        n_blocks as u32,
+                        nh as u32,
+                        nkv as u32,
+                        pos as u32,
+                        1,
+                        ms_n_ctx,
+                        m.attn_scale,
+                        dm.gated,
+                        ms_f16,
+                    )?;
+                } else {
+                    idx_ops.launch_gqa_sparse_d256(
+                        &self.stream,
+                        self.q,
+                        kc,
+                        vc,
+                        self.attn_out,
+                        0,
+                        16,
+                        0,
+                        nh as u32,
+                        nkv as u32,
+                        pos as u32,
+                        1,
+                        ms_n_ctx,
+                        m.attn_scale,
+                        dm.gated,
+                        ms_f16,
+                    )?;
+                }
+            } else {
+                m.attn.launch_gqa_with(&self.stream, self.q, kc, vc, self.attn_out, params, ms_f16)?;
+            }
+            self.mm_ext(dm.wo.ty, dm.wo.ptr, self.attn_out, self.proj, dm.wo.rows, dm.wo.cols, 1)?;
+            let _ = (qd, kvd);
+
+            // 4. Fused attn share + FFN hyper entry -> ffn_norm.
+            let ffn_norm = self.apply_hyper_entry_fused(&dm.ffn_entry, 1, Some(self.inj_buf), Some(self.inj_buf))?;
+
+            // 5. Shared + 100%-resident `Q4_K` MoE experts (`launch_moe_gemv`, zero CPU fallback!).
+            let has_shared = if let Some(sh) = &dm.shared {
+                self.mm_ext(sh.gate.ty, sh.gate.ptr, ffn_norm, self.gate, sh.gate.rows, sh.gate.cols, 1)?;
+                self.mm_ext(sh.up.ty, sh.up.ptr, ffn_norm, self.up, sh.up.rows, sh.up.cols, 1)?;
+                m.ops.launch_glu(&self.stream, m.gelu, self.gate, self.up, self.ffn_mid, sh.gate.rows as u32)?;
+                self.mm_ext(sh.down.ty, sh.down.ptr, self.ffn_mid, self.proj, sh.down.rows, sh.down.cols, 1)?;
+                if let Some(gs) = sh.gate_s {
+                    let mut x_host = vec![0.0f32; d];
+                    let mut gs_host = vec![0.0f32; d];
+                    self.stream.dtoh_async(f32_bytes_mut(&mut x_host), ffn_norm)?;
+                    self.stream.dtoh_async(f32_bytes_mut(&mut gs_host), gs)?;
+                    self.stream.sync()?;
+                    let factor = qwen4::sigmoid_dot_gate(&x_host, &gs_host);
+                    m.ops.launch_scale(&self.stream, self.proj, self.proj, factor, d as u32)?;
+                }
+                true
+            } else {
+                false
+            };
+            let moe = &dm.moe;
+            let ne = moe.n_expert;
+            m.matmul.launch(
+                &self.stream,
+                moe.router.ty,
+                moe.router.ptr,
+                ffn_norm,
+                self.gate,
+                self.q8,
+                moe.router.rows,
+                moe.router.cols,
+                1,
+            )?;
+            let mut router_host = vec![0.0f32; ne];
+            self.stream.dtoh_async(f32_bytes_mut(&mut router_host), self.gate)?;
+            self.stream.sync()?;
+            let bias_opt = if let Some(b_ptr) = moe.bias {
+                let mut b = vec![0.0f32; ne];
+                self.stream.dtoh_async(f32_bytes_mut(&mut b), b_ptr)?;
+                self.stream.sync()?;
+                Some(b)
+            } else {
+                None
+            };
+            let picked = qwen4::select_top_k_experts(
+                &router_host,
+                ne,
+                moe.n_expert_used,
+                moe.sigmoid,
+                bias_opt.as_deref(),
+                moe.norm_w,
+                moe.scale,
+                moe.n_group,
+                moe.group_used,
+            );
+            let n_active = picked.len();
+            let out_g = self.gate;
+            let out_u = self.up;
+            let out_d = self.attn_out;
+            for (a, &(e, _)) in picked.iter().enumerate() {
+                let slot_base = dm.experts_base + (e as usize * dm.expert_stride) as u64;
+                self.mm_ext(
+                    moe.layout.gate_ty,
+                    slot_base + moe.layout.gate_off as u64,
+                    ffn_norm,
+                    out_g + (a * moe.layout.expert_rows * 4) as u64,
+                    moe.layout.expert_rows,
+                    moe.layout.embd,
+                    1,
+                )?;
+                self.mm_ext(
+                    moe.layout.up_ty,
+                    slot_base + moe.layout.up_off as u64,
+                    ffn_norm,
+                    out_u + (a * moe.layout.expert_rows * 4) as u64,
+                    moe.layout.expert_rows,
+                    moe.layout.embd,
+                    1,
+                )?;
+            }
+            m.ops.launch_glu(&self.stream, m.gelu, out_g, out_u, out_g, (n_active * moe.layout.expert_rows) as u32)?;
+            for (a, &(e, _)) in picked.iter().enumerate() {
+                let slot_base = dm.experts_base + (e as usize * dm.expert_stride) as u64;
+                self.mm_ext(
+                    moe.layout.down_ty,
+                    slot_base + moe.layout.down_off as u64,
+                    out_g + (a * moe.layout.expert_rows * 4) as u64,
+                    out_d + (a * d * 4) as u64,
+                    moe.layout.embd,
+                    moe.layout.expert_rows,
+                    1,
+                )?;
+            }
+            let mut gpu_vec = vec![0.0f32; n_active * d];
+            self.stream.dtoh_async(f32_bytes_mut(&mut gpu_vec), out_d)?;
+            self.stream.sync()?;
+            let mut sum = vec![0.0f32; d];
+            for (a, &(_, w)) in picked.iter().enumerate() {
+                for (acc, &v) in sum.iter_mut().zip(&gpu_vec[a * d..(a + 1) * d]) {
+                    *acc += w * v;
+                }
+            }
+            if has_shared {
+                self.stream.htod_async(out_d, f32_bytes(&sum))?;
+                m.ops.launch_add(&self.stream, self.proj, out_d, self.proj, d as u32)?;
+            } else {
+                self.stream.htod_async(self.proj, f32_bytes(&sum))?;
+            }
+            hp.launch_share(&self.stream, self.x, self.proj, self.inj_buf, self.x, 1, d as u32, hc as u32)?;
+
+            // 6. Save `res_hc` for chained draft steps, run `hc_head` -> `output.weight` -> argmax!
+            self.stream.dtod_async(ms_h_draft, self.x, hc * d * 4)?;
+            let head_norm = self.apply_hyper_entry_fused(&dm.hc_head, 1, None, None)?;
+            self.mm_ext(m.out.ty, m.out.ptr, head_norm, self.logits, m.out.rows, m.out.cols, 1)?;
+            let mut logits = vec![0.0f32; m.n_vocab];
+            self.stream.dtoh_async(f32_bytes_mut(&mut logits), self.logits)?;
+            self.stream.sync()?;
+            let mut best_id = 0u32;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_id = i as u32;
+                }
+            }
+            Ok(Some(best_id))
+        }
     }
 
     fn stats(&self) -> GraphStats {

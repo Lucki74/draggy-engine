@@ -230,6 +230,19 @@ impl QueryGrowth {
     }
 }
 
+/// Trailing MTP (multi-token prediction) draft layer (`blk.40` on `qwen4exp`).
+pub struct MtpLayer<'a> {
+    pub enorm: &'a [f32],
+    pub hnorm: &'a [f32],
+    pub eh_proj: Weight<'a>,
+    pub hc_head: DecoderEntry<'a>,
+    pub layer: DecoderLayer<'a>,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub experts: Option<DecoderExperts<'a>>,
+}
+
 /// A decoder like that of Llama: pre-norm, rotary positions, grouped-query attention over the whole context or a window
 /// of it, or linear attention, and a gated feed-forward network or a mixture of them, without biases.
 pub struct Decoder<'a> {
@@ -258,6 +271,8 @@ pub struct Decoder<'a> {
     pub out: Weight<'a>,
     /// Trailing MTP prediction layers excluded from `layers` (e.g. `blk.40` when `nextn_predict_layers = 1`).
     pub nextn_predict_layers: usize,
+    /// Optional trailing MTP draft layer weights (e.g. `qwen4exp` `blk.40`).
+    pub mtp: Option<Box<MtpLayer<'a>>>,
 }
 
 /// Why a model cannot run on a device, in plain words.
@@ -426,6 +441,22 @@ pub trait GraphSession: Send {
     /// Goes back to `n` tokens, or to the latest position before that it has a copy for, and returns the position.
     fn rewind(&mut self, n: usize) -> Result<usize, String> {
         Ok(n)
+    }
+    /// Returns true if this session has a loaded MTP draft layer ready to speculate.
+    fn has_mtp(&self) -> bool {
+        false
+    }
+    /// Runs one MTP draft step at `pos` using `tok_embd` (length `n_embd`) and the last trunk `h_nextn`
+    /// (or previous chained draft `h_nextn` when `chain` is true), returning the argmax draft token.
+    fn mtp_draft(&mut self, _pos: usize, _tok_embd: &[f32], _chain: bool) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+    /// Enables saving per-token DeltaNet recurrent snapshots during the next `forward_with_experts(n > 1)`
+    /// verify pass so rejected draft tokens roll back with zero recompute.
+    fn mtp_set_verify_snaps(&mut self, _enabled: bool) {}
+    /// Restores the DeltaNet recurrent state snapshot saved after verify token index `acc` (`0..K`).
+    fn mtp_restore_snap(&mut self, _acc: usize) -> Result<(), String> {
+        Ok(())
     }
     fn stats(&self) -> GraphStats;
     /// Measures from the next `forward` on, and forgets what was measured before.
