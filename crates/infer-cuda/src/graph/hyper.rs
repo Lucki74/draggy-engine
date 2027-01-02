@@ -636,6 +636,117 @@ DONE:
     )
 }
 
+/// PTX for `shared_sigmoid_gate(x_norm, gate_s, out, d)`:
+/// one CTA (128 threads) per token `t` computes `factor = sigmoid(dot(x_norm[t, :], gate_s[:]))`
+/// and scales `out[t, :] *= factor` in-place (eliminating `dtoh + sync` stalls per layer).
+pub fn ptx_shared_sigmoid_gate() -> String {
+    format!(
+        "{HEADER}.visible .entry shared_sigmoid_gate(
+    .param .u64 px,
+    .param .u64 pg,
+    .param .u64 pout,
+    .param .u32 pd
+)
+{{
+    .shared .align 4 .b8 smem[16];
+    .reg .pred %p<3>;
+    .reg .b32 %b<2>;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<5>;
+
+    mov.u32 %r0, %ctaid.x; // token t
+    mov.u32 %r1, %tid.x;   // 0..127
+    ld.param.u64 %rd0, [px];
+    ld.param.u64 %rd1, [pg];
+    ld.param.u64 %rd2, [pout];
+    ld.param.u32 %r2, [pd];
+
+    mul.lo.u32 %r3, %r0, %r2;
+    cvt.u64.u32 %rd3, %r3;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd4, %rd0, %rd3; // x_row
+    add.u64 %rd5, %rd2, %rd3; // out_row
+
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r4, %r1;
+DOT_LOOP:
+    setp.ge.u32 %p0, %r4, %r2;
+    @%p0 bra DOT_DONE;
+    cvt.u64.u32 %rd6, %r4;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd7, %rd4, %rd6;
+    add.u64 %rd8, %rd1, %rd6;
+    ld.global.f32 %f1, [%rd7];
+    ld.global.f32 %f2, [%rd8];
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u32 %r4, %r4, 128;
+    bra DOT_LOOP;
+DOT_DONE:
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 16, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 8, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 4, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 2, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %b0, %f0;
+    shfl.sync.bfly.b32 %b1, %b0, 1, 31, 0xffffffff;
+    mov.b32 %f2, %b1;
+    add.f32 %f0, %f0, %f2;
+
+    shr.u32 %r3, %r1, 5;
+    and.b32 %r4, %r1, 31;
+    cvta.shared.u64 %rd9, smem;
+    setp.eq.u32 %p1, %r4, 0;
+    @!%p1 bra WAIT_DOT;
+    cvt.u64.u32 %rd6, %r3;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd6, %rd9, %rd6;
+    st.f32 [%rd6], %f0;
+WAIT_DOT:
+    bar.sync 0;
+    ld.f32 %f0, [%rd9];
+    ld.f32 %f2, [%rd9+4];
+    add.f32 %f0, %f0, %f2;
+    ld.f32 %f2, [%rd9+8];
+    add.f32 %f0, %f0, %f2;
+    ld.f32 %f2, [%rd9+12];
+    add.f32 %f0, %f0, %f2;
+
+    mul.f32 %f0, %f0, 0fBFB8AA3B;
+    ex2.approx.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    div.rn.f32 %f4, 0f3F800000, %f0;
+
+    mov.u32 %r4, %r1;
+SCALE_LOOP:
+    setp.ge.u32 %p2, %r4, %r2;
+    @%p2 bra DONE;
+    cvt.u64.u32 %rd6, %r4;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd7, %rd5, %rd6;
+    ld.global.f32 %f1, [%rd7];
+    mul.f32 %f1, %f1, %f4;
+    st.global.f32 [%rd7], %f1;
+    add.u32 %r4, %r4, 128;
+    bra SCALE_LOOP;
+DONE:
+    ret;
+}}
+"
+    )
+}
+
 /// Compiled hyper-connection kernels bound to a CUDA context.
 pub struct HyperOps {
     api: Arc<GraphApi>,
@@ -645,6 +756,7 @@ pub struct HyperOps {
     share: *mut c_void,
     norm_streams: *mut c_void,
     share_norm_streams: *mut c_void,
+    shared_sigmoid_gate: *mut c_void,
     moe_gather: *mut c_void,
     moe_scatter_add: *mut c_void,
 }
@@ -666,6 +778,7 @@ impl HyperOps {
             share: compile(&api, &ptx_hyper_share(), "hyper_share")?,
             norm_streams: compile(&api, &ptx_norm_streams(), "norm_streams")?,
             share_norm_streams: compile(&api, &ptx_hyper_share_norm_streams(), "hyper_share_norm_streams")?,
+            shared_sigmoid_gate: compile(&api, &ptx_shared_sigmoid_gate(), "shared_sigmoid_gate")?,
             moe_gather: compile(&api, &ptx_moe_gather(), "moe_gather")?,
             moe_scatter_add: compile(&api, &ptx_moe_scatter_add(), "moe_scatter_add")?,
             api,
@@ -806,6 +919,36 @@ impl HyperOps {
         Ok(())
     }
 
+    /// Launches `shared_sigmoid_gate` over `n` tokens in a single kernel launch (zero host sync).
+    ///
+    /// # Safety
+    /// `x_norm` and `out` must hold `n * d` f32s and `gate_s` must hold `d` f32s.
+    pub unsafe fn launch_shared_sigmoid_gate(
+        &self,
+        stream: &Stream,
+        x_norm: DevPtr,
+        gate_s: DevPtr,
+        out: DevPtr,
+        d: u32,
+        n: u32,
+    ) -> Result<(), String> {
+        if n == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut params = [
+            (&x_norm as *const u64).cast::<c_void>().cast_mut(),
+            (&gate_s as *const u64).cast::<c_void>().cast_mut(),
+            (&out as *const u64).cast::<c_void>().cast_mut(),
+            (&d as *const u32).cast::<c_void>().cast_mut(),
+        ];
+        let rc =
+            (self.api.launch)(self.shared_sigmoid_gate, n, 1, 1, 128, 1, 1, 16, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            return Err(format!("shared_sigmoid_gate launch failed: {rc}"));
+        }
+        Ok(())
+    }
+
     /// Launches `hyper_repeat` for `n` tokens with `streams` streams of length `embd`.
     ///
     /// # Safety
@@ -942,6 +1085,7 @@ mod tests {
             ptx_hyper_share(),
             ptx_norm_streams(),
             ptx_hyper_share_norm_streams(),
+            ptx_shared_sigmoid_gate(),
             ptx_moe_gather(),
             ptx_moe_scatter_add(),
         ] {
@@ -981,7 +1125,7 @@ mod tests {
                 let weights: Vec<f32> = (0..n * streams).map(|i| ((i * 7 % 53) as f32 - 26.0) * 0.1).collect();
                 let block: Vec<f32> = (0..n * embd).map(|i| ((i * 19 % 71) as f32 - 35.0) * 0.04).collect();
 
-                let need = (n * (streams * embd * 7 + embd * 2 + rank + streams) + streams * embd) * 4 + 16384;
+                let need = (n * (streams * embd * 7 + embd * 3 + rank + streams) + streams * embd + embd) * 4 + 24576;
                 let mut pool = DevPool::new(api.clone(), ctx, need).unwrap();
                 let d_inp = pool.alloc(inp.len() * 4).unwrap();
                 let d_rep = pool.alloc(n * streams * embd * 4).unwrap();
@@ -1061,6 +1205,27 @@ mod tests {
                         for c in 0..embd {
                             let want = sl[c] * inv * scales[s * embd + c];
                             assert!((got_ns[row * embd + c] - want).abs() < 1e-4, "fused norm n={n} row={row} c={c}");
+                        }
+                    }
+                }
+
+                // Verify shared_sigmoid_gate matches CPU sigmoid(dot(x, gate_s)) * out.
+                {
+                    let gs: Vec<f32> = (0..embd).map(|i| ((i * 11 % 41) as f32 - 20.0) * 0.015).collect();
+                    let d_gs = pool.alloc(embd * 4).unwrap();
+                    let d_sh = pool.alloc(n * embd * 4).unwrap();
+                    assert_eq!((api.htod)(d_gs, gs.as_ptr().cast(), gs.len() * 4), 0);
+                    assert_eq!((api.htod)(d_sh, block.as_ptr().cast(), block.len() * 4), 0);
+                    ops.launch_shared_sigmoid_gate(&stream, d_inp, d_gs, d_sh, embd as u32, n as u32).unwrap();
+                    stream.sync().unwrap();
+                    let mut got_sh = vec![0.0f32; n * embd];
+                    assert_eq!((api.dtoh)(got_sh.as_mut_ptr().cast(), d_sh, got_sh.len() * 4), 0);
+                    for t in 0..n {
+                        let dot: f32 = inp[t * embd..(t + 1) * embd].iter().zip(&gs).map(|(a, b)| a * b).sum();
+                        let factor = sigmoid(dot);
+                        for c in 0..embd {
+                            let want = block[t * embd + c] * factor;
+                            assert!((got_sh[t * embd + c] - want).abs() < 1e-5, "shared_gate n={n} t={t} c={c}");
                         }
                     }
                 }
