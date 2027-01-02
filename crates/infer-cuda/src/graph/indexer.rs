@@ -118,10 +118,85 @@ DONE:
     .to_string()
 }
 
-/// Compiled sparse block indexer scoring kernel.
+/// Returns PTX 7.0 (`sm_52`) source for `indexer_pool_blocks`:
+/// Grid `(n_pool, 1, 1)`, block `(dim.min(256), 1, 1)`.
+/// Mean-pools `block` consecutive rows from `k_tokens[(b0 + bi) * block ..]` into `k_blocks[b0 + bi]`.
+pub fn ptx_indexer_pool_blocks() -> String {
+    r#".version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry indexer_pool_blocks(
+    .param .u64 pk_tokens,
+    .param .u64 pk_blocks,
+    .param .u32 pdim,
+    .param .u32 pblock,
+    .param .u32 pb0,
+    .param .u32 pn_pool,
+    .param .f32 pinv_block
+)
+{
+    .reg .pred %p<3>;
+    .reg .u32 %r<12>;
+    .reg .u64 %rd<10>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r0, %ctaid.x;
+    ld.param.u32 %r1, [pn_pool];
+    setp.ge.u32 %p0, %r0, %r1;
+    @%p0 bra DONE;
+
+    ld.param.u64 %rd0, [pk_tokens];
+    ld.param.u64 %rd1, [pk_blocks];
+    ld.param.u32 %r2, [pdim];
+    ld.param.u32 %r3, [pblock];
+    ld.param.u32 %r4, [pb0];
+    ld.param.f32 %f3, [pinv_block];
+    mov.u32 %r5, %tid.x;
+    mov.u32 %r6, %ntid.x;
+
+    add.u32 %r7, %r4, %r0; // b = b0 + ctaid.x
+DIM_LOOP:
+    setp.ge.u32 %p1, %r5, %r2;
+    @%p1 bra DONE;
+
+    mov.f32 %f0, 0.0;
+    mov.u32 %r8, 0;
+TOK_LOOP:
+    setp.ge.u32 %p2, %r8, %r3;
+    @%p2 bra TOK_DONE;
+
+    // tok_idx = (b * block + t) * dim + d
+    mad.lo.u32 %r9, %r7, %r3, %r8;
+    mad.lo.u32 %r9, %r9, %r2, %r5;
+    cvt.u64.u32 %rd2, %r9;
+    shl.b64 %rd2, %rd2, 2;
+    add.u64 %rd2, %rd0, %rd2;
+    ld.global.f32 %f1, [%rd2];
+    add.f32 %f0, %f0, %f1;
+    add.u32 %r8, %r8, 1;
+    bra TOK_LOOP;
+TOK_DONE:
+    mul.f32 %f0, %f0, %f3;
+    mad.lo.u32 %r10, %r7, %r2, %r5;
+    cvt.u64.u32 %rd3, %r10;
+    shl.b64 %rd3, %rd3, 2;
+    add.u64 %rd3, %rd1, %rd3;
+    st.global.f32 [%rd3], %f0;
+    add.u32 %r5, %r5, %r6;
+    bra DIM_LOOP;
+DONE:
+    ret;
+}
+"#
+    .to_string()
+}
+
+/// Compiled sparse block indexer scoring and block-pooling kernels.
 pub struct IndexerOps {
     api: Arc<GraphApi>,
     scores_fn: *mut c_void,
+    pool_fn: *mut c_void,
 }
 
 // SAFETY: driver function handles are immutable once loaded on the context.
@@ -129,22 +204,64 @@ unsafe impl Send for IndexerOps {}
 unsafe impl Sync for IndexerOps {}
 
 impl IndexerOps {
-    /// Compiles `indexer_scores` on the current CUDA context.
+    /// Compiles `indexer_scores` and `indexer_pool_blocks` on the current CUDA context.
     ///
     /// # Safety
     /// A valid CUDA context must be current on the calling thread.
     pub unsafe fn new(api: Arc<GraphApi>) -> Result<IndexerOps, String> {
-        let src = CString::new(ptx_indexer_scores()).map_err(|e| e.to_string())?;
-        let name = CString::new("indexer_scores").map_err(|e| e.to_string())?;
-        let mut module = std::ptr::null_mut();
-        if (api.module_load)(&mut module, src.as_ptr().cast()) != 0 {
-            return Err("cuModuleLoadData failed for indexer_scores".into());
+        let load = |src_str: String, entry: &str| -> Result<*mut c_void, String> {
+            let src = CString::new(src_str).map_err(|e| e.to_string())?;
+            let name = CString::new(entry).map_err(|e| e.to_string())?;
+            let mut module = std::ptr::null_mut();
+            if (api.module_load)(&mut module, src.as_ptr().cast()) != 0 {
+                return Err(format!("cuModuleLoadData failed for {entry}"));
+            }
+            let mut func = std::ptr::null_mut();
+            if (api.module_get_function)(&mut func, module, name.as_ptr()) != 0 {
+                return Err(format!("cuModuleGetFunction failed for {entry}"));
+            }
+            Ok(func)
+        };
+        let scores_fn = load(ptx_indexer_scores(), "indexer_scores")?;
+        let pool_fn = load(ptx_indexer_pool_blocks(), "indexer_pool_blocks")?;
+        Ok(IndexerOps { api, scores_fn, pool_fn })
+    }
+
+    /// Launches `indexer_pool_blocks` to mean-pool completed blocks `[b0 .. b0 + n_pool)`.
+    ///
+    /// # Safety
+    /// Device buffers must hold at least `(b0 + n_pool) * block * dim` (`k_tokens`) and
+    /// `(b0 + n_pool) * dim` (`k_blocks`) `f32` elements.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_pool_blocks(
+        &self,
+        stream: &Stream,
+        k_tokens: DevPtr,
+        k_blocks: DevPtr,
+        dim: u32,
+        block: u32,
+        b0: u32,
+        n_pool: u32,
+    ) -> Result<(), String> {
+        if n_pool == 0 || dim == 0 || block == 0 {
+            return Ok(());
         }
-        let mut func = std::ptr::null_mut();
-        if (api.module_get_function)(&mut func, module, name.as_ptr()) != 0 {
-            return Err("cuModuleGetFunction failed for indexer_scores".into());
+        let (mut kt, mut kb) = (k_tokens, k_blocks);
+        let (mut du, mut bu, mut b0u, mut npu, mut inv) = (dim, block, b0, n_pool, 1.0f32 / block as f32);
+        let mut params: [*mut c_void; 7] = [
+            std::ptr::from_mut(&mut kt).cast(),
+            std::ptr::from_mut(&mut kb).cast(),
+            std::ptr::from_mut(&mut du).cast(),
+            std::ptr::from_mut(&mut bu).cast(),
+            std::ptr::from_mut(&mut b0u).cast(),
+            std::ptr::from_mut(&mut npu).cast(),
+            std::ptr::from_mut(&mut inv).cast(),
+        ];
+        let thr = dim.clamp(32, 256);
+        if (self.api.launch)(self.pool_fn, n_pool, 1, 1, thr, 1, 1, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return Err("indexer_pool_blocks launch failed".into());
         }
-        Ok(IndexerOps { api, scores_fn: func })
+        Ok(())
     }
 
     /// Launches `indexer_scores` writing `n_blocks` floats into `scores_out`.
@@ -233,19 +350,66 @@ pub fn select_top_blocks(scores: &[f32], keep: usize, last_blk: usize) -> Vec<u3
     mask
 }
 
+/// Mean-pools completed blocks `b in pos0/block .. (pos0 + n)/block` from `tokens` into `blocks`,
+/// matching `infer-core/src/block_index.rs`.
+pub fn pool_completed_blocks(tokens: &[f32], blocks: &mut [f32], pos0: usize, n: usize, block: usize, dim: usize) {
+    if block == 0 || dim == 0 {
+        return;
+    }
+    let inv = 1.0 / block as f32;
+    for b in pos0 / block..(pos0 + n) / block {
+        let dst = &mut blocks[b * dim..(b + 1) * dim];
+        dst.fill(0.0);
+        for t in 0..block {
+            let src = &tokens[(b * block + t) * dim..(b * block + t + 1) * dim];
+            for (o, &v) in dst.iter_mut().zip(src.iter()) {
+                *o += v;
+            }
+        }
+        for o in dst.iter_mut() {
+            *o *= inv;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ptx_indexer_scores_is_sm52_well_formed() {
-        let src = ptx_indexer_scores();
-        assert!(src.contains(".version 7.0"));
-        assert!(src.contains(".target sm_52"));
-        assert!(src.contains("shfl.sync.bfly.b32"));
-        assert!(!src.contains("{{") && !src.contains("}}"));
-        assert!(!src.contains("tanh.approx"));
-        assert!(!src.contains("bf16"));
+    fn ptx_indexer_kernels_are_sm52_well_formed() {
+        for src in [ptx_indexer_scores(), ptx_indexer_pool_blocks()] {
+            assert!(src.contains(".version 7.0"));
+            assert!(src.contains(".target sm_52"));
+            assert!(!src.contains("{{") && !src.contains("}}"));
+            assert!(!src.contains("tanh.approx"));
+            assert!(!src.contains("bf16"));
+        }
+        assert!(ptx_indexer_scores().contains("shfl.sync.bfly.b32"));
+    }
+
+    #[test]
+    fn incremental_block_pooling_matches_batch_including_partial_last_block() {
+        let (block, dim, total_toks) = (4, 3, 10); // 2 full blocks + 1 partial trailing block (2 tokens)
+        let tokens: Vec<f32> = (0..total_toks * dim).map(|i| (i as f32) * 0.25 - 1.5).collect();
+
+        // Batch reference over all 10 tokens.
+        let mut batch_blocks = vec![0.0f32; (total_toks / block) * dim];
+        pool_completed_blocks(&tokens, &mut batch_blocks, 0, total_toks, block, dim);
+
+        // Incremental: n=4 prefill (pos=0..4), then n=1 decode (pos=4,5,6,7,8,9).
+        let mut inc_tokens = vec![0.0f32; total_toks * dim];
+        let mut inc_blocks = vec![0.0f32; (total_toks / block) * dim];
+        inc_tokens[..4 * dim].copy_from_slice(&tokens[..4 * dim]);
+        pool_completed_blocks(&inc_tokens, &mut inc_blocks, 0, 4, block, dim);
+        for p in 4..total_toks {
+            inc_tokens[p * dim..(p + 1) * dim].copy_from_slice(&tokens[p * dim..(p + 1) * dim]);
+            pool_completed_blocks(&inc_tokens, &mut inc_blocks, p, 1, block, dim);
+        }
+        assert_eq!(inc_blocks.len(), 2 * dim); // only 2 whole blocks pooled; partial 3rd block stays unpooled
+        for (a, b) in inc_blocks.iter().zip(batch_blocks.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
     }
 
     #[test]

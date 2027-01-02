@@ -1100,6 +1100,29 @@ impl ModelHandle {
                 }
                 v
             };
+            let idx_states: Vec<Option<IndexerLayerState>> = if m.ext_layers.is_empty() {
+                Vec::new()
+            } else {
+                let mut v = Vec::with_capacity(m.ext_layers.len());
+                for l in &m.ext_layers {
+                    if let ExtMixer::Attention { index: Some(idx), .. } = &l.mixer {
+                        let tok_bytes = n_ctx.checked_mul(idx.dim).and_then(|e| e.checked_mul(4)).ok_or("indexer token key overflow")?;
+                        let max_blocks = n_ctx / idx.block.max(1);
+                        let blk_bytes =
+                            max_blocks.max(1).checked_mul(idx.dim).and_then(|e| e.checked_mul(4)).ok_or("indexer block key overflow")?;
+                        let mut tok_pool = DevPool::new(m.api.clone(), m.ctx.raw, align_up(tok_bytes, ALIGN).unwrap_or(tok_bytes))?;
+                        let tok_ptr = tok_pool.alloc(tok_bytes).ok_or("out of VRAM for indexer token keys")?;
+                        stream.htod_async(tok_ptr, &vec![0u8; tok_bytes])?;
+                        let mut blk_pool = DevPool::new(m.api.clone(), m.ctx.raw, align_up(blk_bytes, ALIGN).unwrap_or(blk_bytes))?;
+                        let blk_ptr = blk_pool.alloc(blk_bytes).ok_or("out of VRAM for indexer block keys")?;
+                        stream.htod_async(blk_ptr, &vec![0u8; blk_bytes])?;
+                        v.push(Some(IndexerLayerState { tok_pool, tok_ptr, tok_bytes, blk_pool, blk_ptr, blk_bytes }));
+                    } else {
+                        v.push(None);
+                    }
+                }
+                v
+            };
             Ok(Box::new(CudaGraphSession {
                 captured: None,
                 captured_htod: false,
@@ -1113,6 +1136,7 @@ impl ModelHandle {
                 pool,
                 moe_cache,
                 delta_states,
+                idx_states,
                 pinned_pos,
                 pinned_in,
                 pinned_rows,
@@ -1147,6 +1171,17 @@ impl ModelHandle {
     }
 }
 
+struct IndexerLayerState {
+    #[allow(dead_code)]
+    tok_pool: DevPool,
+    tok_ptr: DevPtr,
+    tok_bytes: usize,
+    #[allow(dead_code)]
+    blk_pool: DevPool,
+    blk_ptr: DevPtr,
+    blk_bytes: usize,
+}
+
 struct DeltaLayerState {
     conv_mem: Option<(DevPool, DevPtr)>,
     conv_bytes: usize,
@@ -1176,6 +1211,7 @@ struct CudaGraphSession {
     pool: DevPool,
     moe_cache: Option<moe_cache::MoeExpertCache>,
     delta_states: Vec<Option<DeltaLayerState>>,
+    idx_states: Vec<Option<IndexerLayerState>>,
     pinned_pos: Option<PinnedBuf<u32>>,
     pinned_in: Option<PinnedBuf<f32>>,
     pinned_rows: Option<PinnedBuf<f32>>,
@@ -1303,6 +1339,10 @@ impl CudaGraphSession {
                 self.stream.htod_async(*ptr, &vec![0u8; ds.ng_bytes])?;
             }
         }
+        for is in self.idx_states.iter().flatten() {
+            self.stream.htod_async(is.tok_ptr, &vec![0u8; is.tok_bytes])?;
+            self.stream.htod_async(is.blk_ptr, &vec![0u8; is.blk_bytes])?;
+        }
         Ok(())
     }
 
@@ -1391,19 +1431,53 @@ impl CudaGraphSession {
                         gated: *gated,
                     };
                     if let Some(idx) = index {
+                        let idx_ops = m.indexer.as_ref().ok_or("missing IndexerOps for sparse attention layer")?;
+                        let idx_st = self.idx_states.get(li).and_then(Option::as_ref).ok_or("missing IndexerLayerState")?;
+                        let idim = idx.dim as u32;
+                        let iheads = idx.heads as u32;
+                        let q_buf = self.up;
+                        let sc_buf = self.ffn_mid;
+                        // 1. Always write projected token keys into persistent `idx_st.tok_ptr[pos..pos+n]`.
+                        let tok_dst = idx_st.tok_ptr + (pos * idx.dim * 4) as u64;
+                        m.matmul.launch(&self.stream, idx.k.ty, idx.k.ptr, self.norm, tok_dst, self.q8, idx.k.rows, idx.k.cols, n)?;
+                        // 2. Mean-pool completed blocks `[pos / block .. (pos + n) / block)`, then apply `k_norm` + RoPE.
+                        let b_start = pos / idx.block.max(1);
+                        let b_end = (pos + n) / idx.block.max(1);
+                        if b_end > b_start && idx.block > 0 {
+                            let n_pool = b_end - b_start;
+                            idx_ops.launch_pool_blocks(
+                                &self.stream,
+                                idx_st.tok_ptr,
+                                idx_st.blk_ptr,
+                                idim,
+                                idx.block as u32,
+                                b_start as u32,
+                                n_pool as u32,
+                            )?;
+                            let blk_dst = idx_st.blk_ptr + (b_start * idx.dim * 4) as u64;
+                            m.ops.launch_rmsnorm(&self.stream, blk_dst, idx.k_norm, blk_dst, idim, m.eps, n_pool as u32)?;
+                            for b in b_start..b_end {
+                                let b_ptr = idx_st.blk_ptr + (b * idx.dim * 4) as u64;
+                                m.ops.launch_rope(
+                                    &self.stream,
+                                    b_ptr,
+                                    idx.turns,
+                                    1,
+                                    idim,
+                                    idim,
+                                    (b * idx.block) as u32,
+                                    vinfo.rope_mscale,
+                                    m.halves,
+                                    1,
+                                )?;
+                            }
+                        }
+                        // 3. Score ALL completed blocks `0..b_end` when `b_end > idx.keep`; trailing partial block always attended.
                         let n_blocks = (pos + n).div_ceil(idx.block.max(1));
-                        if n_blocks > idx.keep && idx.block > 0 {
-                            let idx_ops = m.indexer.as_ref().ok_or("missing IndexerOps for sparse attention layer")?;
-                            let idim = idx.dim as u32;
-                            let iheads = idx.heads as u32;
-                            // Project indexer Q and K from `self.norm`, RMSNorm and RoPE them, then score blocks on GPU.
-                            let k_buf = self.gate;
-                            let q_buf = self.up;
-                            let sc_buf = self.ffn_mid;
-                            m.matmul.launch(&self.stream, idx.q.ty, idx.q.ptr, self.norm, q_buf, self.q8, idx.q.rows, idx.q.cols, n)?;
-                            m.matmul.launch(&self.stream, idx.k.ty, idx.k.ptr, self.norm, k_buf, self.q8, idx.k.rows, idx.k.cols, n)?;
-                            m.ops.launch_rmsnorm(&self.stream, q_buf, idx.q_norm, q_buf, idim, m.eps, (n * idx.heads) as u32)?;
-                            m.ops.launch_rmsnorm(&self.stream, k_buf, idx.k_norm, k_buf, idim, m.eps, n as u32)?;
+                        if b_end > idx.keep && idx.block > 0 {
+                            let norm_last = self.norm + ((n - 1) * d * 4) as u64;
+                            m.matmul.launch(&self.stream, idx.q.ty, idx.q.ptr, norm_last, q_buf, self.q8, idx.q.rows, idx.q.cols, 1)?;
+                            m.ops.launch_rmsnorm(&self.stream, q_buf, idx.q_norm, q_buf, idim, m.eps, iheads)?;
                             m.ops.launch_rope(
                                 &self.stream,
                                 q_buf,
@@ -1416,23 +1490,10 @@ impl CudaGraphSession {
                                 m.halves,
                                 1,
                             )?;
-                            m.ops.launch_rope(
-                                &self.stream,
-                                k_buf,
-                                idx.turns,
-                                1,
-                                idim,
-                                idim,
-                                pos as u32,
-                                vinfo.rope_mscale,
-                                m.halves,
-                                n as u32,
-                            )?;
                             let scale = 1.0 / (idx.dim as f32).sqrt();
-                            let score_blocks = n_blocks.min(n.max(1));
-                            idx_ops.launch_scores(&self.stream, q_buf, k_buf, sc_buf, iheads, idim, score_blocks as u32, scale)?;
+                            idx_ops.launch_scores(&self.stream, q_buf, idx_st.blk_ptr, sc_buf, iheads, idim, b_end as u32, scale)?;
                             let mut scores = vec![0.0f32; n_blocks];
-                            self.stream.dtoh_async(f32_bytes_mut(&mut scores[..score_blocks]), sc_buf)?;
+                            self.stream.dtoh_async(f32_bytes_mut(&mut scores[..b_end]), sc_buf)?;
                             self.stream.sync()?;
                             let last_blk = (pos + n - 1) / idx.block;
                             let mask = indexer::select_top_blocks(&scores, idx.keep, last_blk);
