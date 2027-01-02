@@ -224,6 +224,7 @@ You can also type `/new`, `/chats`, `/search`, `/delete`, `/system`, `/temp`, `/
 | `DRAGGY_VRAM_MB` | Most GPU memory that `cuda` and `vulkan` use for weights, in MiB. `vulkan-graph` doesn't read it |
 | `DRAGGY_KV=q8_0` | Stores the KV cache in 8-bit blocks, about half the size of f16. `serve` takes `--cache-type-k` and `--cache-type-v` instead. `cuda` follows these settings when it runs the whole model, and `vulkan-graph` ignores them then |
 | `DRAGGY_DRAFT=4` | Makes `chat`, `run` and `serve` guess up to 4 tokens ahead from the text so far, which can help with repetitive text. `serve` also takes `--draft 4`. It has no effect on Qwen 3.5, Qwen4, LFM3 and NemoChonk, which can't take back a wrong guess |
+| `DRAGGY_CUDA_MTP=1` | Enables Qwen4 `blk.40` speculative drafting on CUDA with lossless DeltaNet rollback (`DRAGGY_CUDA_MTP_DEDUP=1` deduplicates cold `n=2` experts). Opt-in because on 8 GB GPUs the extra draft layer cuts static expert slots (`25.5` vs `26.5 t/s` repetitive, `12.6 t/s` prose), whereas high-VRAM GPUs benefit from the `1.89x` faster GPU path |
 | `DRAGGY_ROPE` | Replaces the file's RoPE scaling: `linear:<factor>` or `yarn:<factor>:<original context>` |
 
 </details>
