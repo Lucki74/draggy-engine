@@ -44,6 +44,75 @@ pub struct Progress {
     pub started: Instant,
 }
 
+/// Log-probability record for one generated token.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprob {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Vec<u8>,
+    pub top_logprobs: Vec<(String, f32, Vec<u8>)>,
+}
+
+/// Finite floor substituted when a logit is `-inf`/`NaN` so JSON stays valid.
+const MIN_LOGPROB: f32 = -9999.0;
+
+fn token_piece(tok: &Tokenizer, id: u32) -> (String, Vec<u8>) {
+    let bytes = tok.token_bytes(id, true);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (text, bytes)
+}
+
+/// Computes exact `ln_softmax` (in `f64`) for `chosen` and the `top_k` highest finite tokens.
+pub fn compute_logprob(logits: &[f32], chosen: u32, top_k: usize, piece: impl Fn(u32) -> (String, Vec<u8>)) -> TokenLogprob {
+    let mut max = f64::NEG_INFINITY;
+    for &l in logits {
+        let v = l as f64;
+        if v.is_finite() && v > max {
+            max = v;
+        }
+    }
+    let lse = if max.is_finite() {
+        let mut sum = 0.0f64;
+        for &l in logits {
+            let v = l as f64;
+            if v.is_finite() {
+                sum += (v - max).exp();
+            }
+        }
+        max + sum.ln()
+    } else {
+        f64::NAN
+    };
+    let lp_of = |v: f32| -> f32 {
+        let vd = v as f64;
+        if !vd.is_finite() || !lse.is_finite() {
+            return MIN_LOGPROB;
+        }
+        let lp = (vd - lse) as f32;
+        if lp.is_finite() {
+            lp
+        } else {
+            MIN_LOGPROB
+        }
+    };
+    let chosen_lp = logits.get(chosen as usize).map_or(MIN_LOGPROB, |&v| lp_of(v));
+    let (token, bytes) = piece(chosen);
+    let mut top_logprobs = Vec::new();
+    if top_k > 0 {
+        let mut best: Vec<(u32, f32)> = logits.iter().enumerate().filter_map(|(i, &l)| l.is_finite().then_some((i as u32, l))).collect();
+        best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        best.truncate(top_k);
+        top_logprobs = best
+            .into_iter()
+            .map(|(id, v)| {
+                let (t, b) = piece(id);
+                (t, lp_of(v), b)
+            })
+            .collect();
+    }
+    TokenLogprob { token, logprob: chosen_lp, bytes, top_logprobs }
+}
+
 /// What to generate, checked and tokenized.
 pub struct Task {
     pub prompt: Vec<u32>,
@@ -56,6 +125,8 @@ pub struct Task {
     /// Reasoning tokens after which the block is closed.
     pub budget: Option<usize>,
     pub limits: Limits,
+    /// When `Some(top_k)`, emits `Event::Logprob` per generated token.
+    pub logprobs: Option<usize>,
 }
 
 /// A task in the queue, with where its reply goes.
@@ -75,6 +146,8 @@ pub enum Event {
         ms: u64,
     },
     Text(Part, String),
+    /// Token log-probability emitted when `Task::logprobs` is set.
+    Logprob(TokenLogprob),
     /// A tool call begins, with this name.
     Call(String),
     /// The next piece of the arguments of the last call.
@@ -227,6 +300,8 @@ struct Reply<'a> {
     /// What it has to follow once a tool call begins.
     call_grammar: Option<Grammar>,
     calls: Option<Reader>,
+    logprobs: Option<usize>,
+    pending_logprob: Option<TokenLogprob>,
     failed: Option<Error>,
     activity: &'a Mutex<Activity>,
 }
@@ -343,14 +418,26 @@ impl Steer for Reply<'_> {
 
     fn pick(&mut self, sampler: &mut Sampler, logits: &mut [f32]) -> u32 {
         let Some(mut grammar) = self.grammar.take() else {
-            return self.forced.pop_front().unwrap_or_else(|| sampler.sample(logits));
+            let id = self.forced.pop_front().unwrap_or_else(|| sampler.sample(logits));
+            if let Some(top_k) = self.logprobs {
+                let tok = &self.model.tok;
+                self.pending_logprob = Some(compute_logprob(logits, id, top_k, |t| token_piece(tok, t)));
+            }
+            return id;
         };
         let picked = self.pick_within(&mut grammar, sampler, logits);
         self.grammar = Some(grammar);
-        picked.unwrap_or_else(|e| {
+        let id = picked.unwrap_or_else(|e| {
             self.failed = Some(e);
             0
-        })
+        });
+        if self.failed.is_none() {
+            if let Some(top_k) = self.logprobs {
+                let tok = &self.model.tok;
+                self.pending_logprob = Some(compute_logprob(logits, id, top_k, |t| token_piece(tok, t)));
+            }
+        }
+        id
     }
 
     fn token(&mut self, id: u32) -> bool {
@@ -360,6 +447,9 @@ impl Steer for Reply<'_> {
         }
         if self.failed.is_some() {
             return false;
+        }
+        if let Some(lp) = self.pending_logprob.take() {
+            let _ = self.events.send(Event::Logprob(lp));
         }
         note(self.activity, |a| a.reply.iter_mut().for_each(|r| r.generated += 1));
         self.thought += self.split.is_reasoning() as usize;
@@ -561,6 +651,8 @@ fn answer(
         grammar,
         call_grammar: call_grammar.flatten(),
         calls,
+        logprobs: job.task.logprobs,
+        pending_logprob: None,
         failed: None,
         activity,
     };
@@ -669,5 +761,22 @@ mod tests {
         follow(&mut m, b"a").unwrap();
         assert_eq!(follow(&mut m, b"x").unwrap_err().code, Code::Backend);
         follow(&mut m, b"b").unwrap();
+    }
+
+    #[test]
+    fn compute_logprob_matches_ln_softmax_and_handles_neg_inf() {
+        let logits = [0.0f32, 1.0, 2.0, f32::NEG_INFINITY];
+        let denom = (0.0f64.exp() + 1.0f64.exp() + 2.0f64.exp()).ln();
+        let lp = compute_logprob(&logits, 2, 2, |id| (format!("t{id}"), format!("t{id}").into_bytes()));
+        assert_eq!(lp.token, "t2");
+        assert!((lp.logprob as f64 - (2.0 - denom)).abs() < 1e-5);
+        assert_eq!(lp.top_logprobs.len(), 2);
+        assert_eq!(lp.top_logprobs[0].0, "t2");
+        assert_eq!(lp.top_logprobs[1].0, "t1");
+        assert!(lp.top_logprobs.iter().all(|(_, v, _)| v.is_finite()));
+
+        let masked = compute_logprob(&logits, 3, 2, |id| (format!("t{id}"), format!("t{id}").into_bytes()));
+        assert!(masked.logprob.is_finite());
+        assert_eq!(masked.logprob, MIN_LOGPROB);
     }
 }

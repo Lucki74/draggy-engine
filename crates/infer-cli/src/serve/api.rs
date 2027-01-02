@@ -2,7 +2,7 @@
 
 use super::text::{Marks, Split, MARKS};
 use super::tools::{schema_grammar, Choice, Reader, Tool};
-use super::worker::{Activity, Task};
+use super::worker::{Activity, Task, TokenLogprob};
 use super::Loaded;
 use crate::renderer::Renderer;
 use infer_core::generate::GenStats;
@@ -133,8 +133,6 @@ const CANNOT: &[(&str, &[&str])] = &[
     ("grammar_lazy", &[]),
     ("grammar_triggers", &[]),
     ("ignore_eos", &[]),
-    ("logit_bias", &[]),
-    ("logprobs", &["0"]),
     ("lora", &[]),
     ("min_keep", &["0"]),
     ("mirostat", &["0"]),
@@ -148,7 +146,6 @@ const CANNOT: &[(&str, &[&str])] = &[
     ("samplers", &[]),
     ("suffix", &[]),
     ("t_max_predict_ms", &["0", "-1"]),
-    ("top_logprobs", &["0"]),
     ("web_search_options", &[]),
 ];
 
@@ -171,7 +168,64 @@ fn refuse_what_we_cannot(body: &Map<String, Value>) -> Answer<()> {
 /// Beyond these a penalty no longer weighs tokens against each other, and larger ones leave the range of numbers.
 pub const REPEAT_PENALTIES: RangeInclusive<f32> = 0.01..=100.0;
 
-fn sampling(body: &Map<String, Value>, defaults: &SamplerParams) -> Answer<SamplerParams> {
+/// Maximum number of top alternative token logprobs returned per generated token.
+pub const MAX_TOP_LOGPROBS: usize = 20;
+
+fn parse_logit_bias(body: &Map<String, Value>, n_vocab: usize) -> Answer<Vec<(u32, f32)>> {
+    let Some(map) = typed(body, "logit_bias", "an object", Value::as_object)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (key, value) in map {
+        let id = key
+            .parse::<u32>()
+            .ok()
+            .filter(|&id| (id as usize) < n_vocab)
+            .ok_or_else(|| invalid(format!("field 'logit_bias' key '{key}' must be a valid token ID")))?;
+        let bias = value
+            .as_f64()
+            .map(|n| n as f32)
+            .filter(|n| n.is_finite() && (-100.0..=100.0).contains(n))
+            .ok_or_else(|| invalid("field 'logit_bias' values must be finite numbers between -100 and 100"))?;
+        out.push((id, bias));
+    }
+    Ok(out)
+}
+
+fn parse_logprobs(body: &Map<String, Value>, legacy: bool) -> Answer<Option<usize>> {
+    let top = match whole(body, "top_logprobs")? {
+        None => None,
+        Some(n) if (0..=MAX_TOP_LOGPROBS as i64).contains(&n) => Some(n as usize),
+        Some(_) => return Err(invalid(format!("field 'top_logprobs' must be between 0 and {MAX_TOP_LOGPROBS}"))),
+    };
+    if legacy {
+        let count = match field(body, "logprobs") {
+            None | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => Some(top.unwrap_or(0)),
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .or_else(|| v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64))
+                    .ok_or_else(|| invalid("field 'logprobs' must be a whole number or true or false"))?;
+                if !(0..=MAX_TOP_LOGPROBS as i64).contains(&n) {
+                    return Err(invalid(format!("field 'logprobs' must be between 0 and {MAX_TOP_LOGPROBS}")));
+                }
+                (n > 0).then_some(n as usize)
+            }
+        };
+        return Ok(count);
+    }
+    let enabled = flag(body, "logprobs")?.unwrap_or(false);
+    if !enabled {
+        if top.is_some_and(|n| n > 0) {
+            return Err(invalid("field 'top_logprobs' requires 'logprobs' to be true"));
+        }
+        return Ok(None);
+    }
+    Ok(Some(top.unwrap_or(0)))
+}
+
+fn sampling(body: &Map<String, Value>, defaults: &SamplerParams, n_vocab: usize) -> Answer<SamplerParams> {
     let mut p = defaults.clone();
     for (name, slot) in [
         ("temperature", &mut p.temperature),
@@ -206,6 +260,7 @@ fn sampling(body: &Map<String, Value>, defaults: &SamplerParams) -> Answer<Sampl
     if let Some(seed) = whole(body, "seed")? {
         p.seed = self::seed(seed);
     }
+    p.logit_bias = parse_logit_bias(body, n_vocab)?;
     Ok(p)
 }
 
@@ -245,6 +300,8 @@ pub struct Form {
     /// Usage in an event of its own at the end of the stream.
     pub usage: bool,
     pub progress: bool,
+    /// Include OpenAI `logprobs` in choices.
+    pub logprobs: bool,
 }
 
 /// A request to generate text, ready for the model.
@@ -304,16 +361,19 @@ impl Loaded {
         };
         // No limit, or a negative one, runs until the context is full.
         let max_new = limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).min(self.n_ctx - prompt.len());
+        let logprobs = parse_logprobs(body, legacy)?;
+        let n_vocab = self.model.tok.n_vocab().min(self.model.hp.n_vocab);
         Ok(Generation {
             form: Form {
                 legacy,
                 stream: flag(body, "stream")?.unwrap_or(false),
                 usage,
                 progress: flag(body, "return_progress")?.unwrap_or(false),
+                logprobs: logprobs.is_some(),
             },
             task: Task {
                 prompt,
-                sampling: sampling(body, &self.defaults)?,
+                sampling: sampling(body, &self.defaults, n_vocab)?,
                 max_new,
                 stops: stops(body)?,
                 reuse: flag(body, "cache_prompt")?.unwrap_or(true),
@@ -321,6 +381,7 @@ impl Loaded {
                 // A negative budget is no budget.
                 budget: whole(body, "thinking_budget_tokens")?.and_then(|n| usize::try_from(n).ok()),
                 limits: Limits::default(),
+                logprobs,
             },
             begun: Default::default(),
         })
@@ -967,9 +1028,77 @@ pub fn status(path: &str, n_ctx: Option<usize>, failed: Option<&Error>, now: &Ac
     status
 }
 
+/// Serializes token logprobs in OpenAI chat or legacy completion format.
+pub fn logprobs_value(tokens: &[TokenLogprob], legacy: bool, text_offset: &mut usize) -> Value {
+    if legacy {
+        let mut names = Vec::with_capacity(tokens.len());
+        let mut probs = Vec::with_capacity(tokens.len());
+        let mut tops = Vec::with_capacity(tokens.len());
+        let mut offsets = Vec::with_capacity(tokens.len());
+        for t in tokens {
+            offsets.push(*text_offset);
+            *text_offset += t.token.len();
+            names.push(json!(t.token));
+            probs.push(json!(t.logprob));
+            let mut top = Map::new();
+            for (tok, lp, _) in &t.top_logprobs {
+                top.insert(tok.clone(), json!(lp));
+            }
+            tops.push(Value::Object(top));
+        }
+        return json!({
+            "tokens": names,
+            "token_logprobs": probs,
+            "top_logprobs": tops,
+            "text_offset": offsets,
+        });
+    }
+    let content: Vec<Value> = tokens
+        .iter()
+        .map(|t| {
+            let top: Vec<Value> =
+                t.top_logprobs.iter().map(|(tok, lp, bytes)| json!({ "token": tok, "logprob": lp, "bytes": bytes })).collect();
+            json!({ "token": t.token, "logprob": t.logprob, "bytes": t.bytes, "top_logprobs": top })
+        })
+        .collect();
+    json!({ "content": content })
+}
+
 /// The last line of the feed when the model could not be loaded. llama-server sends `unloaded` before it exits.
 pub fn load_failed(path: &str, e: &Error) -> Value {
     let error = json!({ "engine_code": e.code.as_str(), "message": e.message });
     let data = json!({ "status": "unloaded", "exit_code": 1, "error": error });
     json!({ "model": path, "event": "status_change", "data": data })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn logit_bias_validates_keys_and_bounds() {
+        assert_eq!(parse_logit_bias(&obj(json!({})), 10).unwrap(), vec![]);
+        assert_eq!(parse_logit_bias(&obj(json!({ "logit_bias": { "3": -100, "7": 12.5 } })), 10).unwrap().len(), 2);
+        assert!(parse_logit_bias(&obj(json!({ "logit_bias": { "10": 1.0 } })), 10).is_err());
+        assert!(parse_logit_bias(&obj(json!({ "logit_bias": { "abc": 1.0 } })), 10).is_err());
+        assert!(parse_logit_bias(&obj(json!({ "logit_bias": { "1": 101.0 } })), 10).is_err());
+        assert!(parse_logit_bias(&obj(json!({ "logit_bias": { "1": -100.1 } })), 10).is_err());
+    }
+
+    #[test]
+    fn logprobs_validates_chat_and_legacy_shapes() {
+        assert_eq!(parse_logprobs(&obj(json!({})), false).unwrap(), None);
+        assert_eq!(parse_logprobs(&obj(json!({ "logprobs": false })), false).unwrap(), None);
+        assert_eq!(parse_logprobs(&obj(json!({ "logprobs": true })), false).unwrap(), Some(0));
+        assert_eq!(parse_logprobs(&obj(json!({ "logprobs": true, "top_logprobs": 5 })), false).unwrap(), Some(5));
+        assert!(parse_logprobs(&obj(json!({ "logprobs": true, "top_logprobs": 21 })), false).is_err());
+        assert!(parse_logprobs(&obj(json!({ "top_logprobs": 3 })), false).is_err());
+        assert_eq!(parse_logprobs(&obj(json!({ "logprobs": 0 })), true).unwrap(), None);
+        assert_eq!(parse_logprobs(&obj(json!({ "logprobs": 4 })), true).unwrap(), Some(4));
+        assert!(parse_logprobs(&obj(json!({ "logprobs": 21 })), true).is_err());
+    }
 }

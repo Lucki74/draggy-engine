@@ -935,11 +935,13 @@ fn whole(
         reasoning.push('\n');
     }
     let mut calls: Vec<(String, String)> = Vec::new();
+    let mut logprobs: Vec<worker::TokenLogprob> = Vec::new();
     loop {
         match events.next()? {
             Event::Prompt { .. } => {}
             Event::Text(Part::Reasoning, t) => reasoning.push_str(&t),
             Event::Text(Part::Answer, t) => content.push_str(&t),
+            Event::Logprob(lp) => logprobs.push(lp),
             Event::Call(name) => calls.push((name, String::new())),
             Event::Arguments(t) => calls.iter_mut().last().into_iter().for_each(|(_, arguments)| arguments.push_str(&t)),
             Event::Failed(e) => return Ok(Err(e.into())),
@@ -949,6 +951,10 @@ fn whole(
                 let calls = calls.into_iter().map(call).collect();
                 let mut body =
                     if form.legacy { labels.text(&content, Some(finish)) } else { labels.whole_chat(&reasoning, &content, calls, finish) };
+                if form.logprobs {
+                    let mut offset = 0;
+                    body["choices"][0]["logprobs"] = api::logprobs_value(&logprobs, form.legacy, &mut offset);
+                }
                 body["usage"] = api::usage(&stats);
                 body["timings"] = api::timings(&stats);
                 events.client.talk.begin();
@@ -1002,6 +1008,8 @@ fn stream(
     };
     let mut begun = form.legacy;
     let mut calls = 0;
+    let mut pending_lp: Vec<worker::TokenLogprob> = Vec::new();
+    let mut text_offset = 0usize;
     loop {
         let mut send = |v: &Value| out.send(&v.to_string());
         if !begun && !matches!(event, Event::Prompt { .. } | Event::Failed(_)) {
@@ -1015,9 +1023,31 @@ fn stream(
                 send(&v)?;
             }
             Event::Prompt { .. } => {}
-            Event::Text(_, t) if form.legacy => send(&labels.text(&t, None))?,
-            Event::Text(Part::Reasoning, t) => send(&labels.chat_event(json!({ "reasoning_content": t }), None))?,
-            Event::Text(Part::Answer, t) => send(&labels.chat_event(json!({ "content": t }), None))?,
+            Event::Logprob(lp) => pending_lp.push(lp),
+            Event::Text(_, t) if form.legacy => {
+                let mut v = labels.text(&t, None);
+                if form.logprobs && !pending_lp.is_empty() {
+                    v["choices"][0]["logprobs"] = api::logprobs_value(&pending_lp, true, &mut text_offset);
+                    pending_lp.clear();
+                }
+                send(&v)?;
+            }
+            Event::Text(Part::Reasoning, t) => {
+                let mut v = labels.chat_event(json!({ "reasoning_content": t }), None);
+                if form.logprobs && !pending_lp.is_empty() {
+                    v["choices"][0]["logprobs"] = api::logprobs_value(&pending_lp, false, &mut text_offset);
+                    pending_lp.clear();
+                }
+                send(&v)?;
+            }
+            Event::Text(Part::Answer, t) => {
+                let mut v = labels.chat_event(json!({ "content": t }), None);
+                if form.logprobs && !pending_lp.is_empty() {
+                    v["choices"][0]["logprobs"] = api::logprobs_value(&pending_lp, false, &mut text_offset);
+                    pending_lp.clear();
+                }
+                send(&v)?;
+            }
             Event::Call(name) => {
                 let function = json!({ "name": name, "arguments": "" });
                 let call = json!({ "index": calls, "id": new_id("call_"), "type": "function", "function": function });
@@ -1035,6 +1065,10 @@ fn stream(
             Event::Done { stats, cut } => {
                 let finish = Some(finish_reason(cut, calls > 0));
                 let mut v = if form.legacy { labels.text("", finish) } else { labels.chat_event(json!({}), finish) };
+                if form.logprobs && !pending_lp.is_empty() {
+                    v["choices"][0]["logprobs"] = api::logprobs_value(&pending_lp, form.legacy, &mut text_offset);
+                    pending_lp.clear();
+                }
                 if form.usage {
                     send(&v)?;
                     v = labels.usage_event();
@@ -1473,7 +1507,7 @@ mod tests {
             let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
             let mut sock = door.accept().unwrap().0;
-            let form = Form { legacy: false, stream: true, usage: false, progress };
+            let form = Form { legacy: false, stream: true, usage: false, progress, logprobs: false };
             let ahead = Mutex::new(Some(2));
             let (tx, events) = channel();
             if early {
@@ -1532,7 +1566,7 @@ mod tests {
         let server = Server::new(([127, 0, 0, 1], 1).into(), Path::new("x"), Vec::new());
         let door = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let labels = Labels { id: String::new(), created: 0, model: String::new() };
-        let form = Form { legacy: false, stream: true, usage: false, progress: false };
+        let form = Form { legacy: false, stream: true, usage: false, progress: false, logprobs: false };
         let prompt = || Event::Prompt { total: 9, cached: 0, processed: 0, ms: 0 };
         for (stays, busy) in [(true, true), (false, true), (false, false)] {
             let mut client = TcpStream::connect(door.local_addr().unwrap()).unwrap();
@@ -1613,6 +1647,7 @@ mod tests {
                     split: Split::off(),
                     budget: None,
                     limits: Default::default(),
+                    logprobs: None,
                 },
                 events: events.clone(),
                 cancel: Arc::default(),
